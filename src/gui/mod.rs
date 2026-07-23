@@ -4,6 +4,7 @@
 mod chat_panel;
 mod dropzones;
 mod options_panel;
+mod os_cursor;
 pub mod persistence;
 pub mod run_controller;
 mod title_bar;
@@ -103,14 +104,17 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // While a file is hovering over the window, sample the cursor position
-        // every frame so `route_drops` has a reliable last-known location even
-        // when the drop event arrives without a fresh `CursorMoved`.
-        let (any_hover, cursor_now) =
-            ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.pointer.hover_pos()));
+        // every frame so `route_drops` has a reliable last-known location even if
+        // the OS query happens to fail on the exact frame the drop lands.
+        let any_hover = ctx.input(|i| !i.raw.hovered_files.is_empty());
         if any_hover {
-            if let Some(pos) = cursor_now {
+            if let Some(pos) = os_cursor::drag_pointer_pos(ctx) {
                 self.drag_cursor_pos = Some(pos);
             }
+            // No `CursorMoved` arrives during an external drag, so nothing else
+            // would schedule repaints — without this the hover highlight would
+            // only update when some other event happened to wake the UI.
+            ctx.request_repaint();
         }
 
         // Drain background log events into our scrollback buffer.
@@ -614,12 +618,10 @@ impl App {
         if dropped.is_empty() {
             return;
         }
-        // Prefer the live cursor; fall back to the position we cached during the
-        // last drag-hover (sampled every frame in `update`). This matters because
-        // `hover_pos()` can be `None` at the exact frame the drop event lands.
-        let cursor = ctx
-            .input(|i| i.pointer.hover_pos())
-            .or(self.drag_cursor_pos);
+        // Prefer the live OS cursor (the pointer has not moved since the user
+        // released it); fall back to the position cached during the last
+        // drag-hover frame in `update`.
+        let cursor = os_cursor::drag_pointer_pos(ctx).or(self.drag_cursor_pos);
         for file in dropped {
             let Some(path) = file.path else { continue };
             let target_master = match cursor {

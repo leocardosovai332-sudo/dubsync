@@ -183,9 +183,13 @@ pub fn draw_zone(
         .response;
 
     // Highlight the zone the cursor is hovering during a drag — gives visual
-    // feedback that we'll accept the drop here.
+    // feedback that we'll accept the drop here. `contains_pointer()` is useless
+    // during an external drag (egui's pointer is frozen — see `os_cursor`), so
+    // hit-test the real OS cursor instead, matching what `route_drops` will do.
     let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-    if hovering_files && response.contains_pointer() {
+    let drag_over_zone = hovering_files
+        && super::os_cursor::drag_pointer_pos(ctx).is_some_and(|p| response.rect.contains(p));
+    if drag_over_zone {
         ui.painter().rect_stroke(
             response.rect,
             egui::Rounding::same(8.0),

@@ -1,6 +1,6 @@
 [package]
 name = "dubsync"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 rust-version = "1.75"
 description = "Sync localized dubs from a donor release onto a master video using FFT cross-correlation."
@@ -86,7 +86,7 @@ ico = "0.3"
 # corners (Windows 11+; silently ignored on Windows 10). Only pulled in for the
 # GUI binary on Windows targets.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Dwm"], optional = true }
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"], optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 
 [dev-dependencies]
