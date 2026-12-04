@@ -47,11 +47,22 @@ impl PhatEngine {
         }
     }
 
+    pub fn fft_len(&self) -> usize {
+        self.n
+    }
+
+    pub fn scratch_len(&self) -> usize {
+        self.fft
+            .get_inplace_scratch_len()
+            .max(self.ifft.get_inplace_scratch_len())
+    }
+
     /// Locate `master` inside `donor`. `donor.len()` must be `>= master.len()`.
     /// Returns the donor-relative starting index of the best match.
     ///
     /// `buf_a`, `buf_b`, and `scratch` are caller-owned per-thread buffers
-    /// sized to `self.n()`, `self.n()`, and the FFT scratch length respectively.
+    /// sized to `self.fft_len()`, `self.fft_len()`, and `self.scratch_len()`
+    /// respectively.
     pub fn locate(
         &self,
         master: &[f32],
@@ -63,14 +74,14 @@ impl PhatEngine {
         debug_assert!(donor.len() >= master.len());
         debug_assert!(master.len() + donor.len() <= self.n);
 
+        let scratch_len = self.scratch_len();
         ensure_len(buf_a, self.n);
         ensure_len(buf_b, self.n);
-        ensure_len(
-            scratch,
-            self.fft
-                .get_inplace_scratch_len()
-                .max(self.ifft.get_inplace_scratch_len()),
-        );
+        ensure_len(scratch, scratch_len);
+
+        let buf_a = &mut buf_a[..self.n];
+        let buf_b = &mut buf_b[..self.n];
+        let scratch = &mut scratch[..scratch_len];
 
         // Load `donor` into buf_a, `master` into buf_b, zero-pad both.
         // We compute r = IFFT( FFT(donor) * conj(FFT(master)) ), so r[k] is large
@@ -143,6 +154,7 @@ impl PhatEngine {
 
 fn ensure_len(v: &mut Vec<Complex<f32>>, n: usize) {
     if v.len() < n {
+        v.reserve_exact(n - v.len());
         v.resize(n, Complex::new(0.0, 0.0));
     }
 }

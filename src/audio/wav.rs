@@ -1,8 +1,13 @@
 use crate::error::{DubsyncError, Result};
-use hound::{SampleFormat, WavReader, WavSpec};
+use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+
+/// Streaming I/O buffer size (256 KiB) for `BufReader` / `BufWriter` in
+/// [`WavStreamReader`] and [`WavStreamWriter`]. Keeps RAM overhead tiny on
+/// constrained environments like Termux while maintaining sequential throughput.
+const STREAM_IO_BUF_BYTES: usize = 256 * 1024;
 
 /// Read a mono f32 WAV (the format we always extract anchors as).
 /// Returns the samples plus the sample rate.
@@ -10,32 +15,13 @@ pub fn read_mono_f32(path: &Path) -> Result<(Vec<f32>, u32)> {
     let mut reader = WavReader::open(path)?;
     let spec = reader.spec();
     let sample_rate = spec.sample_rate;
-
-    let samples: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
-        (SampleFormat::Float, 32) => reader.samples::<f32>().collect::<hound::Result<Vec<_>>>()?,
-        (SampleFormat::Int, bits) => {
-            // Defensive path — we always ask ffmpeg for f32le, but if a user pipes in
-            // something else we still cope. Scale to [-1, 1].
-            let scale = 1.0_f32 / ((1i64 << (bits - 1)) as f32);
-            reader
-                .samples::<i32>()
-                .collect::<hound::Result<Vec<_>>>()?
-                .into_iter()
-                .map(|s| s as f32 * scale)
-                .collect()
-        }
-        other => {
-            return Err(crate::error::DubsyncError::Wav(hound::Error::Unsupported)).map_err(|e| {
-                tracing::error!(?other, "unexpected WAV sample format");
-                e
-            })
-        }
-    };
-
     let channels = spec.channels as usize;
-    let mono: Vec<f32> = if channels == 1 {
-        samples
-    } else {
+    if channels == 0 {
+        return Err(DubsyncError::Wav(hound::Error::FormatError(
+            "zero-channel WAV",
+        )));
+    }
+    if channels > 1 {
         // Defensive path. Anchors are always extracted with ffmpeg `-ac 1` upstream,
         // so this branch should never fire in production. If a future caller pipes a
         // multichannel WAV through here, we keep only the first channel rather than
@@ -46,9 +32,50 @@ pub fn read_mono_f32(path: &Path) -> Result<(Vec<f32>, u32)> {
             channels,
             "read_mono_f32 received multichannel input — using first channel only"
         );
-        let frames = samples.len() / channels;
-        (0..frames).map(|f| samples[f * channels]).collect()
-    };
+    }
+
+    let total_frames = (reader.len() as usize) / channels;
+    let mut mono = Vec::with_capacity(total_frames);
+
+    match (spec.sample_format, spec.bits_per_sample) {
+        (SampleFormat::Float, 32) => {
+            if channels == 1 {
+                for s in reader.samples::<f32>() {
+                    mono.push(s?);
+                }
+            } else {
+                for (idx, s) in reader.samples::<f32>().enumerate() {
+                    let v = s?;
+                    if idx % channels == 0 {
+                        mono.push(v);
+                    }
+                }
+            }
+        }
+        (SampleFormat::Int, bits) => {
+            // Defensive path — we always ask ffmpeg for f32le, but if a user pipes in
+            // something else we still cope. Scale to [-1, 1].
+            let scale = 1.0_f32 / ((1i64 << (bits - 1)) as f32);
+            if channels == 1 {
+                for s in reader.samples::<i32>() {
+                    mono.push(s? as f32 * scale);
+                }
+            } else {
+                for (idx, s) in reader.samples::<i32>().enumerate() {
+                    let v = s?;
+                    if idx % channels == 0 {
+                        mono.push(v as f32 * scale);
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(crate::error::DubsyncError::Wav(hound::Error::Unsupported)).map_err(|e| {
+                tracing::error!(?other, "unexpected WAV sample format");
+                e
+            })
+        }
+    }
 
     Ok((mono, sample_rate))
 }
@@ -386,6 +413,343 @@ pub fn probe_frames(path: &Path) -> Result<WavInfo> {
     })
 }
 
+enum ReaderBackend {
+    /// Standard canonical <4 GiB WAV backed by `hound::WavReader<BufReader<File>>`.
+    Hound(WavReader<BufReader<File>>),
+    /// Fallback for >4 GiB RF64, `0xFFFFFFFF` overflow placeholders, or truncated WAVs
+    /// where `hound`'s 32-bit length checks reject or misreport the payload size.
+    Raw {
+        reader: BufReader<File>,
+        data_offset: u64,
+    },
+}
+
+/// Streaming block reader for interleaved f32le WAVs.
+///
+/// Uses `hound::WavReader<BufReader<File>>` for canonical <4 GiB files and
+/// falls back transparently to a raw `BufReader<File>` reader (via
+/// [`parse_wav_header`]) for >4 GiB RF64 / overflow-placeholder / truncated
+/// WAVs. Tracks the current frame position so sequential block reads incur zero
+/// `seek()` calls while random-access reads (segment jumps, local silence
+/// windows, `--smooth-gaps` margins) seek directly to the requested frame.
+pub struct WavStreamReader {
+    spec: WavSpec,
+    total_frames: u64,
+    frame_bytes: u64,
+    cur_frame: u64,
+    backend: ReaderBackend,
+}
+
+impl WavStreamReader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let header = parse_wav_header(&mut file, file_len)?;
+        if header.spec.sample_format != SampleFormat::Float || header.spec.bits_per_sample != 32 {
+            return Err(DubsyncError::Wav(hound::Error::Unsupported));
+        }
+
+        let frame_bytes = header.frame_bytes();
+        let total_frames = header.data_len / frame_bytes;
+        let expected_samples = total_frames.saturating_mul(header.spec.channels as u64);
+
+        let backend = if total_frames <= u32::MAX as u64 && expected_samples <= u32::MAX as u64 {
+            file.seek(SeekFrom::Start(0))?;
+            let buf = BufReader::with_capacity(STREAM_IO_BUF_BYTES, file);
+            match WavReader::new(buf) {
+                Ok(hr) if hr.len() as u64 == expected_samples && hr.spec() == header.spec => {
+                    ReaderBackend::Hound(hr)
+                }
+                _ => {
+                    let mut raw_file = File::open(path)?;
+                    raw_file.seek(SeekFrom::Start(header.data_offset))?;
+                    ReaderBackend::Raw {
+                        reader: BufReader::with_capacity(STREAM_IO_BUF_BYTES, raw_file),
+                        data_offset: header.data_offset,
+                    }
+                }
+            }
+        } else {
+            file.seek(SeekFrom::Start(header.data_offset))?;
+            ReaderBackend::Raw {
+                reader: BufReader::with_capacity(STREAM_IO_BUF_BYTES, file),
+                data_offset: header.data_offset,
+            }
+        };
+
+        Ok(Self {
+            spec: header.spec,
+            total_frames,
+            frame_bytes,
+            cur_frame: 0,
+            backend,
+        })
+    }
+
+    pub fn spec(&self) -> WavSpec {
+        self.spec
+    }
+
+    pub fn channels(&self) -> usize {
+        self.spec.channels as usize
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.spec.sample_rate
+    }
+
+    pub fn frames(&self) -> usize {
+        self.total_frames as usize
+    }
+
+    pub fn frames_u64(&self) -> u64 {
+        self.total_frames
+    }
+
+    pub fn duration_s(&self) -> f64 {
+        self.total_frames as f64 / self.spec.sample_rate as f64
+    }
+
+    /// Read `frame_count` interleaved frames starting at `start_frame` into `dst`
+    /// (which is resized to `frame_count * channels`). Any frames before 0 or at/after
+    /// `self.frames_u64()` are filled with `0.0_f32`.
+    pub fn read_frames_into(
+        &mut self,
+        start_frame: i64,
+        frame_count: usize,
+        dst: &mut Vec<f32>,
+    ) -> Result<()> {
+        let channels = self.channels();
+        let total_samples = frame_count * channels;
+        dst.clear();
+        dst.resize(total_samples, 0.0_f32);
+        if frame_count == 0 {
+            return Ok(());
+        }
+
+        let req_start = start_frame;
+        let req_end = start_frame.saturating_add(frame_count as i64);
+        let max_frame = self.total_frames as i64;
+        let avail_start = req_start.clamp(0, max_frame);
+        let avail_end = req_end.clamp(0, max_frame);
+        if avail_end <= avail_start {
+            return Ok(());
+        }
+
+        let dst_frame_offset = (avail_start - req_start) as usize;
+        let read_frames = (avail_end - avail_start) as usize;
+        let target =
+            &mut dst[dst_frame_offset * channels..(dst_frame_offset + read_frames) * channels];
+        self.read_exact_frames_at(avail_start as u64, read_frames, target)
+    }
+
+    fn read_exact_frames_at(
+        &mut self,
+        frame: u64,
+        read_frames: usize,
+        dst: &mut [f32],
+    ) -> Result<()> {
+        match &mut self.backend {
+            ReaderBackend::Hound(r) => {
+                if self.cur_frame != frame {
+                    r.seek(frame as u32)?;
+                    self.cur_frame = frame;
+                }
+                let mut iter = r.samples::<f32>();
+                for slot in dst.iter_mut() {
+                    *slot = match iter.next() {
+                        Some(Ok(v)) => v,
+                        Some(Err(e)) => return Err(e.into()),
+                        None => {
+                            return Err(DubsyncError::Wav(hound::Error::FormatError(
+                                "unexpected EOF while streaming WAV",
+                            )))
+                        }
+                    };
+                }
+                self.cur_frame += read_frames as u64;
+                Ok(())
+            }
+            ReaderBackend::Raw {
+                reader,
+                data_offset,
+            } => {
+                if self.cur_frame != frame {
+                    let byte_pos = *data_offset + frame * self.frame_bytes;
+                    reader.seek(SeekFrom::Start(byte_pos))?;
+                    self.cur_frame = frame;
+                }
+                let mut block = [0u8; 1 << 16]; // 64 KiB, multiple of 4
+                let mut filled = 0usize;
+                while filled < dst.len() {
+                    let want_samples = (block.len() / 4).min(dst.len() - filled);
+                    let want_bytes = want_samples * 4;
+                    reader.read_exact(&mut block[..want_bytes])?;
+                    for (i, c) in block[..want_bytes].chunks_exact(4).enumerate() {
+                        dst[filled + i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    }
+                    filled += want_samples;
+                }
+                self.cur_frame += read_frames as u64;
+                Ok(())
+            }
+        }
+    }
+}
+
+enum WriterBackend {
+    /// Canonical <4 GiB WAV written via `hound::WavWriter<BufWriter<File>>`.
+    Hound(WavWriter<BufWriter<File>>),
+    /// Streaming RF64 writer for >4 GiB outputs (e.g. 2h 5.1/7.1 features) where
+    /// `hound`'s 32-bit byte counter would overflow.
+    Rf64 {
+        writer: BufWriter<File>,
+        channels: u64,
+        written_samples: u64,
+        byte_buf: Vec<u8>,
+    },
+}
+
+/// Streaming block writer for interleaved f32le WAVs.
+///
+/// Uses `hound::WavWriter` backed by a `BufWriter<File>` for sub-4 GiB outputs
+/// and automatically switches to streaming RF64 when `expected_total_frames`
+/// would overflow the canonical 32-bit RIFF size fields.
+pub struct WavStreamWriter {
+    backend: WriterBackend,
+}
+
+impl WavStreamWriter {
+    pub fn create(path: &Path, spec: WavSpec, expected_total_frames: u64) -> Result<Self> {
+        let data_bytes = expected_total_frames
+            .saturating_mul(spec.channels as u64)
+            .saturating_mul(4);
+        let use_rf64 = data_bytes.saturating_add(128) > u32::MAX as u64;
+        Self::create_with_format(path, spec, expected_total_frames, use_rf64)
+    }
+
+    fn create_with_format(
+        path: &Path,
+        spec: WavSpec,
+        expected_total_frames: u64,
+        use_rf64: bool,
+    ) -> Result<Self> {
+        let out_spec = WavSpec {
+            channels: spec.channels,
+            sample_rate: spec.sample_rate,
+            bits_per_sample: 32,
+            sample_format: SampleFormat::Float,
+        };
+        let file = File::create(path)?;
+        let buf = BufWriter::with_capacity(STREAM_IO_BUF_BYTES, file);
+
+        if !use_rf64 {
+            let writer = WavWriter::new(buf, out_spec)?;
+            return Ok(Self {
+                backend: WriterBackend::Hound(writer),
+            });
+        }
+
+        let channels = out_spec.channels as u64;
+        let sample_rate = out_spec.sample_rate as u64;
+        let bits = 32u64;
+        let bytes_per_sample = bits / 8;
+        let block_align = channels * bytes_per_sample;
+        let byte_rate = sample_rate * block_align;
+        let data_bytes = expected_total_frames
+            .saturating_mul(channels)
+            .saturating_mul(bytes_per_sample);
+        let riff_size = 80u64 + data_bytes - 8;
+
+        let mut fmt = Vec::with_capacity(16);
+        fmt.extend_from_slice(&3u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+        fmt.extend_from_slice(&(channels as u16).to_le_bytes());
+        fmt.extend_from_slice(&(sample_rate as u32).to_le_bytes());
+        fmt.extend_from_slice(&(byte_rate as u32).to_le_bytes());
+        fmt.extend_from_slice(&(block_align as u16).to_le_bytes());
+        fmt.extend_from_slice(&(bits as u16).to_le_bytes());
+
+        let mut w = buf;
+        w.write_all(b"RF64")?;
+        w.write_all(&0xFFFF_FFFFu32.to_le_bytes())?;
+        w.write_all(b"WAVE")?;
+        w.write_all(b"ds64")?;
+        w.write_all(&28u32.to_le_bytes())?;
+        w.write_all(&riff_size.to_le_bytes())?;
+        w.write_all(&data_bytes.to_le_bytes())?;
+        w.write_all(&expected_total_frames.to_le_bytes())?;
+        w.write_all(&0u32.to_le_bytes())?; // table length
+        w.write_all(b"fmt ")?;
+        w.write_all(&16u32.to_le_bytes())?;
+        w.write_all(&fmt)?;
+        w.write_all(b"data")?;
+        w.write_all(&0xFFFF_FFFFu32.to_le_bytes())?;
+
+        Ok(Self {
+            backend: WriterBackend::Rf64 {
+                writer: w,
+                channels,
+                written_samples: 0,
+                byte_buf: Vec::with_capacity(1 << 16),
+            },
+        })
+    }
+
+    pub fn write_samples(&mut self, samples: &[f32]) -> Result<()> {
+        match &mut self.backend {
+            WriterBackend::Hound(w) => {
+                for &s in samples {
+                    w.write_sample(s)?;
+                }
+                Ok(())
+            }
+            WriterBackend::Rf64 {
+                writer,
+                written_samples,
+                byte_buf,
+                ..
+            } => {
+                for chunk in samples.chunks(1 << 14) {
+                    byte_buf.clear();
+                    for &s in chunk {
+                        byte_buf.extend_from_slice(&s.to_le_bytes());
+                    }
+                    writer.write_all(byte_buf)?;
+                }
+                *written_samples += samples.len() as u64;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn finalize(self) -> Result<()> {
+        match self.backend {
+            WriterBackend::Hound(w) => {
+                w.finalize()?;
+                Ok(())
+            }
+            WriterBackend::Rf64 {
+                mut writer,
+                channels,
+                written_samples,
+                ..
+            } => {
+                let data_bytes = written_samples * 4;
+                let frames = written_samples.checked_div(channels).unwrap_or(0);
+                let riff_size = 80u64 + data_bytes - 8;
+                writer.flush()?;
+                // Patch ds64 payload (starts at byte 20: riffSize, dataSize, sampleCount).
+                writer.seek(SeekFrom::Start(20))?;
+                writer.write_all(&riff_size.to_le_bytes())?;
+                writer.write_all(&data_bytes.to_le_bytes())?;
+                writer.write_all(&frames.to_le_bytes())?;
+                writer.flush()?;
+                Ok(())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn float_spec(channels: u16, sample_rate: u32) -> WavSpec {
     WavSpec {
@@ -515,5 +879,70 @@ mod tests {
         assert_eq!(pcm.channels(), 1);
         assert_eq!(pcm.frames(), 500);
         assert!((pcm.samples[499] - 0.499).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stream_writer_and_reader_round_trip_riff_and_seeks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stream_riff.wav");
+        let spec = float_spec(2, 48_000);
+        let frames = 1000usize;
+        let samples: Vec<f32> = (0..frames * 2).map(|i| (i as f32) * 1e-3).collect();
+
+        let mut writer = WavStreamWriter::create(&path, spec, frames as u64).unwrap();
+        // Write in uneven chunks to test BufWriter streaming.
+        writer.write_samples(&samples[..340]).unwrap();
+        writer.write_samples(&samples[340..1300]).unwrap();
+        writer.write_samples(&samples[1300..]).unwrap();
+        writer.finalize().unwrap();
+
+        let mut reader = WavStreamReader::open(&path).unwrap();
+        assert!(matches!(reader.backend, ReaderBackend::Hound(_)));
+        assert_eq!(reader.channels(), 2);
+        assert_eq!(reader.sample_rate(), 48_000);
+        assert_eq!(reader.frames(), frames);
+
+        // Sequential block reads.
+        let mut buf = Vec::new();
+        reader.read_frames_into(0, 300, &mut buf).unwrap();
+        assert_eq!(buf, samples[..600]);
+        reader.read_frames_into(300, 700, &mut buf).unwrap();
+        assert_eq!(buf, samples[600..]);
+
+        // Backward seek + straddling negative and past-EOF bounds.
+        reader.read_frames_into(-5, 10, &mut buf).unwrap();
+        assert_eq!(&buf[..10], &[0.0_f32; 10]);
+        assert_eq!(&buf[10..], &samples[..10]);
+
+        reader.read_frames_into(995, 10, &mut buf).unwrap();
+        assert_eq!(&buf[..10], &samples[1990..]);
+        assert_eq!(&buf[10..], &[0.0_f32; 10]);
+    }
+
+    #[test]
+    fn stream_writer_and_reader_round_trip_rf64() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stream_rf64.wav");
+        let spec = float_spec(6, 48_000);
+        let frames = 250usize;
+        let samples: Vec<f32> = (0..frames * 6).map(|i| (i as f32) * 0.0005).collect();
+
+        let mut writer =
+            WavStreamWriter::create_with_format(&path, spec, frames as u64, true).unwrap();
+        writer.write_samples(&samples[..600]).unwrap();
+        writer.write_samples(&samples[600..]).unwrap();
+        writer.finalize().unwrap();
+
+        let mut reader = WavStreamReader::open(&path).unwrap();
+        assert!(matches!(reader.backend, ReaderBackend::Raw { .. }));
+        assert_eq!(reader.channels(), 6);
+        assert_eq!(reader.frames(), frames);
+
+        let mut buf = Vec::new();
+        reader.read_frames_into(50, 100, &mut buf).unwrap();
+        assert_eq!(buf, samples[50 * 6..150 * 6]);
+        // Backward seek on Raw backend.
+        reader.read_frames_into(0, 50, &mut buf).unwrap();
+        assert_eq!(buf, samples[..50 * 6]);
     }
 }

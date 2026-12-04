@@ -748,9 +748,12 @@ fn build_offset_map(
         cfg.max_segment_jump_s,
     )
     .context("offset-map construction failed")?;
+    drop(raw);
 
     let half_hop_s = cfg.correlation_window_s * 0.25;
     let traces = map.refine_transitions(&master_samples, &donor_samples, master_sr, half_hop_s);
+    // Donor anchor PCM is no longer needed once transitions are refined.
+    drop(donor_samples);
 
     // Master-anchor silence detection. This is the primary signal the splicer uses to
     // place each segment boundary in a moment that is *visually and audibly* silent in
@@ -762,6 +765,8 @@ fn build_offset_map(
         cfg.silence_db,
         cfg.silence_min_ms as f32 / 1000.0,
     );
+    // Master anchor PCM is no longer needed once master_silences is built.
+    drop(master_samples);
     tracing::info!(
         intervals = master_silences.len(),
         threshold_db = cfg.silence_db,

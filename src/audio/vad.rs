@@ -1,4 +1,5 @@
-use crate::audio::wav::Pcm;
+use crate::audio::wav::{Pcm, WavStreamReader};
+use crate::error::Result;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -171,6 +172,121 @@ fn detect_silence_inner(
     intervals
 }
 
+/// Streaming RMS-based silence detection over source-time windows on a
+/// [`WavStreamReader`].
+///
+/// Each 20 ms hop is aligned to global hop index `0, 1, 2, ...`, using the exact
+/// same frame size and RMS threshold math as [`detect_silence`]. Overlapping or
+/// adjacent requested ranges are merged and read in small blocks (64 hops ≈ 1.28 s)
+/// so peak RAM stays under ~2 MiB even for 7.1 tracks.
+pub fn detect_silence_in_ranges(
+    reader: &mut WavStreamReader,
+    ranges_s: &[(f64, f64)],
+    silence_db: f32,
+    min_duration_s: f32,
+) -> Result<Vec<SilenceInterval>> {
+    let channels = reader.channels().max(1);
+    let sample_rate = reader.sample_rate();
+    let total_frames = reader.frames_u64() as usize;
+
+    let sr = sample_rate as f32;
+    let hop_s = 0.020_f32; // 20 ms — matches `detect_silence_inner`
+    let hop_frames = (hop_s * sr).round().max(1.0) as usize;
+    let total_hops = total_frames.div_ceil(hop_frames);
+    if total_hops == 0 || ranges_s.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut hop_ranges: Vec<(usize, usize)> = Vec::with_capacity(ranges_s.len());
+    for &(start_s, end_s) in ranges_s {
+        if end_s <= start_s {
+            continue;
+        }
+        let lo = (start_s / hop_s as f64).floor().max(0.0) as usize;
+        let hi = if end_s.is_infinite() {
+            total_hops
+        } else {
+            (end_s / hop_s as f64).ceil().max(0.0) as usize
+        };
+        let lo = lo.min(total_hops);
+        let hi = hi.min(total_hops);
+        if hi > lo {
+            hop_ranges.push((lo, hi));
+        }
+    }
+    if hop_ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Sort and merge overlapping / adjacent hop ranges so each hop is scanned once.
+    hop_ranges.sort_unstable_by_key(|&(lo, _)| lo);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(hop_ranges.len());
+    for (lo, hi) in hop_ranges {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1 {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+
+    let threshold = 10f32.powf(silence_db / 20.0);
+    let threshold_sq = (threshold * threshold) as f64;
+    const HOPS_PER_BLOCK: usize = 64;
+
+    let mut buf: Vec<f32> = Vec::with_capacity(HOPS_PER_BLOCK * hop_frames * channels);
+    let mut intervals = Vec::new();
+
+    for (range_lo, range_hi) in merged {
+        let mut run_start: Option<usize> = None;
+        let mut cur_hop = range_lo;
+        while cur_hop < range_hi {
+            let batch_end_hop = (cur_hop + HOPS_PER_BLOCK).min(range_hi);
+            let start_frame = cur_hop * hop_frames;
+            let end_frame = (batch_end_hop * hop_frames).min(total_frames);
+            let frame_count = end_frame.saturating_sub(start_frame);
+            reader.read_frames_into(start_frame as i64, frame_count, &mut buf)?;
+
+            for h in cur_hop..batch_end_hop {
+                let local_start = (h - cur_hop) * hop_frames;
+                let local_end = (local_start + hop_frames).min(frame_count);
+                let mut sum_sq = 0.0_f64;
+                let mut n = 0usize;
+                for f in local_start..local_end {
+                    for c in 0..channels {
+                        let s = buf[f * channels + c] as f64;
+                        sum_sq += s * s;
+                        n += 1;
+                    }
+                }
+                let mean_sq = if n == 0 { 0.0 } else { sum_sq / n as f64 };
+                let silent = mean_sq < threshold_sq;
+                match (silent, run_start) {
+                    (true, None) => run_start = Some(h),
+                    (false, Some(start)) => {
+                        push_if_long_enough(&mut intervals, start, h, hop_s, min_duration_s);
+                        run_start = None;
+                    }
+                    _ => {}
+                }
+            }
+            cur_hop = batch_end_hop;
+        }
+        if let Some(start) = run_start {
+            push_if_long_enough(&mut intervals, start, range_hi, hop_s, min_duration_s);
+        }
+    }
+
+    tracing::debug!(
+        intervals = intervals.len(),
+        threshold_db = silence_db,
+        min_ms = (min_duration_s * 1000.0) as u32,
+        "streaming local VAD pass complete"
+    );
+    Ok(intervals)
+}
+
 fn push_if_long_enough(
     intervals: &mut Vec<SilenceInterval>,
     start_hop: usize,
@@ -251,5 +367,32 @@ mod tests {
             })
             .collect();
         assert_eq!(classify_buffer(&noise, 1, -45.0, -25.0), Verdict::Ambient);
+    }
+
+    #[test]
+    fn streaming_vad_matches_in_memory_bit_for_bit() {
+        let pcm = make_tone_then_silence_then_tone(16_000);
+        let expected = detect_silence(&pcm, -45.0, 0.2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vad_test.wav");
+        crate::audio::wav::write_interleaved_f32(&path, &pcm.samples, &pcm.spec).unwrap();
+        let mut reader = WavStreamReader::open(&path).unwrap();
+
+        // Full-range streaming scan must match in-memory `detect_silence` identically.
+        let full_stream =
+            detect_silence_in_ranges(&mut reader, &[(0.0, f64::INFINITY)], -45.0, 0.2).unwrap();
+        assert_eq!(full_stream.len(), expected.len());
+        for (a, b) in full_stream.iter().zip(expected.iter()) {
+            assert_eq!(a.start_s, b.start_s);
+            assert_eq!(a.end_s, b.end_s);
+        }
+
+        // Local window covering [1.5, 4.5] must also find the exact same [2.0, 4.0] silence.
+        let local_stream =
+            detect_silence_in_ranges(&mut reader, &[(1.5, 4.5)], -45.0, 0.2).unwrap();
+        assert_eq!(local_stream.len(), expected.len());
+        assert_eq!(local_stream[0].start_s, expected[0].start_s);
+        assert_eq!(local_stream[0].end_s, expected[0].end_s);
     }
 }
