@@ -102,20 +102,28 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             cfg.master_anchor_track, cfg.donor_anchor_track
         )),
     });
-    let anchors = match extract_anchors(&cfg, &workspace).context("anchor extraction failed") {
-        Ok(a) => a,
-        Err(e) => {
-            reporter.emit(PipelineEvent::PhaseFailed {
-                id: PhaseId::ExtractAnchors,
-                error: format!("{e:#}"),
-            });
-            return Err(e);
-        }
-    };
-    tracing::info!(?anchors, "anchors extracted");
+    let (anchors, pre_extracted_dubs) =
+        match extract_anchors_and_maybe_dubs(&cfg, &workspace).context("anchor extraction failed") {
+            Ok(pair) => pair,
+            Err(e) => {
+                reporter.emit(PipelineEvent::PhaseFailed {
+                    id: PhaseId::ExtractAnchors,
+                    error: format!("{e:#}"),
+                });
+                return Err(e);
+            }
+        };
+    tracing::info!(
+        ?anchors,
+        single_pass_dubs = pre_extracted_dubs.as_ref().map(Vec::len).unwrap_or(0),
+        "anchors extracted"
+    );
+    let anchor_summary = pre_extracted_dubs
+        .as_ref()
+        .map(|d| format!("single-pass donor demux (+{} dub track(s))", d.len()));
     reporter.emit(PipelineEvent::PhaseFinished {
         id: PhaseId::ExtractAnchors,
-        summary: None,
+        summary: anchor_summary,
     });
 
     reporter.emit(PipelineEvent::PhaseStarted {
@@ -124,15 +132,26 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         eta_hint: None,
         detail: Some(format!("{:?}", cfg.donor_dub_tracks)),
     });
-    let mut dubs = match extract_dubs(&cfg, &workspace, reporter).context("dub extraction failed") {
-        Ok(d) => d,
-        Err(e) => {
-            reporter.emit(PipelineEvent::PhaseFailed {
+    let mut dubs = match pre_extracted_dubs {
+        Some(pre) => {
+            let total = pre.len().max(1);
+            reporter.emit(PipelineEvent::PhaseProgress {
                 id: PhaseId::ExtractDubs,
-                error: format!("{e:#}"),
+                fraction: 1.0,
+                detail: Some(format!("{}/{total} tracks (single-pass)", pre.len())),
             });
-            return Err(e);
+            pre
         }
+        None => match extract_dubs(&cfg, &workspace, reporter).context("dub extraction failed") {
+            Ok(d) => d,
+            Err(e) => {
+                reporter.emit(PipelineEvent::PhaseFailed {
+                    id: PhaseId::ExtractDubs,
+                    error: format!("{e:#}"),
+                });
+                return Err(e);
+            }
+        },
     };
     tracing::info!(dub_count = dubs.len(), "dubs extracted");
     // Forced subtitle extraction shares the ExtractDubs card — it's another
@@ -872,7 +891,10 @@ fn build_offset_map(
     Ok((map, master_silences, detected_drift))
 }
 
-fn extract_anchors(cfg: &RunConfig, ws: &Workspace) -> Result<ExtractedAnchors> {
+fn extract_anchors_and_maybe_dubs(
+    cfg: &RunConfig,
+    ws: &Workspace,
+) -> Result<(ExtractedAnchors, Option<Vec<ExtractedDub>>)> {
     let master_anchor_wav = ws.child(&format!("master_anchor_{}.wav", cfg.master_anchor_track));
     let donor_anchor_wav = ws.child(&format!("donor_anchor_{}.wav", cfg.donor_anchor_track));
 
@@ -885,19 +907,78 @@ fn extract_anchors(cfg: &RunConfig, ws: &Workspace) -> Result<ExtractedAnchors> 
     )
     .context("extract master anchor")?;
 
-    tracing::info!(out = %donor_anchor_wav.display(), "extracting donor anchor");
-    ffmpeg::extract_anchor(
-        &cfg.donor_file,
-        cfg.donor_anchor_track,
-        cfg.anchor_rate,
-        &donor_anchor_wav,
-    )
-    .context("extract donor anchor")?;
+    // Extract donor anchor + all selected dub tracks in ONE ffmpeg pass so large
+    // donor MKVs are only demuxed once over Android/FUSE storage. Falls back
+    // cleanly to separate per-track extractions on any error.
+    let pre_extracted_dubs = if !cfg.donor_dub_tracks.is_empty() {
+        let dub_targets: Vec<(u32, PathBuf)> = cfg
+            .donor_dub_tracks
+            .iter()
+            .map(|&idx| (idx, ws.child(&format!("donor_dub_{idx}.wav"))))
+            .collect();
+        let dub_outputs: Vec<ffmpeg::DonorDubOutput<'_>> = dub_targets
+            .iter()
+            .map(|(idx, path)| ffmpeg::DonorDubOutput {
+                stream_index: *idx,
+                out_path: path.as_path(),
+            })
+            .collect();
 
-    Ok(ExtractedAnchors {
-        master_anchor_wav,
-        donor_anchor_wav,
-    })
+        match ffmpeg::extract_donor_tracks_single_pass(
+            &cfg.donor_file,
+            cfg.donor_anchor_track,
+            cfg.anchor_rate,
+            &donor_anchor_wav,
+            &dub_outputs,
+        ) {
+            Ok(()) => Some(
+                dub_targets
+                    .into_iter()
+                    .map(|(donor_index, wav)| ExtractedDub { donor_index, wav })
+                    .collect(),
+            ),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "single-pass donor extraction failed — falling back to sequential extraction"
+                );
+                let _ = std::fs::remove_file(&donor_anchor_wav);
+                for (_, path) in &dub_targets {
+                    let _ = std::fs::remove_file(path);
+                }
+                tracing::info!(
+                    out = %donor_anchor_wav.display(),
+                    "extracting donor anchor (fallback)"
+                );
+                ffmpeg::extract_anchor(
+                    &cfg.donor_file,
+                    cfg.donor_anchor_track,
+                    cfg.anchor_rate,
+                    &donor_anchor_wav,
+                )
+                .context("extract donor anchor")?;
+                None
+            }
+        }
+    } else {
+        tracing::info!(out = %donor_anchor_wav.display(), "extracting donor anchor");
+        ffmpeg::extract_anchor(
+            &cfg.donor_file,
+            cfg.donor_anchor_track,
+            cfg.anchor_rate,
+            &donor_anchor_wav,
+        )
+        .context("extract donor anchor")?;
+        None
+    };
+
+    Ok((
+        ExtractedAnchors {
+            master_anchor_wav,
+            donor_anchor_wav,
+        },
+        pre_extracted_dubs,
+    ))
 }
 
 /// Extract donor subtitle tracks selected via either the auto-forced filter

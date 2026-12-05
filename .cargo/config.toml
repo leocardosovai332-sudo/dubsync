@@ -1,0 +1,4 @@
+# Local ARM64 / Termux CPU optimization profile.
+# Scoped to aarch64-linux-android so cross-platform builds are unaffected.
+[target.aarch64-linux-android]
+rustflags = ["-C", "target-cpu=native"]

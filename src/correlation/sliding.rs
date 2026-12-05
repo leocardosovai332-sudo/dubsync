@@ -1,6 +1,5 @@
-use super::gcc_phat::{PhatEngine, PhatResult};
+use super::gcc_phat::{PhatEngine, PhatResult, PhatWorkspace};
 use rayon::prelude::*;
-use rustfft::num_complex::Complex;
 use serde::Serialize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -12,65 +11,59 @@ pub struct AnchorPoint {
     pub confidence: f32,
 }
 
-struct FftBuffers {
-    buf_a: Vec<Complex<f32>>,
-    buf_b: Vec<Complex<f32>>,
-    scratch: Vec<Complex<f32>>,
-}
-
-/// Scoped pool of per-thread FFT work buffers used with `rayon::map_init`.
+/// Scoped pool of per-thread real-FFT work buffers used with `rayon::map_init`.
 ///
 /// Unlike `thread_local!` storage (which leaks multi-MiB FFT buffers for the
-/// entire lifetime of the rayon worker pool), every buffer checked out here is
+/// entire lifetime of the rayon worker pool), every workspace checked out here is
 /// returned to `free` on Drop and freed immediately when `correlate_sliding`
 /// finishes, while still being reused across windows and chunks without
 /// reallocation.
 struct FftBufferPool {
-    free: Mutex<Vec<FftBuffers>>,
+    free: Mutex<Vec<PhatWorkspace>>,
     fft_len: usize,
+    spectrum_len: usize,
     scratch_len: usize,
 }
 
 impl FftBufferPool {
-    fn new(fft_len: usize, scratch_len: usize) -> Self {
+    fn new(fft_len: usize, spectrum_len: usize, scratch_len: usize) -> Self {
         Self {
             free: Mutex::new(Vec::new()),
             fft_len,
+            spectrum_len,
             scratch_len,
         }
     }
 
     fn checkout(&self) -> PooledFftBuffers<'_> {
-        let bufs = self
+        let ws = self
             .free
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pop()
-            .unwrap_or_else(|| FftBuffers {
-                buf_a: vec![Complex::new(0.0, 0.0); self.fft_len],
-                buf_b: vec![Complex::new(0.0, 0.0); self.fft_len],
-                scratch: vec![Complex::new(0.0, 0.0); self.scratch_len],
+            .unwrap_or_else(|| {
+                PhatWorkspace::new(self.fft_len, self.spectrum_len, self.scratch_len)
             });
         PooledFftBuffers {
             pool: self,
-            bufs: Some(bufs),
+            ws: Some(ws),
         }
     }
 }
 
 struct PooledFftBuffers<'a> {
     pool: &'a FftBufferPool,
-    bufs: Option<FftBuffers>,
+    ws: Option<PhatWorkspace>,
 }
 
 impl Drop for PooledFftBuffers<'_> {
     fn drop(&mut self) {
-        if let Some(bufs) = self.bufs.take() {
+        if let Some(ws) = self.ws.take() {
             self.pool
                 .free
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(bufs);
+                .push(ws);
         }
     }
 }
@@ -108,7 +101,7 @@ pub fn correlate_sliding(
     let total_windows = ((master.len() - window_samps) / hop_samps) + 1;
 
     let engine = PhatEngine::new(window_samps, donor_slice_samps, sample_rate);
-    let pool = FftBufferPool::new(engine.fft_len(), engine.scratch_len());
+    let pool = FftBufferPool::new(engine.fft_len(), engine.spectrum_len(), engine.scratch_len());
 
     let chunk_size = rayon::current_num_threads().max(1) * 2;
     let mut anchors: Vec<AnchorPoint> = Vec::with_capacity(total_windows);
@@ -149,14 +142,8 @@ pub fn correlate_sliding(
                     }
                     let donor_slice = &donor[donor_start..donor_end];
 
-                    let bufs = guard.bufs.as_mut().expect("FFT buffers live until Drop");
-                    let res = engine.locate(
-                        master_slice,
-                        donor_slice,
-                        &mut bufs.buf_a,
-                        &mut bufs.buf_b,
-                        &mut bufs.scratch,
-                    );
+                    let ws = guard.ws.as_mut().expect("FFT workspace lives until Drop");
+                    let res = engine.locate(master_slice, donor_slice, ws);
 
                     let anchor = anchor_from_phat(&res, master_start, donor_start, sr);
                     report(&done);
@@ -226,7 +213,11 @@ mod tests {
         let anchors = correlate_sliding(&master, &donor, sr, 2.0, 1.0, 1.5, &|_| {});
         assert!(!anchors.is_empty());
         let good = anchors.iter().filter(|a| a.confidence >= 6.0).count();
-        assert!(good >= anchors.len() - 1, "expected high-confidence anchors, got {good}/{}", anchors.len());
+        assert!(
+            good >= anchors.len() - 1,
+            "expected high-confidence anchors, got {good}/{}",
+            anchors.len()
+        );
         for a in anchors.iter().filter(|a| a.confidence >= 6.0) {
             assert!(
                 (a.offset_s - true_offset_s).abs() < 0.01,

@@ -18,6 +18,14 @@ pub struct ExtractedDub {
     pub wav: PathBuf,
 }
 
+/// Output specification for one donor dub track extracted in a single multi-output
+/// FFmpeg pass alongside the donor anchor.
+#[derive(Debug, Clone, Copy)]
+pub struct DonorDubOutput<'a> {
+    pub stream_index: u32,
+    pub out_path: &'a Path,
+}
+
 /// One donor subtitle stream extracted as SRT, ready for offset-map shifting.
 /// Phase B input — produced by [`crate::lib::extract_donor_forced_subs`] (an
 /// internal helper) and consumed by `remux_final` which reads/shifts/writes
@@ -59,6 +67,108 @@ pub fn extract_anchor(src: &Path, stream_index: u32, anchor_rate: u32, out: &Pat
         return Err(DubsyncError::FfmpegFailed {
             stderr: String::from_utf8_lossy(&status.stderr).into_owned(),
         });
+    }
+    Ok(())
+}
+
+/// Extract the donor anchor (mono f32le at `anchor_rate` Hz) and one or more
+/// donor dub tracks (native sample rate / channel layout f32le) in a SINGLE
+/// `ffmpeg` invocation.
+///
+/// Demuxing a large donor container once instead of `1 + dub_outputs.len()`
+/// times avoids repeated full-file reads over slow Android/FUSE storage.
+/// Each output carries `-vn -sn -dn` and its own `-map 0:<idx>` block.
+pub fn extract_donor_tracks_single_pass(
+    src: &Path,
+    anchor_stream_index: u32,
+    anchor_rate: u32,
+    anchor_out: &Path,
+    dub_outputs: &[DonorDubOutput<'_>],
+) -> Result<()> {
+    if dub_outputs.is_empty() {
+        return extract_anchor(src, anchor_stream_index, anchor_rate, anchor_out);
+    }
+
+    // Refuse duplicate destination paths (two FFmpeg outputs writing the same
+    // file simultaneously would corrupt it; caller falls back safely).
+    let mut seen_paths = std::collections::HashSet::with_capacity(1 + dub_outputs.len());
+    seen_paths.insert(anchor_out);
+    for dub in dub_outputs {
+        if !seen_paths.insert(dub.out_path) {
+            return Err(DubsyncError::FfmpegFailed {
+                stderr: format!(
+                    "duplicate output path in single-pass donor extraction: {}",
+                    dub.out_path.display()
+                ),
+            });
+        }
+    }
+
+    let mut cmd = crate::binpath::ffmpeg_command();
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(src);
+
+    // Output 0: mono f32le anchor WAV at `anchor_rate`.
+    cmd.args([
+        "-map",
+        &format!("0:{anchor_stream_index}"),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-ac",
+        "1",
+        "-ar",
+        &anchor_rate.to_string(),
+        "-c:a",
+        "pcm_f32le",
+        "-f",
+        "wav",
+    ])
+    .arg(anchor_out);
+
+    // Outputs 1..=N: native sample rate & channel layout dub WAVs.
+    for dub in dub_outputs {
+        cmd.args([
+            "-map",
+            &format!("0:{}", dub.stream_index),
+            "-vn",
+            "-sn",
+            "-dn",
+            "-c:a",
+            "pcm_f32le",
+            "-f",
+            "wav",
+        ])
+        .arg(dub.out_path);
+    }
+
+    tracing::info!(
+        anchor = anchor_stream_index,
+        dubs = dub_outputs.len(),
+        "extracting donor anchor + dub(s) in single ffmpeg pass"
+    );
+    let status = cmd.output()?;
+    if !status.status.success() {
+        return Err(DubsyncError::FfmpegFailed {
+            stderr: String::from_utf8_lossy(&status.stderr).into_owned(),
+        });
+    }
+
+    let ensure_written = |p: &Path| -> Result<()> {
+        let len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        if len <= 44 {
+            return Err(DubsyncError::FfmpegFailed {
+                stderr: format!(
+                    "single-pass ffmpeg produced missing or empty WAV: {}",
+                    p.display()
+                ),
+            });
+        }
+        Ok(())
+    };
+    ensure_written(anchor_out)?;
+    for dub in dub_outputs {
+        ensure_written(dub.out_path)?;
     }
     Ok(())
 }
@@ -801,6 +911,83 @@ mod tests {
         assert!(
             (dur_anc - expected_long).abs() < 0.01,
             "anchor duration mismatch: got {dur_anc:.4}s, expected {expected_long:.4}s"
+        );
+    }
+
+    #[test]
+    fn single_pass_donor_extraction_matches_separate_extractions_bit_exact() {
+        if !has_ffmpeg() {
+            eprintln!("skipping single-pass extraction test: ffmpeg not in PATH");
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let wav_a = dir.path().join("src_a.wav");
+        let wav_b = dir.path().join("src_b.wav");
+        let donor_mkv = dir.path().join("donor.mkv");
+        write_sine_wav(&wav_a, 48_000, 2, 1.0);
+        write_sine_wav(&wav_b, 48_000, 6, 1.0);
+
+        // Mux two audio streams into an MKV container (stream 0 = stereo, stream 1 = 5.1).
+        let mux = crate::binpath::ffmpeg_command()
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&wav_a)
+            .arg("-i")
+            .arg(&wav_b)
+            .args(["-map", "0:a", "-map", "1:a", "-c:a", "flac"])
+            .arg(&donor_mkv)
+            .output()
+            .expect("mux test mkv");
+        assert!(
+            mux.status.success(),
+            "failed to mux test mkv: {}",
+            String::from_utf8_lossy(&mux.stderr)
+        );
+
+        // Single-pass extraction: anchor = stream 0 (16 kHz mono), dubs = stream 0 + stream 1.
+        // Including stream 0 as both anchor AND dub also exercises --include-donor-anchor.
+        let sp_anchor = dir.path().join("sp_anchor.wav");
+        let sp_dub0 = dir.path().join("sp_dub0.wav");
+        let sp_dub1 = dir.path().join("sp_dub1.wav");
+        extract_donor_tracks_single_pass(
+            &donor_mkv,
+            0,
+            16_000,
+            &sp_anchor,
+            &[
+                DonorDubOutput {
+                    stream_index: 0,
+                    out_path: &sp_dub0,
+                },
+                DonorDubOutput {
+                    stream_index: 1,
+                    out_path: &sp_dub1,
+                },
+            ],
+        )
+        .expect("single-pass extraction");
+
+        // Reference separate extractions.
+        let sep_anchor = dir.path().join("sep_anchor.wav");
+        let sep_dub0 = dir.path().join("sep_dub0.wav");
+        let sep_dub1 = dir.path().join("sep_dub1.wav");
+        extract_anchor(&donor_mkv, 0, 16_000, &sep_anchor).expect("sep anchor");
+        extract_dub(&donor_mkv, 0, &sep_dub0).expect("sep dub0");
+        extract_dub(&donor_mkv, 1, &sep_dub1).expect("sep dub1");
+
+        assert_eq!(
+            std::fs::read(&sp_anchor).unwrap(),
+            std::fs::read(&sep_anchor).unwrap(),
+            "single-pass anchor WAV must match separate extract_anchor bit-exact"
+        );
+        assert_eq!(
+            std::fs::read(&sp_dub0).unwrap(),
+            std::fs::read(&sep_dub0).unwrap(),
+            "single-pass dub 0 WAV must match separate extract_dub bit-exact"
+        );
+        assert_eq!(
+            std::fs::read(&sp_dub1).unwrap(),
+            std::fs::read(&sep_dub1).unwrap(),
+            "single-pass dub 1 WAV must match separate extract_dub bit-exact"
         );
     }
 }
