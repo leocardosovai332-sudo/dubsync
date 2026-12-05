@@ -100,6 +100,7 @@ fn resolve_from_cli(args: Cli) -> Result<RunConfig> {
         gap_fill_max_ratio: args.gap_fill_max_ratio,
         gap_fill_silence_fade_ms: args.gap_fill_silence_fade_ms,
         pal_pitch_correction: args.pal_pitch_correction,
+        keep_pitch: args.keep_pitch,
         anchor_only_validation: args.anchor_only_validation,
         report_path: args.report,
         dub_codec: args.dub_codec,

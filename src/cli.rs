@@ -98,7 +98,8 @@ impl DubCodec {
 /// (or the equivalent GUI combobox) and consumed by
 /// [`crate::run_pipeline`]'s fps phase.
 ///
-/// - `Auto`: probe both files, stretch when `|donor/master − 1| > 0.001`. Today's default.
+/// - `Auto`: probe both files, stretch when `|donor/master − 1| > 0.00005` (0.005%)
+///   and the video ratio is consistent with the actual audio durations. Today's default.
 /// - `Disabled`: skip the donor probe entirely; never stretch. Use when the
 ///   container's reported r_frame_rate is wrong but the audio is already at
 ///   master speed (VFR mess, broken WEBRips, mis-muxed files).
@@ -267,6 +268,13 @@ pub struct Cli {
     #[arg(long, default_value_t = 100, value_name = "MS")]
     pub gap_fill_silence_fade_ms: u32,
 
+    /// Preserve original audio pitch during FPS speed adjustment (uses pitch-preserving
+    /// time-stretch instead of pure resampling for ratios within ±5%). Default false:
+    /// pure resampling (`asetrate`/`aresample`) avoids metallic artifacts and preserves
+    /// multi-channel phase integrity.
+    #[arg(long)]
+    pub keep_pitch: bool,
+
     /// When fps mismatch is auto-corrected, additionally lower the donor's pitch by
     /// `12 * log2(master_fps/donor_fps)` semitones (≈ -0.71 for 25→24) to undo the
     /// PAL speed-up pitch shift. Off by default — just time-stretch, preserve pitch.
@@ -381,6 +389,7 @@ pub struct RunConfig {
     pub gap_fill_max_ratio: f32,
     pub gap_fill_silence_fade_ms: u32,
     pub pal_pitch_correction: bool,
+    pub keep_pitch: bool,
     pub anchor_only_validation: bool,
     pub report_path: Option<PathBuf>,
     pub dub_codec: DubCodec,
@@ -511,5 +520,14 @@ mod tests {
 
         let keep_tail_cli = Cli::parse_from(["dubsync", "--keep-tail"]);
         assert!(keep_tail_cli.keep_tail);
+    }
+
+    #[test]
+    fn keep_pitch_flag_defaults_false_and_parses_true() {
+        let default_cli = Cli::parse_from(["dubsync"]);
+        assert!(!default_cli.keep_pitch);
+
+        let keep_pitch_cli = Cli::parse_from(["dubsync", "--keep-pitch"]);
+        assert!(keep_pitch_cli.keep_pitch);
     }
 }

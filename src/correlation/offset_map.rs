@@ -175,6 +175,22 @@ impl OffsetMap {
         sample_rate: u32,
         half_hop_s: f32,
     ) -> Vec<BoundaryTrace> {
+        self.refine_transitions_with_ratio(master, donor, sample_rate, half_hop_s, 1.0)
+    }
+
+    /// Same as [`refine_transitions`], but evaluates the un-resampled `donor` anchor
+    /// buffer under a post-correlation drift scale `donor_scale_ratio` (`1.0` when no
+    /// deferred drift correction was applied). This keeps sub-frame boundary refinement
+    /// accurate across commercial breaks without re-running correlation or resampling
+    /// the donor anchor WAV.
+    pub fn refine_transitions_with_ratio(
+        &mut self,
+        master: &[f32],
+        donor: &[f32],
+        sample_rate: u32,
+        half_hop_s: f32,
+        donor_scale_ratio: f64,
+    ) -> Vec<BoundaryTrace> {
         if self.segments.len() < 2 {
             return Vec::new();
         }
@@ -215,6 +231,7 @@ impl OffsetMap {
                     FINE_WINDOW_MIN_S,
                     FINE_WINDOW_MAX_S,
                     FINE_HOP_S,
+                    donor_scale_ratio,
                 );
 
                 let need_extend_hi =
@@ -284,6 +301,7 @@ impl OffsetMap {
                         SUBFRAME_WINDOW_S.min((sub_hi - sub_lo) * 0.5),
                         SUBFRAME_WINDOW_S,
                         SUBFRAME_HOP_S,
+                        donor_scale_ratio,
                     );
                     subframe_trace = sub.trace.clone();
                     if let (Some(sub_r), Some(coarse_r)) = (sub.refined_s, coarse.refined_s) {
@@ -373,6 +391,210 @@ impl OffsetMap {
     }
 }
 
+/// Minimum and maximum linear drift slope `|d(offset) / d(master_time)|` accepted
+/// by post-correlation automatic drift correction.
+///
+/// - `0.0001` (0.01%) catches subtle clock/FPS drifts (including 23.976 <-> 24.000
+///   at ~0.1%) while ignoring quantization noise.
+/// - `0.05` (5%) covers PAL/NTSC 23.976 <-> 25.000 (~4.27%).
+pub const LINEAR_DRIFT_MIN_SLOPE: f64 = 0.0001;
+pub const LINEAR_DRIFT_MAX_SLOPE: f64 = 0.05;
+
+const MIN_VALID_ANCHORS_FOR_DRIFT: usize = 6;
+const MIN_DRIFT_SPAN_S: f64 = 30.0;
+const MAX_LINEAR_RESIDUAL_MAD_S: f64 = 0.15;
+const MIN_RESIDUAL_IMPROVEMENT_FACTOR: f64 = 0.70;
+const MAX_RUN_POINTS_FOR_PAIRS: usize = 300;
+
+/// Result of post-correlation robust linear drift estimation (Theil-Sen).
+#[derive(Debug, Clone, Copy)]
+pub struct LinearDriftEstimate {
+    /// Estimated slope `d(donor_offset) / d(master_time)`.
+    pub slope: f64,
+    /// Stretch/resample ratio to apply to donor WAVs: `ratio = 1.0 / (1.0 + slope)`.
+    /// Matches the pipeline convention `target_duration = input_duration * ratio`.
+    pub ratio: f64,
+    /// Number of valid anchors across continuous runs used in the estimate.
+    pub anchors_used: usize,
+    /// Number of continuous (jump-free) runs contributing to the estimate.
+    pub runs_used: usize,
+    /// Median absolute residual (seconds) under a per-run constant-offset model.
+    pub residual_const_s: f64,
+    /// Median absolute residual (seconds) under the linear-drift model.
+    pub residual_linear_s: f64,
+}
+
+fn median_f64(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        Some(values[mid])
+    } else {
+        Some(0.5 * (values[mid - 1] + values[mid]))
+    }
+}
+
+/// Detect consistent linear drift in valid `(master_time, donor_offset)` anchors
+/// using a two-stage robust Theil-Sen median estimator.
+///
+/// Stage 1 computes a short-lag Theil-Sen slope (`1 <= j - i <= 4`) so step jumps
+/// from commercial breaks (even multiple monotonic breaks) can be cleanly split
+/// into continuous runs. Stage 2 computes the full intra-run Theil-Sen median
+/// slope across all pairs within each continuous run, then verifies that the
+/// linear model genuinely reduces residuals over a piecewise-constant model and
+/// falls within `[0.0001, 0.05]`.
+pub fn detect_linear_drift(
+    anchors: &[AnchorPoint],
+    min_confidence: f32,
+) -> Option<LinearDriftEstimate> {
+    let mut kept: Vec<AnchorPoint> = anchors
+        .iter()
+        .copied()
+        .filter(|a| {
+            a.confidence >= min_confidence
+                && a.master_time_s.is_finite()
+                && a.offset_s.is_finite()
+        })
+        .collect();
+    if kept.len() < MIN_VALID_ANCHORS_FOR_DRIFT {
+        return None;
+    }
+    kept.sort_by(|a, b| a.master_time_s.total_cmp(&b.master_time_s));
+
+    // Stage 1: short-lag Theil-Sen median slope (immune to commercial-break jumps).
+    let mut local_slopes = Vec::with_capacity(kept.len() * 4);
+    for i in 0..kept.len() {
+        let max_j = (i + 4).min(kept.len() - 1);
+        for j in (i + 1)..=max_j {
+            let dt = f64::from(kept[j].master_time_s) - f64::from(kept[i].master_time_s);
+            if dt > 1e-6 {
+                let doff = f64::from(kept[j].offset_s) - f64::from(kept[i].offset_s);
+                local_slopes.push(doff / dt);
+            }
+        }
+    }
+    let s_local = median_f64(&mut local_slopes)?.clamp(-0.1, 0.1);
+
+    // Split into continuous runs whenever consecutive anchors jump away from s_local.
+    let mut runs: Vec<Vec<AnchorPoint>> = Vec::new();
+    let mut current_run: Vec<AnchorPoint> = vec![kept[0]];
+    for &a in &kept[1..] {
+        let prev = *current_run.last().unwrap();
+        let dt = f64::from(a.master_time_s) - f64::from(prev.master_time_s);
+        let doff = f64::from(a.offset_s) - f64::from(prev.offset_s);
+        let jump_tol = 0.25_f64.max(0.005 * dt.max(0.0));
+        if dt <= 0.0 || (doff - s_local * dt).abs() > jump_tol {
+            if current_run.len() >= 2 {
+                runs.push(current_run);
+            }
+            current_run = vec![a];
+        } else {
+            current_run.push(a);
+        }
+    }
+    if current_run.len() >= 2 {
+        runs.push(current_run);
+    }
+
+    let anchors_used: usize = runs.iter().map(Vec::len).sum();
+    let total_span_s: f64 = runs
+        .iter()
+        .map(|r| {
+            f64::from(r.last().unwrap().master_time_s) - f64::from(r.first().unwrap().master_time_s)
+        })
+        .sum();
+    if anchors_used < MIN_VALID_ANCHORS_FOR_DRIFT || total_span_s < MIN_DRIFT_SPAN_S {
+        return None;
+    }
+
+    // Stage 2: full intra-run Theil-Sen median slope.
+    let mut pair_slopes = Vec::new();
+    for run in &runs {
+        let step = (run.len() / MAX_RUN_POINTS_FOR_PAIRS).max(1);
+        let sampled: Vec<AnchorPoint> = run.iter().step_by(step).copied().collect();
+        for i in 0..sampled.len() {
+            for j in (i + 1)..sampled.len() {
+                let dt = f64::from(sampled[j].master_time_s) - f64::from(sampled[i].master_time_s);
+                if dt > 1e-6 {
+                    let doff = f64::from(sampled[j].offset_s) - f64::from(sampled[i].offset_s);
+                    pair_slopes.push(doff / dt);
+                }
+            }
+        }
+    }
+
+    let slope = median_f64(&mut pair_slopes)?;
+    if !slope.is_finite()
+        || slope.abs() < LINEAR_DRIFT_MIN_SLOPE
+        || slope.abs() > LINEAR_DRIFT_MAX_SLOPE
+    {
+        return None;
+    }
+
+    // Stage 3: consistency check — linear drift must fit tightly and clearly beat
+    // a piecewise-constant offset model across the runs.
+    let mut const_residuals = Vec::with_capacity(anchors_used);
+    let mut lin_residuals = Vec::with_capacity(anchors_used);
+    for run in &runs {
+        let mut raw_offs: Vec<f64> = run.iter().map(|a| f64::from(a.offset_s)).collect();
+        let c_const = median_f64(&mut raw_offs)?;
+        let mut intercepts: Vec<f64> = run
+            .iter()
+            .map(|a| f64::from(a.offset_s) - slope * f64::from(a.master_time_s))
+            .collect();
+        let c_lin = median_f64(&mut intercepts)?;
+        for a in run {
+            let t = f64::from(a.master_time_s);
+            let o = f64::from(a.offset_s);
+            const_residuals.push((o - c_const).abs());
+            lin_residuals.push((o - (c_lin + slope * t)).abs());
+        }
+    }
+    let residual_const_s = median_f64(&mut const_residuals)?;
+    let residual_linear_s = median_f64(&mut lin_residuals)?;
+    if residual_linear_s > MAX_LINEAR_RESIDUAL_MAD_S {
+        return None;
+    }
+    if residual_const_s <= 1e-6
+        || residual_linear_s > residual_const_s * MIN_RESIDUAL_IMPROVEMENT_FACTOR
+    {
+        return None;
+    }
+
+    let ratio = 1.0 / (1.0 + slope);
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return None;
+    }
+
+    Some(LinearDriftEstimate {
+        slope,
+        ratio,
+        anchors_used,
+        runs_used: runs.len(),
+        residual_const_s,
+        residual_linear_s,
+    })
+}
+
+/// Mathematically transform previously computed anchor offsets to match a donor
+/// resampled by `ratio` (`t_donor_new = t_donor_old * ratio`), without repeating
+/// correlation:
+///
+///   `t_donor_old = master_time + offset_old`
+///   `t_donor_new = (master_time + offset_old) * ratio`
+///   `offset_new  = t_donor_new - master_time`
+pub fn correct_anchors_for_drift(anchors: &mut [AnchorPoint], ratio: f64) {
+    for a in anchors.iter_mut() {
+        let t_m = f64::from(a.master_time_s);
+        let t_d_old = t_m + f64::from(a.offset_s);
+        let t_d_new = t_d_old * ratio;
+        a.offset_s = (t_d_new - t_m) as f32;
+    }
+}
+
 fn median_filter_offsets(anchors: &[AnchorPoint], k: usize) -> Vec<AnchorPoint> {
     let half = k / 2;
     let n = anchors.len();
@@ -418,6 +640,50 @@ fn corr_at_lag(
     for i in 0..window {
         let a = master[master_start + i] as f64;
         let b = donor[donor_start + i] as f64;
+        sum_ab += a * b;
+        sum_aa += a * a;
+        sum_bb += b * b;
+    }
+    let denom = (sum_aa * sum_bb).sqrt();
+    if denom < 1e-12 {
+        0.0
+    } else {
+        (sum_ab / denom) as f32
+    }
+}
+
+/// Scaled Pearson cross-correlation for evaluating a post-drift-corrected offset
+/// `offset_s` directly against the un-resampled `donor` anchor buffer (zero extra
+/// RAM, no re-correlation). For sample `k`, un-resampled donor sample position is
+/// `(k + offset_s * sample_rate) / donor_scale_ratio`, linearly interpolated.
+fn corr_at_lag_scaled(
+    master: &[f32],
+    donor: &[f32],
+    master_start: usize,
+    offset_s: f32,
+    sample_rate: u32,
+    donor_scale_ratio: f64,
+    window: usize,
+) -> f32 {
+    if master_start + window > master.len() || donor.len() < 2 {
+        return f32::NEG_INFINITY;
+    }
+    let inv_ratio = 1.0 / donor_scale_ratio;
+    let off_samps = f64::from(offset_s) * f64::from(sample_rate);
+    let start_d = (master_start as f64 + off_samps) * inv_ratio;
+    let end_d = ((master_start + window - 1) as f64 + off_samps) * inv_ratio;
+    if start_d < 0.0 || end_d < 0.0 || (end_d.ceil() as usize) >= donor.len() {
+        return f32::NEG_INFINITY;
+    }
+    let mut sum_ab = 0.0_f64;
+    let mut sum_aa = 0.0_f64;
+    let mut sum_bb = 0.0_f64;
+    for i in 0..window {
+        let a = master[master_start + i] as f64;
+        let d = ((master_start + i) as f64 + off_samps) * inv_ratio;
+        let idx = d.floor() as usize;
+        let frac = d - idx as f64;
+        let b = donor[idx] as f64 * (1.0 - frac) + donor[idx + 1] as f64 * frac;
         sum_ab += a * b;
         sum_aa += a * a;
         sum_bb += b * b;
@@ -498,10 +764,12 @@ fn refine_one_boundary(
     min_window_s: f32,
     max_window_s: f32,
     hop_s: f32,
+    donor_scale_ratio: f64,
 ) -> RefineResult {
     let sr = sample_rate as f32;
     let lag_a = (offset_a_s * sr).round() as i64;
     let lag_b = (offset_b_s * sr).round() as i64;
+    let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
 
     let bracket_width_s = (bracket_end_s - bracket_start_s).max(0.0);
     let fine_window_s = max_window_s.min(bracket_width_s * 0.5).max(min_window_s);
@@ -524,8 +792,33 @@ fn refine_one_boundary(
     let mut pos = lo_samp;
     while pos + window <= hi_samp.min(master.len()) {
         let center_s = (pos as f32 + window as f32 * 0.5) / sr;
-        let s_a = corr_at_lag(master, donor, pos, lag_a, window);
-        let s_b = corr_at_lag(master, donor, pos, lag_b, window);
+        let (s_a, s_b) = if is_scaled {
+            (
+                corr_at_lag_scaled(
+                    master,
+                    donor,
+                    pos,
+                    offset_a_s,
+                    sample_rate,
+                    donor_scale_ratio,
+                    window,
+                ),
+                corr_at_lag_scaled(
+                    master,
+                    donor,
+                    pos,
+                    offset_b_s,
+                    sample_rate,
+                    donor_scale_ratio,
+                    window,
+                ),
+            )
+        } else {
+            (
+                corr_at_lag(master, donor, pos, lag_a, window),
+                corr_at_lag(master, donor, pos, lag_b, window),
+            )
+        };
         trace.push(TracePoint {
             master_t_s: center_s,
             s_a,
@@ -904,6 +1197,212 @@ mod tests {
         assert!(
             !t.subframe_trace.is_empty(),
             "subframe_trace should not be empty when sub-frame pass succeeded"
+        );
+    }
+
+    #[test]
+    fn detect_linear_drift_recovers_24_to_23976_ratio() {
+        // Donor at 24.000 fps vs master at 23.976024 fps:
+        // true ratio = 24 / (24000/1001) = 1.001, so t_d = 1.5 + t_m / 1.001
+        // and offset_s = 1.5 + (1/1.001 - 1) * t_m.
+        let true_ratio = 1.001_f64;
+        let mut anchors = Vec::new();
+        for i in 0..80 {
+            let t_m = i as f64 * 15.0;
+            let t_d = 1.5 + t_m / true_ratio;
+            anchors.push(AnchorPoint {
+                master_time_s: t_m as f32,
+                offset_s: (t_d - t_m) as f32,
+                confidence: 40.0,
+            });
+        }
+        let est = detect_linear_drift(&anchors, 6.0).expect("should detect 24->23.976 drift");
+        assert!(
+            (est.ratio - true_ratio).abs() < 1e-5,
+            "expected ratio {true_ratio:.6}, got {:.6}",
+            est.ratio
+        );
+
+        correct_anchors_for_drift(&mut anchors, est.ratio);
+        let map = OffsetMap::build(&anchors, 23.976, 1200.0, 30.0, 6.0, 10.0).expect("build");
+        assert_eq!(
+            map.segments.len(),
+            1,
+            "corrected anchors should collapse into 1 clean segment"
+        );
+        let expected_offset = (1.5 * true_ratio) as f32;
+        assert!(
+            (map.segments[0].donor_offset_s - expected_offset).abs() < 0.005,
+            "offset {:.4} != expected {expected_offset:.4}",
+            map.segments[0].donor_offset_s
+        );
+    }
+
+    #[test]
+    fn detect_linear_drift_recovers_pal_drift_across_commercial_breaks() {
+        // PAL donor (25 fps) vs Film master (23.976 fps): true ratio = 25 / (24000/1001) ≈ 1.0427083,
+        // PLUS two commercial-break jumps (+4.0 s at t=450 s and -3.0 s at t=900 s).
+        let true_ratio = 25.0_f64 / (24_000.0 / 1001.0);
+        let mut anchors = Vec::new();
+        for i in 0..90 {
+            let t_m = i as f64 * 15.0;
+            let base = if t_m < 450.0 {
+                2.0
+            } else if t_m < 900.0 {
+                6.0
+            } else {
+                3.0
+            };
+            let t_d = base + t_m / true_ratio;
+            anchors.push(AnchorPoint {
+                master_time_s: t_m as f32,
+                offset_s: (t_d - t_m) as f32,
+                confidence: 45.0,
+            });
+        }
+
+        let est = detect_linear_drift(&anchors, 6.0)
+            .expect("should detect PAL drift despite commercial breaks");
+        assert!(
+            (est.ratio - true_ratio).abs() < 1e-4,
+            "expected ratio {true_ratio:.6}, got {:.6}",
+            est.ratio
+        );
+        assert_eq!(est.runs_used, 3);
+
+        correct_anchors_for_drift(&mut anchors, est.ratio);
+        let map = OffsetMap::build(&anchors, 23.976, 1350.0, 30.0, 6.0, 10.0).expect("build");
+        assert_eq!(
+            map.segments.len(),
+            3,
+            "corrected anchors should yield 3 clean segments for the 2 breaks"
+        );
+        assert!((map.segments[0].donor_offset_s - (2.0 * true_ratio) as f32).abs() < 0.02);
+        assert!((map.segments[1].donor_offset_s - (6.0 * true_ratio) as f32).abs() < 0.02);
+        assert!((map.segments[2].donor_offset_s - (3.0 * true_ratio) as f32).abs() < 0.02);
+    }
+
+    #[test]
+    fn detect_linear_drift_ignores_monotonic_commercial_breaks_without_drift() {
+        // Zero FPS drift, 4 equal segments with monotonic +2.0 s commercial-break jumps.
+        // A naive all-pairs Theil-Sen would falsely estimate a positive slope here;
+        // our jump-aware two-stage Theil-Sen must return None.
+        let mut anchors = Vec::new();
+        for i in 0..160 {
+            let t_m = i as f32 * 15.0;
+            let seg = (i / 40) as f32;
+            anchors.push(AnchorPoint {
+                master_time_s: t_m,
+                offset_s: seg * 2.0,
+                confidence: 50.0,
+            });
+        }
+        assert!(
+            detect_linear_drift(&anchors, 6.0).is_none(),
+            "monotonic commercial breaks with zero intra-segment drift must not trigger drift correction"
+        );
+    }
+
+    #[test]
+    fn detect_linear_drift_ignores_noise_and_out_of_range_slopes() {
+        // Pure zero-drift jitter (±5ms)
+        let noisy: Vec<AnchorPoint> = (0..60)
+            .map(|i| AnchorPoint {
+                master_time_s: i as f32 * 15.0,
+                offset_s: 1.0 + if i % 2 == 0 { 0.005 } else { -0.005 },
+                confidence: 50.0,
+            })
+            .collect();
+        assert!(detect_linear_drift(&noisy, 6.0).is_none());
+
+        // Below minimum slope (0.00005 < 0.0001)
+        let tiny: Vec<AnchorPoint> = (0..60)
+            .map(|i| {
+                let t = i as f32 * 15.0;
+                AnchorPoint {
+                    master_time_s: t,
+                    offset_s: 0.00005 * t,
+                    confidence: 50.0,
+                }
+            })
+            .collect();
+        assert!(detect_linear_drift(&tiny, 6.0).is_none());
+
+        // Above maximum slope (0.08 > 0.05)
+        let huge: Vec<AnchorPoint> = (0..60)
+            .map(|i| {
+                let t = i as f32 * 15.0;
+                AnchorPoint {
+                    master_time_s: t,
+                    offset_s: -0.08 * t,
+                    confidence: 50.0,
+                }
+            })
+            .collect();
+        assert!(detect_linear_drift(&huge, 6.0).is_none());
+    }
+
+    #[test]
+    fn refine_transitions_with_ratio_tracks_cut_on_drifted_donor() {
+        // Master is 20s chirp; donor is sped up by PAL/film ratio (ratio = 25/24)
+        // AND has a +0.4s insertion at master t = 10.0s (in resampled donor coordinates).
+        let sr = 8_000u32;
+        let total_s = 20.0_f64;
+        let ratio = 25.0_f64 / 24.0;
+        let trans_s = 10.0_f64;
+        let off_a = 0.0_f64;
+        let off_b = 0.4_f64;
+
+        let n_master = (total_s * sr as f64) as usize;
+        let chirp = |t: f64| (2.0 * std::f64::consts::PI * (60.0 + 40.0 * t) * t).sin() as f32;
+        let master: Vec<f32> = (0..n_master).map(|i| chirp(i as f64 / sr as f64)).collect();
+
+        // Build un-resampled donor: for master time t < trans_s, donor sample at
+        // t_d = (t + off_a) / ratio has value chirp(t) => at donor time t_d, t = t_d * ratio - off_a.
+        // For t >= trans_s, t_d = (t + off_b) / ratio => t = t_d * ratio - off_b.
+        let n_donor = (((total_s + off_b + 1.0) / ratio) * sr as f64).ceil() as usize;
+        let cut_d_start = (trans_s + off_a) / ratio;
+        let cut_d_end = (trans_s + off_b) / ratio;
+        let donor: Vec<f32> = (0..n_donor)
+            .map(|i| {
+                let t_d = i as f64 / sr as f64;
+                if t_d < cut_d_start {
+                    chirp(t_d * ratio - off_a)
+                } else if t_d < cut_d_end {
+                    0.0
+                } else {
+                    chirp(t_d * ratio - off_b)
+                }
+            })
+            .collect();
+
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 8.5, // coarse boundary 1.5s early
+                    donor_offset_s: off_a as f32,
+                },
+                Segment {
+                    master_start_s: 8.5,
+                    master_end_s: total_s as f32,
+                    donor_offset_s: off_b as f32,
+                },
+            ],
+            master_duration_s: total_s as f32,
+            anchor_count: 2,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: total_s as f32,
+        };
+
+        let traces = map.refine_transitions_with_ratio(&master, &donor, sr, 2.5, ratio);
+        assert_eq!(traces.len(), 1);
+        let refined = map.segments[0].master_end_s;
+        assert!(
+            (refined - 10.0).abs() < 0.15,
+            "scaled refinement should pin cut near 10.0s, got {refined:.3}s"
         );
     }
 }

@@ -143,6 +143,7 @@ pub fn run_interactive(defaults: &Cli) -> Result<RunConfig> {
         gap_fill_max_ratio: defaults.gap_fill_max_ratio,
         gap_fill_silence_fade_ms: defaults.gap_fill_silence_fade_ms,
         pal_pitch_correction: defaults.pal_pitch_correction,
+        keep_pitch: defaults.keep_pitch,
         anchor_only_validation: defaults.anchor_only_validation,
         report_path: defaults.report.clone(),
         dub_codec: defaults.dub_codec,
@@ -320,6 +321,9 @@ fn print_repeat_command(cfg: &RunConfig) {
             "--pal-pitch-correction {}",
             cfg.pal_pitch_correction
         ));
+    }
+    if cfg.keep_pitch {
+        parts.push("--keep-pitch".to_string());
     }
     if cfg.anchor_only_validation {
         parts.push("--anchor-only-validation".to_string());

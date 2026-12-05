@@ -401,3 +401,406 @@ pub fn extract_subtitle(src: &Path, stream_index: u32, out_srt: &Path) -> Result
     }
     Ok(())
 }
+
+/// Maximum `|ratio - 1.0|` eligible for pure resampling (`asetrate`/`aresample`)
+/// when `--keep-pitch` is not set. 5% covers both 23.976 <-> 24.000 (~0.1%) and
+/// PAL/NTSC 23.976 <-> 25.000 (~4.27%).
+pub const PURE_RESAMPLE_MAX_DELTA: f64 = 0.05;
+
+/// Audio speed-adjustment strategy for FPS normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpsAdjustMethod {
+    /// Pure resampling via `asetrate=<sr>*<factor>,aresample=<out_sr>`.
+    /// Zero metallic artifacts and preserves multi-channel (5.1/7.1) phase.
+    PureResample,
+    /// Pitch-preserving time-stretch via FFmpeg `atempo`.
+    KeepPitch,
+}
+
+/// Choose between pure resampling and pitch-preserving stretch.
+///
+/// Pure resampling is used iff `|ratio - 1.0| <= 0.05` and `keep_pitch == false`.
+pub fn select_fps_adjust_method(ratio: f64, keep_pitch: bool) -> FpsAdjustMethod {
+    if !keep_pitch && (ratio - 1.0).abs() <= PURE_RESAMPLE_MAX_DELTA {
+        FpsAdjustMethod::PureResample
+    } else {
+        FpsAdjustMethod::KeepPitch
+    }
+}
+
+/// Build an FFmpeg `atempo` filter chain for `tempo = 1.0 / ratio`.
+///
+/// Chaining factors within `[0.5, 2.0]` avoids FFmpeg's `atempo` lower bound
+/// (`0.5`) and keeps quality consistent for large speed shifts.
+pub fn build_atempo_chain(tempo: f64) -> String {
+    let mut factors = Vec::new();
+    let mut rem = tempo;
+    while rem < 0.5 {
+        factors.push(0.5);
+        rem /= 0.5;
+    }
+    while rem > 2.0 {
+        factors.push(2.0);
+        rem /= 2.0;
+    }
+    factors.push(rem);
+    factors
+        .into_iter()
+        .map(|f| format!("atempo={f:.10}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Build the FFmpeg `-af` filter string for FPS speed adjustment.
+///
+/// Convention: `ratio = donor_fps / master_fps = target_duration / input_duration`.
+/// - `ratio > 1.0` slows down / lengthens the donor (e.g. PAL 25 → Film 23.976:
+///   `ratio ≈ 1.0427`, `factor = 1/ratio ≈ 0.9590`, `asetrate < in_sr`).
+/// - `ratio < 1.0` speeds up / shortens the donor (e.g. Film 23.976 → PAL 25:
+///   `ratio ≈ 0.9590`, `factor = 1/ratio ≈ 1.0427`, `asetrate > in_sr`).
+///
+/// When `anchor_target_rate` is `Some(out_sr)`, prepends mono downmix
+/// (`aformat=channel_layouts=mono`) before resampling/stretching so multi-channel
+/// anchors never waste CPU on 6+ channels, and outputs at `out_sr`. For
+/// `PureResample` on low-rate anchor inputs (`in_sr < 48_000`), an internal
+/// 48 kHz working rate is used before `asetrate` so FFmpeg's integer sample-rate
+/// rounding matches 48 kHz dub tracks with <1 ppm relative drift.
+pub fn build_fps_audio_filter(
+    in_sr: u32,
+    ratio: f64,
+    method: FpsAdjustMethod,
+    anchor_target_rate: Option<u32>,
+) -> String {
+    let factor = 1.0 / ratio;
+    match (method, anchor_target_rate) {
+        (FpsAdjustMethod::PureResample, None) => {
+            format!("asetrate={in_sr}*{factor:.10},aresample={in_sr}")
+        }
+        (FpsAdjustMethod::PureResample, Some(out_sr)) => {
+            if in_sr < 48_000 {
+                format!(
+                    "aformat=channel_layouts=mono,aresample=48000,asetrate=48000*{factor:.10},aresample={out_sr}"
+                )
+            } else {
+                format!(
+                    "aformat=channel_layouts=mono,asetrate={in_sr}*{factor:.10},aresample={out_sr}"
+                )
+            }
+        }
+        (FpsAdjustMethod::KeepPitch, None) => build_atempo_chain(factor),
+        (FpsAdjustMethod::KeepPitch, Some(out_sr)) => {
+            format!(
+                "aformat=channel_layouts=mono,{},aresample={out_sr}",
+                build_atempo_chain(factor)
+            )
+        }
+    }
+}
+
+/// Apply an FPS speed adjustment to a WAV file in streaming fashion via FFmpeg
+/// (`-threads 4`), writing f32le PCM WAV to `out_wav`.
+///
+/// - Preserves all original channels and native sample rate when
+///   `anchor_target_rate` is `None` (dub tracks).
+/// - Downmixes to mono and downsamples to `out_sr` in the same FFmpeg command
+///   when `anchor_target_rate` is `Some(out_sr)` (anchor track).
+/// - Uses pure resampling (`asetrate`/`aresample`) when `|ratio - 1.0| <= 0.05`
+///   and `keep_pitch == false`; otherwise uses pitch-preserving `atempo`.
+pub fn adjust_fps_wav(
+    in_wav: &Path,
+    out_wav: &Path,
+    ratio: f64,
+    keep_pitch: bool,
+    anchor_target_rate: Option<u32>,
+    progress: &(dyn Fn(f32) + Sync),
+) -> Result<FpsAdjustMethod> {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return Err(DubsyncError::FfmpegFailed {
+            stderr: format!("invalid FPS adjustment ratio: {ratio}"),
+        });
+    }
+
+    let info = crate::audio::wav::probe_frames(in_wav)?;
+    if info.frames == 0 || info.sample_rate == 0 {
+        return Err(DubsyncError::FfmpegFailed {
+            stderr: format!(
+                "empty or invalid WAV for FPS adjustment: {}",
+                in_wav.display()
+            ),
+        });
+    }
+
+    let in_dur_s = info.frames as f64 / info.sample_rate as f64;
+    let target_dur_s = in_dur_s * ratio;
+    let method = select_fps_adjust_method(ratio, keep_pitch);
+    let filter = build_fps_audio_filter(info.sample_rate, ratio, method, anchor_target_rate);
+
+    let mut cmd = crate::binpath::ffmpeg_command();
+    cmd.args([
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-threads",
+        "4",
+        "-progress",
+        "pipe:1",
+        "-i",
+    ]);
+    cmd.arg(in_wav);
+    cmd.args(["-vn", "-sn", "-dn", "-af", &filter]);
+    if let Some(out_sr) = anchor_target_rate {
+        cmd.args(["-ac", "1", "-ar", &out_sr.to_string()]);
+    }
+    cmd.args(["-c:a", "pcm_f32le", "-f", "wav"]);
+    cmd.arg(out_wav);
+
+    tracing::info!(
+        ?method,
+        ratio,
+        in_sr = info.sample_rate,
+        in_ch = info.channels,
+        ?anchor_target_rate,
+        filter = %filter,
+        "adjusting WAV FPS via ffmpeg"
+    );
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+
+    let (progress_rx, progress_thread) = match child.stdout.take() {
+        Some(stdout) => {
+            let (tx, rx) = std::sync::mpsc::channel::<f32>();
+            let handle = std::thread::Builder::new()
+                .name("dubsync-ffmpeg-fps-progress".into())
+                .spawn(move || {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().map_while(std::result::Result::ok) {
+                        if let Some(rest) = line.strip_prefix("out_time_us=") {
+                            if let Ok(us) = rest.trim().parse::<u64>() {
+                                let frac = (us as f64 / 1_000_000.0 / target_dur_s.max(1e-6))
+                                    .clamp(0.0, 1.0) as f32;
+                                let _ = tx.send(frac);
+                            }
+                        } else if line.trim() == "progress=end" {
+                            let _ = tx.send(1.0);
+                        }
+                    }
+                })
+                .ok();
+            (Some(rx), handle)
+        }
+        None => (None, None),
+    };
+
+    if let Some(rx) = &progress_rx {
+        loop {
+            for frac in rx.try_iter() {
+                progress(frac);
+            }
+            match child.try_wait()? {
+                Some(_) => break,
+                None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+        for frac in rx.try_iter() {
+            progress(frac);
+        }
+    }
+
+    let status = child.wait()?;
+    if let Some(handle) = progress_thread {
+        let _ = handle.join();
+    }
+
+    if !status.success() {
+        let mut stderr_buf = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            use std::io::Read;
+            let _ = stderr.read_to_string(&mut stderr_buf);
+        }
+        return Err(DubsyncError::FfmpegFailed { stderr: stderr_buf });
+    }
+
+    progress(1.0);
+    Ok(method)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::wav;
+    use hound::{SampleFormat, WavSpec};
+    use tempfile::tempdir;
+
+    fn has_ffmpeg() -> bool {
+        crate::binpath::ffmpeg_command()
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn write_sine_wav(path: &Path, sr: u32, channels: u16, duration_s: f64) {
+        let frames = (duration_s * sr as f64).round() as usize;
+        let chans = channels as usize;
+        let mut samples = Vec::with_capacity(frames * chans);
+        for f in 0..frames {
+            let t = f as f64 / sr as f64;
+            let v = (2.0 * std::f64::consts::PI * 440.0 * t).sin() as f32 * 0.4;
+            for _ in 0..chans {
+                samples.push(v);
+            }
+        }
+        let spec = WavSpec {
+            channels,
+            sample_rate: sr,
+            bits_per_sample: 32,
+            sample_format: SampleFormat::Float,
+        };
+        wav::write_interleaved_f32(path, &samples, &spec).expect("write test wav");
+    }
+
+    #[test]
+    fn select_method_uses_pure_resample_up_to_5_pct_unless_keep_pitch() {
+        // 23.976 <-> 24.000 (~0.1%)
+        assert_eq!(
+            select_fps_adjust_method(1.001001, false),
+            FpsAdjustMethod::PureResample
+        );
+        assert_eq!(
+            select_fps_adjust_method(0.999001, false),
+            FpsAdjustMethod::PureResample
+        );
+        // 23.976 <-> 25.000 (~4.27% / ~4.10%)
+        assert_eq!(
+            select_fps_adjust_method(25.0 / (24_000.0 / 1001.0), false),
+            FpsAdjustMethod::PureResample
+        );
+        assert_eq!(
+            select_fps_adjust_method((24_000.0 / 1001.0) / 25.0, false),
+            FpsAdjustMethod::PureResample
+        );
+        // keep_pitch overrides pure resample even within 5%
+        assert_eq!(
+            select_fps_adjust_method(25.0 / (24_000.0 / 1001.0), true),
+            FpsAdjustMethod::KeepPitch
+        );
+        // Beyond 5% always uses pitch-preserving method
+        assert_eq!(
+            select_fps_adjust_method(1.06, false),
+            FpsAdjustMethod::KeepPitch
+        );
+        assert_eq!(
+            select_fps_adjust_method(0.94, false),
+            FpsAdjustMethod::KeepPitch
+        );
+    }
+
+    #[test]
+    fn filter_builder_uses_inverse_ratio_for_asetrate_and_atempo() {
+        // ratio = 25/24 > 1.0 (lengthen donor): factor = 24/25 = 0.96 < 1.0.
+        let ratio = 25.0 / 24.0;
+        let pure = build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::PureResample, None);
+        assert_eq!(pure, "asetrate=48000*0.9600000000,aresample=48000");
+
+        let keep = build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::KeepPitch, None);
+        assert_eq!(keep, "atempo=0.9600000000");
+
+        // Anchor with 6ch 48kHz input downmixes to mono and resamples to 16kHz in one command.
+        let anchor_48 =
+            build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::PureResample, Some(16_000));
+        assert_eq!(
+            anchor_48,
+            "aformat=channel_layouts=mono,asetrate=48000*0.9600000000,aresample=16000"
+        );
+    }
+
+    #[test]
+    fn asetrate_direction_lengthens_for_ratio_gt_1_and_shortens_for_ratio_lt_1() {
+        if !has_ffmpeg() {
+            eprintln!("skipping ffmpeg direction test: ffmpeg not in PATH");
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let in_wav = dir.path().join("in_51.wav");
+        let in_dur = 2.0_f64;
+        // 6-channel (5.1) 48 kHz WAV to verify all original channels are preserved.
+        write_sine_wav(&in_wav, 48_000, 6, in_dur);
+
+        // Case 1: PAL donor (25 fps) -> Film master (23.976 fps): ratio ≈ 1.0427083 > 1.0.
+        // Donor audio MUST become LONGER (target ≈ 2.0854 s), never shorter!
+        let pal_to_film = 25.0 / (24_000.0 / 1001.0);
+        let out_long = dir.path().join("out_long.wav");
+        let method = adjust_fps_wav(&in_wav, &out_long, pal_to_film, false, None, &|_| {})
+            .expect("pure resample PAL->film");
+        assert_eq!(method, FpsAdjustMethod::PureResample);
+        let info_long = wav::probe_frames(&out_long).expect("probe out_long");
+        assert_eq!(info_long.channels, 6, "5.1 channels must be preserved");
+        assert_eq!(info_long.sample_rate, 48_000, "sample rate must stay 48kHz");
+        let dur_long = info_long.frames as f64 / info_long.sample_rate as f64;
+        let expected_long = in_dur * pal_to_film;
+        assert!(
+            dur_long > in_dur && (dur_long - expected_long).abs() < 0.01,
+            "ratio > 1.0 must LENGTHEN donor: got {dur_long:.4}s, expected {expected_long:.4}s"
+        );
+
+        // Case 2: Film donor (23.976 fps) -> PAL master (25 fps): ratio ≈ 0.959041 < 1.0.
+        // Donor audio MUST become SHORTER (target ≈ 1.9181 s), never longer!
+        let film_to_pal = (24_000.0 / 1001.0) / 25.0;
+        let out_short = dir.path().join("out_short.wav");
+        let method = adjust_fps_wav(&in_wav, &out_short, film_to_pal, false, None, &|_| {})
+            .expect("pure resample film->PAL");
+        assert_eq!(method, FpsAdjustMethod::PureResample);
+        let info_short = wav::probe_frames(&out_short).expect("probe out_short");
+        assert_eq!(info_short.channels, 6);
+        assert_eq!(info_short.sample_rate, 48_000);
+        let dur_short = info_short.frames as f64 / info_short.sample_rate as f64;
+        let expected_short = in_dur * film_to_pal;
+        assert!(
+            dur_short < in_dur && (dur_short - expected_short).abs() < 0.01,
+            "ratio < 1.0 must SHORTEN donor: got {dur_short:.4}s, expected {expected_short:.4}s"
+        );
+
+        // Case 3: keep_pitch = true uses atempo and applies the exact same direction.
+        let out_kp = dir.path().join("out_keep_pitch.wav");
+        let method_kp = adjust_fps_wav(&in_wav, &out_kp, pal_to_film, true, None, &|_| {})
+            .expect("keep_pitch PAL->film");
+        assert_eq!(method_kp, FpsAdjustMethod::KeepPitch);
+        let info_kp = wav::probe_frames(&out_kp).expect("probe out_kp");
+        assert_eq!(info_kp.channels, 6);
+        assert_eq!(info_kp.sample_rate, 48_000);
+        let dur_kp = info_kp.frames as f64 / info_kp.sample_rate as f64;
+        assert!(
+            (dur_kp - expected_long).abs() < 0.02,
+            "keep_pitch must match direction: got {dur_kp:.4}s, expected {expected_long:.4}s"
+        );
+
+        // Case 4: anchor downmix + downsample in the same FFmpeg command.
+        let out_anchor = dir.path().join("out_anchor.wav");
+        let method_anc = adjust_fps_wav(
+            &in_wav,
+            &out_anchor,
+            pal_to_film,
+            false,
+            Some(16_000),
+            &|_| {},
+        )
+        .expect("anchor resample + mono + downsample");
+        assert_eq!(method_anc, FpsAdjustMethod::PureResample);
+        let info_anc = wav::probe_frames(&out_anchor).expect("probe out_anchor");
+        assert_eq!(info_anc.channels, 1, "anchor must be downmixed to mono");
+        assert_eq!(
+            info_anc.sample_rate, 16_000,
+            "anchor must be downsampled to anchor_rate"
+        );
+        let dur_anc = info_anc.frames as f64 / info_anc.sample_rate as f64;
+        assert!(
+            (dur_anc - expected_long).abs() < 0.01,
+            "anchor duration mismatch: got {dur_anc:.4}s, expected {expected_long:.4}s"
+        );
+    }
+}

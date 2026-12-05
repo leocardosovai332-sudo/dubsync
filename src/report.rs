@@ -85,13 +85,13 @@ impl RunSummary {
                 ));
             } else {
                 out.push(format!(
-                    "FPS: forced ratio {r:.4} (no stretch — within 0.1% of identity)",
+                    "FPS: forced ratio {r:.6} (no stretch — within 0.005% of identity)",
                 ));
             }
         } else {
             match (self.donor_fps, self.fps_stretch_ratio) {
                 (Some(d), Some(r)) => out.push(format!(
-                    "FPS: master {:.3} vs donor {:.3} → stretched ratio {:.4}{}",
+                    "FPS: master {:.3} vs donor {:.3} → stretched ratio {:.6}{}",
                     self.master_fps,
                     d,
                     r,
@@ -105,7 +105,11 @@ impl RunSummary {
                     "FPS: master {:.3} = donor {:.3} (no stretch)",
                     self.master_fps, d
                 )),
-                (None, _) => out.push(format!(
+                (None, Some(r)) => out.push(format!(
+                    "FPS: master {:.3} (donor has no video stream) → stretched ratio {:.6}",
+                    self.master_fps, r
+                )),
+                (None, None) => out.push(format!(
                     "FPS: master {:.3} (donor has no video stream)",
                     self.master_fps
                 )),

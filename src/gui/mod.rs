@@ -560,6 +560,7 @@ impl App {
             gap_fill_max_ratio: opts.gap_fill_max_ratio,
             gap_fill_silence_fade_ms: opts.gap_fill_silence_fade_ms,
             pal_pitch_correction: opts.pal_pitch_correction,
+            keep_pitch: false,
             anchor_only_validation: opts.anchor_only_validation,
             report_path,
             dub_codec,

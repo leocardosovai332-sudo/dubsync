@@ -164,7 +164,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
     });
 
     let mut anchors = anchors;
-    let fps_info = match fps_normalize_donor(&cfg, &mut anchors, &mut dubs, &workspace, reporter)
+    let mut fps_info = match fps_normalize_donor(&cfg, &mut anchors, &mut dubs, &workspace, reporter)
         .context("fps-normalize phase failed")
     {
         Ok(fps) => fps,
@@ -186,27 +186,56 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             cfg.correlation_window_s, cfg.max_drift_s
         )),
     });
-    let (offset_map, master_silences) =
-        match build_offset_map(&cfg, &anchors, &workspace, fps_info.master_fps, reporter)
-            .context("correlation phase failed")
+    let allow_post_drift_detect =
+        matches!(cfg.fps_mode, cli::FpsMode::Auto) && fps_info.stretch_ratio.is_none();
+    let (offset_map, master_silences, detected_drift) = match build_offset_map(
+        &cfg,
+        &anchors,
+        &workspace,
+        fps_info.master_fps,
+        allow_post_drift_detect,
+        reporter,
+    )
+    .context("correlation phase failed")
+    {
+        Ok(triple) => triple,
+        Err(e) => {
+            reporter.emit(PipelineEvent::PhaseFailed {
+                id: PhaseId::Correlate,
+                error: format!("{e:#}"),
+            });
+            return Err(e);
+        }
+    };
+    if let Some(est) = detected_drift {
+        fps_info.stretch_ratio = Some(est.ratio);
+        if let Err(e) = run_dubs_fps_adjust(&cfg, &mut dubs, &workspace, reporter, est.ratio)
+            .context("post-correlation dub FPS drift adjustment failed")
         {
-            Ok(pair) => pair,
-            Err(e) => {
-                reporter.emit(PipelineEvent::PhaseFailed {
-                    id: PhaseId::Correlate,
-                    error: format!("{e:#}"),
-                });
-                return Err(e);
-            }
-        };
+            reporter.emit(PipelineEvent::PhaseFailed {
+                id: PhaseId::Correlate,
+                error: format!("{e:#}"),
+            });
+            return Err(e);
+        }
+    }
     log_offset_map(&offset_map, cfg.keep_tail);
-    reporter.emit(PipelineEvent::PhaseFinished {
-        id: PhaseId::Correlate,
-        summary: Some(format!(
+    let correlate_summary = match detected_drift {
+        Some(est) => format!(
+            "{} segment(s), {} anchors kept (auto drift ratio {:.6})",
+            offset_map.segments.len(),
+            offset_map.anchor_count,
+            est.ratio
+        ),
+        None => format!(
             "{} segment(s), {} anchors kept",
             offset_map.segments.len(),
             offset_map.anchor_count
-        )),
+        ),
+    };
+    reporter.emit(PipelineEvent::PhaseFinished {
+        id: PhaseId::Correlate,
+        summary: Some(correlate_summary),
     });
 
     reporter.emit(PipelineEvent::PhaseStarted {
@@ -676,8 +705,13 @@ fn build_offset_map(
     anchors: &ExtractedAnchors,
     workspace: &Workspace,
     master_fps: f64,
+    allow_post_drift_detect: bool,
     reporter: &dyn ProgressReporter,
-) -> Result<(OffsetMap, Vec<SilenceInterval>)> {
+) -> Result<(
+    OffsetMap,
+    Vec<SilenceInterval>,
+    Option<correlation::offset_map::LinearDriftEstimate>,
+)> {
     let (master_samples, master_sr) =
         audio::wav::read_mono_f32(&anchors.master_anchor_wav).context("read master anchor WAV")?;
     let (donor_samples, donor_sr) =
@@ -719,7 +753,7 @@ fn build_offset_map(
     };
 
     let hop_s = cfg.correlation_window_s * 0.5;
-    let raw = correlation::correlate_sliding(
+    let mut raw = correlation::correlate_sliding(
         &master_samples,
         &donor_samples,
         master_sr,
@@ -751,6 +785,25 @@ fn build_offset_map(
         );
     }
 
+    let detected_drift = if allow_post_drift_detect {
+        let est = correlation::offset_map::detect_linear_drift(&raw, 6.0);
+        if let Some(d) = est {
+            tracing::info!(
+                slope = format!("{:+.6}", d.slope),
+                ratio = format!("{:.6}", d.ratio),
+                anchors_used = d.anchors_used,
+                runs_used = d.runs_used,
+                residual_const_s = format!("{:.4}", d.residual_const_s),
+                residual_linear_s = format!("{:.4}", d.residual_linear_s),
+                "post-correlation linear drift detected — correcting anchor offsets mathematically before segmentation"
+            );
+            correlation::offset_map::correct_anchors_for_drift(&mut raw, d.ratio);
+        }
+        est
+    } else {
+        None
+    };
+
     let master_duration_s = master_samples.len() as f32 / master_sr as f32;
     let mut map = OffsetMap::build(
         &raw,
@@ -764,7 +817,16 @@ fn build_offset_map(
     drop(raw);
 
     let half_hop_s = cfg.correlation_window_s * 0.25;
-    let traces = map.refine_transitions(&master_samples, &donor_samples, master_sr, half_hop_s);
+    let traces = match detected_drift {
+        Some(d) => map.refine_transitions_with_ratio(
+            &master_samples,
+            &donor_samples,
+            master_sr,
+            half_hop_s,
+            d.ratio,
+        ),
+        None => map.refine_transitions(&master_samples, &donor_samples, master_sr, half_hop_s),
+    };
     // Donor anchor PCM is no longer needed once transitions are refined.
     drop(donor_samples);
 
@@ -807,7 +869,7 @@ fn build_offset_map(
             "master_silences.json",
         );
     }
-    Ok((map, master_silences))
+    Ok((map, master_silences, detected_drift))
 }
 
 fn extract_anchors(cfg: &RunConfig, ws: &Workspace) -> Result<ExtractedAnchors> {
@@ -931,6 +993,45 @@ fn extract_dubs(
     Ok(dubs)
 }
 
+/// Ratios within ±0.005% of 1.0 are treated as identity (no speed adjustment).
+/// Small enough to allow exact 23.976 <-> 24.000 (`1.001001` / `0.999001`) as
+/// well as PAL/NTSC 23.976 <-> 25.000 (`1.0427083` / `0.95904`).
+pub const FPS_IDENTITY_THRESHOLD: f64 = 0.00005;
+
+/// Maximum divergence allowed between container `video_ratio = donor_fps / master_fps`
+/// and the duration-implied ratio `master_dur / donor_dur` before rejecting
+/// `video_ratio` as false telecine/pulldown metadata (e.g. 29.97 pulldown vs
+/// 23.976 where `video_ratio = 1.25` while real durations match at `~1.00`).
+pub const FPS_DURATION_DIVERGENCE_THRESHOLD: f64 = 0.08;
+
+/// Compare container `video_ratio = donor_fps / master_fps` with the real audio
+/// duration ratio `master_dur / donor_dur`. Because duration scales inversely
+/// with fps (`duration = frames / fps`), true speed conversions such as PAL
+/// 25 <-> 23.976 (~4.27%) match on both video fps and audio duration (even with
+/// 1–2 min of credits/recap differences), whereas 29.97 pulldown vs 23.976
+/// diverges by ~0.25.
+///
+/// Returns `Some(duration_ratio)` when `video_ratio` should be rejected.
+pub fn should_reject_video_fps_ratio(
+    video_ratio: f64,
+    master_dur_s: f64,
+    donor_dur_s: f64,
+) -> Option<f64> {
+    if master_dur_s <= 0.0
+        || donor_dur_s <= 0.0
+        || !master_dur_s.is_finite()
+        || !donor_dur_s.is_finite()
+    {
+        return None;
+    }
+    let duration_ratio = master_dur_s / donor_dur_s;
+    if (video_ratio - duration_ratio).abs() > FPS_DURATION_DIVERGENCE_THRESHOLD {
+        Some(duration_ratio)
+    } else {
+        None
+    }
+}
+
 /// FPS information captured by [`fps_normalize_donor`] — fed into the final
 /// [`RunSummary`] for the post-run report. `stretch_ratio` is `Some` only when a
 /// stretch actually ran; when None the donor played back at master speed already.
@@ -958,9 +1059,9 @@ fn emit_fps_skip(reporter: &dyn ProgressReporter, title: &str, summary: &str) {
     });
 }
 
-/// Branch on the user's chosen `FpsMode` and either skip the stretch entirely
-/// (Disabled, or Forced ratio ≈ 1), or run [`run_donor_stretch`] with the right
-/// ratio + pitch correction.
+/// Branch on the user's chosen `FpsMode` and either skip the adjustment entirely
+/// (Disabled, identity ratio, or false pulldown mismatch), or run
+/// [`run_donor_stretch`] via streaming FFmpeg.
 ///
 /// Returns the FPS info used downstream (offset-map jump threshold) and surfaced
 /// in the run summary.
@@ -993,13 +1094,13 @@ fn fps_normalize_donor(
             })
         }
         cli::FpsMode::Forced(ratio) => {
-            // 1.0 ≈ identity → still record as forced for the summary, but skip
-            // the multi-minute rubberband pass.
-            if (ratio - 1.0).abs() <= 0.001 {
+            // Within 0.005% of 1.0 ≈ identity → still record as forced for the
+            // summary, but skip the FPS adjustment pass.
+            if (ratio - 1.0).abs() <= FPS_IDENTITY_THRESHOLD {
                 emit_fps_skip(
                     reporter,
-                    &format!("FPS normalize: skipped (forced ratio {ratio:.4})"),
-                    "forced ratio is identity — no stretch needed",
+                    &format!("FPS normalize: skipped (forced ratio {ratio:.6})"),
+                    "forced ratio is identity — no adjustment needed",
                 );
                 return Ok(FpsInfo {
                     master_fps,
@@ -1008,28 +1109,19 @@ fn fps_normalize_donor(
                     pal_pitch_applied: false,
                 });
             }
-            // Pitch formula in ratio-only form (equivalent to the original
-            // `12·log2(master_fps/donor_fps)`):
-            //   semitones = -12 · log2(ratio)
-            // Verified by `cli::tests::pitch_formula_equivalence`.
-            let semitones = if cfg.pal_pitch_correction {
-                Some(-12.0 * ratio.log2())
-            } else {
-                None
-            };
-            let title = format!("Time-stretching donor audio (forced ratio {ratio:.4})");
-            run_donor_stretch(
-                cfg, anchors, dubs, workspace, reporter, ratio, semitones, title,
-            )?;
+            let title = format!("Adjusting donor audio FPS (forced ratio {ratio:.6})");
+            let method = run_donor_stretch(cfg, anchors, dubs, workspace, reporter, ratio, title)?;
             Ok(FpsInfo {
                 master_fps,
                 donor_fps: Some(master_fps * ratio),
                 stretch_ratio: Some(ratio),
-                pal_pitch_applied: cfg.pal_pitch_correction,
+                pal_pitch_applied: cfg.pal_pitch_correction
+                    && method == ffmpeg::FpsAdjustMethod::PureResample,
             })
         }
         cli::FpsMode::Auto => {
-            // Probe donor; auto-stretch iff |ratio - 1| > 0.1%.
+            // Probe donor; auto-adjust iff |ratio - 1| > 0.005% and video_ratio
+            // does not diverge sharply from actual audio durations.
             let donor_fps = ffprobe::probe_video_fps(&cfg.donor_file).ok().flatten();
             let donor_fps = match donor_fps {
                 Some(f) if f > 0.0 => f,
@@ -1048,7 +1140,7 @@ fn fps_normalize_donor(
                 }
             };
             let ratio = donor_fps / master_fps;
-            if (ratio - 1.0).abs() <= 0.001 {
+            if (ratio - 1.0).abs() <= FPS_IDENTITY_THRESHOLD {
                 emit_fps_skip(
                     reporter,
                     &format!("Checking fps ({master_fps:.3} vs {donor_fps:.3})"),
@@ -1061,37 +1153,66 @@ fn fps_normalize_donor(
                     pal_pitch_applied: false,
                 });
             }
-            // Same equivalence as the Forced branch — keep the formulas in sync.
-            let semitones = if cfg.pal_pitch_correction {
-                Some(-12.0 * ratio.log2())
-            } else {
-                None
-            };
+
+            // Cross-check container video_ratio against real audio durations to
+            // guard against false pulldown (e.g. 29.97 WEB-DL vs 23.976 BD where
+            // video_ratio = 1.25 while duration_ratio ~ 1.00), while preserving
+            // genuine PAL 25 <-> 23.976 (~4.27%) conversions.
+            if let (Ok(m_info), Ok(d_info)) = (
+                audio::wav::probe_frames(&anchors.master_anchor_wav),
+                audio::wav::probe_frames(&anchors.donor_anchor_wav),
+            ) {
+                let master_dur_s = m_info.frames as f64 / m_info.sample_rate.max(1) as f64;
+                let donor_dur_s = d_info.frames as f64 / d_info.sample_rate.max(1) as f64;
+                if let Some(dur_ratio) =
+                    should_reject_video_fps_ratio(ratio, master_dur_s, donor_dur_s)
+                {
+                    tracing::warn!(
+                        master_fps,
+                        donor_fps,
+                        video_ratio = format!("{ratio:.6}"),
+                        duration_ratio = format!("{dur_ratio:.6}"),
+                        master_dur_s = format!("{master_dur_s:.2}"),
+                        donor_dur_s = format!("{donor_dur_s:.2}"),
+                        "video FPS ratio diverges from real durations (likely pulldown/telecine) — assuming ratio 1.0 in [4/7]"
+                    );
+                    emit_fps_skip(
+                        reporter,
+                        &format!("Checking fps ({master_fps:.3} vs {donor_fps:.3})"),
+                        &format!(
+                            "rejected video ratio {ratio:.4} vs duration ratio {dur_ratio:.4} (likely pulldown) — assuming 1.0"
+                        ),
+                    );
+                    return Ok(FpsInfo {
+                        master_fps,
+                        donor_fps: Some(donor_fps),
+                        stretch_ratio: None,
+                        pal_pitch_applied: false,
+                    });
+                }
+            }
+
             let title = format!(
-                "Time-stretching donor audio ({:.3} → {:.3} fps, ratio {:.4})",
+                "Adjusting donor audio FPS ({:.3} → {:.3} fps, ratio {:.6})",
                 donor_fps, master_fps, ratio
             );
-            run_donor_stretch(
-                cfg, anchors, dubs, workspace, reporter, ratio, semitones, title,
-            )?;
+            let method = run_donor_stretch(cfg, anchors, dubs, workspace, reporter, ratio, title)?;
             Ok(FpsInfo {
                 master_fps,
                 donor_fps: Some(donor_fps),
                 stretch_ratio: Some(ratio),
-                pal_pitch_applied: cfg.pal_pitch_correction,
+                pal_pitch_applied: cfg.pal_pitch_correction
+                    && method == ffmpeg::FpsAdjustMethod::PureResample,
             })
         }
     }
 }
 
-/// Run rubberband over donor anchor + every dub in parallel to apply a global
-/// time-stretch by `ratio` (target duration = input × ratio) with optional pitch
-/// shift `semitones`. Mutates the passed handles to point at the stretched
-/// outputs and removes the originals when `cfg.keep_temp == false`.
-///
-/// `title` is the chat-panel card heading; the function builds its own `detail`
-/// (file count + ETA) from the input WAVs.
-#[allow(clippy::too_many_arguments)]
+/// Apply streaming FFmpeg FPS speed adjustment (`-threads 4`) to the donor anchor
+/// (with mono downmix + correlation-rate downsample in the same FFmpeg command)
+/// and every extracted dub WAV (preserving all original channels and native
+/// sample rate). Mutates the passed handles to point at the adjusted WAVs and
+/// removes originals when `cfg.keep_temp == false`.
 fn run_donor_stretch(
     cfg: &RunConfig,
     anchors: &mut ExtractedAnchors,
@@ -1099,11 +1220,8 @@ fn run_donor_stretch(
     workspace: &Workspace,
     reporter: &dyn ProgressReporter,
     ratio: f64,
-    semitones: Option<f64>,
     title: String,
-) -> Result<()> {
-    use crate::audio::stretch::{stretch_file, StretchOpts};
-
+) -> Result<ffmpeg::FpsAdjustMethod> {
     let stretched_dir = workspace.child("stretched");
     if !stretched_dir.exists() {
         std::fs::create_dir_all(&stretched_dir).context("create stretched workspace dir")?;
@@ -1112,150 +1230,106 @@ fn run_donor_stretch(
     struct Job {
         in_path: PathBuf,
         out_path: PathBuf,
-        in_frames: u64,
-        target_duration_s: f64,
-        slot: usize, // index in shared progress array
+        in_dur_s: f64,
+        anchor_target_rate: Option<u32>,
     }
 
     let mut jobs: Vec<Job> = Vec::with_capacity(1 + dubs.len());
     let mut total_in_duration_s: f64 = 0.0;
 
-    let push_job =
-        |jobs: &mut Vec<Job>, total: &mut f64, in_path: &std::path::Path| -> Result<()> {
-            let info = audio::wav::probe_frames(in_path)
-                .with_context(|| format!("probe WAV {}", in_path.display()))?;
-            let in_dur_s = info.frames as f64 / info.sample_rate as f64;
-            let target_dur_s = in_dur_s * ratio;
-            let stem = in_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("stretched");
-            let out_path = stretched_dir.join(format!("{stem}_stretched.wav"));
-            let slot = jobs.len();
-            jobs.push(Job {
-                in_path: in_path.to_path_buf(),
-                out_path,
-                in_frames: info.frames,
-                target_duration_s: target_dur_s,
-                slot,
-            });
-            *total += in_dur_s;
-            Ok(())
-        };
+    let push_job = |jobs: &mut Vec<Job>,
+                    total: &mut f64,
+                    in_path: &std::path::Path,
+                    anchor_target_rate: Option<u32>|
+     -> Result<()> {
+        let info = audio::wav::probe_frames(in_path)
+            .with_context(|| format!("probe WAV {}", in_path.display()))?;
+        let in_dur_s = info.frames as f64 / info.sample_rate.max(1) as f64;
+        let stem = in_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("stretched");
+        let out_path = stretched_dir.join(format!("{stem}_stretched.wav"));
+        jobs.push(Job {
+            in_path: in_path.to_path_buf(),
+            out_path,
+            in_dur_s,
+            anchor_target_rate,
+        });
+        *total += in_dur_s;
+        Ok(())
+    };
 
+    // Anchor track: downmix to mono + downsample to cfg.anchor_rate in the same
+    // FFmpeg command as the FPS adjustment.
     push_job(
         &mut jobs,
         &mut total_in_duration_s,
         &anchors.donor_anchor_wav,
+        Some(cfg.anchor_rate),
     )?;
     for dub in dubs.iter() {
-        push_job(&mut jobs, &mut total_in_duration_s, &dub.wav)?;
+        push_job(&mut jobs, &mut total_in_duration_s, &dub.wav, None)?;
     }
-    let _ = stretched_dir; // jobs hold their own paths now
 
-    // ETA estimate: rubberband typically processes ~6× realtime.
-    let eta_s = (total_in_duration_s / 6.0).max(1.0);
+    let method = ffmpeg::select_fps_adjust_method(ratio, cfg.keep_pitch);
+    let method_label = match method {
+        ffmpeg::FpsAdjustMethod::PureResample => "pure resample (asetrate/aresample)",
+        ffmpeg::FpsAdjustMethod::KeepPitch => "pitch-preserving (atempo)",
+    };
     let detail = format!(
-        "{} file(s), {:.1} min total{}",
+        "{} file(s), {:.1} min total, {method_label}",
         jobs.len(),
         total_in_duration_s / 60.0,
-        if cfg.pal_pitch_correction {
-            ", with PAL pitch correction"
-        } else {
-            ""
-        }
     );
     reporter.emit(PipelineEvent::PhaseStarted {
         id: PhaseId::FpsNormalize,
         title,
-        eta_hint: Some(std::time::Duration::from_secs_f64(eta_s)),
+        eta_hint: None,
         detail: Some(detail),
     });
 
-    // Per-job progress bytes done. Driving thread sums these and emits PhaseProgress.
-    use std::sync::atomic::{AtomicU64, Ordering};
-    let per_job_done: Vec<AtomicU64> = (0..jobs.len()).map(|_| AtomicU64::new(0)).collect();
-    let per_job_expected: Vec<u64> = jobs
-        .iter()
-        .map(|j| (j.in_frames as f64 * ratio).round() as u64)
-        .collect();
-    let total_expected: u64 = per_job_expected.iter().sum::<u64>().max(1);
+    let total_dur_denom = total_in_duration_s.max(1e-6);
+    let mut completed_dur_s = 0.0_f64;
+    let total_files = jobs.len();
+    for (idx, job) in jobs.iter().enumerate() {
+        let base_dur = completed_dur_s;
+        let job_dur = job.in_dur_s;
+        let progress_fn = |frac: f32| {
+            let overall = ((base_dur + job_dur * f64::from(frac)) / total_dur_denom).clamp(0.0, 1.0)
+                as f32;
+            reporter.emit(PipelineEvent::PhaseProgress {
+                id: PhaseId::FpsNormalize,
+                fraction: overall,
+                detail: Some(format!("{idx}/{total_files} files")),
+            });
+        };
+        ffmpeg::adjust_fps_wav(
+            &job.in_path,
+            &job.out_path,
+            ratio,
+            cfg.keep_pitch,
+            job.anchor_target_rate,
+            &progress_fn,
+        )
+        .with_context(|| format!("ffmpeg FPS adjust {}", job.in_path.display()))?;
+        completed_dur_s += job_dur;
+    }
 
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    rayon::scope(|s| {
-        // Reporting thread — emits at most ~5 Hz so the GUI / CLI \r updates stay smooth.
-        let per_job_done = &per_job_done;
-        let per_job_expected = &per_job_expected;
-        let stop_ref = &stop;
-        s.spawn(move |_| {
-            while !stop_ref.load(Ordering::Relaxed) {
-                let sum: u64 = per_job_done.iter().map(|a| a.load(Ordering::Relaxed)).sum();
-                let frac = (sum as f64 / total_expected as f64).min(1.0) as f32;
-                let done_files = per_job_done
-                    .iter()
-                    .zip(per_job_expected.iter())
-                    .filter(|(d, e)| d.load(Ordering::Relaxed) >= **e && **e > 0)
-                    .count();
-                reporter.emit(PipelineEvent::PhaseProgress {
-                    id: PhaseId::FpsNormalize,
-                    fraction: frac,
-                    detail: Some(format!("{done_files}/{} files", per_job_expected.len())),
-                });
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-        });
-
-        use rayon::prelude::*;
-        let results: Vec<Result<()>> = jobs
-            .par_iter()
-            .map(|job| {
-                let slot = job.slot;
-                let progress_fn = |frac: f32| {
-                    let bytes = (frac as f64 * per_job_expected[slot] as f64) as u64;
-                    per_job_done[slot].store(bytes, Ordering::Relaxed);
-                };
-                stretch_file(
-                    &job.in_path,
-                    &job.out_path,
-                    StretchOpts {
-                        target_duration_s: job.target_duration_s,
-                        pitch_semitones: semitones,
-                    },
-                    &progress_fn,
-                )
-                .with_context(|| format!("rubberband stretch {}", job.in_path.display()))
-            })
-            .collect();
-
-        stop.store(true, Ordering::Relaxed);
-
-        // Bubble up the first failure, if any.
-        for r in results {
-            r?;
-        }
-        Ok::<(), anyhow::Error>(())
-    })?;
-
-    // Sanity: every job finished and produced an output WAV.
     for job in &jobs {
         if !job.out_path.exists() {
             return Err(anyhow!(
-                "rubberband did not produce expected output: {}",
+                "ffmpeg FPS adjustment did not produce expected output: {}",
                 job.out_path.display()
             ));
         }
     }
 
-    // Mutate the handles to point at the stretched outputs. Index 0 = donor anchor;
-    // 1.. = dubs.
     anchors.donor_anchor_wav = jobs[0].out_path.clone();
     for (i, dub) in dubs.iter_mut().enumerate() {
         dub.wav = jobs[i + 1].out_path.clone();
     }
 
-    // Remove originals unless `keep_temp` was requested (workspace cleanup will
-    // remove the stretched dir on Drop anyway, but leaving both copies doubles disk
-    // pressure during a 1-hour episode run).
     if !cfg.keep_temp {
         for job in &jobs {
             let _ = std::fs::remove_file(&job.in_path);
@@ -1263,19 +1337,88 @@ fn run_donor_stretch(
     }
 
     let summary = format!(
-        "stretched {} file(s) by ratio {:.4}{}",
+        "adjusted {} file(s) by ratio {:.6} ({method_label})",
         jobs.len(),
         ratio,
-        if cfg.pal_pitch_correction {
-            format!(" (pitch {:+.3} semitones)", semitones.unwrap_or(0.0))
-        } else {
-            String::new()
-        }
     );
     reporter.emit(PipelineEvent::PhaseFinished {
         id: PhaseId::FpsNormalize,
         summary: Some(summary),
     });
+
+    Ok(method)
+}
+
+/// Apply streaming FFmpeg FPS adjustment (`-threads 4`) ONLY to the extracted dub
+/// WAVs after post-correlation linear drift detection in [5/7].
+///
+/// Called after anchor PCM buffers have been dropped from RAM so peak memory does
+/// not increase, and without repeating correlation on the anchor track.
+fn run_dubs_fps_adjust(
+    cfg: &RunConfig,
+    dubs: &mut [ExtractedDub],
+    workspace: &Workspace,
+    reporter: &dyn ProgressReporter,
+    ratio: f64,
+) -> Result<()> {
+    if dubs.is_empty() {
+        return Ok(());
+    }
+    let stretched_dir = workspace.child("stretched");
+    if !stretched_dir.exists() {
+        std::fs::create_dir_all(&stretched_dir).context("create stretched workspace dir")?;
+    }
+
+    let method = ffmpeg::select_fps_adjust_method(ratio, cfg.keep_pitch);
+    tracing::info!(
+        tracks = dubs.len(),
+        ratio = format!("{ratio:.6}"),
+        ?method,
+        keep_pitch = cfg.keep_pitch,
+        "resampling dub WAVs for post-correlation linear drift correction"
+    );
+
+    let mut out_paths: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(dubs.len());
+    let total = dubs.len();
+    for (idx, dub) in dubs.iter().enumerate() {
+        let stem = dub
+            .wav
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("dub");
+        let out_path = stretched_dir.join(format!("{stem}_drift.wav"));
+        let progress_fn = |frac: f32| {
+            let overall = ((idx as f32 + frac) / total as f32).clamp(0.0, 1.0);
+            reporter.emit(PipelineEvent::PhaseProgress {
+                id: PhaseId::Correlate,
+                fraction: overall,
+                detail: Some(format!("drift-adjust dub {}/{total}", idx + 1)),
+            });
+        };
+        ffmpeg::adjust_fps_wav(
+            &dub.wav,
+            &out_path,
+            ratio,
+            cfg.keep_pitch,
+            None,
+            &progress_fn,
+        )
+        .with_context(|| format!("ffmpeg post-drift adjust {}", dub.wav.display()))?;
+        if !out_path.exists() {
+            return Err(anyhow!(
+                "ffmpeg post-drift adjustment did not produce expected output: {}",
+                out_path.display()
+            ));
+        }
+        out_paths.push((dub.wav.clone(), out_path));
+    }
+
+    for (dub, (old_path, new_path)) in dubs.iter_mut().zip(out_paths) {
+        dub.wav = new_path;
+        if !cfg.keep_temp {
+            let _ = std::fs::remove_file(&old_path);
+        }
+    }
 
     Ok(())
 }
@@ -1295,7 +1438,9 @@ pub fn dump_json<T: serde::Serialize>(path: &std::path::Path, value: &T, label: 
 
 #[cfg(test)]
 mod tests {
-    use super::format_tail_out_log;
+    use super::{
+        format_tail_out_log, should_reject_video_fps_ratio, FPS_IDENTITY_THRESHOLD,
+    };
 
     #[test]
     fn tail_out_log_message_reflects_keep_tail() {
@@ -1308,5 +1453,55 @@ mod tests {
         assert!(!kept.contains("SILENCED"));
         assert!(kept.contains("keeping donor tail"));
         assert!(kept.contains("--keep-tail"));
+    }
+
+    #[test]
+    fn pulldown_guard_rejects_2997_pulldown_but_preserves_pal_and_24_fps() {
+        // 29.97 WEB-DL with pulldown vs 23.976 BD: video_ratio = 1.25, same real duration (~2700s).
+        let pulldown_ratio = (30_000.0 / 1001.0) / (24_000.0 / 1001.0); // 1.25
+        assert!(
+            should_reject_video_fps_ratio(pulldown_ratio, 2700.0, 2700.0).is_some(),
+            "29.97 pulldown with matching duration must be rejected"
+        );
+        // Reverse pulldown (23.976 donor vs 29.97 master): video_ratio = 0.80, matching duration.
+        assert!(
+            should_reject_video_fps_ratio(1.0 / pulldown_ratio, 2700.0, 2700.0).is_some(),
+            "reverse pulldown with matching duration must be rejected"
+        );
+
+        // Real PAL 25 fps donor vs 23.976 fps master: video_ratio = 1.0427083,
+        // donor plays 4.27% faster so donor_dur = master_dur / 1.0427083.
+        let pal_to_ntsc = 25.0 / (24_000.0 / 1001.0);
+        let master_dur = 2700.0;
+        let pal_donor_dur = master_dur / pal_to_ntsc;
+        assert!(
+            should_reject_video_fps_ratio(pal_to_ntsc, master_dur, pal_donor_dur).is_none(),
+            "exact PAL 25 -> 23.976 must be accepted"
+        );
+        // Even with +90s recap/credits difference on a 45-min episode, still accepted!
+        assert!(
+            should_reject_video_fps_ratio(pal_to_ntsc, master_dur + 90.0, pal_donor_dur).is_none(),
+            "PAL 25 -> 23.976 with 90s credits difference must still be accepted"
+        );
+        assert!(
+            should_reject_video_fps_ratio(pal_to_ntsc, master_dur, pal_donor_dur + 90.0).is_none(),
+            "PAL 25 -> 23.976 with 90s donor recap must still be accepted"
+        );
+
+        // Reverse: 23.976 donor vs PAL 25 master (ratio ≈ 0.95904).
+        let ntsc_to_pal = (24_000.0 / 1001.0) / 25.0;
+        assert!(
+            should_reject_video_fps_ratio(ntsc_to_pal, pal_donor_dur, master_dur).is_none(),
+            "exact 23.976 -> PAL 25 must be accepted"
+        );
+
+        // 24.000 <-> 23.976 (~0.1%) must be accepted AND above FPS_IDENTITY_THRESHOLD.
+        let r24: f64 = 24.0 / (24_000.0 / 1001.0); // 1.001
+        assert!((r24 - 1.0).abs() > FPS_IDENTITY_THRESHOLD);
+        assert!((1.0 / r24 - 1.0).abs() > FPS_IDENTITY_THRESHOLD);
+        assert!(should_reject_video_fps_ratio(r24, 2700.0, 2700.0 / r24).is_none());
+
+        // Ratios within 0.005% are identity.
+        assert!((1.00003_f64 - 1.0).abs() <= FPS_IDENTITY_THRESHOLD);
     }
 }
