@@ -124,6 +124,7 @@ pub fn run_interactive(defaults: &Cli) -> Result<RunConfig> {
         donor_dub_tracks,
         output_file,
         keep_temp: defaults.keep_temp,
+        keep_tail: defaults.keep_tail,
         include_donor_anchor: defaults.include_donor_anchor,
         solo_dub: defaults.solo_dub,
         temp_dir: defaults.temp_dir.clone(),
@@ -253,6 +254,9 @@ fn print_repeat_command(cfg: &RunConfig) {
 
     if cfg.keep_temp {
         parts.push("--keep-temp".to_string());
+    }
+    if cfg.keep_tail {
+        parts.push("--keep-tail".to_string());
     }
     if cfg.include_donor_anchor {
         parts.push("--include-donor-anchor".to_string());

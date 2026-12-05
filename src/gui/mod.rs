@@ -541,6 +541,7 @@ impl App {
             donor_dub_tracks,
             output_file,
             keep_temp: opts.keep_temp,
+            keep_tail: false,
             include_donor_anchor: opts.include_donor_anchor,
             solo_dub: opts.solo_dub,
             temp_dir: None,

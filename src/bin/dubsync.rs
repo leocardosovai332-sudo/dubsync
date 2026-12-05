@@ -81,6 +81,7 @@ fn resolve_from_cli(args: Cli) -> Result<RunConfig> {
         donor_dub_tracks,
         output_file,
         keep_temp: args.keep_temp,
+        keep_tail: args.keep_tail,
         include_donor_anchor: args.include_donor_anchor,
         solo_dub: args.solo_dub,
         temp_dir: args.temp_dir,

@@ -70,6 +70,11 @@ pub struct SpliceConfig {
     /// middle of the gap. Wider = gentler transition into silence, less "hard cut"
     /// feel. Default 100 ms. Range [0, 500] — 0 reproduces the old hard-cut edge.
     pub gap_fill_silence_fade_ms: u32,
+    /// When true, do not silence the tail-out region `[valid_end_s..master_duration_s]`:
+    /// continue copying donor audio using the last valid segment's `donor_offset_s`
+    /// until the end of the master (silencing only if the donor WAV ends earlier).
+    /// Default false.
+    pub keep_tail: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -619,7 +624,11 @@ fn render_and_fill_streaming(
     let total_frames = (master_duration_s * sr).round().max(0.0) as usize;
     let xfade = (xfade_s * sr).round() as usize;
     let valid_lo_frame = (valid_start_s * sr).round() as i64;
-    let valid_hi_frame = (valid_end_s * sr).round() as i64;
+    let valid_hi_frame = if cfg.keep_tail {
+        total_frames as i64
+    } else {
+        (valid_end_s * sr).round() as i64
+    };
 
     let mut seg_frames: Vec<SegFrames> = Vec::with_capacity(segments.len());
     for (idx, seg) in segments.iter().enumerate() {
@@ -638,6 +647,16 @@ fn render_and_fill_streaming(
             fade_in: idx > 0,
             fade_out: idx + 1 < segments.len(),
         });
+    }
+    if cfg.keep_tail {
+        if let Some(last) = seg_frames.last_mut() {
+            let master_end_frame = total_frames as i64;
+            if last.m_end < master_end_frame {
+                last.m_end = master_end_frame;
+                last.seg_len = (last.m_end - last.m_start) as usize;
+                last.fade_out = false;
+            }
+        }
     }
 
     let mut gap_descs = if cfg.smooth_gaps {
@@ -1368,6 +1387,7 @@ mod tests {
             speech_db: -25.0,
             gap_fill_max_ratio: 1.2,
             gap_fill_silence_fade_ms: 100,
+            keep_tail: false,
         }
     }
 
@@ -1705,5 +1725,186 @@ mod tests {
         // Both tracks have a 0.5 s gap centred at 5.0 s (master 5.0 s must be zero).
         assert_eq!(out1.samples[5 * sr as usize], 0.0);
         assert_eq!(out2.samples[5 * sr as usize], 0.0);
+    }
+
+    #[test]
+    fn keep_tail_copies_last_segment_offset_and_preserves_lead_in_silence() {
+        // Stereo 16 kHz, 4.0 s total (64,000 frames > 3 * STREAM_BLOCK_FRAMES)
+        // Lead-in: [0.0..0.2s), Tail-out: [2.5..4.0s)
+        // Last valid segment uses donor_offset_s = +0.5 s.
+        let sr = 16_000u32;
+        let channels = 2usize;
+        let donor_frames = 5 * sr as usize;
+        let mut donor = Vec::with_capacity(donor_frames * channels);
+        for f in 0..donor_frames {
+            let t = f as f32 / sr as f32;
+            donor.push((2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.4 + 0.1);
+            donor.push((2.0 * std::f32::consts::PI * 330.0 * t).cos() * 0.3 - 0.1);
+        }
+
+        let segs = vec![
+            AdjSegment {
+                master_start_s: 0.0,
+                master_end_s: 1.5,
+                donor_offset_s: 0.1,
+            },
+            AdjSegment {
+                master_start_s: 1.5,
+                master_end_s: 4.0,
+                donor_offset_s: 0.5,
+            },
+        ];
+
+        // Default (keep_tail = false): tail-out [2.5..4.0s) is silenced.
+        let mut cfg_silence = test_splice_cfg();
+        cfg_silence.smooth_gaps = false;
+        cfg_silence.keep_tail = false;
+        let out_silenced = render_via_stream(
+            &donor,
+            channels as u16,
+            sr,
+            &segs,
+            4.0,
+            0.2,
+            2.5,
+            0.010,
+            &cfg_silence,
+        );
+        let tail_start = (2.5 * sr as f64).round() as usize;
+        let lead_end = (0.2 * sr as f64).round() as usize;
+        assert!(
+            out_silenced[tail_start * channels..].iter().all(|&s| s == 0.0),
+            "tail-out must be silenced when keep_tail is false"
+        );
+        assert!(
+            out_silenced[..lead_end * channels].iter().all(|&s| s == 0.0),
+            "lead-in must be silenced when keep_tail is false"
+        );
+
+        // With keep_tail = true: lead-in stays silent, tail-out copies donor at offset +0.5 s.
+        let mut cfg_keep = test_splice_cfg();
+        cfg_keep.smooth_gaps = false;
+        cfg_keep.keep_tail = true;
+        let out_kept = render_via_stream(
+            &donor,
+            channels as u16,
+            sr,
+            &segs,
+            4.0,
+            0.2,
+            2.5,
+            0.010,
+            &cfg_keep,
+        );
+        assert!(
+            out_kept[..lead_end * channels].iter().all(|&s| s == 0.0),
+            "lead-in must remain silenced even when keep_tail is true"
+        );
+
+        let offset_frames = (0.5 * sr as f64).round() as usize;
+        let total_frames = 4 * sr as usize;
+        for f in tail_start..total_frames {
+            let src_f = f + offset_frames;
+            for c in 0..channels {
+                assert_eq!(
+                    out_kept[f * channels + c],
+                    donor[src_f * channels + c],
+                    "tail frame {f} ch {c} should match donor frame {src_f}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keep_tail_silences_only_after_donor_wav_ends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 16_000u32;
+        let spec = float_spec(1, sr);
+
+        // Donor WAV is 4.0 s long with non-zero signal throughout.
+        let donor_frames = 4 * sr as usize;
+        let donor: Vec<f32> = (0..donor_frames)
+            .map(|f| 0.25 + 0.15 * (f as f32 / sr as f32).sin())
+            .collect();
+        let dub_path = dir.path().join("donor_dub_1.wav");
+        wav::write_interleaved_f32(&dub_path, &donor, &spec).unwrap();
+
+        let dubs = vec![ExtractedDub {
+            donor_index: 1,
+            wav: dub_path,
+        }];
+        // Master is 5.0 s, valid_end_s = 2.5 s, last segment donor_offset_s = +0.5 s.
+        // Master [2.5..3.5s) maps to donor [3.0..4.0s) (available -> kept).
+        // Master [3.5..5.0s) maps to donor [4.0..5.5s) (past donor EOF -> silenced).
+        let map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 1.5,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 1.5,
+                    master_end_s: 5.0,
+                    donor_offset_s: 0.5,
+                },
+            ],
+            master_duration_s: 5.0,
+            anchor_count: 2,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 2.5,
+        };
+
+        let mut cfg = test_splice_cfg();
+        cfg.smooth_gaps = false;
+        cfg.keep_tail = true;
+
+        let reporter = NullReporter;
+        let synced = apply_to_dubs(&dubs, &map, &[], dir.path(), &cfg, &reporter).unwrap();
+        let out = wav::read_interleaved_f32(&synced[0].wav).unwrap();
+        assert_eq!(out.frames(), 5 * sr as usize);
+
+        let tail_start = (2.5 * sr as f64).round() as usize;
+        let eof_master = (3.5 * sr as f64).round() as usize;
+        let offset_frames = (0.5 * sr as f64).round() as usize;
+
+        for f in tail_start..eof_master {
+            assert_eq!(
+                out.samples[f],
+                donor[f + offset_frames],
+                "expected donor audio before EOF at master frame {f}"
+            );
+        }
+        assert!(
+            out.samples[eof_master..].iter().all(|&s| s == 0.0),
+            "expected silence after donor WAV ends at master t=3.5s"
+        );
+    }
+
+    #[test]
+    fn keep_tail_extends_last_segment_past_valid_end_if_truncated() {
+        // Even if the last AdjSegment ended at valid_end_s (< master_duration_s),
+        // keep_tail continues using its donor_offset_s until master_duration_s.
+        let sr = 16_000u32;
+        let donor_frames = 5 * sr as usize;
+        let donor: Vec<f32> = (0..donor_frames)
+            .map(|f| 0.3 + 0.1 * ((f as f32) * 0.01).cos())
+            .collect();
+        let segs = vec![AdjSegment {
+            master_start_s: 0.0,
+            master_end_s: 2.0,
+            donor_offset_s: 0.25,
+        }];
+        let mut cfg = test_splice_cfg();
+        cfg.smooth_gaps = false;
+        cfg.keep_tail = true;
+
+        let out = render_via_stream(&donor, 1, sr, &segs, 4.0, 0.0, 2.0, 0.010, &cfg);
+        let offset_frames = (0.25 * sr as f64).round() as usize;
+        for f in (2 * sr as usize)..(4 * sr as usize) {
+            assert_eq!(out[f], donor[f + offset_frames]);
+        }
     }
 }

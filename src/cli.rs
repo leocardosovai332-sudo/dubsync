@@ -167,6 +167,13 @@ pub struct Cli {
     #[arg(long)]
     pub keep_temp: bool,
 
+    /// Keep the tail-out region (`[valid_end_s..master_duration_s]`) instead of
+    /// silencing it when the end of the file has no correlation evidence.
+    /// Continues copying donor audio using the last valid segment's offset until
+    /// the end of the master (silencing only if the donor WAV ends earlier).
+    #[arg(long)]
+    pub keep_tail: bool,
+
     /// Diagnostic: replace the master anchor in the output with the donor anchor run
     /// through the sync pipeline. The output MKV will have the synced donor English in
     /// place of the master English so you can verify the offset map directly — if this
@@ -355,6 +362,7 @@ pub struct RunConfig {
     pub donor_dub_tracks: Vec<u32>,
     pub output_file: PathBuf,
     pub keep_temp: bool,
+    pub keep_tail: bool,
     pub include_donor_anchor: bool,
     pub solo_dub: bool,
     pub temp_dir: Option<PathBuf>,
@@ -494,5 +502,14 @@ mod tests {
                 "pitch formulas disagree at ratio {ratio}: new={new}, old={old}"
             );
         }
+    }
+
+    #[test]
+    fn keep_tail_flag_defaults_false_and_parses_true() {
+        let default_cli = Cli::parse_from(["dubsync"]);
+        assert!(!default_cli.keep_tail);
+
+        let keep_tail_cli = Cli::parse_from(["dubsync", "--keep-tail"]);
+        assert!(keep_tail_cli.keep_tail);
     }
 }

@@ -199,7 +199,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
                 return Err(e);
             }
         };
-    log_offset_map(&offset_map);
+    log_offset_map(&offset_map, cfg.keep_tail);
     reporter.emit(PipelineEvent::PhaseFinished {
         id: PhaseId::Correlate,
         summary: Some(format!(
@@ -225,6 +225,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         speech_db: cfg.speech_db,
         gap_fill_max_ratio: cfg.gap_fill_max_ratio,
         gap_fill_silence_fade_ms: cfg.gap_fill_silence_fade_ms,
+        keep_tail: cfg.keep_tail,
     };
     let synced = match sync::apply_to_dubs(
         &dubs,
@@ -495,7 +496,19 @@ fn apply_cfg_overrides(cfg: &mut RunConfig) {
     }
 }
 
-fn log_offset_map(map: &OffsetMap) {
+fn format_tail_out_log(valid_end_s: f32, master_duration_s: f32, keep_tail: bool) -> String {
+    if keep_tail {
+        format!(
+            "  tail-out [{valid_end_s:.2}..{master_duration_s:.2}s] has no correlation evidence — keeping donor tail (--keep-tail, using last segment offset)"
+        )
+    } else {
+        format!(
+            "  tail-out [{valid_end_s:.2}..{master_duration_s:.2}s] has no correlation evidence — synced dubs will be SILENCED there"
+        )
+    }
+}
+
+fn log_offset_map(map: &OffsetMap, keep_tail: bool) {
     let total_kept = map.anchor_count;
     let total = total_kept + map.rejected_count;
     let pct_kept = if total > 0 {
@@ -524,8 +537,8 @@ fn log_offset_map(map: &OffsetMap) {
     }
     if muted_tail > 0.5 {
         tracing::info!(
-            "  tail-out [{:.2}..{:.2}s] has no correlation evidence — synced dubs will be SILENCED there",
-            map.valid_master_end_s, map.master_duration_s
+            "{}",
+            format_tail_out_log(map.valid_master_end_s, map.master_duration_s, keep_tail)
         );
     }
 
@@ -1277,5 +1290,23 @@ pub fn dump_json<T: serde::Serialize>(path: &std::path::Path, value: &T, label: 
             Err(e) => tracing::warn!(error = %e, "failed to dump {label}"),
         },
         Err(e) => tracing::warn!(error = %e, "failed to create {label}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_tail_out_log;
+
+    #[test]
+    fn tail_out_log_message_reflects_keep_tail() {
+        let silenced = format_tail_out_log(120.0, 150.0, false);
+        assert!(silenced.contains("tail-out [120.00..150.00s]"));
+        assert!(silenced.contains("SILENCED"));
+
+        let kept = format_tail_out_log(120.0, 150.0, true);
+        assert!(kept.contains("tail-out [120.00..150.00s]"));
+        assert!(!kept.contains("SILENCED"));
+        assert!(kept.contains("keeping donor tail"));
+        assert!(kept.contains("--keep-tail"));
     }
 }
