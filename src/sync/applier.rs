@@ -54,6 +54,70 @@ pub struct DirectEncodeConfig {
     pub audio_filter: Option<String>,
 }
 
+/// Compact local slice of mono master-anchor PCM captured around one interior
+/// positive-delta boundary before dropping the full anchor buffer in `[5/7]`.
+/// Enables `[6/7]` to compute the exact same 5 ms `LocalEnergyPrefix` as reading
+/// from `master_anchor_wav` with zero temporary anchor WAV on disk and zero RSS increase.
+#[derive(Debug, Clone)]
+pub struct MasterAnchorWindow {
+    pub start_frame: usize,
+    pub sample_rate: u32,
+    pub samples: Vec<f32>,
+}
+
+/// Extract compact local slices of `master_samples` around interior positive-delta
+/// boundaries (after dropping `donor_samples` and right before dropping `master_samples`)
+/// so `[6/7]` preserves exact 5 ms master-energy auditing without keeping any anchor WAV on disk.
+pub fn extract_master_boundary_windows(
+    map: &OffsetMap,
+    master_samples: &[f32],
+    sample_rate: u32,
+    master_silences: &[SilenceInterval],
+    snap_radius_s: f32,
+) -> Vec<Option<MasterAnchorWindow>> {
+    if map.segments.len() < 2 || master_samples.is_empty() || sample_rate == 0 {
+        return Vec::new();
+    }
+    let radius = f64::from(snap_radius_s);
+    let sr = f64::from(sample_rate);
+    let mut windows = Vec::with_capacity(map.segments.len() - 1);
+
+    for i in 0..map.segments.len() - 1 {
+        let off_a = f64::from(map.segments[i].donor_offset_s);
+        let off_b = f64::from(map.segments[i + 1].donor_offset_s);
+        let delta = off_b - off_a;
+        if delta <= 1e-6 {
+            windows.push(None);
+            continue;
+        }
+        let boundary = f64::from(map.segments[i].master_end_s);
+        let (guard_lo, guard_hi) = snap_search_bounds(map, i, radius);
+        let mut scan_lo = guard_lo.min(boundary);
+        let mut scan_hi = guard_hi.max(boundary);
+        if let Some((snap_master_s, _)) =
+            best_master_silence_for_boundary(map, i, master_silences, radius)
+        {
+            scan_lo = scan_lo.min(snap_master_s);
+            scan_hi = scan_hi.max(snap_master_s);
+        }
+        let lo_frame =
+            (((scan_lo - 0.10) * sr).floor().max(0.0) as usize).min(master_samples.len());
+        let hi_frame =
+            (((scan_hi + 0.15) * sr).ceil().max(0.0) as usize).min(master_samples.len());
+        if hi_frame <= lo_frame {
+            windows.push(None);
+            continue;
+        }
+        windows.push(Some(MasterAnchorWindow {
+            start_frame: lo_frame,
+            sample_rate,
+            samples: master_samples[lo_frame..hi_frame].to_vec(),
+        }));
+    }
+
+    windows
+}
+
 /// All splice-related configuration. Kept in one struct so adding future tunables
 /// stays cheap.
 #[derive(Debug, Clone)]
@@ -103,6 +167,10 @@ pub struct SpliceConfig {
     /// on the master around each interior boundary to detect mute-over-active holes
     /// with 5 ms precision (falling back to `master_silences` intervals when `None`).
     pub master_anchor_wav: Option<PathBuf>,
+    /// Pre-extracted per-boundary mono master-anchor slices (built in `[5/7]`
+    /// before dropping `master_samples` when anchor extraction streams via pipe
+    /// with zero anchor WAV on disk). Used whenever `master_anchor_wav` is `None`.
+    pub master_anchor_windows: Vec<Option<MasterAnchorWindow>>,
     /// When `Some`, stream synced PCM blocks straight into an FFmpeg `pipe:0`
     /// encoder instead of writing an intermediate WAV/RF64 file on disk.
     pub direct_encode: Option<DirectEncodeConfig>,
@@ -762,6 +830,46 @@ impl LocalEnergyPrefix {
         Self::from_reader_impl(reader, start_s, end_s, true)
     }
 
+    /// Build a mono `LocalEnergyPrefix` directly from a pre-extracted [`MasterAnchorWindow`],
+    /// matching `LocalEnergyPrefix::from_reader` bit-for-bit on the same mono f32 PCM.
+    fn from_mono_window(win: &MasterAnchorWindow, start_s: f64, end_s: f64) -> Self {
+        let sr = win.sample_rate.max(1) as f64;
+        let bin_frames = (ENERGY_BIN_S * sr).round().max(1.0) as usize;
+        let bin_s = bin_frames as f64 / sr;
+        let start_frame = (start_s * sr).floor() as i64;
+        let end_frame = (end_s * sr).ceil() as i64;
+        let total_frames = (end_frame - start_frame).max(bin_frames as i64) as usize;
+        let num_bins = total_frames.div_ceil(bin_frames);
+        let mut prefix = vec![0.0_f64; num_bins + 1];
+        let mut bin_max_msq = vec![0.0_f64; num_bins];
+
+        let win_start = win.start_frame as i64;
+        let win_end = win_start + win.samples.len() as i64;
+        for b in 0..num_bins {
+            let bin_lo = start_frame + (b * bin_frames) as i64;
+            let mut sum_sq = 0.0_f64;
+            for f in 0..bin_frames {
+                let abs_f = bin_lo + f as i64;
+                if abs_f >= win_start && abs_f < win_end {
+                    let s = win.samples[(abs_f - win_start) as usize] as f64;
+                    sum_sq += s * s;
+                }
+            }
+            let mean_sq = sum_sq / bin_frames as f64;
+            prefix[b + 1] = prefix[b] + mean_sq;
+            bin_max_msq[b] = mean_sq;
+        }
+
+        Self {
+            start_s: start_frame as f64 / sr,
+            bin_s,
+            num_bins,
+            channels: 1,
+            prefix,
+            bin_max_msq,
+        }
+    }
+
     fn from_reader_impl(
         reader: &mut WavStreamReader,
         start_s: f64,
@@ -1241,6 +1349,7 @@ fn classify_strategies_for_dub(
                 master_silences,
                 dub_reader,
                 master_reader.as_deref_mut(),
+                cfg.master_anchor_windows.get(i).and_then(Option::as_ref),
                 radius,
                 crossfade_s(cfg),
                 f64::from(cfg.silence_db),
@@ -1327,6 +1436,7 @@ fn select_positive_delta_strategy(
     master_silences: &[SilenceInterval],
     dub_reader: &mut WavStreamReader,
     master_reader: Option<&mut WavStreamReader>,
+    master_window: Option<&MasterAnchorWindow>,
     radius: f64,
     xfade_s: f64,
     silence_db: f64,
@@ -1369,12 +1479,16 @@ fn select_positive_delta_strategy(
     let deep_pockets =
         detect_deep_silence_pockets(&dub_energy, silence_db, speech_db, silence_sq);
 
-    let master_activity = match master_reader {
-        Some(mr) => MasterActivity::Prefix {
+    let master_activity = match (master_reader, master_window) {
+        (Some(mr), _) => MasterActivity::Prefix {
             energy: LocalEnergyPrefix::from_reader(mr, scan_lo_m - 0.05, scan_hi_m + 0.05)?,
             silence_sq,
         },
-        None => MasterActivity::Silences(master_silences),
+        (None, Some(win)) => MasterActivity::Prefix {
+            energy: LocalEnergyPrefix::from_mono_window(win, scan_lo_m - 0.05, scan_hi_m + 0.05),
+            silence_sq,
+        },
+        (None, None) => MasterActivity::Silences(master_silences),
     };
 
     // Track contiguous mute-over-active duration immediately preceding each 5 ms step:
@@ -3122,6 +3236,7 @@ mod tests {
             gap_fill_silence_fade_ms: 100,
             keep_tail: false,
             master_anchor_wav: None,
+            master_anchor_windows: Vec::new(),
             direct_encode: None,
         }
     }
@@ -5537,5 +5652,80 @@ mod tests {
             "clean silent cut must preserve configured 10 ms crossfade, got {:.1} ms",
             fades[0].xfade_s * 1000.0
         );
+    }
+
+    /// Verify that `LocalEnergyPrefix::from_mono_window` (used when anchors are
+    /// streamed via `s16le` pipe with zero anchor WAV on disk) matches
+    /// `LocalEnergyPrefix::from_reader` over a mono WAV bit-for-bit.
+    #[test]
+    fn master_anchor_window_energy_prefix_matches_wav_reader_bit_for_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let sr = 16_000u32;
+        let dur_s = 30.0f64;
+        let frames = (dur_s * sr as f64) as usize;
+        let samples: Vec<f32> = (0..frames)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                if (12.0..13.5).contains(&t) {
+                    0.0
+                } else {
+                    0.22 * (2.0 * std::f32::consts::PI * 320.0 * t).sin()
+                }
+            })
+            .collect();
+
+        let wav_path = dir.path().join("master_anchor.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: sr,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        wav::write_interleaved_f32(&wav_path, &samples, &spec).unwrap();
+
+        let map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 15.0,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 15.0,
+                    master_end_s: 30.0,
+                    donor_offset_s: 1.5,
+                },
+            ],
+            master_duration_s: dur_s as f32,
+            anchor_count: 10,
+            rejected_count: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: dur_s as f32,
+            boundary_guards: vec![],
+            suppressed_jumps: 0,
+        };
+
+        let windows = extract_master_boundary_windows(&map, &samples, sr, &[], 5.0);
+        assert_eq!(windows.len(), 1);
+        let win = windows[0].as_ref().expect("positive-delta boundary window");
+
+        let mut reader = WavStreamReader::open(&wav_path).unwrap();
+        let from_file = LocalEnergyPrefix::from_reader(&mut reader, 10.123, 19.877).unwrap();
+        let from_mem = LocalEnergyPrefix::from_mono_window(win, 10.123, 19.877);
+
+        assert_eq!(from_mem.num_bins, from_file.num_bins);
+        assert_eq!(from_mem.start_s.to_bits(), from_file.start_s.to_bits());
+        assert_eq!(from_mem.bin_s.to_bits(), from_file.bin_s.to_bits());
+        for (i, (&a, &b)) in from_mem.prefix.iter().zip(from_file.prefix.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "prefix[{i}] mismatch: {a} vs {b}");
+        }
+        for (i, (&a, &b)) in from_mem
+            .bin_max_msq
+            .iter()
+            .zip(from_file.bin_max_msq.iter())
+            .enumerate()
+        {
+            assert_eq!(a.to_bits(), b.to_bits(), "bin_max_msq[{i}] mismatch: {a} vs {b}");
+        }
     }
 }

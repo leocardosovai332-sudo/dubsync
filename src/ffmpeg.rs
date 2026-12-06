@@ -73,6 +73,333 @@ impl DubPcmFormat {
     }
 }
 
+/// Exact `i16 -> f32` PCM normalization factor matching `audio::wav::read_mono_f32`
+/// (`hound` integer path) and `WavStreamReader`: `1.0 / 32768.0` (`2^-15`).
+pub const S16_TO_F32_SCALE: f32 = 1.0 / 32_768.0;
+
+/// Fixed chunk size (`64 KiB`) used when streaming raw `s16le` anchor PCM
+/// from FFmpeg stdout directly into a pre-allocated `Vec<f32>`.
+pub const ANCHOR_PIPE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Decode a raw little-endian 16-bit signed PCM stream (`s16le`) in fixed 64 KiB
+/// chunks into a pre-allocated `Vec<f32>` using [`S16_TO_F32_SCALE`] (bit-identical
+/// to `hound` / `WavStreamReader` `i16` WAV decoding).
+pub fn decode_s16le_stream<R: Read>(
+    mut reader: R,
+    estimated_samples: usize,
+) -> std::io::Result<Vec<f32>> {
+    let mut out = Vec::with_capacity(estimated_samples);
+    let mut buf = [0u8; ANCHOR_PIPE_CHUNK_BYTES];
+    let mut carry = 0usize;
+
+    loop {
+        let n = match reader.read(&mut buf[carry..]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let total = carry + n;
+        let even_bytes = total & !1;
+        let chunk_samples = even_bytes / 2;
+        out.reserve(chunk_samples);
+        for pair in buf[..even_bytes].chunks_exact(2) {
+            out.push(i16::from_le_bytes([pair[0], pair[1]]) as f32 * S16_TO_F32_SCALE);
+        }
+        carry = total & 1;
+        if carry == 1 {
+            buf[0] = buf[even_bytes];
+        }
+    }
+
+    Ok(out)
+}
+
+fn estimate_anchor_capacity(estimated_duration_s: Option<f64>, anchor_rate: u32) -> usize {
+    match estimated_duration_s {
+        Some(dur) if dur.is_finite() && dur > 0.0 => {
+            // Small +1.5 s headroom (~96 KiB at 16 kHz) prevents a 2x Vec reallocation
+            // when the decoded audio stream runs slightly longer than container metadata.
+            ((dur + 1.5) * f64::from(anchor_rate)).ceil() as usize
+        }
+        _ => 0,
+    }
+}
+
+/// Build the FFmpeg argument vector for streaming a mono `s16le` anchor directly
+/// to `pipe:1` (zero temporary anchor WAV on disk). Places `-threads <N>` strictly
+/// before `-i` when set.
+pub(crate) fn build_extract_anchor_s16le_pipe_args(
+    src: &Path,
+    stream_index: u32,
+    anchor_rate: u32,
+    threads: Option<u32>,
+    audio_filter: Option<&str>,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    for a in ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"] {
+        push(&mut args, a);
+    }
+    if let Some(n) = threads {
+        push(&mut args, "-threads");
+        push(&mut args, &n.to_string());
+    }
+    for a in ["-vn", "-sn", "-dn", "-i"] {
+        push(&mut args, a);
+    }
+    args.push(src.as_os_str().to_os_string());
+    for a in [
+        "-map",
+        &format!("0:{stream_index}"),
+        "-vn",
+        "-sn",
+        "-dn",
+    ] {
+        push(&mut args, a);
+    }
+    // Downmix + resample in `flt` BEFORE converting to `s16le` on `pipe:1` so
+    // libswresample preserves the exact same multichannel downmix gain as the
+    // legacy `pcm_f32le` WAV extractor (avoiding libswresample's -6/-10.7 dB
+    // integer rematrix attenuation that would shift `-45 dBFS` VAD silence levels).
+    let flt_downmix = format!(
+        "aformat=channel_layouts=mono:sample_fmts=flt:sample_rates={anchor_rate}"
+    );
+    let combined_af = match audio_filter {
+        Some(af) => format!("{af},{flt_downmix}"),
+        None => flt_downmix,
+    };
+    push(&mut args, "-af");
+    push(&mut args, &combined_af);
+    for a in [
+        "-ac",
+        "1",
+        "-ar",
+        &anchor_rate.to_string(),
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+        "pipe:1",
+    ] {
+        push(&mut args, a);
+    }
+    args
+}
+
+/// Build the FFmpeg argument vector for single-pass donor extraction where the
+/// mono `s16le` anchor streams directly to `pipe:1` (zero anchor WAV on disk)
+/// while the dub track(s) are written to their destination WAVs in the same demux.
+pub(crate) fn build_extract_donor_single_pass_pipe_args(
+    src: &Path,
+    anchor_stream_index: u32,
+    anchor_rate: u32,
+    dub_outputs: &[DonorDubOutput<'_>],
+    threads: Option<u32>,
+    dub_pcm: DubPcmFormat,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    for a in ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"] {
+        push(&mut args, a);
+    }
+    if let Some(n) = threads {
+        push(&mut args, "-threads");
+        push(&mut args, &n.to_string());
+    }
+    for a in ["-vn", "-sn", "-dn", "-i"] {
+        push(&mut args, a);
+    }
+    args.push(src.as_os_str().to_os_string());
+
+    // Output 0: mono s16le anchor streamed to stdout (pipe:1).
+    // Downmix/resample in `flt` first so multichannel gain matches legacy f32le WAV
+    // within 0.5 LSB (1.5e-5) without shifting VAD/energy dBFS thresholds.
+    let flt_downmix = format!(
+        "aformat=channel_layouts=mono:sample_fmts=flt:sample_rates={anchor_rate}"
+    );
+    for a in [
+        "-map",
+        &format!("0:{anchor_stream_index}"),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-af",
+        flt_downmix.as_str(),
+        "-ac",
+        "1",
+        "-ar",
+        &anchor_rate.to_string(),
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+        "pipe:1",
+    ] {
+        push(&mut args, a);
+    }
+
+    // Outputs 1..=N: native sample rate & channel layout dub WAVs.
+    let dub_codec = dub_pcm.ffmpeg_codec();
+    for dub in dub_outputs {
+        for a in [
+            "-map",
+            &format!("0:{}", dub.stream_index),
+            "-vn",
+            "-sn",
+            "-dn",
+            "-c:a",
+            dub_codec,
+            "-f",
+            "wav",
+        ] {
+            push(&mut args, a);
+        }
+        args.push(dub.out_path.as_os_str().to_os_string());
+    }
+    args
+}
+
+/// Spawn FFmpeg with the given `pipe:1` `s16le` argument list, concurrently
+/// draining `stderr` on a scoped helper thread to prevent pipe deadlocks.
+fn run_ffmpeg_s16le_pipe(args: &[OsString], estimated_samples: usize) -> Result<Vec<f32>> {
+    let mut child = crate::binpath::ffmpeg_command()
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| DubsyncError::FfmpegFailed {
+            stderr: "failed to capture ffmpeg stdout pipe".into(),
+        })?;
+    let stderr = child.stderr.take();
+
+    let (decode_res, stderr_text) = std::thread::scope(|scope| {
+        let stderr_handle = scope.spawn(move || -> String {
+            let mut buf = String::new();
+            if let Some(mut err) = stderr {
+                let _ = err.read_to_string(&mut buf);
+            }
+            buf
+        });
+
+        let samples_res = decode_s16le_stream(stdout, estimated_samples);
+        let stderr_str = stderr_handle.join().unwrap_or_default();
+        (samples_res, stderr_str)
+    });
+
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(DubsyncError::FfmpegFailed {
+            stderr: stderr_text,
+        });
+    }
+    match decode_res {
+        Ok(samples) => Ok(samples),
+        Err(io_err) => {
+            if !stderr_text.is_empty() {
+                Err(DubsyncError::FfmpegFailed {
+                    stderr: format!("{io_err}; ffmpeg stderr: {stderr_text}"),
+                })
+            } else {
+                Err(io_err.into())
+            }
+        }
+    }
+}
+
+/// Stream one mono `s16le` anchor directly from FFmpeg `pipe:1` into `Vec<f32>`,
+/// avoiding any temporary anchor WAV file on disk.
+pub fn extract_anchor_s16le_pipe_with_threads(
+    src: &Path,
+    stream_index: u32,
+    anchor_rate: u32,
+    threads: Option<u32>,
+    estimated_duration_s: Option<f64>,
+) -> Result<Vec<f32>> {
+    let args = build_extract_anchor_s16le_pipe_args(src, stream_index, anchor_rate, threads, None);
+    let cap = estimate_anchor_capacity(estimated_duration_s, anchor_rate);
+    run_ffmpeg_s16le_pipe(&args, cap)
+}
+
+/// Stream one mono `s16le` anchor with an audio filter (e.g. FPS normalization)
+/// directly from FFmpeg `pipe:1` into `Vec<f32>`, with zero temporary anchor WAV.
+pub fn extract_anchor_s16le_pipe_with_filter(
+    src: &Path,
+    stream_index: u32,
+    anchor_rate: u32,
+    threads: Option<u32>,
+    audio_filter: &str,
+    estimated_duration_s: Option<f64>,
+) -> Result<Vec<f32>> {
+    let args = build_extract_anchor_s16le_pipe_args(
+        src,
+        stream_index,
+        anchor_rate,
+        threads,
+        Some(audio_filter),
+    );
+    let cap = estimate_anchor_capacity(estimated_duration_s, anchor_rate);
+    run_ffmpeg_s16le_pipe(&args, cap)
+}
+
+/// Extract the donor anchor via `s16le` `pipe:1` (zero anchor WAV on disk) AND
+/// one or more donor dub tracks to WAV in a single FFmpeg demux pass.
+pub fn extract_donor_single_pass_pipe_with_options(
+    src: &Path,
+    anchor_stream_index: u32,
+    anchor_rate: u32,
+    dub_outputs: &[DonorDubOutput<'_>],
+    threads: Option<u32>,
+    dub_pcm: DubPcmFormat,
+    estimated_duration_s: Option<f64>,
+) -> Result<Vec<f32>> {
+    if dub_outputs.is_empty() {
+        return extract_anchor_s16le_pipe_with_threads(
+            src,
+            anchor_stream_index,
+            anchor_rate,
+            threads,
+            estimated_duration_s,
+        );
+    }
+
+    let mut seen_paths = std::collections::HashSet::with_capacity(dub_outputs.len());
+    for dub in dub_outputs {
+        if !seen_paths.insert(dub.out_path) {
+            return Err(DubsyncError::FfmpegFailed {
+                stderr: format!(
+                    "duplicate output path in single-pass donor extraction: {}",
+                    dub.out_path.display()
+                ),
+            });
+        }
+    }
+
+    let args = build_extract_donor_single_pass_pipe_args(
+        src,
+        anchor_stream_index,
+        anchor_rate,
+        dub_outputs,
+        threads,
+        dub_pcm,
+    );
+
+    tracing::info!(
+        anchor = anchor_stream_index,
+        dubs = dub_outputs.len(),
+        dub_pcm = dub_pcm.ffmpeg_codec(),
+        threads = ?threads,
+        "extracting donor anchor (s16le pipe) + dub(s) in single ffmpeg pass"
+    );
+    let cap = estimate_anchor_capacity(estimated_duration_s, anchor_rate);
+    run_ffmpeg_s16le_pipe(&args, cap)
+}
+
 /// Build the FFmpeg argument vector for extracting a mono `f32le` anchor WAV.
 /// Places `-threads <N>` strictly before `-i` when set.
 pub(crate) fn build_extract_anchor_args(
@@ -2417,5 +2744,170 @@ mod tests {
             DubPcmFormat::for_codec(DubCodec::Flac),
         ));
         assert!(dub_flac.windows(2).any(|w| w == ["-c:a", "pcm_f32le"]));
+
+        // 4. Pipe s16le anchor extraction args: -threads 2 before -i, s16le pipe:1.
+        let pipe_args = to_strings(build_extract_anchor_s16le_pipe_args(
+            src,
+            0,
+            16_000,
+            Some(2),
+            None,
+        ));
+        let p_i = pipe_args.iter().position(|a| a == "-i").expect("-i present");
+        let p_t = pipe_args
+            .windows(2)
+            .position(|w| w == ["-threads", "2"])
+            .expect("-threads 2 present");
+        assert!(p_t + 1 < p_i, "pipe anchor -threads 2 must precede -i");
+        assert!(pipe_args.windows(2).any(|w| w == ["-ac", "1"]));
+        assert!(pipe_args.windows(2).any(|w| w == ["-ar", "16000"]));
+        assert!(pipe_args.windows(2).any(|w| w == ["-f", "s16le"]));
+        assert!(pipe_args.windows(2).any(|w| w == ["-acodec", "pcm_s16le"]));
+        assert_eq!(pipe_args.last().map(String::as_str), Some("pipe:1"));
+
+        // 5. Single-pass donor pipe extraction args: output 0 is s16le pipe:1, output 1 is dub WAV.
+        let sp_pipe_args = to_strings(build_extract_donor_single_pass_pipe_args(
+            src,
+            2,
+            16_000,
+            &[DonorDubOutput {
+                stream_index: 1,
+                out_path: dub_out,
+            }],
+            Some(2),
+            dub_pcm_opus,
+        ));
+        let spp_i = sp_pipe_args
+            .iter()
+            .position(|a| a == "-i")
+            .expect("-i present");
+        let spp_t = sp_pipe_args
+            .windows(2)
+            .position(|w| w == ["-threads", "2"])
+            .expect("-threads 2 present");
+        assert!(spp_t + 1 < spp_i, "single-pass pipe -threads 2 must precede -i");
+        assert!(sp_pipe_args.windows(2).any(|w| w == ["-f", "s16le"]));
+        assert!(sp_pipe_args.windows(2).any(|w| w == ["-acodec", "pcm_s16le"]));
+        assert!(sp_pipe_args.iter().any(|a| a == "pipe:1"));
+        assert!(sp_pipe_args.windows(2).any(|w| w == ["-f", "wav"]));
+        assert_eq!(
+            sp_pipe_args.last().map(String::as_str),
+            Some(dub_out.to_string_lossy().as_ref())
+        );
+    }
+
+    /// Sample-for-sample bit-exact equivalence between `s16le` pipe decoding
+    /// (including odd-byte fragmented pipe reads and real FFmpeg `pipe:1`
+    /// streaming) and WAV `i16` reading (`hound` / `audio::wav::read_mono_f32`).
+    #[test]
+    fn s16le_pipe_decode_matches_i16_wav_sample_for_sample() {
+        /// Reader wrapper that delivers odd-sized chunks to stress carry-byte handling.
+        struct FragmentedReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            step: usize,
+        }
+        impl Read for FragmentedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = self.step.min(buf.len()).min(self.data.len() - self.pos);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                // Cycle through odd/even chunk sizes (1, 3, 7, 13, 255, 4097, ...)
+                self.step = ((self.step * 5) % 4099).max(1);
+                Ok(take)
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav_path = dir.path().join("anchor_s16le.wav");
+
+        // Cover full i16 range boundaries (-32768, -1, 0, 1, 32767) plus > 64 KiB of waveform.
+        let sample_rate = 16_000u32;
+        let total_samples = 40_000usize; // 80 KB raw s16le (> 1 full 64 KiB chunk)
+        let mut pcm_i16: Vec<i16> = Vec::with_capacity(total_samples);
+        pcm_i16.extend_from_slice(&[i16::MIN, -32767, -16384, -1, 0, 1, 16384, 32766, i16::MAX]);
+        while pcm_i16.len() < total_samples {
+            let i = pcm_i16.len();
+            let t = i as f32 / sample_rate as f32;
+            let v = (0.7 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                + 0.25 * (2.0 * std::f32::consts::PI * 1317.0 * t).cos())
+                * 32_767.0;
+            pcm_i16.push(v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+        }
+
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        {
+            let mut writer = hound::WavWriter::create(&wav_path, spec).expect("create i16 wav");
+            for &s in &pcm_i16 {
+                writer.write_sample(s).expect("write i16 sample");
+            }
+            writer.finalize().expect("finalize i16 wav");
+        }
+
+        // Reference via existing WAV/hound reader (`read_mono_f32`).
+        let (wav_samples, wav_sr) =
+            crate::audio::wav::read_mono_f32(&wav_path).expect("read_mono_f32 i16 wav");
+        assert_eq!(wav_sr, sample_rate);
+        assert_eq!(wav_samples.len(), total_samples);
+
+        // 1. In-process `decode_s16le_stream` with fragmented odd-sized reads & exact preallocation.
+        let raw_bytes: Vec<u8> = pcm_i16.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let frag = FragmentedReader {
+            data: &raw_bytes,
+            pos: 0,
+            step: 3,
+        };
+        let decoded = decode_s16le_stream(frag, total_samples).expect("decode_s16le_stream");
+        assert_eq!(decoded.len(), wav_samples.len());
+        assert_eq!(
+            decoded.capacity(),
+            total_samples,
+            "pre-allocated capacity must avoid doubling reallocation"
+        );
+        for (idx, (&got, &expected)) in decoded.iter().zip(wav_samples.iter()).enumerate() {
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "sample {idx} bit mismatch: pipe={got} vs wav={expected}"
+            );
+        }
+
+        // 2. End-to-end FFmpeg `pipe:1` `s16le` extraction from the same WAV input (if ffmpeg is available).
+        if crate::binpath::ffmpeg_command()
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            let piped = extract_anchor_s16le_pipe_with_threads(
+                &wav_path,
+                0,
+                sample_rate,
+                Some(2),
+                Some(total_samples as f64 / sample_rate as f64),
+            )
+            .expect("ffmpeg s16le pipe extraction");
+            assert_eq!(piped.len(), wav_samples.len());
+            for (idx, (&got, &expected)) in piped.iter().zip(wav_samples.iter()).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "ffmpeg pipe sample {idx} bit mismatch: got={got} vs wav={expected}"
+                );
+            }
+
+            // Missing input must fail cleanly with captured stderr (no pipe deadlock).
+            let missing = dir.path().join("does_not_exist.mkv");
+            let err = extract_anchor_s16le_pipe_with_threads(&missing, 0, sample_rate, Some(2), None);
+            assert!(err.is_err(), "missing input must return Err cleanly");
+        }
     }
 }

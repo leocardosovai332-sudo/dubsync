@@ -22,6 +22,18 @@ struct SubtitleProbeOutput {
 }
 
 #[derive(Debug, Deserialize)]
+struct FormatProbeOutput {
+    #[serde(default)]
+    format: Option<RawFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFormat {
+    #[serde(default)]
+    duration: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawVideoStream {
     #[serde(default)]
     r_frame_rate: String,
@@ -186,6 +198,39 @@ pub fn list_subtitle_streams(path: &Path) -> Result<Vec<SubtitleStream>> {
 
     let probe: SubtitleProbeOutput = serde_json::from_slice(&output.stdout)?;
     Ok(probe.streams)
+}
+
+/// Probe container duration in seconds via `ffprobe -show_entries format=duration`.
+/// Returns `Ok(None)` when the container omits duration metadata.
+pub fn probe_duration_s(path: &Path) -> Result<Option<f64>> {
+    if !path.exists() {
+        return Err(DubsyncError::FileNotFound(path.to_path_buf()));
+    }
+
+    let output = crate::binpath::ffprobe_command()
+        .arg("-v")
+        .arg("quiet")
+        .arg("-print_format")
+        .arg("json")
+        .arg("-show_entries")
+        .arg("format=duration")
+        .arg(path)
+        .output()?;
+
+    if !output.status.success() {
+        return Err(DubsyncError::FfprobeFailed {
+            path: path.to_path_buf(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+
+    let probe: FormatProbeOutput = serde_json::from_slice(&output.stdout)?;
+    let dur = probe
+        .format
+        .and_then(|f| f.duration)
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    Ok(dur)
 }
 
 /// Probe the first video stream's frame rate. Returns `Ok(None)` for audio-only files

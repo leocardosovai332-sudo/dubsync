@@ -1,6 +1,17 @@
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+use std::cell::RefCell;
 use std::sync::Arc;
+
+thread_local! {
+    /// Per-thread `RealFftPlanner<f32>` cache so repeated `PhatEngine::new` calls
+    /// (opening/main sliding groups, narrow/wide/probe/spot plans, and boundary
+    /// transition refinement) reuse `Arc` R2C/C2R plans in O(1) without rebuilding
+    /// twiddle tables. Multi-MiB work/scratch buffers stay scoped in `FftBufferPool`
+    /// so they are freed before stage `[6/7]`.
+    static REAL_FFT_PLANNER: RefCell<RealFftPlanner<f32>> =
+        RefCell::new(RealFftPlanner::<f32>::new());
+}
 
 /// Treat cross-spectrum bins below this magnitude as zero — avoids dividing by
 /// near-zero noise when a frequency bin is silent in both channels (which would
@@ -115,9 +126,10 @@ impl FftPlan {
     fn with_len(n: usize, sample_rate: u32) -> Self {
         let spec_len = n / 2 + 1;
         let (band_lo_bin, band_hi_bin_excl) = spectral_band_bins(n, sample_rate);
-        let mut planner = RealFftPlanner::<f32>::new();
-        let r2c = planner.plan_fft_forward(n);
-        let c2r = planner.plan_fft_inverse(n);
+        let (r2c, c2r) = REAL_FFT_PLANNER.with(|planner| {
+            let mut p = planner.borrow_mut();
+            (p.plan_fft_forward(n), p.plan_fft_inverse(n))
+        });
         Self {
             n,
             spec_len,
@@ -536,11 +548,17 @@ mod tests {
     use rand::{Rng, SeedableRng};
 
     /// Reference complex-to-complex GCC-PHAT implementation matching the previous
-    /// `rustfft`-only algorithm, used strictly in unit tests to verify equivalence.
-    fn locate_c2c_reference(master: &[f32], donor: &[f32], sample_rate: u32) -> PhatResult {
+    /// `rustfft`-only algorithm, returning both the full normalized correlation
+    /// curve (`* 1.0 / N`) over `[0..=donor.len() - master.len()]` and [`PhatResult`].
+    fn locate_c2c_reference_with_curve(
+        master: &[f32],
+        donor: &[f32],
+        sample_rate: u32,
+    ) -> (Vec<f32>, PhatResult) {
         use rustfft::FftPlanner;
 
         let n = (master.len() + donor.len()).next_power_of_two();
+        let inv_n = 1.0_f32 / n as f32;
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(n);
         let ifft = planner.plan_fft_inverse(n);
@@ -584,8 +602,10 @@ mod tests {
         let mut peak_idx = 0usize;
         let mut peak_val = buf_a[0].re;
         let mut search_re = Vec::with_capacity(max_k + 1);
+        let mut curve_norm = Vec::with_capacity(max_k + 1);
         for (k, sample) in buf_a.iter().take(max_k + 1).enumerate() {
             search_re.push(sample.re);
+            curve_norm.push(sample.re * inv_n);
             if sample.re > peak_val {
                 peak_val = sample.re;
                 peak_idx = k;
@@ -614,12 +634,19 @@ mod tests {
         } else {
             0.0
         };
-        PhatResult {
-            donor_offset_in_slice: peak_idx,
-            donor_offset_exact,
-            confidence,
-            peak_to_second_ratio,
-        }
+        (
+            curve_norm,
+            PhatResult {
+                donor_offset_in_slice: peak_idx,
+                donor_offset_exact,
+                confidence,
+                peak_to_second_ratio,
+            },
+        )
+    }
+
+    fn locate_c2c_reference(master: &[f32], donor: &[f32], sample_rate: u32) -> PhatResult {
+        locate_c2c_reference_with_curve(master, donor, sample_rate).1
     }
 
     /// Synthetic delay recovery: bury a chirp inside silence and assert the lag.
@@ -860,5 +887,113 @@ mod tests {
             "parabolic lag {:.4} too far from true {true_lag_f:.2} (err={err:.4})",
             res.donor_offset_exact
         );
+    }
+
+    /// Full-curve float equivalence (`max_abs_diff < 1e-5` across the entire
+    /// `1/N`-normalized correlation curve, plus identical sub-sample peak and
+    /// confidence/PSR) between `realfft` (`r2c`/`c2r`) and complex `rustfft`
+    /// covering positive lag, negative lag, and inverted phase (`-1.0`).
+    #[test]
+    fn realfft_full_curve_matches_reference_for_pos_neg_and_inverted_phase() {
+        let sample_rate = 16_000u32;
+        let master_len = 4096usize;
+        let drift = 2048usize; // search center = drift (lag = donor_idx - drift)
+        let donor_len = master_len + 2 * drift;
+
+        let mut rng = StdRng::seed_from_u64(0x1234_ABCD);
+        let master: Vec<f32> = (0..master_len)
+            .map(|i| {
+                let t = i as f32 / sample_rate as f32;
+                0.35 * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+                    + 0.25 * (2.0 * std::f32::consts::PI * 980.0 * t).cos()
+                    + rng.gen_range(-0.35_f32..0.35_f32)
+            })
+            .collect();
+
+        // 1. Positive lag (+731 samples relative to center)
+        let pos_idx = drift + 731;
+        let mut donor_pos: Vec<f32> = (0..donor_len).map(|_| rng.gen_range(-0.04..0.04)).collect();
+        for i in 0..master_len {
+            donor_pos[pos_idx + i] += master[i];
+        }
+
+        // 2. Negative lag (-889 samples relative to center)
+        let neg_idx = drift - 889;
+        let mut donor_neg: Vec<f32> = (0..donor_len).map(|_| rng.gen_range(-0.04..0.04)).collect();
+        for i in 0..master_len {
+            donor_neg[neg_idx + i] += master[i];
+        }
+
+        // 3. Inverted phase (-1.0 * master at +412 samples relative to center)
+        let inv_idx = drift + 412;
+        let mut donor_inv: Vec<f32> = (0..donor_len).map(|_| rng.gen_range(-0.04..0.04)).collect();
+        for i in 0..master_len {
+            donor_inv[inv_idx + i] -= master[i];
+        }
+
+        let engine = PhatEngine::new(master_len, donor_len, sample_rate);
+        // Verify thread_local! RealFftPlanner caches and reuses the exact same Arc plans.
+        let engine2 = PhatEngine::new(master_len, donor_len, sample_rate);
+        assert!(Arc::ptr_eq(&engine.main.r2c, &engine2.main.r2c));
+        assert!(Arc::ptr_eq(&engine.main.c2r, &engine2.main.c2r));
+
+        let mut ws = engine.make_workspace();
+        let max_k = donor_len - master_len;
+        let inv_n = 1.0_f32 / engine.fft_len() as f32;
+
+        for (label, donor, expected_idx, is_inverted) in [
+            ("positive_lag", &donor_pos, pos_idx, false),
+            ("negative_lag", &donor_neg, neg_idx, false),
+            ("inverted_phase", &donor_inv, inv_idx, true),
+        ] {
+            let (ref_curve, ref_res) =
+                locate_c2c_reference_with_curve(&master, donor, sample_rate);
+            let real_res = engine.locate(&master, donor, &mut ws);
+            let real_curve: Vec<f32> = ws.time_buf[..=max_k].iter().map(|&v| v * inv_n).collect();
+
+            assert_eq!(real_curve.len(), ref_curve.len(), "{label}: curve len");
+            let max_abs_diff = real_curve
+                .iter()
+                .zip(ref_curve.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_abs_diff < 1e-5,
+                "{label}: full-curve max_abs_diff={max_abs_diff} >= 1e-5"
+            );
+
+            if is_inverted {
+                // Phase-inverted signal produces a deep negative trough at `expected_idx`.
+                let (min_idx, min_val) = real_curve
+                    .iter()
+                    .enumerate()
+                    .fold((0usize, f32::INFINITY), |(bi, bv), (i, &v)| {
+                        if v < bv { (i, v) } else { (bi, bv) }
+                    });
+                assert_eq!(min_idx, expected_idx, "{label}: negative trough lag mismatch");
+                assert!(min_val < -0.5, "{label}: expected deep negative trough, got {min_val}");
+            } else {
+                assert_eq!(real_res.donor_offset_in_slice, expected_idx, "{label}: lag");
+            }
+
+            assert_eq!(
+                real_res.donor_offset_in_slice, ref_res.donor_offset_in_slice,
+                "{label}: peak idx mismatch"
+            );
+            assert!(
+                (real_res.donor_offset_exact - ref_res.donor_offset_exact).abs() < 1e-4,
+                "{label}: sub-sample peak mismatch real={} vs ref={}",
+                real_res.donor_offset_exact,
+                ref_res.donor_offset_exact
+            );
+            let conf_rel = (real_res.confidence - ref_res.confidence).abs()
+                / ref_res.confidence.abs().max(1.0);
+            assert!(
+                conf_rel < 1e-4,
+                "{label}: confidence mismatch real={} vs ref={} (rel={conf_rel})",
+                real_res.confidence,
+                ref_res.confidence
+            );
+        }
     }
 }
