@@ -50,6 +50,14 @@ pub const FAST_PROBE_WINDOW_S: f32 = 8.0;
 /// Half-width (seconds) of the Fast Lock-Probe donor search window (`±1.5 s`).
 pub const FAST_PROBE_DRIFT_S: f32 = 1.5;
 
+/// Minimum full correlation window duration (seconds) for preallocating the
+/// Tier 0 Dual-Half Spot-Verify FFT plan inside [`PhatEngine`].
+pub const SPOT_MIN_WINDOW_S: f32 = 12.0;
+/// Sub-window length (seconds) of each half in Tier 0 Dual-Half Spot-Verify.
+pub const SPOT_WINDOW_S: f32 = 4.0;
+/// Half-width (seconds) of the Tier 0 Dual-Half Spot-Verify donor search (`±0.25 s`).
+pub const SPOT_DRIFT_S: f32 = 0.25;
+
 /// Reusable per-thread scratch buffers for [`PhatEngine`].
 ///
 /// Using real-to-complex (`R2C`) and complex-to-real (`C2R`) transforms halves
@@ -91,6 +99,20 @@ impl FftPlan {
         // realfft requires an even FFT length (>= 2).
         let need = master_len + donor_len;
         let n = need.next_power_of_two().max(2);
+        Self::with_len(n, sample_rate)
+    }
+
+    /// Build a plan using the smallest even 2^a * 3^b * 5^c (b <= 3, c <= 2) length
+    /// >= `master_len + donor_len`. Avoids nearly 2x padding waste right above a
+    /// power-of-two boundary (e.g. 4.0s ± 0.25s at 16 kHz = 136,000 -> 138,240
+    /// instead of 262,144) while keeping NEON Radix4 dominance in `realfft`.
+    fn new_smooth(master_len: usize, donor_len: usize, sample_rate: u32) -> Self {
+        let need = master_len + donor_len;
+        let n = next_smooth_even_len(need);
+        Self::with_len(n, sample_rate)
+    }
+
+    fn with_len(n: usize, sample_rate: u32) -> Self {
         let spec_len = n / 2 + 1;
         let (band_lo_bin, band_hi_bin_excl) = spectral_band_bins(n, sample_rate);
         let mut planner = RealFftPlanner::<f32>::new();
@@ -265,19 +287,21 @@ impl FftPlan {
 }
 
 /// Reusable forward R2C + inverse C2R real FFT pair sized for one (master, donor)
-/// length pair, plus an optional preallocated 8.0 s Fast Lock-Probe plan when
-/// `window_s >= 14.0`. Build once; share across rayon workers (`realfft` plans are `Sync`).
+/// length pair, plus optional preallocated Tier 1 (8.0 s Fast Lock-Probe) and
+/// Tier 0 (4.0 s Dual-Half Spot-Verify) plans when `window_s` is large enough.
+/// Build once; share across rayon workers (`realfft` plans are `Sync`).
 pub struct PhatEngine {
     main: FftPlan,
     probe: Option<FftPlan>,
+    spot: Option<FftPlan>,
 }
 
 impl PhatEngine {
     pub fn new(master_len: usize, donor_len: usize, sample_rate: u32) -> Self {
         let main = FftPlan::new(master_len, donor_len, sample_rate);
         let window_s = master_len as f32 / sample_rate.max(1) as f32;
+        let sr = sample_rate as f32;
         let probe = if window_s >= FAST_PROBE_MIN_WINDOW_S {
-            let sr = sample_rate as f32;
             let probe_master_len = (FAST_PROBE_WINDOW_S * sr).round().max(1.0) as usize;
             let probe_drift_samps = (FAST_PROBE_DRIFT_S * sr).round() as usize;
             let probe_donor_len = probe_master_len + 2 * probe_drift_samps;
@@ -292,7 +316,24 @@ impl PhatEngine {
         } else {
             None
         };
-        Self { main, probe }
+        let spot = if window_s >= SPOT_MIN_WINDOW_S {
+            let spot_master_len = (SPOT_WINDOW_S * sr).round().max(1.0) as usize;
+            let spot_drift_samps = (SPOT_DRIFT_S * sr).round() as usize;
+            let spot_donor_len = spot_master_len + 2 * spot_drift_samps;
+            let spot_n = next_smooth_even_len(spot_master_len + spot_donor_len);
+            if master_len >= 2 * spot_master_len && spot_n < main.n {
+                Some(FftPlan::new_smooth(
+                    spot_master_len,
+                    spot_donor_len,
+                    sample_rate,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Self { main, probe, spot }
     }
 
     pub fn fft_len(&self) -> usize {
@@ -305,7 +346,11 @@ impl PhatEngine {
 
     pub fn scratch_len(&self) -> usize {
         let probe_scratch = self.probe.as_ref().map_or(0, FftPlan::scratch_len);
-        self.main.scratch_len().max(probe_scratch)
+        let spot_scratch = self.spot.as_ref().map_or(0, FftPlan::scratch_len);
+        self.main
+            .scratch_len()
+            .max(probe_scratch)
+            .max(spot_scratch)
     }
 
     pub fn has_probe(&self) -> bool {
@@ -314,6 +359,14 @@ impl PhatEngine {
 
     pub fn probe_fft_len(&self) -> Option<usize> {
         self.probe.as_ref().map(|p| p.n)
+    }
+
+    pub fn has_spot(&self) -> bool {
+        self.spot.is_some()
+    }
+
+    pub fn spot_fft_len(&self) -> Option<usize> {
+        self.spot.as_ref().map(|p| p.n)
     }
 
     pub fn make_workspace(&self) -> PhatWorkspace {
@@ -377,6 +430,55 @@ impl PhatEngine {
         }
         Some(plan.locate(master, donor, ws))
     }
+
+    /// Run the preallocated Tier 0 Dual-Half Spot-Verify plan (`4.0 s ± 0.25 s`)
+    /// reusing the existing per-thread [`PhatWorkspace`] buffers (zero allocations).
+    pub fn locate_spot(
+        &self,
+        master: &[f32],
+        donor: &[f32],
+        ws: &mut PhatWorkspace,
+    ) -> Option<PhatResult> {
+        let plan = self.spot.as_ref()?;
+        if donor.len() < master.len() || master.len() + donor.len() > plan.n {
+            return None;
+        }
+        Some(plan.locate(master, donor, ws))
+    }
+}
+
+/// Smallest even `2^a * 3^b * 5^c` (`a >= 1`, `b <= 3`, `c <= 2`) `>= need`.
+fn next_smooth_even_len(need: usize) -> usize {
+    let target = need.max(2);
+    let mut best = target.next_power_of_two();
+    let mut p5 = 1usize;
+    for _ in 0..=2 {
+        let mut p3 = p5;
+        for _ in 0..=3 {
+            if p3 >= best {
+                break;
+            }
+            let mut n = p3.saturating_mul(2);
+            while n < target {
+                match n.checked_mul(2) {
+                    Some(next) => n = next,
+                    None => break,
+                }
+            }
+            if n >= target && n < best {
+                best = n;
+            }
+            match p3.checked_mul(3) {
+                Some(next) => p3 = next,
+                None => break,
+            }
+        }
+        match p5.checked_mul(5) {
+            Some(next) => p5 = next,
+            None => break,
+        }
+    }
+    best
 }
 
 /// Compute the half-spectrum bin range `[lo, hi_excl)` kept by PHAT whitening:

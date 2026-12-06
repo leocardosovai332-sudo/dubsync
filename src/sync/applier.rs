@@ -36,12 +36,15 @@ pub struct SyncedDub {
 
 /// Optional direct-to-FFmpeg pipe encoding settings. When set on [`SpliceConfig`],
 /// [`apply_to_dubs`] streams synced PCM blocks directly into FFmpeg `pipe:0`
-/// (producing `.ac3`/`.eac3`/`.m4a`/`.flac` inside `$TMPDIR`) without writing a
+/// (producing `.ac3`/`.eac3`/`.m4a`/`.flac`/`.mka` inside `$TMPDIR`) without writing a
 /// multi-hundred-MB intermediate WAV/RF64 to disk.
 #[derive(Debug, Clone)]
 pub struct DirectEncodeConfig {
     pub codec: DubCodec,
     pub bitrate_override_kbps: Option<u32>,
+    /// Opus encoder complexity (`0..=10`), forwarded as `-compression_level`.
+    /// Ignored for non-Opus codecs.
+    pub opus_complexity: u8,
     /// Optional FFmpeg `-af` filter (e.g. `atempo`/`asetrate`/`rubberband`)
     /// injected directly into the pipe encoder command when active.
     pub audio_filter: Option<String>,
@@ -302,6 +305,7 @@ pub fn apply_to_dubs(
                 reader.channels() as u16,
                 enc.codec,
                 bitrate,
+                enc.opus_complexity,
                 enc.audio_filter.as_deref(),
                 &out_path,
             )?;
@@ -1549,8 +1553,120 @@ fn render_and_fill_streaming_to_sink<S: PcmBlockSink>(
 
     let mut block_start_u = 0usize;
     while block_start_u < total_frames {
-        let block_len = STREAM_BLOCK_FRAMES.min(total_frames - block_start_u);
         let block_start = block_start_u as i64;
+
+        // Fast contiguous span paths when no `--smooth-gaps` patch is active or
+        // starting at `block_start`:
+        // - Pure silence span (0 overlapping valid segments): emit silent bytes
+        //   directly up to the next segment or gap patch.
+        // - Single continuous unity-gain segment span (outside fade-in/fade-out
+        //   and within donor bounds): seek once and copy raw PCM bytes (`s16le` or
+        //   `f32le`) in frame-aligned 256 KiB blocks directly into the sink
+        //   (`PipeAudioEncoder` / `WavStreamWriter`) with zero `i16 -> f32 -> i16`
+        //   or float mixing overhead.
+        let has_patch_at_cursor = active_patches
+            .iter()
+            .any(|p| p.zone_start_frame <= block_start && p.zone_end_frame() > block_start)
+            || gap_descs
+                .iter()
+                .any(|d| !d.prepared && d.zone_start_frame <= block_start);
+
+        if !has_patch_at_cursor {
+            let next_patch_start = active_patches
+                .iter()
+                .map(|p| p.zone_start_frame)
+                .chain(
+                    gap_descs
+                        .iter()
+                        .filter(|d| !d.prepared)
+                        .map(|d| d.zone_start_frame),
+                )
+                .filter(|&z| z > block_start)
+                .min();
+
+            let mut single_seg: Option<(usize, &SegFrames)> = None;
+            let mut overlap_count = 0usize;
+            for (seg_idx, seg) in seg_frames.iter().enumerate() {
+                let eff_lo = seg.m_start.max(valid_lo_frame);
+                let eff_hi = seg.m_end.min(valid_hi_frame);
+                if eff_hi <= eff_lo || block_start < eff_lo || block_start >= eff_hi {
+                    continue;
+                }
+                overlap_count += 1;
+                if overlap_count == 1 {
+                    single_seg = Some((seg_idx, seg));
+                } else {
+                    break;
+                }
+            }
+
+            if overlap_count == 0 {
+                let mut silence_end = total_frames as i64;
+                if let Some(z) = next_patch_start {
+                    silence_end = silence_end.min(z);
+                }
+                for seg in &seg_frames {
+                    let eff_lo = seg.m_start.max(valid_lo_frame);
+                    let eff_hi = seg.m_end.min(valid_hi_frame);
+                    if eff_hi > eff_lo && eff_lo > block_start {
+                        silence_end = silence_end.min(eff_lo);
+                    }
+                }
+                if silence_end > block_start {
+                    let span_len = (silence_end - block_start) as usize;
+                    writer.write_silence_frames(span_len)?;
+                    active_patches.retain(|p| p.zone_end_frame() > silence_end);
+                    block_start_u += span_len;
+                    continue;
+                }
+            } else if overlap_count == 1 {
+                let (seg_idx, seg) = single_seg.unwrap();
+                let first_i = (block_start - seg.m_start) as usize;
+                let in_fade_in = seg.fade_in && xfade > 0 && first_i < xfade;
+                let fade_out_start_i = if seg.fade_out && xfade > 0 && seg.seg_len > xfade {
+                    seg.seg_len - xfade
+                } else {
+                    seg.seg_len
+                };
+                let in_fade_out = first_i >= fade_out_start_i;
+                let src_start = seg.donor_start + first_i as i64;
+
+                if !in_fade_in
+                    && !in_fade_out
+                    && src_start >= 0
+                    && (src_start as u64) < donor_total_frames
+                {
+                    let mut raw_end = (total_frames as i64)
+                        .min(valid_hi_frame)
+                        .min(seg.m_end)
+                        .min(seg.m_start + fade_out_start_i as i64);
+                    let donor_avail = donor_total_frames - (src_start as u64);
+                    raw_end = raw_end.min(block_start.saturating_add(donor_avail.min(i64::MAX as u64) as i64));
+                    if let Some(z) = next_patch_start {
+                        raw_end = raw_end.min(z);
+                    }
+                    for (other_idx, other) in seg_frames.iter().enumerate() {
+                        if other_idx == seg_idx {
+                            continue;
+                        }
+                        let eff_lo = other.m_start.max(valid_lo_frame);
+                        let eff_hi = other.m_end.min(valid_hi_frame);
+                        if eff_hi > eff_lo && eff_lo > block_start {
+                            raw_end = raw_end.min(eff_lo);
+                        }
+                    }
+                    if raw_end > block_start {
+                        let span_len = (raw_end - block_start) as usize;
+                        reader.copy_raw_frames_to(src_start as u64, span_len, &mut writer)?;
+                        active_patches.retain(|p| p.zone_end_frame() > raw_end);
+                        block_start_u += span_len;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let block_len = STREAM_BLOCK_FRAMES.min(total_frames - block_start_u);
         let block_end = block_start + block_len as i64;
 
         // 1. Lazily materialise any gap-fill patch whose zone starts before `block_end`.
@@ -1569,68 +1685,6 @@ fn render_and_fill_streaming_to_sink<S: PcmBlockSink>(
         }
         if active_patches.len() > 1 {
             active_patches.sort_by_key(|p| p.boundary_idx);
-        }
-
-        let has_active_patch = active_patches
-            .iter()
-            .any(|p| p.zone_start_frame < block_end && p.zone_end_frame() > block_start);
-
-        // Fast paths when no `--smooth-gaps` patch intersects this block:
-        // - Pure silence block (0 overlapping valid segments): emit zero bytes directly.
-        // - Single continuous unity-gain segment spanning the whole block: stream raw
-        //   PCM bytes directly from `WavStreamReader` to `WavStreamWriter` (zero float
-        //   decode/encode, zero zero-fill, zero per-sample mixing loop).
-        if !has_active_patch {
-            let mut single_seg: Option<(&SegFrames, i64, i64)> = None;
-            let mut overlap_count = 0usize;
-            for seg in &seg_frames {
-                if seg.m_end <= block_start || seg.m_start >= block_end {
-                    continue;
-                }
-                let ov_lo = seg.m_start.max(block_start).max(valid_lo_frame);
-                let ov_hi = seg.m_end.min(block_end).min(valid_hi_frame);
-                if ov_hi <= ov_lo {
-                    continue;
-                }
-                overlap_count += 1;
-                if overlap_count == 1 {
-                    single_seg = Some((seg, ov_lo, ov_hi));
-                } else {
-                    break;
-                }
-            }
-
-            if overlap_count == 0 {
-                writer.write_silence_frames(block_len)?;
-                active_patches.retain(|p| p.zone_end_frame() > block_end);
-                block_start_u += block_len;
-                continue;
-            }
-
-            if overlap_count == 1 {
-                let (seg, ov_lo, ov_hi) = single_seg.unwrap();
-                if ov_lo == block_start && ov_hi == block_end {
-                    let first_i = (ov_lo - seg.m_start) as usize;
-                    let has_fade_in = seg.fade_in && xfade > 0 && first_i < xfade;
-                    let has_fade_out = seg.fade_out
-                        && xfade > 0
-                        && seg.seg_len > xfade
-                        && first_i + block_len > seg.seg_len - xfade;
-                    if !has_fade_in && !has_fade_out {
-                        let src_start = seg.donor_start + first_i as i64;
-                        let src_end = src_start.saturating_add(block_len as i64);
-                        if src_start >= 0 && (src_end as u64) <= donor_total_frames {
-                            reader.copy_raw_frames_to(src_start as u64, block_len, &mut writer)?;
-                        } else {
-                            reader.read_frames_into(src_start, block_len, &mut donor_buf)?;
-                            writer.write_samples(&donor_buf)?;
-                        }
-                        active_patches.retain(|p| p.zone_end_frame() > block_end);
-                        block_start_u += block_len;
-                        continue;
-                    }
-                }
-            }
         }
 
         // 2. General path: render all segments overlapping `[block_start, block_end)` into `block_out`.
@@ -3518,8 +3572,8 @@ mod tests {
         let wav_info = wav::probe_frames(&synced_wav[0].wav).unwrap();
         let wav_dur_s = wav_info.frames as f64 / wav_info.sample_rate as f64;
 
-        // 2. Direct pipe encode path (FLAC + E-AC3) without intermediate WAV.
-        for codec in [DubCodec::Flac, DubCodec::Eac3] {
+        // 2. Direct pipe encode path (FLAC + E-AC3 + Opus) without intermediate WAV.
+        for codec in [DubCodec::Flac, DubCodec::Eac3, DubCodec::Opus] {
             let pipe_dir = dir.path().join(format!("pipe_{}", codec.ffmpeg_name()));
             std::fs::create_dir_all(&pipe_dir).unwrap();
             let mut cfg_pipe = test_splice_cfg();
@@ -3527,6 +3581,7 @@ mod tests {
             cfg_pipe.direct_encode = Some(DirectEncodeConfig {
                 codec,
                 bitrate_override_kbps: None,
+                opus_complexity: crate::cli::DEFAULT_OPUS_COMPLEXITY,
                 audio_filter: None,
             });
             let synced_pipe =
@@ -3564,6 +3619,210 @@ mod tests {
                 pipe_dur_s,
                 wav_dur_s
             );
+        }
+    }
+
+    #[test]
+    fn bulk_s16le_passthrough_bit_exact_and_crossfades_2ch_and_51_riff_and_rf64() {
+        struct S16CaptureSink {
+            channels: usize,
+            out_i16: Vec<i16>,
+            raw_s16_bytes_written: usize,
+            f32_samples_written: usize,
+            silence_frames_written: usize,
+        }
+
+        impl PcmBlockSink for S16CaptureSink {
+            fn write_raw_le_f32_bytes(&mut self, _bytes: &[u8]) -> Result<()> {
+                panic!("unexpected raw f32 write for s16le source");
+            }
+            fn write_raw_s16le_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+                assert_eq!(bytes.len() % 2, 0);
+                self.raw_s16_bytes_written += bytes.len();
+                for c in bytes.chunks_exact(2) {
+                    self.out_i16.push(i16::from_le_bytes([c[0], c[1]]));
+                }
+                Ok(())
+            }
+            fn write_samples(&mut self, samples: &[f32]) -> Result<()> {
+                self.f32_samples_written += samples.len();
+                for &s in samples {
+                    let v = (s.clamp(-1.0, 1.0) * 32_767.0_f32).round() as i16;
+                    self.out_i16.push(v);
+                }
+                Ok(())
+            }
+            fn write_silence_frames(&mut self, frame_count: usize) -> Result<()> {
+                self.silence_frames_written += frame_count;
+                self.out_i16
+                    .resize(self.out_i16.len() + frame_count * self.channels, 0);
+                Ok(())
+            }
+            fn finalize(self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let donor_dur_s = 3.0_f64;
+        let master_dur_s = 2.4_f64;
+        let donor_frames = (donor_dur_s * sr as f64).round() as usize;
+        let total_master_frames = (master_dur_s * sr as f64).round() as usize;
+        let xfade_s = 0.010_f64; // 10 ms = 480 frames
+        let xfade_frames = (xfade_s * sr as f64).round() as usize;
+
+        // 2 segments meeting via 10 ms HardCut crossfade at t = 1.2s (offset 0.0s -> +0.4s),
+        // with lead-in silence [0..0.15s] and tail-out silence [2.25..2.40s].
+        let mut segs = vec![
+            AdjSegment {
+                master_start_s: 0.0,
+                master_end_s: 1.2,
+                donor_offset_s: 0.0,
+            },
+            AdjSegment {
+                master_start_s: 1.2,
+                master_end_s: master_dur_s,
+                donor_offset_s: 0.4,
+            },
+        ];
+        apply_segment_geometry(
+            &mut segs,
+            &[SpliceStrategy::AtBoundary { gap_s: 0.0 }],
+            xfade_s,
+        );
+
+        let mut cfg = test_splice_cfg();
+        cfg.smooth_gaps = false;
+        cfg.crossfade_ms = 10;
+
+        for &(label, channels, use_rf64, extensible) in &[
+            ("riff_2ch", 2u16, false, false),
+            ("rf64_2ch", 2u16, true, false),
+            ("riff_51", 6u16, false, true),
+            ("rf64_51", 6u16, true, true),
+        ] {
+            let ch = channels as usize;
+            // Generate distinct per-channel waveforms so channel-alignment bugs are impossible to miss.
+            let mut donor_i16 = Vec::with_capacity(donor_frames * ch);
+            for f in 0..donor_frames {
+                let t = f as f64 / sr as f64;
+                for c in 0..ch {
+                    let freq = 220.0 + 95.0 * c as f64;
+                    let v = ((2.0 * std::f64::consts::PI * freq * t).sin() * 18_000.0).round() as i16;
+                    donor_i16.push(v);
+                }
+            }
+            let in_path = dir.path().join(format!("donor_{label}.wav"));
+            wav::write_interleaved_s16_with_format(
+                &in_path,
+                &donor_i16,
+                channels,
+                sr,
+                use_rf64,
+                extensible,
+            )
+            .unwrap();
+
+            let mut reader = WavStreamReader::open(&in_path).unwrap();
+            assert!(reader.is_raw_s16le(), "{label}");
+            let mut sink = S16CaptureSink {
+                channels: ch,
+                out_i16: Vec::with_capacity(total_master_frames * ch),
+                raw_s16_bytes_written: 0,
+                f32_samples_written: 0,
+                silence_frames_written: 0,
+            };
+
+            // Render via a borrowing wrapper so we can inspect sink counters after finalize.
+            struct RefSink<'a>(&'a mut S16CaptureSink);
+            impl PcmBlockSink for RefSink<'_> {
+                fn write_raw_le_f32_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+                    self.0.write_raw_le_f32_bytes(bytes)
+                }
+                fn write_raw_s16le_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+                    self.0.write_raw_s16le_bytes(bytes)
+                }
+                fn write_samples(&mut self, samples: &[f32]) -> Result<()> {
+                    self.0.write_samples(samples)
+                }
+                fn write_silence_frames(&mut self, frame_count: usize) -> Result<()> {
+                    self.0.write_silence_frames(frame_count)
+                }
+                fn finalize(self) -> Result<()> {
+                    Ok(())
+                }
+            }
+
+            render_and_fill_streaming_to_sink(
+                &mut reader,
+                RefSink(&mut sink),
+                &segs,
+                master_dur_s,
+                0.15,
+                2.25,
+                xfade_s,
+                &cfg,
+                dir.path(),
+                0,
+            )
+            .unwrap();
+
+            assert_eq!(sink.out_i16.len(), total_master_frames * ch, "{label}: output length");
+            let total_active_bytes = ((2.10 * sr as f64) as usize) * ch * 2;
+            assert!(
+                sink.raw_s16_bytes_written > total_active_bytes * 70 / 100,
+                "[{label}] expected bulk raw s16le passthrough for continuous spans (raw={} bytes, f32={} samples)",
+                sink.raw_s16_bytes_written,
+                sink.f32_samples_written
+            );
+            assert!(sink.silence_frames_written > 0, "{label}: lead-in/tail-out silence");
+
+            // 1. Lead-in [0..0.15s) and tail-out [2.25..2.40s) must be exact digital zero.
+            let valid_lo = (0.15 * sr as f64).round() as usize;
+            let valid_hi = (2.25 * sr as f64).round() as usize;
+            assert!(sink.out_i16[..valid_lo * ch].iter().all(|&s| s == 0), "{label}: lead-in");
+            assert!(sink.out_i16[valid_hi * ch..].iter().all(|&s| s == 0), "{label}: tail-out");
+
+            // 2. Continuous unity-gain interior of Segment 0 must be BIT-EXACT (`==`).
+            let seg0_check_lo = valid_lo;
+            let seg0_check_hi = ((1.2 - xfade_s) * sr as f64).round() as usize;
+            assert_eq!(
+                &sink.out_i16[seg0_check_lo * ch..seg0_check_hi * ch],
+                &donor_i16[seg0_check_lo * ch..seg0_check_hi * ch],
+                "[{label}] Segment 0 continuous interior must be bit-exact"
+            );
+
+            // 3. Continuous unity-gain interior of Segment 1 (past the 10 ms fade-in) must be BIT-EXACT.
+            let seg1_offset_frames = (0.4 * sr as f64).round() as usize;
+            let seg1_check_lo = ((1.2 + 0.40) * sr as f64).round() as usize; // well past fade block
+            let seg1_check_hi = valid_hi;
+            assert_eq!(
+                &sink.out_i16[seg1_check_lo * ch..seg1_check_hi * ch],
+                &donor_i16[(seg1_check_lo + seg1_offset_frames) * ch
+                    ..(seg1_check_hi + seg1_offset_frames) * ch],
+                "[{label}] Segment 1 continuous interior must be bit-exact"
+            );
+
+            // 4. Crossfade window around t = 1.2s must smoothly match equal-power blend (±2 LSB).
+            let xfade_start = ((1.2 - xfade_s * 0.5) * sr as f64).round() as usize;
+            for k in 0..xfade_frames {
+                let dst_f = xfade_start + k;
+                let t_in = (k as f32 + 0.5) / xfade_frames as f32;
+                let t_out = ((xfade_frames - 1 - k) as f32 + 0.5) / xfade_frames as f32;
+                let g_in = (t_in * std::f32::consts::FRAC_PI_2).sin();
+                let g_out = (t_out * std::f32::consts::FRAC_PI_2).sin();
+                for c in 0..ch {
+                    let s0 = donor_i16[dst_f * ch + c] as f32 / 32_768.0_f32;
+                    let s1 = donor_i16[(dst_f + seg1_offset_frames) * ch + c] as f32 / 32_768.0_f32;
+                    let expected = ((s0 * g_out + s1 * g_in).clamp(-1.0, 1.0) * 32_767.0_f32).round() as i32;
+                    let got = sink.out_i16[dst_f * ch + c] as i32;
+                    assert!(
+                        (got - expected).abs() <= 2,
+                        "[{label}] crossfade mismatch at k={k} ch={c}: got {got}, expected {expected}"
+                    );
+                }
+            }
         }
     }
 }

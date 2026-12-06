@@ -278,6 +278,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         direct_encode: Some(sync::DirectEncodeConfig {
             codec: cfg.dub_codec,
             bitrate_override_kbps: cfg.dub_bitrate_kbps,
+            opus_complexity: cfg.opus_complexity,
             audio_filter: None,
         }),
     };
@@ -306,6 +307,11 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         summary: Some(format!("{} track(s)", synced.len())),
     });
 
+    // Free heavy intermediate WAVs extracted in [1/7]–[5/7] before spawning the
+    // [7/7] FFmpeg remux so hundreds of MiB of Android kernel page cache are
+    // immediately available for the final MKV mux.
+    cleanup_intermediate_wavs_before_remux(&anchors, &dubs, &synced, cfg.keep_temp);
+
     let total_duration_s = offset_map.master_duration_s as f64;
     reporter.emit(PipelineEvent::PhaseStarted {
         id: PhaseId::Remux,
@@ -314,7 +320,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         detail: Some(format!(
             "master video copy + {} dub(s) {}",
             synced.len(),
-            cfg.dub_codec.ffmpeg_name().to_uppercase()
+            cfg.dub_codec.as_token().to_uppercase()
         )),
     });
     if let Err(e) = remux_final(
@@ -611,6 +617,57 @@ fn log_offset_map(map: &OffsetMap, keep_tail: bool) {
     }
 }
 
+/// Remove heavy intermediate WAVs extracted in `[1/7]`–`[5/7]` (master anchor,
+/// donor anchor, and donor dub WAVs) right after `[6/7]` completes and BEFORE
+/// launching the `[7/7]` FFmpeg remux, freeing hundreds of MiB of Android kernel
+/// page cache for the final MKV mux.
+///
+/// Respects `--keep-temp` (no-op when `keep_temp == true`) and defensively skips
+/// any path still referenced by `synced`.
+fn cleanup_intermediate_wavs_before_remux(
+    anchors: &ExtractedAnchors,
+    dubs: &[ExtractedDub],
+    synced: &[SyncedDub],
+    keep_temp: bool,
+) -> usize {
+    if keep_temp {
+        return 0;
+    }
+    let mut removed = 0usize;
+    let mut freed_bytes = 0u64;
+    let candidates = std::iter::once(anchors.master_anchor_wav.as_path())
+        .chain(std::iter::once(anchors.donor_anchor_wav.as_path()))
+        .chain(dubs.iter().map(|d| d.wav.as_path()));
+    for path in candidates {
+        if synced.iter().any(|s| s.wav.as_path() == path) {
+            continue;
+        }
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        match std::fs::remove_file(path) {
+            Ok(()) => {
+                removed += 1;
+                freed_bytes += size;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "failed to remove intermediate WAV before remux"
+                );
+            }
+        }
+    }
+    if removed > 0 {
+        tracing::info!(
+            files = removed,
+            freed_mib = format!("{:.1}", freed_bytes as f64 / (1024.0 * 1024.0)),
+            "removed intermediate WAVs before [7/7] remux"
+        );
+    }
+    removed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn remux_final(
     cfg: &RunConfig,
@@ -704,6 +761,7 @@ fn remux_final(
         &progress_cb,
         cfg.dub_codec,
         &bitrate_per_dub,
+        cfg.opus_complexity,
         cfg.keep_master_subs,
         &donor_synced_subs,
     )
@@ -924,13 +982,15 @@ fn extract_anchors_and_maybe_dubs(
                     })
                     .collect();
 
-                match ffmpeg::extract_donor_tracks_single_pass_with_threads(
+                let dub_pcm = ffmpeg::DubPcmFormat::for_codec(cfg.dub_codec);
+                match ffmpeg::extract_donor_tracks_single_pass_with_options(
                     &cfg.donor_file,
                     cfg.donor_anchor_track,
                     cfg.anchor_rate,
                     donor_out,
                     &dub_outputs,
                     Some(2),
+                    dub_pcm,
                 ) {
                     Ok(()) => Ok(Some(
                         dub_targets
@@ -1072,10 +1132,11 @@ fn extract_dubs(
 ) -> Result<Vec<ExtractedDub>> {
     let total = cfg.donor_dub_tracks.len().max(1);
     let mut dubs = Vec::with_capacity(cfg.donor_dub_tracks.len());
+    let dub_pcm = ffmpeg::DubPcmFormat::for_codec(cfg.dub_codec);
     for (i, &idx) in cfg.donor_dub_tracks.iter().enumerate() {
         let out = ws.child(&format!("donor_dub_{idx}.wav"));
         tracing::info!(track = idx, out = %out.display(), "extracting dub");
-        ffmpeg::extract_dub(&cfg.donor_file, idx, &out)
+        ffmpeg::extract_dub_with_options(&cfg.donor_file, idx, &out, Some(2), dub_pcm)
             .with_context(|| format!("extract dub track {idx}"))?;
         dubs.push(ExtractedDub {
             donor_index: idx,
@@ -1389,6 +1450,7 @@ fn run_donor_stretch(
     let total_dur_denom = total_in_duration_s.max(1e-6);
     let mut completed_dur_s = 0.0_f64;
     let total_files = jobs.len();
+    let dub_pcm = ffmpeg::DubPcmFormat::for_codec(cfg.dub_codec);
     for (idx, job) in jobs.iter().enumerate() {
         let base_dur = completed_dur_s;
         let job_dur = job.in_dur_s;
@@ -1401,12 +1463,13 @@ fn run_donor_stretch(
                 detail: Some(format!("{idx}/{total_files} files")),
             });
         };
-        ffmpeg::adjust_fps_wav(
+        ffmpeg::adjust_fps_wav_with_pcm(
             &job.in_path,
             &job.out_path,
             ratio,
             cfg.keep_pitch,
             job.anchor_target_rate,
+            dub_pcm,
             &progress_fn,
         )
         .with_context(|| format!("ffmpeg FPS adjust {}", job.in_path.display()))?;
@@ -1475,6 +1538,7 @@ fn run_dubs_fps_adjust(
         "resampling dub WAVs for post-correlation linear drift correction"
     );
 
+    let dub_pcm = ffmpeg::DubPcmFormat::for_codec(cfg.dub_codec);
     let mut out_paths: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(dubs.len());
     let total = dubs.len();
     for (idx, dub) in dubs.iter().enumerate() {
@@ -1492,12 +1556,13 @@ fn run_dubs_fps_adjust(
                 detail: Some(format!("drift-adjust dub {}/{total}", idx + 1)),
             });
         };
-        ffmpeg::adjust_fps_wav(
+        ffmpeg::adjust_fps_wav_with_pcm(
             &dub.wav,
             &out_path,
             ratio,
             cfg.keep_pitch,
             None,
+            dub_pcm,
             &progress_fn,
         )
         .with_context(|| format!("ffmpeg post-drift adjust {}", dub.wav.display()))?;
@@ -1600,5 +1665,76 @@ mod tests {
 
         // Ratios within 0.005% are identity.
         assert!((1.00003_f64 - 1.0).abs() <= FPS_IDENTITY_THRESHOLD);
+    }
+
+    #[test]
+    fn cleanup_intermediate_wavs_removes_heavy_wavs_before_remux_and_preserves_synced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let master_anchor = dir.path().join("master_anchor_1.wav");
+        let donor_anchor = dir.path().join("donor_anchor_1.wav");
+        let donor_dub_2 = dir.path().join("donor_dub_2.wav");
+        let donor_dub_3 = dir.path().join("donor_dub_3.wav");
+        let synced_2 = dir.path().join("synced_dub_2.mka");
+        let synced_3 = dir.path().join("synced_dub_3.eac3");
+
+        for p in [
+            &master_anchor,
+            &donor_anchor,
+            &donor_dub_2,
+            &donor_dub_3,
+            &synced_2,
+            &synced_3,
+        ] {
+            std::fs::write(p, b"dummy audio payload").unwrap();
+        }
+
+        let anchors = super::ExtractedAnchors {
+            master_anchor_wav: master_anchor.clone(),
+            donor_anchor_wav: donor_anchor.clone(),
+        };
+        let dubs = vec![
+            super::ExtractedDub {
+                donor_index: 2,
+                wav: donor_dub_2.clone(),
+            },
+            super::ExtractedDub {
+                donor_index: 3,
+                wav: donor_dub_3.clone(),
+            },
+        ];
+        let synced = vec![
+            super::SyncedDub {
+                donor_index: 2,
+                wav: synced_2.clone(),
+                pre_encoded: true,
+            },
+            super::SyncedDub {
+                donor_index: 3,
+                wav: synced_3.clone(),
+                pre_encoded: true,
+            },
+        ];
+
+        // With --keep-temp, nothing is removed.
+        assert_eq!(
+            super::cleanup_intermediate_wavs_before_remux(&anchors, &dubs, &synced, true),
+            0
+        );
+        assert!(master_anchor.exists());
+        assert!(donor_anchor.exists());
+        assert!(donor_dub_2.exists());
+        assert!(donor_dub_3.exists());
+
+        // Normal run: all intermediate WAVs are removed before [7/7], while encoded synced files stay intact.
+        assert_eq!(
+            super::cleanup_intermediate_wavs_before_remux(&anchors, &dubs, &synced, false),
+            4
+        );
+        assert!(!master_anchor.exists());
+        assert!(!donor_anchor.exists());
+        assert!(!donor_dub_2.exists());
+        assert!(!donor_dub_3.exists());
+        assert!(synced_2.exists());
+        assert!(synced_3.exists());
     }
 }

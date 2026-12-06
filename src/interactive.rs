@@ -148,6 +148,7 @@ pub fn run_interactive(defaults: &Cli) -> Result<RunConfig> {
         report_path: defaults.report.clone(),
         dub_codec: defaults.dub_codec,
         dub_bitrate_kbps: defaults.dub_bitrate,
+        opus_complexity: defaults.opus_complexity,
         fps_mode: resolve_fps_mode(defaults.disable_fps_normalize, defaults.force_fps_ratio),
         keep_master_subs: !defaults.no_master_subs,
         include_donor_forced_subs: defaults.include_donor_forced_subs,
@@ -337,6 +338,9 @@ fn print_repeat_command(cfg: &RunConfig) {
     if let Some(kbps) = cfg.dub_bitrate_kbps {
         parts.push(format!("--dub-bitrate {kbps}"));
     }
+    if cfg.dub_codec == DubCodec::Opus && cfg.opus_complexity != defaults.opus_complexity {
+        parts.push(format!("--opus-complexity {}", cfg.opus_complexity));
+    }
     if cfg.fps_mode.is_disabled() {
         parts.push("--disable-fps-normalize".to_string());
     } else if let Some(r) = cfg.fps_mode.forced_ratio() {
@@ -425,7 +429,13 @@ fn prompt_subtitles_group(cfg: &mut RunConfig, donor_file: &Path) -> Result<()> 
 fn prompt_codec_group(cfg: &mut RunConfig) -> Result<()> {
     println!("\n── Output codec ──");
 
-    let options = [DubCodec::Flac, DubCodec::Ac3, DubCodec::Eac3, DubCodec::Aac];
+    let options = [
+        DubCodec::Flac,
+        DubCodec::Ac3,
+        DubCodec::Eac3,
+        DubCodec::Aac,
+        DubCodec::Opus,
+    ];
     let cursor = options
         .iter()
         .position(|c| *c == cfg.dub_codec)

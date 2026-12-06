@@ -565,6 +565,7 @@ impl App {
             report_path,
             dub_codec,
             dub_bitrate_kbps,
+            opus_complexity: crate::cli::DEFAULT_OPUS_COMPLEXITY,
             fps_mode,
             keep_master_subs: opts.keep_master_subs,
             include_donor_forced_subs: opts.include_donor_forced_subs,

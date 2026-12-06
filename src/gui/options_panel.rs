@@ -41,8 +41,13 @@ pub fn draw(ui: &mut egui::Ui, opts: &mut PersistedOptions) {
                 egui::ComboBox::from_id_salt("dubsync-dub-codec")
                     .selected_text(current.display_label())
                     .show_ui(ui, |ui| {
-                        for choice in [DubCodec::Flac, DubCodec::Ac3, DubCodec::Eac3, DubCodec::Aac]
-                        {
+                        for choice in [
+                            DubCodec::Flac,
+                            DubCodec::Ac3,
+                            DubCodec::Eac3,
+                            DubCodec::Aac,
+                            DubCodec::Opus,
+                        ] {
                             ui.selectable_value(&mut current, choice, choice.display_label());
                         }
                     })

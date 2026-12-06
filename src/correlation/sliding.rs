@@ -1,6 +1,6 @@
 use super::gcc_phat::{
     PhatEngine, PhatResult, PhatWorkspace, FAST_PROBE_DRIFT_S, FAST_PROBE_MIN_WINDOW_S,
-    FAST_PROBE_WINDOW_S,
+    FAST_PROBE_WINDOW_S, SPOT_DRIFT_S, SPOT_MIN_WINDOW_S, SPOT_WINDOW_S,
 };
 use rayon::prelude::*;
 use serde::Serialize;
@@ -51,6 +51,27 @@ const FAST_PROBE_MIN_PEAK_TO_SECOND: f32 = 2.2;
 const FAST_PROBE_EDGE_MARGIN_S: f32 = 0.200;
 const FAST_PROBE_MAX_DEV_FROM_PRED_S: f32 = 0.15;
 
+/// Stable lock requirement shared by opening Early-Lock and Tier 0 Dual-Half
+/// Spot-Verify: 4 consecutive valid anchors agreeing within `±15 ms` (`0.015 s`)
+/// with confidence strictly above the normal `MIN_CONF_FOR_SEED` (`6.0`).
+const STABLE_LOCK_CONSECUTIVE: usize = 4;
+const STABLE_LOCK_MIN_CONF: f32 = 10.0;
+const STABLE_LOCK_AGREE_TOL_S: f32 = 0.015;
+
+/// Strict acceptance gates for Tier 0 Dual-Half Spot-Verify (`4.0 s ± 0.25 s`
+/// on both the first and second halves of the window). BOTH halves must exceed
+/// these thresholds and agree with each other and `expected_offset` within ±15 ms.
+const SPOT_ACCEPT_CONF: f32 = 13.0;
+const SPOT_MIN_PEAK_TO_SECOND: f32 = 2.5;
+const SPOT_AGREE_TOL_S: f32 = 0.015;
+const SPOT_EDGE_MARGIN_S: f32 = 0.050;
+
+/// Silence Pre-Gate floor (`-55 dBFS`, 10 dB quieter than VAD's `-45 dBFS`
+/// silence threshold). Master windows whose RMS falls below this floor carry no
+/// useful correlation signal (black screens / mute gaps / codec noise floor) and
+/// are discarded immediately before triggering `narrow` or `wide` FFTs.
+const SILENCE_GATE_MEAN_SQ: f64 = 3.162_277_660_168_379_5e-6; // 10^(-55/10)
+
 /// Opening/recap horizon (seconds) where denser correlation sampling is applied
 /// automatically so short 10–25 s cold opens and recaps are resolved accurately
 /// even when global `--correlation-window-s` is 20–30 s.
@@ -91,6 +112,9 @@ impl AnchorPoint {
 pub struct SlidingStats {
     pub total_windows: usize,
     pub opening_windows: usize,
+    pub spot_hits: usize,
+    pub spot_fallbacks: usize,
+    pub silence_skipped: usize,
     pub fast_probe_hits: usize,
     pub fast_probe_fallbacks: usize,
     pub narrow_hits: usize,
@@ -239,6 +263,107 @@ fn build_window_schedule(
     schedule
 }
 
+/// Count how many consecutive trailing anchors (up to `STABLE_LOCK_CONSECUTIVE`)
+/// have confidence `>= STABLE_LOCK_MIN_CONF` and mutually agree on the same offset
+/// within `STABLE_LOCK_AGREE_TOL_S` (`±15 ms`).
+fn consecutive_stable_lock_len(anchors: &[AnchorPoint]) -> usize {
+    let mut count = 0usize;
+    let mut min_off = f32::INFINITY;
+    let mut max_off = f32::NEG_INFINITY;
+    for a in anchors.iter().rev().take(STABLE_LOCK_CONSECUTIVE) {
+        if a.confidence < STABLE_LOCK_MIN_CONF {
+            break;
+        }
+        let next_min = min_off.min(a.offset_s);
+        let next_max = max_off.max(a.offset_s);
+        if next_max - next_min > STABLE_LOCK_AGREE_TOL_S {
+            break;
+        }
+        min_off = next_min;
+        max_off = next_max;
+        count += 1;
+    }
+    count
+}
+
+/// Predict the next donor offset (in samples) for Tier 0 Dual-Half Spot-Verify
+/// when at least 4 consecutive prior valid anchors agree within `±15 ms`.
+fn predict_stable_lock_offset_samps(anchors: &[AnchorPoint], sr: f32) -> Option<i64> {
+    if consecutive_stable_lock_len(anchors) >= STABLE_LOCK_CONSECUTIVE {
+        let last = anchors.last()?;
+        Some((f64::from(last.offset_s) * f64::from(sr)).round() as i64)
+    } else {
+        None
+    }
+}
+
+/// Fast chunked mean-squared energy for the Silence Pre-Gate (`O(N)`, auto-vectorizes
+/// via NEON FMLA and takes <0.05 ms for a 25 s window at 16 kHz).
+fn slice_mean_sq(samples: &[f32]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for chunk in samples.chunks(1024) {
+        let mut acc = 0.0_f32;
+        for &s in chunk {
+            acc += s * s;
+        }
+        sum += f64::from(acc);
+    }
+    sum / samples.len() as f64
+}
+
+/// Evaluate one half of Tier 0 Dual-Half Spot-Verify (`4.0 s ± 0.25 s` around
+/// `pred_samps`). Returns `Some((offset_s, confidence))` only when the peak passes
+/// strict SNR, peak-to-second uniqueness, slice-edge guard, and `±15 ms` agreement
+/// with `pred_offset_s`.
+#[allow(clippy::too_many_arguments)]
+fn eval_spot_half(
+    wide_engine: &PhatEngine,
+    master: &[f32],
+    donor: &[f32],
+    sub_master_start: usize,
+    spot_samps: usize,
+    pred_samps: i64,
+    pred_offset_s: f32,
+    spot_drift_samps: usize,
+    spot_donor_samps: usize,
+    spot_edge_margin: usize,
+    sr: f32,
+    ws: &mut PhatWorkspace,
+) -> Option<(f32, f32)> {
+    let sub_master = &master[sub_master_start..sub_master_start + spot_samps];
+    let target: i64 = sub_master_start as i64 + pred_samps - spot_drift_samps as i64;
+    let donor_start = target.max(0) as usize;
+    let donor_end = (donor_start + spot_donor_samps).min(donor.len());
+    if donor_end <= donor_start + spot_samps {
+        return None;
+    }
+    let donor_slice = &donor[donor_start..donor_end];
+    let res = wide_engine.locate_spot(sub_master, donor_slice, ws)?;
+    if res.confidence < SPOT_ACCEPT_CONF || res.peak_to_second_ratio < SPOT_MIN_PEAK_TO_SECOND {
+        return None;
+    }
+    let max_k = donor_slice.len() - spot_samps;
+    let left_ok = donor_start == 0 || res.donor_offset_in_slice > spot_edge_margin;
+    let right_ok = donor_end == donor.len()
+        || res
+            .donor_offset_in_slice
+            .saturating_add(spot_edge_margin)
+            < max_k;
+    if !left_ok || !right_ok {
+        return None;
+    }
+    let donor_index = donor_start as f64 + f64::from(res.donor_offset_exact);
+    let offset_samps = donor_index - sub_master_start as f64;
+    let offset_s = (offset_samps / f64::from(sr)) as f32;
+    if (offset_s - pred_offset_s).abs() > SPOT_AGREE_TOL_S {
+        return None;
+    }
+    Some((offset_s, res.confidence))
+}
+
 /// Predict the next donor offset (in samples) for the 8.0 s Fast Lock-Probe
 /// when the last two consecutive anchors are tightly locked (`conf >= 10.0` and
 /// `|off_1 - off_2| <= 35 ms`).
@@ -313,6 +438,9 @@ pub fn correlate_sliding(
     tracing::info!(
         total_windows = stats.total_windows,
         opening_windows = stats.opening_windows,
+        spot_hits = stats.spot_hits,
+        spot_fallbacks = stats.spot_fallbacks,
+        silence_skipped = stats.silence_skipped,
         fast_probe_hits = stats.fast_probe_hits,
         fast_probe_fallbacks = stats.fast_probe_fallbacks,
         narrow_hits = stats.narrow_hits,
@@ -355,6 +483,16 @@ pub(crate) fn correlate_sliding_with_stats(
     let probe_drift_samps = (FAST_PROBE_DRIFT_S.min(max_drift_s) * sr).round() as usize;
     let probe_donor_samps = probe_samps + 2 * probe_drift_samps;
     let probe_edge_margin = (FAST_PROBE_EDGE_MARGIN_S * sr).round() as usize;
+    let spot_samps = (SPOT_WINDOW_S * sr).round().max(1.0) as usize;
+    let spot_drift_samps = (SPOT_DRIFT_S.min(max_drift_s) * sr).round() as usize;
+    let spot_donor_samps = spot_samps + 2 * spot_drift_samps;
+    let spot_edge_margin = (SPOT_EDGE_MARGIN_S * sr).round() as usize;
+
+    let main_window_samps = (window_s * sr).round().max(1.0) as usize;
+    let main_hop_samps = (hop_s * sr).round().max(1.0) as usize;
+    let open_hop_s = hop_s.min(OPENING_MAX_HOP_S);
+    let open_hop_samps = (open_hop_s * sr).round().max(1.0) as usize;
+    let open_limit_samps = (OPENING_DENSE_LIMIT_S * sr).round() as usize;
 
     let steady_chunk_size = rayon::current_num_threads().max(1) * 2;
     let bootstrap_chunk_size = rayon::current_num_threads().clamp(2, 4);
@@ -362,7 +500,11 @@ pub(crate) fn correlate_sliding_with_stats(
     let mut anchors: Vec<AnchorPoint> = Vec::with_capacity(total_windows);
     let mut seed_offset_samps: i64 = 0;
 
+    let total_windows_est = AtomicUsize::new(total_windows);
     let done = AtomicUsize::new(0);
+    let spot_hits = AtomicUsize::new(0);
+    let spot_fallbacks = AtomicUsize::new(0);
+    let silence_skipped = AtomicUsize::new(0);
     let fast_probe_hits = AtomicUsize::new(0);
     let fast_probe_fallbacks = AtomicUsize::new(0);
     let narrow_hits = AtomicUsize::new(0);
@@ -371,7 +513,8 @@ pub(crate) fn correlate_sliding_with_stats(
 
     let report = |done: &AtomicUsize| {
         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-        let frac = (n as f32 / total_windows as f32).min(1.0);
+        let denom = total_windows_est.load(Ordering::Relaxed).max(1);
+        let frac = (n as f32 / denom as f32).min(1.0);
         progress(frac);
     };
 
@@ -392,9 +535,36 @@ pub(crate) fn correlate_sliding_with_stats(
     );
     drop(init_engine);
 
-    let groups: [&[WindowSpec]; 2] = [&schedule[..opening_end], &schedule[opening_end..]];
+    let opening_slice = &schedule[..opening_end];
+    let mut opening_windows_run = 0usize;
+    let mut early_locked_next_start: Option<usize> = None;
 
-    for group in groups {
+    // Helper closure-style block executed for group 0 (opening) and group 1 (main).
+    // When opening early-locks (4 consecutive valid windows agreeing within ±15 ms),
+    // group 0 exits early and group 1 starts immediately after the last opening window
+    // using the global `(window_s, hop_s)` with Tier 0 Spot-Verify + Fast Probe active.
+    let mut dynamic_main: Vec<WindowSpec> = Vec::new();
+    for group_idx in 0..2 {
+        let is_opening_group = group_idx == 0;
+        let group: &[WindowSpec] = if is_opening_group {
+            opening_slice
+        } else if let Some(next_start) = early_locked_next_start {
+            let mut pos = next_start;
+            while pos + main_window_samps <= master.len() {
+                dynamic_main.push(WindowSpec {
+                    master_start: pos,
+                    window_samps: main_window_samps,
+                    window_s,
+                    is_opening: false,
+                });
+                pos += main_hop_samps;
+            }
+            total_windows_est.store(opening_windows_run + dynamic_main.len(), Ordering::Relaxed);
+            &dynamic_main
+        } else {
+            &schedule[opening_end..]
+        };
+
         if group.is_empty() {
             continue;
         }
@@ -426,7 +596,21 @@ pub(crate) fn correlate_sliding_with_stats(
             } else {
                 None
             };
-            let chunk_len = if predicted_offset.is_some() || fast_probe_pred.is_some() {
+            let spot_pred = if enable_predictive && wide_engine.has_spot() {
+                predict_stable_lock_offset_samps(&anchors, sr)
+            } else {
+                None
+            };
+
+            let chunk_len = if is_opening_group && enable_predictive {
+                // Step only as far as needed to reach the 4-window Early-Lock threshold
+                // (capped by `bootstrap_chunk_size`) so we exit opening immediately on lock.
+                let needed = STABLE_LOCK_CONSECUTIVE
+                    .saturating_sub(consecutive_stable_lock_len(&anchors))
+                    .max(1);
+                needed.min(bootstrap_chunk_size)
+            } else if predicted_offset.is_some() || fast_probe_pred.is_some() || spot_pred.is_some()
+            {
                 steady_chunk_size
             } else {
                 bootstrap_chunk_size
@@ -441,17 +625,89 @@ pub(crate) fn correlate_sliding_with_stats(
                     |guard, &spec| {
                         let master_slice =
                             &master[spec.master_start..spec.master_start + spec.window_samps];
+
+                        // Silence Pre-Gate: discard mute / black-screen master windows
+                        // (< -55 dBFS RMS) immediately before spending CPU on narrow/wide FFTs.
+                        if slice_mean_sq(master_slice) < SILENCE_GATE_MEAN_SQ {
+                            silence_skipped.fetch_add(1, Ordering::Relaxed);
+                            report(&done);
+                            return AnchorPoint {
+                                master_time_s: (spec.master_start as f64 / f64::from(sr)) as f32,
+                                offset_s: (seed_offset_samps as f64 / f64::from(sr)) as f32,
+                                confidence: 0.0,
+                                window_s: spec.window_s,
+                            };
+                        }
+
                         let ws = guard.ws.as_mut().expect("FFT workspace lives until Drop");
 
-                        // 0. Fast Lock-Probe (8.0 s centered sub-window, expected_offset ± 1.5 s):
-                        //    ONLY outside the opening 90 s (`anchor_center_s >= 90.0`), when the
-                        //    previous two consecutive anchors are tightly locked (conf >= 10, |Δ| <= 35 ms).
-                        //    Reuses the preallocated probe FFT plan and existing PhatWorkspace (0 allocs).
-                        let anchor_center_s = (spec.master_start as f64
-                            + spec.window_samps as f64 * 0.5)
-                            / f64::from(sr);
+                        // Tier 0: Dual-Half Spot-Verify during stable lock (≥4 consecutive
+                        // anchors within ±15 ms). Checks BOTH the first half (`[0..4s]`) and
+                        // second half (`[W-4s..W]`) at `expected_offset ± 0.25 s`. Accepts
+                        // ONLY when BOTH halves pass strict SNR and agree with each other
+                        // and `expected_offset` within ±15 ms — guaranteeing no mid-window
+                        // commercial cut or extended scene is missed.
                         if !spec.is_opening
-                            && anchor_center_s >= f64::from(OPENING_DENSE_LIMIT_S)
+                            && spec.window_s >= SPOT_MIN_WINDOW_S
+                            && spec.window_samps >= 2 * spot_samps
+                        {
+                            if let Some(pred_samps) = spot_pred {
+                                let pred_offset_s = (pred_samps as f64 / f64::from(sr)) as f32;
+                                let half1_start = spec.master_start;
+                                let half2_start =
+                                    spec.master_start + spec.window_samps - spot_samps;
+                                let h1 = eval_spot_half(
+                                    &wide_engine,
+                                    master,
+                                    donor,
+                                    half1_start,
+                                    spot_samps,
+                                    pred_samps,
+                                    pred_offset_s,
+                                    spot_drift_samps,
+                                    spot_donor_samps,
+                                    spot_edge_margin,
+                                    sr,
+                                    ws,
+                                );
+                                if let Some((off1, conf1)) = h1 {
+                                    let h2 = eval_spot_half(
+                                        &wide_engine,
+                                        master,
+                                        donor,
+                                        half2_start,
+                                        spot_samps,
+                                        pred_samps,
+                                        pred_offset_s,
+                                        spot_drift_samps,
+                                        spot_donor_samps,
+                                        spot_edge_margin,
+                                        sr,
+                                        ws,
+                                    );
+                                    if let Some((off2, conf2)) = h2 {
+                                        if (off1 - off2).abs() <= SPOT_AGREE_TOL_S {
+                                            spot_hits.fetch_add(1, Ordering::Relaxed);
+                                            report(&done);
+                                            return AnchorPoint {
+                                                master_time_s: (spec.master_start as f64
+                                                    / f64::from(sr))
+                                                    as f32,
+                                                offset_s: 0.5 * (off1 + off2),
+                                                confidence: conf1.min(conf2),
+                                                window_s: spec.window_s,
+                                            };
+                                        }
+                                    }
+                                }
+                                spot_fallbacks.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+
+                        // Tier 1: Fast Lock-Probe (8.0 s centered sub-window, expected_offset ± 1.5 s):
+                        // Active outside the opening phase (either after Early-Lock or after 90 s),
+                        // when the previous two consecutive anchors are tightly locked.
+                        if !spec.is_opening
                             && spec.window_s >= FAST_PROBE_MIN_WINDOW_S
                             && spec.window_samps >= probe_samps
                         {
@@ -516,8 +772,8 @@ pub(crate) fn correlate_sliding_with_stats(
                             }
                         }
 
-                        // 1. Try predictive narrow-window FFT when we have a stable offset
-                        //    predictor and a strictly smaller narrow FFT plan.
+                        // Tier 2: Predictive narrow-window FFT when we have a stable offset
+                        // predictor and a strictly smaller narrow FFT plan.
                         let mut tried_narrow = false;
                         if let (Some(pred_samps), Some(narrow_eng)) =
                             (predicted_offset, narrow_engine.as_ref())
@@ -566,7 +822,7 @@ pub(crate) fn correlate_sliding_with_stats(
                             wide_direct.fetch_add(1, Ordering::Relaxed);
                         }
 
-                        // 2. Full `±max_drift_s` search (initial chunks or automatic fallback).
+                        // Tier 3: Full `±max_drift_s` search (initial chunks or automatic fallback).
                         let target_start: i64 =
                             spec.master_start as i64 + seed_offset_samps - drift_samps as i64;
                         let donor_start = target_start.max(0) as usize;
@@ -606,6 +862,21 @@ pub(crate) fn correlate_sliding_with_stats(
 
             anchors.extend(chunk);
             idx = chunk_end;
+
+            if is_opening_group {
+                opening_windows_run = idx;
+                // Early-Lock: exit opening phase immediately once 4 consecutive valid
+                // anchors agree within ±15 ms above the normal confidence threshold.
+                if enable_predictive
+                    && idx < group.len()
+                    && consecutive_stable_lock_len(&anchors) >= STABLE_LOCK_CONSECUTIVE
+                {
+                    let last_start = group[idx - 1].master_start;
+                    early_locked_next_start =
+                        Some((last_start + open_hop_samps).min(open_limit_samps));
+                    break;
+                }
+            }
         }
     }
 
@@ -613,8 +884,11 @@ pub(crate) fn correlate_sliding_with_stats(
     progress(1.0);
 
     let stats = SlidingStats {
-        total_windows,
-        opening_windows: opening_end,
+        total_windows: anchors.len(),
+        opening_windows: opening_windows_run,
+        spot_hits: spot_hits.into_inner(),
+        spot_fallbacks: spot_fallbacks.into_inner(),
+        silence_skipped: silence_skipped.into_inner(),
         fast_probe_hits: fast_probe_hits.into_inner(),
         fast_probe_fallbacks: fast_probe_fallbacks.into_inner(),
         narrow_hits: narrow_hits.into_inner(),
@@ -829,24 +1103,30 @@ mod tests {
             donor[off_b_samp + i] += master[i];
         }
 
-        // window_s = 16.0 (>= 14.0) preallocates the 8.0 s Fast Lock-Probe plan.
+        // window_s = 16.0 (>= 14.0) preallocates both Tier 0 Spot-Verify and Tier 1 Fast Lock-Probe.
         let (pred_anchors, pred_stats) =
             correlate_sliding_with_stats(&master, &donor, sr, 16.0, 8.0, 12.0, true, &|_| {});
         let (wide_anchors, wide_stats) =
             correlate_sliding_with_stats(&master, &donor, sr, 16.0, 8.0, 12.0, false, &|_| {});
 
-        assert_eq!(pred_anchors.len(), wide_anchors.len());
+        // Early-Lock exits the opening phase after 4 concordant windows instead of all 23.
+        assert_eq!(pred_stats.opening_windows, STABLE_LOCK_CONSECUTIVE);
+        assert!(
+            pred_stats.opening_windows < wide_stats.opening_windows,
+            "Early-Lock should reduce opening windows: pred={pred_stats:?} wide={wide_stats:?}"
+        );
+        assert_eq!(wide_stats.spot_hits, 0);
         assert_eq!(wide_stats.fast_probe_hits, 0);
         assert!(
-            pred_stats.fast_probe_hits > 0,
-            "8.0s Fast Lock-Probe should fire on steady anchors at t >= 90s: {pred_stats:?}"
+            pred_stats.spot_hits > 0,
+            "Tier 0 Dual-Half Spot-Verify should fire on steady locked anchors: {pred_stats:?}"
         );
         assert!(
-            pred_stats.fast_probe_fallbacks > 0,
-            "commercial jump (+0.85s >= 0.5s) must trigger immediate probe fallback: {pred_stats:?}"
+            pred_stats.spot_fallbacks > 0 && pred_stats.fast_probe_fallbacks > 0,
+            "commercial jump (+0.85s >= 0.5s) must trigger immediate spot + probe fallback: {pred_stats:?}"
         );
 
-        for (p, w) in pred_anchors.iter().zip(wide_anchors.iter()) {
+        for p in &pred_anchors {
             let start = p.master_time_s;
             let end = start + p.window_s;
             if end <= cut_s as f32 {
@@ -856,12 +1136,6 @@ mod tests {
                     "pre-cut offset {:.4} != {off_a_s} at {start}s",
                     p.offset_s
                 );
-                assert!(
-                    (p.offset_s - w.offset_s).abs() < 0.005,
-                    "probe/pred {:.4} != wide {:.4} at {start}s",
-                    p.offset_s,
-                    w.offset_s
-                );
             } else if start >= cut_s as f32 {
                 assert!(p.confidence >= MIN_CONF_FOR_SEED, "post-cut low conf at {start}s");
                 assert!(
@@ -869,13 +1143,204 @@ mod tests {
                     "post-cut offset {:.4} != {off_b_s} at {start}s",
                     p.offset_s
                 );
-                assert!(
-                    (p.offset_s - w.offset_s).abs() < 0.005,
-                    "probe/pred {:.4} != wide {:.4} at {start}s",
-                    p.offset_s,
-                    w.offset_s
-                );
             }
         }
+        // Verify wide-only reference agrees on both segments as well.
+        assert!(wide_anchors.iter().any(|w| {
+            w.master_time_s + w.window_s <= cut_s as f32
+                && (w.offset_s - off_a_s).abs() < 0.01
+        }));
+        assert!(wide_anchors.iter().any(|w| {
+            w.master_time_s >= cut_s as f32 && (w.offset_s - off_b_s).abs() < 0.01
+        }));
+    }
+
+    #[test]
+    fn early_lock_and_dual_half_spot_verify_continuous_single_segment() {
+        use crate::correlation::OffsetMap;
+
+        let sr = 2_000u32;
+        let total_s = 180usize;
+        let master_n = total_s * sr as usize;
+        let true_offset_s = 1.35_f32;
+        let off_samp = (true_offset_s * sr as f32).round() as usize;
+
+        let mut rng = StdRng::seed_from_u64(0xE411_10CC);
+        let master: Vec<f32> = (0..master_n)
+            .map(|_| rng.gen_range(-0.45_f32..0.45))
+            .collect();
+        let mut donor: Vec<f32> = (0..master_n + off_samp + 4 * sr as usize)
+            .map(|_| rng.gen_range(-0.02_f32..0.02))
+            .collect();
+        for i in 0..master_n {
+            donor[off_samp + i] += master[i];
+        }
+
+        let (pred_anchors, pred_stats) =
+            correlate_sliding_with_stats(&master, &donor, sr, 25.0, 12.5, 10.0, true, &|_| {});
+        let (wide_anchors, wide_stats) =
+            correlate_sliding_with_stats(&master, &donor, sr, 25.0, 12.5, 10.0, false, &|_| {});
+
+        assert_eq!(
+            pred_stats.opening_windows, STABLE_LOCK_CONSECUTIVE,
+            "Early-Lock must exit opening right after 4 concordant windows: {pred_stats:?}"
+        );
+        assert!(wide_stats.opening_windows > STABLE_LOCK_CONSECUTIVE);
+        assert!(
+            pred_stats.spot_hits >= 10,
+            "Tier 0 Dual-Half Spot-Verify should handle steady 25s windows: {pred_stats:?}"
+        );
+        assert_eq!(pred_stats.spot_fallbacks, 0);
+        assert_eq!(pred_stats.wide_fallbacks, 0);
+
+        let pred_map =
+            OffsetMap::build(&pred_anchors, 24.0, total_s as f32, 25.0, 6.0, 10.0).unwrap();
+        let wide_map =
+            OffsetMap::build(&wide_anchors, 24.0, total_s as f32, 25.0, 6.0, 10.0).unwrap();
+        assert_eq!(pred_map.segments.len(), 1);
+        assert_eq!(wide_map.segments.len(), 1);
+        assert!(
+            (pred_map.segments[0].donor_offset_s - true_offset_s).abs() < 0.002,
+            "pred offset {} != {true_offset_s}",
+            pred_map.segments[0].donor_offset_s
+        );
+        assert!(
+            (pred_map.segments[0].donor_offset_s - wide_map.segments[0].donor_offset_s).abs()
+                < 0.002,
+            "pred {} != wide {}",
+            pred_map.segments[0].donor_offset_s,
+            wide_map.segments[0].donor_offset_s
+        );
+    }
+
+    #[test]
+    fn dual_half_spot_verify_catches_commercial_jump_in_first_or_second_half_of_25s_window() {
+        use crate::correlation::OffsetMap;
+
+        let sr = 2_000u32;
+        let total_s = 200usize;
+        let master_n = total_s * sr as usize;
+        let off_a_s = 1.0_f32;
+        let off_b_s = 3.25_f32; // +2.25s commercial jump
+        let off_a_samp = (off_a_s * sr as f32).round() as usize;
+        let off_b_samp = (off_b_s * sr as f32).round() as usize;
+
+        // After 4 early-locked opening windows (0, 4, 8, 12s), main 25s windows start at
+        // 16.0s with 12.5s hop, so window #5 spans [78.5s .. 103.5s]:
+        //   - 1st half: [78.5 .. 91.0] -> test cut at 84.0s
+        //   - 2nd half: [91.0 .. 103.5] -> test cut at 97.0s
+        for (label, cut_s) in [("first_half_of_25s", 84usize), ("second_half_of_25s", 97usize)] {
+            let cut_samp = cut_s * sr as usize;
+            let mut rng = StdRng::seed_from_u64(0xC0FF_EE00 + cut_s as u64);
+            let master: Vec<f32> = (0..master_n)
+                .map(|_| rng.gen_range(-0.45_f32..0.45))
+                .collect();
+            let mut donor: Vec<f32> = (0..master_n + off_b_samp + 4 * sr as usize)
+                .map(|_| rng.gen_range(-0.02_f32..0.02))
+                .collect();
+            for i in 0..cut_samp {
+                donor[off_a_samp + i] += master[i];
+            }
+            for i in cut_samp..master_n {
+                donor[off_b_samp + i] += master[i];
+            }
+
+            let (anchors, stats) =
+                correlate_sliding_with_stats(&master, &donor, sr, 25.0, 12.5, 10.0, true, &|_| {});
+            assert_eq!(stats.opening_windows, STABLE_LOCK_CONSECUTIVE, "{label}");
+            assert!(
+                stats.spot_hits > 0,
+                "[{label}] Tier 0 should hit steady windows: {stats:?}"
+            );
+            assert!(
+                stats.spot_fallbacks > 0,
+                "[{label}] Tier 0 must fall back when cut splits a 25s window: {stats:?}"
+            );
+
+            let mut map = OffsetMap::build(&anchors, 24.0, total_s as f32, 25.0, 6.0, 10.0)
+                .unwrap_or_else(|e| panic!("[{label}] OffsetMap::build failed: {e}"));
+            map.refine_transitions(&master, &donor, sr, 6.25);
+
+            assert_eq!(
+                map.segments.len(),
+                2,
+                "[{label}] expected 2 segments around {cut_s}s, got {:?}",
+                map.segments
+            );
+            assert!(
+                (map.segments[0].donor_offset_s - off_a_s).abs() < 0.01,
+                "[{label}] seg 0 offset {} != {off_a_s}",
+                map.segments[0].donor_offset_s
+            );
+            assert!(
+                (map.segments[1].donor_offset_s - off_b_s).abs() < 0.01,
+                "[{label}] seg 1 offset {} != {off_b_s}",
+                map.segments[1].donor_offset_s
+            );
+            assert!(
+                (map.segments[0].master_end_s - cut_s as f32).abs() < 0.20,
+                "[{label}] refined cut {:.3}s too far from {cut_s}s",
+                map.segments[0].master_end_s
+            );
+        }
+    }
+
+    #[test]
+    fn silence_pre_gate_skips_mute_windows_and_delays_early_lock_until_audio() {
+        let sr = 2_000u32;
+        let total_s = 180usize;
+        let master_n = total_s * sr as usize;
+        let off_a_s = 0.75_f32;
+        let off_b_s = 2.75_f32;
+        let off_a_samp = (off_a_s * sr as f32).round() as usize;
+        let off_b_samp = (off_b_s * sr as f32).round() as usize;
+
+        let mut rng = StdRng::seed_from_u64(0x511E_4CE1);
+        let mut master = vec![0.0_f32; master_n];
+        // [0..20s): mute opening (-70 dBFS floor) -> must skip via Silence Pre-Gate
+        // and must NOT prematurely early-lock!
+        for s in &mut master[..20 * sr as usize] {
+            *s = rng.gen_range(-0.0002_f32..0.0002);
+        }
+        // [20..90s): active audio (segment A).
+        for s in &mut master[20 * sr as usize..90 * sr as usize] {
+            *s = rng.gen_range(-0.4_f32..0.4);
+        }
+        // [90..135s): 45s silent black gap -> must skip without wide FFT!
+        // [135..180s): active audio (segment B).
+        for s in &mut master[135 * sr as usize..master_n] {
+            *s = rng.gen_range(-0.4_f32..0.4);
+        }
+
+        let mut donor = vec![0.0_f32; master_n + off_b_samp + 4 * sr as usize];
+        for i in 20 * sr as usize..90 * sr as usize {
+            donor[off_a_samp + i] = master[i];
+        }
+        for i in 135 * sr as usize..master_n {
+            donor[off_b_samp + i] = master[i];
+        }
+
+        let (anchors, stats) =
+            correlate_sliding_with_stats(&master, &donor, sr, 25.0, 12.5, 10.0, true, &|_| {});
+        assert!(
+            stats.silence_skipped >= 3,
+            "mute opening and 45s black gap must trigger silence pre-gate: {stats:?}"
+        );
+        assert!(
+            stats.opening_windows > STABLE_LOCK_CONSECUTIVE,
+            "Early-Lock must wait until 4 valid non-silent windows exist: {stats:?}"
+        );
+        assert!(
+            anchors
+                .iter()
+                .any(|a| a.master_time_s >= 20.0 && a.master_time_s < 70.0 && a.confidence >= 6.0 && (a.offset_s - off_a_s).abs() < 0.01),
+            "segment A offset must be recovered"
+        );
+        assert!(
+            anchors
+                .iter()
+                .any(|a| a.master_time_s >= 135.0 && a.confidence >= 6.0 && (a.offset_s - off_b_s).abs() < 0.01),
+            "segment B offset after silent gap must be recovered"
+        );
     }
 }

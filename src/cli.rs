@@ -21,7 +21,12 @@ pub enum DubCodec {
     Ac3,
     Flac,
     Aac,
+    #[value(alias = "libopus")]
+    Opus,
 }
+
+/// Default Opus encoder complexity (`0` = maximum encoding speed on ARM64).
+pub const DEFAULT_OPUS_COMPLEXITY: u8 = 0;
 
 impl DubCodec {
     /// ffmpeg encoder name (used as the `-c:a` argument value).
@@ -31,6 +36,7 @@ impl DubCodec {
             DubCodec::Ac3 => "ac3",
             DubCodec::Eac3 => "eac3",
             DubCodec::Aac => "aac",
+            DubCodec::Opus => "libopus",
         }
     }
 
@@ -41,6 +47,7 @@ impl DubCodec {
             DubCodec::Ac3 => "ac3",
             DubCodec::Eac3 => "eac3",
             DubCodec::Aac => "mp4",
+            DubCodec::Opus => "matroska",
         }
     }
 
@@ -51,6 +58,7 @@ impl DubCodec {
             DubCodec::Ac3 => "ac3",
             DubCodec::Eac3 => "eac3",
             DubCodec::Aac => "m4a",
+            DubCodec::Opus => "mka",
         }
     }
 
@@ -60,7 +68,7 @@ impl DubCodec {
     /// Limits are ffmpeg's encoder caps, not codec-spec caps.
     pub fn max_channels(self) -> u32 {
         match self {
-            DubCodec::Flac | DubCodec::Aac => 8,
+            DubCodec::Flac | DubCodec::Aac | DubCodec::Opus => 8,
             DubCodec::Ac3 | DubCodec::Eac3 => 6,
         }
     }
@@ -77,6 +85,7 @@ impl DubCodec {
             DubCodec::Ac3 => "AC3 (Dolby Digital)",
             DubCodec::Eac3 => "E-AC3 (Dolby Digital Plus)",
             DubCodec::Aac => "AAC",
+            DubCodec::Opus => "Opus (libopus)",
         }
     }
 
@@ -85,19 +94,30 @@ impl DubCodec {
     /// - AC3: 448k stereo, 640k 5.1 (standard Dolby Digital BD/DVD rates)
     /// - E-AC3: 256k stereo, 640k 5.1 (lower stereo overhead, same surround cap)
     /// - AAC: 192k stereo, 384k 5.1
+    /// - Opus: 128k stereo, 256k 5.1, 320k 7.1
     pub fn default_bitrate_kbps(self, channels: u32) -> Option<u32> {
         match self {
             DubCodec::Flac => None,
             DubCodec::Ac3 => Some(if channels <= 2 { 448 } else { 640 }),
             DubCodec::Eac3 => Some(if channels <= 2 { 256 } else { 640 }),
             DubCodec::Aac => Some(if channels <= 2 { 192 } else { 384 }),
+            DubCodec::Opus => Some(if channels <= 2 {
+                128
+            } else if channels <= 6 {
+                256
+            } else {
+                320
+            }),
         }
     }
 
     /// Lowercase token used both as the CLI value (`--dub-codec ac3`) and the
     /// persisted GUI string. Stable across renames in the enum.
     pub fn as_token(self) -> &'static str {
-        self.ffmpeg_name()
+        match self {
+            DubCodec::Opus => "opus",
+            other => other.ffmpeg_name(),
+        }
     }
 
     /// Inverse of `as_token` for parsing persisted GUI state. Falls back to
@@ -108,6 +128,7 @@ impl DubCodec {
             "ac3" => DubCodec::Ac3,
             "eac3" => DubCodec::Eac3,
             "aac" => DubCodec::Aac,
+            "opus" | "libopus" => DubCodec::Opus,
             _ => DubCodec::Flac,
         }
     }
@@ -361,9 +382,19 @@ pub struct Cli {
 
     /// Bitrate (kbps) for the synced dubs when the codec is lossy. Ignored for
     /// FLAC. When unset, dubsync picks a sensible per-codec / per-channel default
-    /// (e.g. ac3 5.1 → 640k, ac3 stereo → 448k, aac stereo → 192k).
+    /// (e.g. ac3 5.1 → 640k, ac3 stereo → 448k, aac stereo → 192k, opus stereo → 128k).
     #[arg(long, value_name = "KBPS")]
     pub dub_bitrate: Option<u32>,
+
+    /// Opus encoder complexity (`0..=10`, passed as `-compression_level` to `libopus`).
+    /// Default `0` maximizes encoding speed on ARM64. Ignored for non-Opus codecs.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_OPUS_COMPLEXITY,
+        value_parser = clap::value_parser!(u8).range(0..=10),
+        value_name = "0..=10"
+    )]
+    pub opus_complexity: u8,
 }
 
 impl Cli {
@@ -414,6 +445,7 @@ pub struct RunConfig {
     pub report_path: Option<PathBuf>,
     pub dub_codec: DubCodec,
     pub dub_bitrate_kbps: Option<u32>,
+    pub opus_complexity: u8,
     pub fps_mode: FpsMode,
     pub keep_master_subs: bool,
     pub include_donor_forced_subs: bool,
@@ -430,13 +462,17 @@ mod tests {
         assert_eq!(DubCodec::Ac3.ffmpeg_name(), "ac3");
         assert_eq!(DubCodec::Eac3.ffmpeg_name(), "eac3");
         assert_eq!(DubCodec::Aac.ffmpeg_name(), "aac");
+        assert_eq!(DubCodec::Opus.ffmpeg_name(), "libopus");
+        assert_eq!(DubCodec::Opus.temp_container_format(), "matroska");
+        assert_eq!(DubCodec::Opus.temp_extension(), "mka");
     }
 
     #[test]
     fn dub_codec_max_channels() {
-        // ac3/eac3 are encoder-capped at 6 in ffmpeg; flac/aac at 8.
+        // ac3/eac3 are encoder-capped at 6 in ffmpeg; flac/aac/opus at 8.
         assert_eq!(DubCodec::Flac.max_channels(), 8);
         assert_eq!(DubCodec::Aac.max_channels(), 8);
+        assert_eq!(DubCodec::Opus.max_channels(), 8);
         assert_eq!(DubCodec::Ac3.max_channels(), 6);
         assert_eq!(DubCodec::Eac3.max_channels(), 6);
     }
@@ -447,6 +483,7 @@ mod tests {
         assert!(!DubCodec::Ac3.is_lossless());
         assert!(!DubCodec::Eac3.is_lossless());
         assert!(!DubCodec::Aac.is_lossless());
+        assert!(!DubCodec::Opus.is_lossless());
     }
 
     #[test]
@@ -470,15 +507,29 @@ mod tests {
         assert_eq!(DubCodec::Aac.default_bitrate_kbps(2), Some(192));
         assert_eq!(DubCodec::Aac.default_bitrate_kbps(6), Some(384));
         assert_eq!(DubCodec::Aac.default_bitrate_kbps(8), Some(384));
+
+        // opus: 128 stereo, 256 5.1, 320 7.1.
+        assert_eq!(DubCodec::Opus.default_bitrate_kbps(1), Some(128));
+        assert_eq!(DubCodec::Opus.default_bitrate_kbps(2), Some(128));
+        assert_eq!(DubCodec::Opus.default_bitrate_kbps(6), Some(256));
+        assert_eq!(DubCodec::Opus.default_bitrate_kbps(8), Some(320));
     }
 
     #[test]
     fn dub_codec_token_round_trip() {
-        for codec in [DubCodec::Flac, DubCodec::Ac3, DubCodec::Eac3, DubCodec::Aac] {
+        for codec in [
+            DubCodec::Flac,
+            DubCodec::Ac3,
+            DubCodec::Eac3,
+            DubCodec::Aac,
+            DubCodec::Opus,
+        ] {
             assert_eq!(DubCodec::from_token(codec.as_token()), codec);
         }
+        assert_eq!(DubCodec::from_token("opus"), DubCodec::Opus);
+        assert_eq!(DubCodec::from_token("libopus"), DubCodec::Opus);
         // Unknown / garbage falls back to Flac.
-        assert_eq!(DubCodec::from_token("opus"), DubCodec::Flac);
+        assert_eq!(DubCodec::from_token("vorbis"), DubCodec::Flac);
         assert_eq!(DubCodec::from_token(""), DubCodec::Flac);
         assert_eq!(DubCodec::from_token("AC3"), DubCodec::Ac3); // case-insensitive
     }
@@ -549,5 +600,32 @@ mod tests {
 
         let keep_pitch_cli = Cli::parse_from(["dubsync", "--keep-pitch"]);
         assert!(keep_pitch_cli.keep_pitch);
+    }
+
+    #[test]
+    fn opus_cli_flags_and_complexity_defaults() {
+        let default_cli = Cli::parse_from(["dubsync"]);
+        assert_eq!(default_cli.opus_complexity, 0);
+
+        let opus_cli = Cli::parse_from(["dubsync", "--dub-codec", "opus"]);
+        assert_eq!(opus_cli.dub_codec, DubCodec::Opus);
+        assert_eq!(opus_cli.opus_complexity, 0);
+
+        let libopus_cli = Cli::parse_from(["dubsync", "--dub-codec", "libopus"]);
+        assert_eq!(libopus_cli.dub_codec, DubCodec::Opus);
+        assert_eq!(libopus_cli.opus_complexity, 0);
+
+        let custom_cli =
+            Cli::parse_from(["dubsync", "--dub-codec", "opus", "--opus-complexity", "5"]);
+        assert_eq!(custom_cli.dub_codec, DubCodec::Opus);
+        assert_eq!(custom_cli.opus_complexity, 5);
+
+        let max_cli = Cli::parse_from(["dubsync", "--opus-complexity", "10"]);
+        assert_eq!(max_cli.opus_complexity, 10);
+
+        assert!(
+            Cli::try_parse_from(["dubsync", "--opus-complexity", "11"]).is_err(),
+            "opus complexity > 10 must be rejected"
+        );
     }
 }

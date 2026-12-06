@@ -2,9 +2,11 @@ use crate::audio::wav::PcmBlockSink;
 use crate::cli::DubCodec;
 use crate::error::{DubsyncError, Result};
 use crate::sync::SyncedDub;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
+use std::sync::OnceLock;
 
 /// Where the extracted PCM WAVs live.
 #[derive(Debug, Clone)]
@@ -41,6 +43,184 @@ pub struct ExtractedDonorSub {
     pub default: bool,
 }
 
+/// PCM sample encoding used for temporary `donor_dub_*.wav` files extracted in
+/// `[1/7]`–`[2/7]` and optionally FPS-adjusted in `[4/7]`.
+///
+/// - `S16Le` is selected for `DubCodec::Opus` because `PipeAudioEncoder` streams
+///   `s16le` directly to `libopus`: extracting dubs as `pcm_s16le` halves temp
+///   disk I/O and enables zero-conversion 256 KiB raw passthrough in `[6/7]`.
+/// - `F32Le` is kept for all other codecs (`Flac`, `Eac3`, `Ac3`, `Aac`) so
+///   24-bit/float headroom is preserved and `[6/7]` streams raw `f32le` directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DubPcmFormat {
+    F32Le,
+    S16Le,
+}
+
+impl DubPcmFormat {
+    pub fn for_codec(codec: DubCodec) -> Self {
+        match codec {
+            DubCodec::Opus => Self::S16Le,
+            _ => Self::F32Le,
+        }
+    }
+
+    pub fn ffmpeg_codec(self) -> &'static str {
+        match self {
+            Self::F32Le => "pcm_f32le",
+            Self::S16Le => "pcm_s16le",
+        }
+    }
+}
+
+/// Build the FFmpeg argument vector for extracting a mono `f32le` anchor WAV.
+/// Places `-threads <N>` strictly before `-i` when set.
+pub(crate) fn build_extract_anchor_args(
+    src: &Path,
+    stream_index: u32,
+    anchor_rate: u32,
+    out: &Path,
+    threads: Option<u32>,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    for a in ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"] {
+        push(&mut args, a);
+    }
+    if let Some(n) = threads {
+        push(&mut args, "-threads");
+        push(&mut args, &n.to_string());
+    }
+    for a in ["-vn", "-sn", "-dn", "-i"] {
+        push(&mut args, a);
+    }
+    args.push(src.as_os_str().to_os_string());
+    for a in [
+        "-map",
+        &format!("0:{stream_index}"),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-ac",
+        "1",
+        "-ar",
+        &anchor_rate.to_string(),
+        "-c:a",
+        "pcm_f32le",
+        "-f",
+        "wav",
+    ] {
+        push(&mut args, a);
+    }
+    args.push(out.as_os_str().to_os_string());
+    args
+}
+
+/// Build the FFmpeg argument vector for single-pass donor anchor + dub extraction.
+/// Places `-threads <N>` strictly before `-i` when set.
+pub(crate) fn build_extract_donor_single_pass_args(
+    src: &Path,
+    anchor_stream_index: u32,
+    anchor_rate: u32,
+    anchor_out: &Path,
+    dub_outputs: &[DonorDubOutput<'_>],
+    threads: Option<u32>,
+    dub_pcm: DubPcmFormat,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    for a in ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"] {
+        push(&mut args, a);
+    }
+    if let Some(n) = threads {
+        push(&mut args, "-threads");
+        push(&mut args, &n.to_string());
+    }
+    for a in ["-vn", "-sn", "-dn", "-i"] {
+        push(&mut args, a);
+    }
+    args.push(src.as_os_str().to_os_string());
+
+    // Output 0: mono f32le anchor WAV at `anchor_rate`.
+    for a in [
+        "-map",
+        &format!("0:{anchor_stream_index}"),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-ac",
+        "1",
+        "-ar",
+        &anchor_rate.to_string(),
+        "-c:a",
+        "pcm_f32le",
+        "-f",
+        "wav",
+    ] {
+        push(&mut args, a);
+    }
+    args.push(anchor_out.as_os_str().to_os_string());
+
+    // Outputs 1..=N: native sample rate & channel layout dub WAVs.
+    let dub_codec = dub_pcm.ffmpeg_codec();
+    for dub in dub_outputs {
+        for a in [
+            "-map",
+            &format!("0:{}", dub.stream_index),
+            "-vn",
+            "-sn",
+            "-dn",
+            "-c:a",
+            dub_codec,
+            "-f",
+            "wav",
+        ] {
+            push(&mut args, a);
+        }
+        args.push(dub.out_path.as_os_str().to_os_string());
+    }
+    args
+}
+
+/// Build the FFmpeg argument vector for extracting one standalone dub track.
+/// Places `-threads <N>` strictly before `-i` when set.
+pub(crate) fn build_extract_dub_args(
+    src: &Path,
+    stream_index: u32,
+    out: &Path,
+    threads: Option<u32>,
+    dub_pcm: DubPcmFormat,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    for a in ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"] {
+        push(&mut args, a);
+    }
+    if let Some(n) = threads {
+        push(&mut args, "-threads");
+        push(&mut args, &n.to_string());
+    }
+    for a in ["-vn", "-sn", "-dn", "-i"] {
+        push(&mut args, a);
+    }
+    args.push(src.as_os_str().to_os_string());
+    for a in [
+        "-map",
+        &format!("0:{stream_index}"),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-c:a",
+        dub_pcm.ffmpeg_codec(),
+        "-f",
+        "wav",
+    ] {
+        push(&mut args, a);
+    }
+    args.push(out.as_os_str().to_os_string());
+    args
+}
+
 /// Extract one mono f32le WAV at `anchor_rate` Hz, suitable for FFT correlation.
 pub fn extract_anchor(src: &Path, stream_index: u32, anchor_rate: u32, out: &Path) -> Result<()> {
     extract_anchor_with_threads(src, stream_index, anchor_rate, out, None)
@@ -57,31 +237,8 @@ pub fn extract_anchor_with_threads(
     out: &Path,
     threads: Option<u32>,
 ) -> Result<()> {
-    let mut cmd = crate::binpath::ffmpeg_command();
-    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]);
-    if let Some(n) = threads {
-        cmd.args(["-threads", &n.to_string()]);
-    }
-    cmd.args(["-vn", "-sn", "-dn", "-i"])
-        .arg(src)
-        .args([
-            "-map",
-            &format!("0:{stream_index}"),
-            "-vn",
-            "-sn",
-            "-dn",
-            "-ac",
-            "1",
-            "-ar",
-            &anchor_rate.to_string(),
-            "-c:a",
-            "pcm_f32le",
-            "-f",
-            "wav",
-        ])
-        .arg(out);
-
-    let status = cmd.output()?;
+    let args = build_extract_anchor_args(src, stream_index, anchor_rate, out, threads);
+    let status = crate::binpath::ffmpeg_command().args(&args).output()?;
     if !status.status.success() {
         return Err(DubsyncError::FfmpegFailed {
             stderr: String::from_utf8_lossy(&status.stderr).into_owned(),
@@ -104,13 +261,14 @@ pub fn extract_donor_tracks_single_pass(
     anchor_out: &Path,
     dub_outputs: &[DonorDubOutput<'_>],
 ) -> Result<()> {
-    extract_donor_tracks_single_pass_with_threads(
+    extract_donor_tracks_single_pass_with_options(
         src,
         anchor_stream_index,
         anchor_rate,
         anchor_out,
         dub_outputs,
         None,
+        DubPcmFormat::F32Le,
     )
 }
 
@@ -124,8 +282,37 @@ pub fn extract_donor_tracks_single_pass_with_threads(
     dub_outputs: &[DonorDubOutput<'_>],
     threads: Option<u32>,
 ) -> Result<()> {
+    extract_donor_tracks_single_pass_with_options(
+        src,
+        anchor_stream_index,
+        anchor_rate,
+        anchor_out,
+        dub_outputs,
+        threads,
+        DubPcmFormat::F32Le,
+    )
+}
+
+/// Same as [`extract_donor_tracks_single_pass_with_threads`], allowing the caller
+/// to choose [`DubPcmFormat::S16Le`] (for zero-conversion Opus passthrough in `[6/7]`)
+/// or [`DubPcmFormat::F32Le`].
+pub fn extract_donor_tracks_single_pass_with_options(
+    src: &Path,
+    anchor_stream_index: u32,
+    anchor_rate: u32,
+    anchor_out: &Path,
+    dub_outputs: &[DonorDubOutput<'_>],
+    threads: Option<u32>,
+    dub_pcm: DubPcmFormat,
+) -> Result<()> {
     if dub_outputs.is_empty() {
-        return extract_anchor_with_threads(src, anchor_stream_index, anchor_rate, anchor_out, threads);
+        return extract_anchor_with_threads(
+            src,
+            anchor_stream_index,
+            anchor_rate,
+            anchor_out,
+            threads,
+        );
     }
 
     // Refuse duplicate destination paths (two FFmpeg outputs writing the same
@@ -143,53 +330,24 @@ pub fn extract_donor_tracks_single_pass_with_threads(
         }
     }
 
-    let mut cmd = crate::binpath::ffmpeg_command();
-    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]);
-    if let Some(n) = threads {
-        cmd.args(["-threads", &n.to_string()]);
-    }
-    cmd.args(["-vn", "-sn", "-dn", "-i"]).arg(src);
-
-    // Output 0: mono f32le anchor WAV at `anchor_rate`.
-    cmd.args([
-        "-map",
-        &format!("0:{anchor_stream_index}"),
-        "-vn",
-        "-sn",
-        "-dn",
-        "-ac",
-        "1",
-        "-ar",
-        &anchor_rate.to_string(),
-        "-c:a",
-        "pcm_f32le",
-        "-f",
-        "wav",
-    ])
-    .arg(anchor_out);
-
-    // Outputs 1..=N: native sample rate & channel layout dub WAVs.
-    for dub in dub_outputs {
-        cmd.args([
-            "-map",
-            &format!("0:{}", dub.stream_index),
-            "-vn",
-            "-sn",
-            "-dn",
-            "-c:a",
-            "pcm_f32le",
-            "-f",
-            "wav",
-        ])
-        .arg(dub.out_path);
-    }
+    let args = build_extract_donor_single_pass_args(
+        src,
+        anchor_stream_index,
+        anchor_rate,
+        anchor_out,
+        dub_outputs,
+        threads,
+        dub_pcm,
+    );
 
     tracing::info!(
         anchor = anchor_stream_index,
         dubs = dub_outputs.len(),
+        dub_pcm = dub_pcm.ffmpeg_codec(),
+        threads = ?threads,
         "extracting donor anchor + dub(s) in single ffmpeg pass"
     );
-    let status = cmd.output()?;
+    let status = crate::binpath::ffmpeg_command().args(&args).output()?;
     if !status.status.success() {
         return Err(DubsyncError::FfmpegFailed {
             stderr: String::from_utf8_lossy(&status.stderr).into_owned(),
@@ -234,91 +392,217 @@ pub struct DonorSyncedSub {
     pub default: bool,
 }
 
-/// Build the final MKV: master video + master anchor (copy) + every synced dub
-/// re-encoded with `dub_codec`.
-///
-/// `total_duration_s` enables progress reporting via ffmpeg's `-progress pipe:1`
-/// machine-readable stats (parsed `out_time_us` / `total_duration_s`). Pass `None`
-/// to skip progress (caller can't or doesn't care to compute total duration).
-/// `progress` is called with `fraction` in `[0.0, 1.0]` ~10x per second while ffmpeg
-/// is running.
-///
-/// `bitrate_per_dub_kbps` parallels `synced` (one entry per dub track). `Some(N)`
-/// emits `-b:a:n Nk`; `None` lets the codec encoder pick its default. FLAC ignores
-/// the bitrate flag entirely. Caller (`lib::remux_final`) is responsible for
-/// resolving "user override → per-codec/per-channel default → None for lossless".
+/// Cached capability flags for FFmpeg's `-thread_queue_size` option.
+/// - FFmpeg <= 6: input-only
+/// - FFmpeg 7..8: both input and output
+/// - FFmpeg >= 9: output-only (scheduler handles input queues dynamically)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ThreadQueueSupport {
+    pub(crate) input: bool,
+    pub(crate) output: bool,
+}
+
+static THREAD_QUEUE_SUPPORT: OnceLock<ThreadQueueSupport> = OnceLock::new();
+
+fn probe_thread_queue_support() -> ThreadQueueSupport {
+    let probe = |args: &[&str]| -> bool {
+        crate::binpath::ffmpeg_command()
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    let input = probe(&[
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-thread_queue_size",
+        "64",
+        "-i",
+        "anullsrc=r=48000:cl=mono",
+        "-t",
+        "0.01",
+        "-f",
+        "null",
+        "-",
+    ]);
+    let output = probe(&[
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=48000:cl=mono",
+        "-t",
+        "0.01",
+        "-thread_queue_size",
+        "64",
+        "-f",
+        "null",
+        "-",
+    ]);
+    tracing::debug!(input, output, "probed ffmpeg -thread_queue_size support");
+    ThreadQueueSupport { input, output }
+}
+
+pub(crate) fn thread_queue_support() -> ThreadQueueSupport {
+    *THREAD_QUEUE_SUPPORT.get_or_init(probe_thread_queue_support)
+}
+
+/// Hidden single-pass staging path in the exact same parent directory as `output`
+/// so FFmpeg writes directly on the target filesystem and commits via O(1)
+/// `std::fs::rename` with zero cross-filesystem FUSE copy.
+pub(crate) fn remux_staging_path(output: &Path) -> PathBuf {
+    let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = output
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output.mkv");
+    let pid = std::process::id();
+    parent.join(format!(".{file_name}.{pid}.part.mkv"))
+}
+
+struct StagingFileGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl StagingFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            committed: false,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn commit(mut self, final_path: &Path) -> std::io::Result<()> {
+        std::fs::rename(&self.path, final_path)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Build the full FFmpeg argument vector for the `[7/7]` final MKV remux.
+/// Extracted so unit tests can inspect exact I/O queue, probe, stream-copy,
+/// metadata/chapter/attachment, and output arguments without spawning FFmpeg.
 #[allow(clippy::too_many_arguments)]
-pub fn remux(
+pub(crate) fn build_remux_args(
     master_file: &Path,
     master_anchor_track: Option<u32>,
     master_anchor_lang: Option<&str>,
     synced: &[DubForRemux<'_>],
-    output: &Path,
+    output_target: &Path,
     total_duration_s: Option<f64>,
-    progress: &(dyn Fn(f32) + Sync),
     dub_codec: DubCodec,
     bitrate_per_dub_kbps: &[Option<u32>],
+    opus_complexity: u8,
     keep_master_subs: bool,
+    master_sub_count: usize,
     donor_synced_subs: &[DonorSyncedSub],
-) -> Result<()> {
-    debug_assert_eq!(
-        synced.len(),
-        bitrate_per_dub_kbps.len(),
-        "bitrate_per_dub_kbps must parallel synced"
-    );
+    tq: ThreadQueueSupport,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
 
-    // Pre-flight: when keep_master_subs is on we need to know how many subs the
-    // master has so we can emit the right number of `-c:s:N copy` directives.
-    // `list_subtitle_streams` returns an empty Vec for files without subs, so
-    // a `-map 0:s` against a sub-less master is a no-op (ffmpeg silently maps
-    // zero streams).
-    let master_sub_count = if keep_master_subs {
-        crate::ffprobe::list_subtitle_streams(master_file)?.len()
-    } else {
-        0
-    };
-
-    let mut cmd = crate::binpath::ffmpeg_command();
-    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]);
+    for a in ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"] {
+        push(&mut args, a);
+    }
     if total_duration_s.is_some() {
         // Machine-readable progress stream on stdout. ffmpeg writes one block
         // every ~500ms by default; lines look like `out_time_us=3500000\nprogress=continue\n…`.
-        cmd.args(["-progress", "pipe:1"]);
+        push(&mut args, "-progress");
+        push(&mut args, "pipe:1");
     }
-    cmd.arg("-i").arg(master_file);
+
+    // Master input: decouple FUSE reads when input `-thread_queue_size` is
+    // supported, without restricting `-probesize` or `-analyzeduration` so
+    // complex HDR10+/DV/PGS/font headers are probed losslessly.
+    if tq.input {
+        push(&mut args, "-thread_queue_size");
+        push(&mut args, "4096");
+    }
+    push(&mut args, "-i");
+    args.push(master_file.as_os_str().to_os_string());
+
+    // Synced dub inputs (clean temporary single-stream files in `$TMPDIR`):
+    // fast probe + decoupled read queue.
     for d in synced {
-        cmd.arg("-i").arg(&d.synced.wav);
+        push(&mut args, "-probesize");
+        push(&mut args, "256k");
+        push(&mut args, "-analyzeduration");
+        push(&mut args, "500000");
+        if tq.input {
+            push(&mut args, "-thread_queue_size");
+            push(&mut args, "1024");
+        }
+        push(&mut args, "-i");
+        args.push(d.synced.wav.as_os_str().to_os_string());
     }
-    // Donor synced subtitles are appended AFTER all dub WAV inputs; their input
+
+    // Donor synced subtitles are appended AFTER all dub inputs; their input
     // index is `1 + synced.len() + i` for the i-th donor sub.
     for sub in donor_synced_subs {
-        cmd.arg("-i").arg(&sub.srt_path);
+        push(&mut args, "-i");
+        args.push(sub.srt_path.as_os_str().to_os_string());
     }
     let donor_subs_first_input = 1 + synced.len();
 
     // Output stream layout: 0 = master video, then (optionally) master anchor, then
-    // synced dubs in order. When master_anchor_track is None the synced dubs slide
-    // up by one slot — used by --include-donor-anchor for diagnostic A/B against the
-    // master video. Subtitles (master pass-through + donor synced) come last.
-    cmd.args(["-map", "0:v"]);
+    // synced dubs in order, then subtitles (master pass-through + donor synced),
+    // plus optional master attachments (TTF/OTF fonts), chapters, and metadata.
+    push(&mut args, "-map");
+    push(&mut args, "0:v");
     let master_anchor_present = master_anchor_track.is_some();
     if let Some(t) = master_anchor_track {
-        cmd.args(["-map", &format!("0:{t}")]);
+        push(&mut args, "-map");
+        push(&mut args, &format!("0:{t}"));
     }
     for (i, _) in synced.iter().enumerate() {
-        cmd.args(["-map", &format!("{}:a", i + 1)]);
+        push(&mut args, "-map");
+        push(&mut args, &format!("{}:a", i + 1));
     }
     if keep_master_subs && master_sub_count > 0 {
-        cmd.args(["-map", "0:s"]);
+        push(&mut args, "-map");
+        push(&mut args, "0:s");
     }
     for i in 0..donor_synced_subs.len() {
-        cmd.args(["-map", &format!("{}:0", donor_subs_first_input + i)]);
+        push(&mut args, "-map");
+        push(&mut args, &format!("{}:0", donor_subs_first_input + i));
     }
+    // Preserve master attachments (embedded TTF/OTF fonts), metadata, and chapters bit-exact.
+    push(&mut args, "-map");
+    push(&mut args, "0:t?");
+    push(&mut args, "-map_metadata");
+    push(&mut args, "0");
+    push(&mut args, "-map_chapters");
+    push(&mut args, "0");
 
-    cmd.args(["-c:v", "copy"]);
+    push(&mut args, "-c:v");
+    push(&mut args, "copy");
     let mut audio_idx = 0usize;
     if master_anchor_present {
-        cmd.args(["-c:a:0", "copy"]);
+        push(&mut args, "-c:a:0");
+        push(&mut args, "copy");
         audio_idx = 1;
     }
     let synced_first_idx = audio_idx;
@@ -328,11 +612,25 @@ pub fn remux(
         if d.synced.pre_encoded {
             // Track was already encoded directly via PipeAudioEncoder during splice;
             // stream-copy into the final MKV without a second encode pass.
-            cmd.args([format!("-c:a:{n}").as_str(), "copy"]);
+            push(&mut args, &format!("-c:a:{n}"));
+            push(&mut args, "copy");
         } else {
-            cmd.args([format!("-c:a:{n}").as_str(), codec_name]);
+            push(&mut args, &format!("-c:a:{n}"));
+            push(&mut args, codec_name);
             if let Some(kbps) = bitrate {
-                cmd.args([format!("-b:a:{n}").as_str(), &format!("{kbps}k")]);
+                push(&mut args, &format!("-b:a:{n}"));
+                push(&mut args, &format!("{kbps}k"));
+            }
+            if dub_codec == DubCodec::Opus {
+                let complexity = opus_complexity.min(10).to_string();
+                push(&mut args, &format!("-vbr:a:{n}"));
+                push(&mut args, "on");
+                push(&mut args, &format!("-compression_level:a:{n}"));
+                push(&mut args, &complexity);
+                push(&mut args, &format!("-frame_duration:a:{n}"));
+                push(&mut args, "20");
+                push(&mut args, &format!("-application:a:{n}"));
+                push(&mut args, "audio");
             }
         }
     }
@@ -341,33 +639,34 @@ pub fn remux(
     // SRT text, also `copy` (we wrote them in canonical SubRip).
     let total_subs = master_sub_count + donor_synced_subs.len();
     for n in 0..total_subs {
-        cmd.args([format!("-c:s:{n}").as_str(), "copy"]);
+        push(&mut args, &format!("-c:s:{n}"));
+        push(&mut args, "copy");
     }
+    push(&mut args, "-c:t");
+    push(&mut args, "copy");
 
     // Master anchor metadata (refresh in case the container drops it during remux).
     if master_anchor_present {
         if let Some(lang) = master_anchor_lang {
-            cmd.args(["-metadata:s:a:0", &format!("language={lang}")]);
+            push(&mut args, "-metadata:s:a:0");
+            push(&mut args, &format!("language={lang}"));
         }
-        cmd.args(["-disposition:a:0", "default"]);
+        push(&mut args, "-disposition:a:0");
+        push(&mut args, "default");
     }
 
     for (i, d) in synced.iter().enumerate() {
         let n = synced_first_idx + i;
         if let Some(lang) = &d.language {
-            cmd.args([
-                format!("-metadata:s:a:{n}").as_str(),
-                &format!("language={lang}"),
-            ]);
+            push(&mut args, &format!("-metadata:s:a:{n}"));
+            push(&mut args, &format!("language={lang}"));
         }
         let title = d
             .title
             .clone()
             .unwrap_or_else(|| format!("dubsync (track #{})", d.synced.donor_index));
-        cmd.args([
-            format!("-metadata:s:a:{n}").as_str(),
-            &format!("title={title}"),
-        ]);
+        push(&mut args, &format!("-metadata:s:a:{n}"));
+        push(&mut args, &format!("title={title}"));
         // When master anchor is absent the first synced track inherits the default
         // disposition; otherwise dubs are non-default.
         let disposition = if !master_anchor_present && i == 0 {
@@ -375,7 +674,8 @@ pub fn remux(
         } else {
             "0"
         };
-        cmd.args([format!("-disposition:a:{n}").as_str(), disposition]);
+        push(&mut args, &format!("-disposition:a:{n}"));
+        push(&mut args, disposition);
     }
 
     // Donor synced subtitle metadata + disposition. Master subs (when kept)
@@ -383,16 +683,12 @@ pub fn remux(
     for (i, sub) in donor_synced_subs.iter().enumerate() {
         let n = master_sub_count + i;
         if let Some(lang) = &sub.language {
-            cmd.args([
-                format!("-metadata:s:s:{n}").as_str(),
-                &format!("language={lang}"),
-            ]);
+            push(&mut args, &format!("-metadata:s:s:{n}"));
+            push(&mut args, &format!("language={lang}"));
         }
         if let Some(title) = &sub.title {
-            cmd.args([
-                format!("-metadata:s:s:{n}").as_str(),
-                &format!("title={title}"),
-            ]);
+            push(&mut args, &format!("-metadata:s:s:{n}"));
+            push(&mut args, &format!("title={title}"));
         }
         // Preserve forced/default flags from the donor; default is rarely set
         // on forced-sub tracks but we honour it if it was.
@@ -408,24 +704,118 @@ pub fn remux(
         } else {
             flags.join("+")
         };
-        cmd.args([format!("-disposition:s:{n}").as_str(), &disposition]);
+        push(&mut args, &format!("-disposition:s:{n}"));
+        push(&mut args, &disposition);
     }
 
     // Disable the muxer's per-stream interleave-delta gate (output option, so it
     // must sit immediately before the output path). With sparse subtitle packets
     // (one SubRip event every few minutes) and audio coming from a second input
-    // (the synced dub WAV) while video copies from the master, the default 10 s
-    // gate makes the MKV muxer back-load whole minutes of audio into two giant
-    // trailing blocks — decodable by ffmpeg-cli but silent in mpv / VLC /
-    // Jellyfin because seek-by-cluster never reaches the audio for the bulk of
-    // the timeline. Setting this to 0 forces packets to be written as they
-    // arrive, restoring the normal cluster-by-cluster interleaving.
-    cmd.args(["-max_interleave_delta", "0"]);
-    cmd.arg(output);
+    // while video copies from the master, the default 10 s gate makes the MKV
+    // muxer back-load whole minutes of audio into giant trailing blocks.
+    push(&mut args, "-max_interleave_delta");
+    push(&mut args, "0");
+
+    // Decouple muxer output writes on FUSE when FFmpeg >= 7 supports output
+    // `-thread_queue_size`.
+    if tq.output {
+        push(&mut args, "-thread_queue_size");
+        push(&mut args, "4096");
+    }
+
+    push(&mut args, "-f");
+    push(&mut args, "matroska");
+    args.push(output_target.as_os_str().to_os_string());
+    args
+}
+
+/// Build the final MKV: master video + master anchor (copy) + every synced dub
+/// (stream-copied when `pre_encoded`, otherwise encoded with `dub_codec`), plus
+/// master subtitles/attachments/chapters/metadata bit-exact.
+///
+/// Writes directly to a hidden `.part.mkv` file in the SAME parent directory as
+/// `output` and commits via O(1) `std::fs::rename` (never copying gigabytes from
+/// `$TMPDIR` across Android FUSE). Any failure removes the partial file cleanly.
+/// Both `stdout` and `stderr` are drained on dedicated threads to prevent pipe
+/// deadlocks on large remuxes.
+#[allow(clippy::too_many_arguments)]
+pub fn remux(
+    master_file: &Path,
+    master_anchor_track: Option<u32>,
+    master_anchor_lang: Option<&str>,
+    synced: &[DubForRemux<'_>],
+    output: &Path,
+    total_duration_s: Option<f64>,
+    progress: &(dyn Fn(f32) + Sync),
+    dub_codec: DubCodec,
+    bitrate_per_dub_kbps: &[Option<u32>],
+    opus_complexity: u8,
+    keep_master_subs: bool,
+    donor_synced_subs: &[DonorSyncedSub],
+) -> Result<()> {
+    debug_assert_eq!(
+        synced.len(),
+        bitrate_per_dub_kbps.len(),
+        "bitrate_per_dub_kbps must parallel synced"
+    );
+
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    // Pre-flight: when keep_master_subs is on we need to know how many subs the
+    // master has so we can emit the right number of `-c:s:N copy` directives.
+    // `list_subtitle_streams` returns an empty Vec for files without subs, so
+    // a `-map 0:s` against a sub-less master is a no-op (ffmpeg silently maps
+    // zero streams).
+    let master_sub_count = if keep_master_subs {
+        crate::ffprobe::list_subtitle_streams(master_file)?.len()
+    } else {
+        0
+    };
+
+    let staging = StagingFileGuard::new(remux_staging_path(output));
+    let tq = thread_queue_support();
+    let args = build_remux_args(
+        master_file,
+        master_anchor_track,
+        master_anchor_lang,
+        synced,
+        staging.path(),
+        total_duration_s,
+        dub_codec,
+        bitrate_per_dub_kbps,
+        opus_complexity,
+        keep_master_subs,
+        master_sub_count,
+        donor_synced_subs,
+        tq,
+    );
+
+    let mut cmd = crate::binpath::ffmpeg_command();
+    cmd.args(&args);
 
     tracing::info!(?cmd, "remuxing");
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
+
+    // Drain stderr on a dedicated thread throughout the remux so a verbose
+    // muxer/demuxer warning stream can never fill the 64 KiB pipe buffer and
+    // deadlock FFmpeg.
+    let stderr_thread = child.stderr.take().and_then(|mut stderr| {
+        std::thread::Builder::new()
+            .name("dubsync-ffmpeg-remux-stderr".into())
+            .spawn(move || {
+                let mut buf = String::new();
+                let _ = stderr.read_to_string(&mut buf);
+                buf
+            })
+            .ok()
+    });
 
     // Drain stdout on a worker thread. If `total_duration_s` is known we parse
     // ffmpeg's `-progress pipe:1` lines and forward fractions through an mpsc
@@ -455,7 +845,6 @@ pub fn remux(
             let handle = std::thread::Builder::new()
                 .name("dubsync-ffmpeg-stdout-sink".into())
                 .spawn(move || {
-                    use std::io::Read;
                     let mut sink = [0u8; 4096];
                     while let Ok(n) = stdout.read(&mut sink) {
                         if n == 0 {
@@ -491,47 +880,40 @@ pub fn remux(
     if let Some(handle) = progress_thread {
         let _ = handle.join();
     }
+    let stderr_buf = stderr_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
 
     if !status.success() {
-        let mut stderr_buf = String::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            use std::io::Read;
-            let _ = stderr.read_to_string(&mut stderr_buf);
-        }
-        return Err(DubsyncError::FfmpegFailed { stderr: stderr_buf });
+        return Err(DubsyncError::FfmpegFailed {
+            stderr: if stderr_buf.trim().is_empty() {
+                format!("ffmpeg remux exited with status {status}")
+            } else {
+                stderr_buf
+            },
+        });
     }
+
+    staging.commit(output)?;
     progress(1.0);
     Ok(())
 }
 
 /// Extract one dub track at native sample rate / channel layout as f32le PCM.
 pub fn extract_dub(src: &Path, stream_index: u32, out: &Path) -> Result<()> {
-    let status = crate::binpath::ffmpeg_command()
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-vn",
-            "-sn",
-            "-dn",
-            "-i",
-        ])
-        .arg(src)
-        .args([
-            "-map",
-            &format!("0:{stream_index}"),
-            "-vn",
-            "-sn",
-            "-dn",
-            "-c:a",
-            "pcm_f32le",
-            "-f",
-            "wav",
-        ])
-        .arg(out)
-        .output()?;
+    extract_dub_with_options(src, stream_index, out, None, DubPcmFormat::F32Le)
+}
+
+/// Extract one dub track with explicit `-threads` (before `-i`) and target PCM format.
+pub fn extract_dub_with_options(
+    src: &Path,
+    stream_index: u32,
+    out: &Path,
+    threads: Option<u32>,
+    dub_pcm: DubPcmFormat,
+) -> Result<()> {
+    let args = build_extract_dub_args(src, stream_index, out, threads, dub_pcm);
+    let status = crate::binpath::ffmpeg_command().args(&args).output()?;
 
     if !status.status.success() {
         return Err(DubsyncError::FfmpegFailed {
@@ -682,6 +1064,28 @@ pub fn adjust_fps_wav(
     anchor_target_rate: Option<u32>,
     progress: &(dyn Fn(f32) + Sync),
 ) -> Result<FpsAdjustMethod> {
+    adjust_fps_wav_with_pcm(
+        in_wav,
+        out_wav,
+        ratio,
+        keep_pitch,
+        anchor_target_rate,
+        DubPcmFormat::F32Le,
+        progress,
+    )
+}
+
+/// Same as [`adjust_fps_wav`], allowing dub tracks (`anchor_target_rate == None`)
+/// to be emitted in [`DubPcmFormat::S16Le`] when encoding to Opus.
+pub fn adjust_fps_wav_with_pcm(
+    in_wav: &Path,
+    out_wav: &Path,
+    ratio: f64,
+    keep_pitch: bool,
+    anchor_target_rate: Option<u32>,
+    dub_pcm: DubPcmFormat,
+    progress: &(dyn Fn(f32) + Sync),
+) -> Result<FpsAdjustMethod> {
     if !ratio.is_finite() || ratio <= 0.0 {
         return Err(DubsyncError::FfmpegFailed {
             stderr: format!("invalid FPS adjustment ratio: {ratio}"),
@@ -718,10 +1122,13 @@ pub fn adjust_fps_wav(
     ]);
     cmd.arg(in_wav);
     cmd.args(["-vn", "-sn", "-dn", "-af", &filter]);
-    if let Some(out_sr) = anchor_target_rate {
+    let out_pcm = if let Some(out_sr) = anchor_target_rate {
         cmd.args(["-ac", "1", "-ar", &out_sr.to_string()]);
-    }
-    cmd.args(["-c:a", "pcm_f32le", "-f", "wav"]);
+        "pcm_f32le"
+    } else {
+        dub_pcm.ffmpeg_codec()
+    };
+    cmd.args(["-c:a", out_pcm, "-f", "wav"]);
     cmd.arg(out_wav);
 
     tracing::info!(
@@ -799,12 +1206,163 @@ pub fn adjust_fps_wav(
 
 /// Pipe buffer size (`1 MiB`) for streaming raw PCM blocks directly into FFmpeg `stdin`.
 const PIPE_ENCODER_BUF_BYTES: usize = 1024 * 1024;
-/// Batch size (`64 KiB`, multiple of 4) for LE float conversion and silence writes.
+/// Batch size (`64 KiB`, multiple of 4) for LE PCM conversion and silence writes.
 const PIPE_BATCH_BYTES: usize = 64 * 1024;
-const PIPE_BATCH_SAMPLES: usize = PIPE_BATCH_BYTES / 4;
+const PIPE_BATCH_F32_SAMPLES: usize = PIPE_BATCH_BYTES / 4;
+const PIPE_BATCH_S16_SAMPLES: usize = PIPE_BATCH_BYTES / 2;
+
+/// Returns true if `sample_rate` is natively supported by Opus without resampling.
+#[inline]
+pub fn opus_is_native_sample_rate(sample_rate: u32) -> bool {
+    matches!(sample_rate, 8_000 | 12_000 | 16_000 | 24_000 | 48_000)
+}
+
+/// Clean FFmpeg channel layout token for raw PCM pipe input to `libopus`.
+/// Explicitly declaring `5.1` (rather than letting FFmpeg guess `5.1(side)`)
+/// guarantees mapping family 1 compatibility with zero `libavfilter` overhead.
+fn opus_input_channel_layout(channels: u16) -> Option<&'static str> {
+    match channels {
+        1 => Some("mono"),
+        2 => Some("stereo"),
+        3 => Some("3.0"),
+        4 => Some("quad"),
+        5 => Some("5.0"),
+        6 => Some("5.1"),
+        7 => Some("6.1"),
+        8 => Some("7.1"),
+        _ => None,
+    }
+}
+
+/// Sample format streamed into FFmpeg `pipe:0` by [`PipeAudioEncoder`].
+/// `Opus` uses `s16le` so FFmpeg hands `pcm_s16le` directly to `libopus` with
+/// half the pipe bandwidth and zero float-conversion / filtergraph overhead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipeSampleFormat {
+    F32Le,
+    S16Le,
+}
+
+impl PipeSampleFormat {
+    fn for_codec(codec: DubCodec) -> Self {
+        match codec {
+            DubCodec::Opus => Self::S16Le,
+            _ => Self::F32Le,
+        }
+    }
+
+    fn ffmpeg_format(self) -> &'static str {
+        match self {
+            Self::F32Le => "f32le",
+            Self::S16Le => "s16le",
+        }
+    }
+
+    fn bytes_per_sample(self) -> u64 {
+        match self {
+            Self::F32Le => 4,
+            Self::S16Le => 2,
+        }
+    }
+}
+
+#[inline]
+fn f32_to_i16_le(sample: f32) -> [u8; 2] {
+    let v = if sample.is_finite() {
+        (sample.clamp(-1.0, 1.0) * 32_767.0_f32).round() as i16
+    } else {
+        0
+    };
+    v.to_le_bytes()
+}
+
+/// Build the FFmpeg argument list (everything before the output path) for
+/// [`PipeAudioEncoder`]. Extracted so unit tests can verify exact zero-filter
+/// Opus command arguments directly.
+pub(crate) fn build_pipe_encoder_args(
+    sample_rate: u32,
+    channels: u16,
+    codec: DubCodec,
+    bitrate_kbps: Option<u32>,
+    opus_complexity: u8,
+    audio_filter: Option<&str>,
+) -> Vec<String> {
+    let sample_format = PipeSampleFormat::for_codec(codec);
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-y".to_string(),
+        "-f".to_string(),
+        sample_format.ffmpeg_format().to_string(),
+        "-ar".to_string(),
+        sample_rate.to_string(),
+    ];
+
+    if codec == DubCodec::Opus {
+        if let Some(layout) = opus_input_channel_layout(channels) {
+            args.push("-ch_layout".to_string());
+            args.push(layout.to_string());
+        } else {
+            args.push("-ac".to_string());
+            args.push(channels.to_string());
+        }
+    } else {
+        args.push("-ac".to_string());
+        args.push(channels.to_string());
+    }
+
+    args.extend([
+        "-i".to_string(),
+        "pipe:0".to_string(),
+        "-vn".to_string(),
+        "-sn".to_string(),
+        "-dn".to_string(),
+    ]);
+
+    if let Some(af) = audio_filter {
+        if !af.is_empty() {
+            args.push("-af".to_string());
+            args.push(af.to_string());
+        }
+    }
+
+    args.push("-c:a".to_string());
+    args.push(codec.ffmpeg_name().to_string());
+
+    if let Some(kbps) = bitrate_kbps {
+        args.push("-b:a".to_string());
+        args.push(format!("{kbps}k"));
+    }
+
+    if codec == DubCodec::Opus {
+        let complexity = opus_complexity.min(10);
+        let mapping_family = if channels <= 2 { "0" } else { "1" };
+        args.extend([
+            "-vbr".to_string(),
+            "on".to_string(),
+            "-compression_level".to_string(),
+            complexity.to_string(),
+            "-frame_duration".to_string(),
+            "20".to_string(),
+            "-application".to_string(),
+            "audio".to_string(),
+            "-mapping_family".to_string(),
+            mapping_family.to_string(),
+        ]);
+        if !opus_is_native_sample_rate(sample_rate) {
+            args.push("-ar".to_string());
+            args.push("48000".to_string());
+        }
+    }
+
+    args.push("-f".to_string());
+    args.push(codec.temp_container_format().to_string());
+    args
+}
 
 /// Streaming FFmpeg audio encoder fed directly via `pipe:0` (`Stdio::piped()`),
-/// eliminating giant temporary WAV/RF64 files on disk for AC3/E-AC3/AAC/FLAC outputs.
+/// eliminating giant temporary WAV/RF64 files on disk for AC3/E-AC3/AAC/FLAC/Opus outputs.
 ///
 /// Drains `stderr` on a dedicated lightweight thread while PCM streams into `stdin`,
 /// guaranteeing that the child process can never deadlock on a full pipe buffer on
@@ -814,52 +1372,40 @@ pub struct PipeAudioEncoder {
     stdin: Option<BufWriter<ChildStdin>>,
     stderr_thread: Option<std::thread::JoinHandle<String>>,
     channels: u64,
+    sample_format: PipeSampleFormat,
     byte_buf: Vec<u8>,
 }
 
 impl PipeAudioEncoder {
-    /// Spawn FFmpeg reading raw interleaved `f32le` PCM from `pipe:0` at
-    /// `sample_rate` Hz / `channels` channels and encoding into `out_path`
-    /// (which should live inside the `$TMPDIR` workspace).
+    /// Spawn FFmpeg reading raw interleaved PCM (`s16le` for Opus, `f32le` for
+    /// other codecs) from `pipe:0` at `sample_rate` Hz / `channels` channels and
+    /// encoding into `out_path` (which should live inside the `$TMPDIR` workspace).
     ///
     /// Optional `audio_filter` injects `-af <filter>` (e.g. `atempo`/`asetrate`/
-    /// `rubberband`) directly into the encoder command when requested.
+    /// `rubberband`) directly into the encoder command when requested. When `None`
+    /// or empty, no `-af` flag is passed.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         sample_rate: u32,
         channels: u16,
         codec: DubCodec,
         bitrate_kbps: Option<u32>,
+        opus_complexity: u8,
         audio_filter: Option<&str>,
         out_path: &Path,
     ) -> Result<Self> {
+        let sample_format = PipeSampleFormat::for_codec(codec);
+        let args = build_pipe_encoder_args(
+            sample_rate,
+            channels,
+            codec,
+            bitrate_kbps,
+            opus_complexity,
+            audio_filter,
+        );
+
         let mut cmd = crate::binpath::ffmpeg_command();
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "f32le",
-            "-ar",
-            &sample_rate.to_string(),
-            "-ac",
-            &channels.to_string(),
-            "-i",
-            "pipe:0",
-            "-vn",
-            "-sn",
-            "-dn",
-        ]);
-        if let Some(af) = audio_filter {
-            if !af.is_empty() {
-                cmd.args(["-af", af]);
-            }
-        }
-        cmd.args(["-c:a", codec.ffmpeg_name()]);
-        if let Some(kbps) = bitrate_kbps {
-            cmd.args(["-b:a", &format!("{kbps}k")]);
-        }
-        cmd.args(["-f", codec.temp_container_format()])
+        cmd.args(&args)
             .arg(out_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -867,7 +1413,9 @@ impl PipeAudioEncoder {
 
         tracing::info!(
             codec = codec.ffmpeg_name(),
+            pipe_fmt = sample_format.ffmpeg_format(),
             bitrate_kbps = ?bitrate_kbps,
+            opus_complexity = if codec == DubCodec::Opus { Some(opus_complexity.min(10)) } else { None },
             sample_rate,
             channels,
             out = %out_path.display(),
@@ -894,6 +1442,7 @@ impl PipeAudioEncoder {
             stdin: Some(BufWriter::with_capacity(PIPE_ENCODER_BUF_BYTES, child_stdin)),
             stderr_thread,
             channels: channels as u64,
+            sample_format,
             byte_buf: vec![0u8; PIPE_BATCH_BYTES],
         })
     }
@@ -937,28 +1486,116 @@ impl PipeAudioEncoder {
 impl PcmBlockSink for PipeAudioEncoder {
     fn write_raw_le_f32_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         debug_assert_eq!(bytes.len() % 4, 0);
-        self.write_all_checked(bytes)
+        match self.sample_format {
+            PipeSampleFormat::F32Le => self.write_all_checked(bytes),
+            PipeSampleFormat::S16Le => {
+                for in_chunk in bytes.chunks(PIPE_BATCH_S16_SAMPLES * 4) {
+                    let n_samples = in_chunk.len() / 4;
+                    let out_bytes = n_samples * 2;
+                    for (dst, src) in self.byte_buf[..out_bytes]
+                        .chunks_exact_mut(2)
+                        .zip(in_chunk.chunks_exact(4))
+                    {
+                        let s = f32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+                        dst.copy_from_slice(&f32_to_i16_le(s));
+                    }
+                    let res = match self.stdin.as_mut() {
+                        Some(w) => w.write_all(&self.byte_buf[..out_bytes]),
+                        None => {
+                            return Err(DubsyncError::FfmpegFailed {
+                                stderr: "pipe audio encoder stdin already closed".into(),
+                            });
+                        }
+                    };
+                    if let Err(io_err) = res {
+                        return Err(self.handle_write_error(io_err));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn write_raw_s16le_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        debug_assert_eq!(bytes.len() % 2, 0);
+        match self.sample_format {
+            // Direct zero-conversion passthrough for `libopus` (`-f s16le`):
+            // raw 256 KiB slices go straight from donor WAV to FFmpeg stdin.
+            PipeSampleFormat::S16Le => self.write_all_checked(bytes),
+            PipeSampleFormat::F32Le => {
+                const INV_I16: f32 = 1.0 / 32_768.0;
+                for in_chunk in bytes.chunks(PIPE_BATCH_F32_SAMPLES * 2) {
+                    let n_samples = in_chunk.len() / 2;
+                    let out_bytes = n_samples * 4;
+                    for (dst, src) in self.byte_buf[..out_bytes]
+                        .chunks_exact_mut(4)
+                        .zip(in_chunk.chunks_exact(2))
+                    {
+                        let s = i16::from_le_bytes([src[0], src[1]]) as f32 * INV_I16;
+                        dst.copy_from_slice(&s.to_le_bytes());
+                    }
+                    let res = match self.stdin.as_mut() {
+                        Some(w) => w.write_all(&self.byte_buf[..out_bytes]),
+                        None => {
+                            return Err(DubsyncError::FfmpegFailed {
+                                stderr: "pipe audio encoder stdin already closed".into(),
+                            });
+                        }
+                    };
+                    if let Err(io_err) = res {
+                        return Err(self.handle_write_error(io_err));
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     fn write_samples(&mut self, samples: &[f32]) -> Result<()> {
-        for chunk in samples.chunks(PIPE_BATCH_SAMPLES) {
-            let n_bytes = chunk.len() * 4;
-            for (dst, &s) in self.byte_buf[..n_bytes]
-                .chunks_exact_mut(4)
-                .zip(chunk.iter())
-            {
-                dst.copy_from_slice(&s.to_le_bytes());
-            }
-            let res = match self.stdin.as_mut() {
-                Some(w) => w.write_all(&self.byte_buf[..n_bytes]),
-                None => {
-                    return Err(DubsyncError::FfmpegFailed {
-                        stderr: "pipe audio encoder stdin already closed".into(),
-                    });
+        match self.sample_format {
+            PipeSampleFormat::F32Le => {
+                for chunk in samples.chunks(PIPE_BATCH_F32_SAMPLES) {
+                    let n_bytes = chunk.len() * 4;
+                    for (dst, &s) in self.byte_buf[..n_bytes]
+                        .chunks_exact_mut(4)
+                        .zip(chunk.iter())
+                    {
+                        dst.copy_from_slice(&s.to_le_bytes());
+                    }
+                    let res = match self.stdin.as_mut() {
+                        Some(w) => w.write_all(&self.byte_buf[..n_bytes]),
+                        None => {
+                            return Err(DubsyncError::FfmpegFailed {
+                                stderr: "pipe audio encoder stdin already closed".into(),
+                            });
+                        }
+                    };
+                    if let Err(io_err) = res {
+                        return Err(self.handle_write_error(io_err));
+                    }
                 }
-            };
-            if let Err(io_err) = res {
-                return Err(self.handle_write_error(io_err));
+            }
+            PipeSampleFormat::S16Le => {
+                for chunk in samples.chunks(PIPE_BATCH_S16_SAMPLES) {
+                    let n_bytes = chunk.len() * 2;
+                    for (dst, &s) in self.byte_buf[..n_bytes]
+                        .chunks_exact_mut(2)
+                        .zip(chunk.iter())
+                    {
+                        dst.copy_from_slice(&f32_to_i16_le(s));
+                    }
+                    let res = match self.stdin.as_mut() {
+                        Some(w) => w.write_all(&self.byte_buf[..n_bytes]),
+                        None => {
+                            return Err(DubsyncError::FfmpegFailed {
+                                stderr: "pipe audio encoder stdin already closed".into(),
+                            });
+                        }
+                    };
+                    if let Err(io_err) = res {
+                        return Err(self.handle_write_error(io_err));
+                    }
+                }
             }
         }
         Ok(())
@@ -968,7 +1605,7 @@ impl PcmBlockSink for PipeAudioEncoder {
         static ZEROS: [u8; PIPE_BATCH_BYTES] = [0u8; PIPE_BATCH_BYTES];
         let mut remaining_bytes = (frame_count as u64)
             .saturating_mul(self.channels)
-            .saturating_mul(4);
+            .saturating_mul(self.sample_format.bytes_per_sample());
         while remaining_bytes > 0 {
             let chunk = (ZEROS.len() as u64).min(remaining_bytes) as usize;
             self.write_all_checked(&ZEROS[..chunk])?;
@@ -1277,5 +1914,505 @@ mod tests {
             std::fs::read(&sep_dub1).unwrap(),
             "single-pass dub 1 WAV must match separate extract_dub bit-exact"
         );
+    }
+
+    #[test]
+    fn opus_pipe_encoder_args_zero_filter_layout_and_sample_rate() {
+        // Stereo 48 kHz: s16le, mapping_family 0, zero -af, no output -ar resample.
+        let args_48 = build_pipe_encoder_args(48_000, 2, DubCodec::Opus, Some(128), 0, None);
+        assert!(!args_48.iter().any(|a| a == "-af"));
+        assert_eq!(args_48.iter().filter(|a| *a == "-ar").count(), 1);
+        assert!(args_48.windows(2).any(|w| w == ["-f", "s16le"]));
+        assert!(args_48.windows(2).any(|w| w == ["-ch_layout", "stereo"]));
+        assert!(args_48.windows(2).any(|w| w == ["-c:a", "libopus"]));
+        assert!(args_48.windows(2).any(|w| w == ["-b:a", "128k"]));
+        assert!(args_48.windows(2).any(|w| w == ["-vbr", "on"]));
+        assert!(args_48.windows(2).any(|w| w == ["-compression_level", "0"]));
+        assert!(args_48.windows(2).any(|w| w == ["-frame_duration", "20"]));
+        assert!(args_48.windows(2).any(|w| w == ["-application", "audio"]));
+        assert!(args_48.windows(2).any(|w| w == ["-mapping_family", "0"]));
+        assert!(args_48.windows(2).any(|w| w == ["-f", "matroska"]));
+
+        // Stereo 44.1 kHz: non-native rate adds output -ar 48000, still zero -af.
+        let args_44 = build_pipe_encoder_args(44_100, 2, DubCodec::Opus, Some(128), 0, None);
+        assert!(!args_44.iter().any(|a| a == "-af"));
+        assert!(args_44.windows(2).any(|w| w == ["-ar", "44100"]));
+        assert!(args_44.windows(2).any(|w| w == ["-ar", "48000"]));
+
+        // 5.1 48 kHz: explicit 5.1 layout, mapping_family 1, zero -af, single -ar.
+        let args_51 = build_pipe_encoder_args(48_000, 6, DubCodec::Opus, Some(256), 0, None);
+        assert!(!args_51.iter().any(|a| a == "-af"));
+        assert_eq!(args_51.iter().filter(|a| *a == "-ar").count(), 1);
+        assert!(args_51.windows(2).any(|w| w == ["-ch_layout", "5.1"]));
+        assert!(args_51.windows(2).any(|w| w == ["-mapping_family", "1"]));
+
+        // Active filter passes through when requested.
+        let args_af =
+            build_pipe_encoder_args(48_000, 6, DubCodec::Opus, Some(256), 5, Some("atempo=1.04"));
+        assert!(args_af.windows(2).any(|w| w == ["-af", "atempo=1.04"]));
+        assert!(args_af.windows(2).any(|w| w == ["-compression_level", "5"]));
+    }
+
+    #[test]
+    fn pipe_audio_encoder_opus_encodes_stereo_48k_44k_and_51_48k_mka() {
+        if !has_ffmpeg() {
+            eprintln!("skipping Opus PipeAudioEncoder test: ffmpeg not in PATH");
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let cases: &[(&str, u16, u32, u32)] = &[
+            ("stereo_48k", 2, 48_000, 128),
+            ("stereo_44k", 2, 44_100, 128),
+            ("surround_51_48k", 6, 48_000, 256),
+        ];
+
+        for &(label, channels, sr, bitrate_kbps) in cases {
+            let out_mka = dir.path().join(format!("{label}.mka"));
+            let mut enc = PipeAudioEncoder::spawn(
+                sr,
+                channels,
+                DubCodec::Opus,
+                Some(bitrate_kbps),
+                0,
+                None,
+                &out_mka,
+            )
+            .unwrap_or_else(|e| panic!("spawn Opus PipeAudioEncoder ({label}): {e}"));
+
+            // Stream 1.5 s split across all three PcmBlockSink entry points:
+            // 0.5 s raw LE f32 bytes + 0.5 s f32 samples + 0.5 s silence frames.
+            let part_frames = (sr as f64 * 0.5).round() as usize;
+            let chans = channels as usize;
+
+            let mut raw_bytes = Vec::with_capacity(part_frames * chans * 4);
+            for f in 0..part_frames {
+                let t = f as f64 / sr as f64;
+                let v = (2.0 * std::f64::consts::PI * 440.0 * t).sin() as f32 * 0.35;
+                for _ in 0..chans {
+                    raw_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            enc.write_raw_le_f32_bytes(&raw_bytes)
+                .unwrap_or_else(|e| panic!("write_raw_le_f32_bytes ({label}): {e}"));
+
+            let mut samples = Vec::with_capacity(part_frames * chans);
+            for f in 0..part_frames {
+                let t = (f + part_frames) as f64 / sr as f64;
+                let v = (2.0 * std::f64::consts::PI * 660.0 * t).sin() as f32 * 0.35;
+                for _ in 0..chans {
+                    samples.push(v);
+                }
+            }
+            enc.write_samples(&samples)
+                .unwrap_or_else(|e| panic!("write_samples ({label}): {e}"));
+
+            enc.write_silence_frames(part_frames)
+                .unwrap_or_else(|e| panic!("write_silence_frames ({label}): {e}"));
+            enc.finalize()
+                .unwrap_or_else(|e| panic!("finalize Opus encoder ({label}): {e}"));
+
+            assert!(
+                out_mka.exists() && std::fs::metadata(&out_mka).unwrap().len() > 0,
+                "expected non-empty .mka output for {label}"
+            );
+
+            // Verify Matroska audio stream metadata via ffprobe.
+            let streams = crate::ffprobe::list_audio_streams(&out_mka)
+                .unwrap_or_else(|e| panic!("ffprobe {label}.mka: {e}"));
+            assert_eq!(streams.len(), 1, "{label}: expected 1 audio stream");
+            assert_eq!(streams[0].codec_name, "opus", "{label}: codec must be opus");
+            assert_eq!(
+                streams[0].channels, channels as u32,
+                "{label}: channel count mismatch"
+            );
+
+            // Decode back to WAV to verify bitstream validity and exact duration.
+            let decoded_wav = dir.path().join(format!("{label}_decoded.wav"));
+            let dec = crate::binpath::ffmpeg_command()
+                .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+                .arg(&out_mka)
+                .args(["-c:a", "pcm_f32le", "-f", "wav"])
+                .arg(&decoded_wav)
+                .output()
+                .expect("decode opus mka");
+            assert!(
+                dec.status.success(),
+                "decode {label}.mka failed: {}",
+                String::from_utf8_lossy(&dec.stderr)
+            );
+            let info = wav::probe_frames(&decoded_wav).expect("probe decoded wav");
+            assert_eq!(info.channels, channels, "{label}: decoded channels mismatch");
+            assert_eq!(
+                info.sample_rate, 48_000,
+                "{label}: Opus output must decode at 48000 Hz"
+            );
+            let dur_s = info.frames as f64 / info.sample_rate as f64;
+            let expected_s = (part_frames * 3) as f64 / sr as f64;
+            assert!(
+                (dur_s - expected_s).abs() < 0.05,
+                "{label}: decoded duration {dur_s:.4}s diverged from expected {expected_s:.4}s"
+            );
+        }
+    }
+
+    #[test]
+    fn remux_args_fuse_queues_probe_and_bit_exact_copy() {
+        let master = Path::new("/storage/emulated/0/Movies/master.mkv");
+        let synced_dub = SyncedDub {
+            donor_index: 2,
+            wav: PathBuf::from("/tmp/dubsync-xyz/synced_dub_2.mka"),
+            pre_encoded: true,
+        };
+        let dubs = [DubForRemux {
+            synced: &synced_dub,
+            language: Some("por".to_string()),
+            title: Some("Portuguese".to_string()),
+        }];
+        let out_part = Path::new("/storage/emulated/0/Movies/.out.mkv.123.part.mkv");
+
+        // Case 1: FFmpeg 7/8 style (both input & output -thread_queue_size).
+        let args_both: Vec<String> = build_remux_args(
+            master,
+            Some(1),
+            Some("eng"),
+            &dubs,
+            out_part,
+            Some(120.0),
+            DubCodec::Opus,
+            &[Some(256)],
+            0,
+            true,
+            1,
+            &[],
+            ThreadQueueSupport {
+                input: true,
+                output: true,
+            },
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+        let master_i = args_both
+            .iter()
+            .position(|a| a == master.to_str().unwrap())
+            .expect("master input present");
+        // Master input must have -thread_queue_size 4096 right before -i, and NO -probesize/-analyzeduration before it.
+        assert_eq!(
+            &args_both[master_i - 3..=master_i],
+            [
+                "-thread_queue_size",
+                "4096",
+                "-i",
+                master.to_str().unwrap()
+            ]
+        );
+        assert!(
+            !args_both[..master_i]
+                .iter()
+                .any(|a| a == "-probesize" || a == "-analyzeduration"),
+            "must NOT restrict probesize/analyzeduration on master_file"
+        );
+
+        let dub_i = args_both
+            .iter()
+            .position(|a| a == synced_dub.wav.to_str().unwrap())
+            .expect("synced dub input present");
+        assert_eq!(
+            &args_both[dub_i - 7..=dub_i],
+            [
+                "-probesize",
+                "256k",
+                "-analyzeduration",
+                "500000",
+                "-thread_queue_size",
+                "1024",
+                "-i",
+                synced_dub.wav.to_str().unwrap()
+            ]
+        );
+
+        // Bit-exact copy for video, master audio, pre-encoded dub, subs, attachments, chapters, metadata.
+        assert!(args_both.windows(2).any(|w| w == ["-map", "0:v"]));
+        assert!(args_both.windows(2).any(|w| w == ["-map", "0:1"]));
+        assert!(args_both.windows(2).any(|w| w == ["-map", "1:a"]));
+        assert!(args_both.windows(2).any(|w| w == ["-map", "0:s"]));
+        assert!(args_both.windows(2).any(|w| w == ["-map", "0:t?"]));
+        assert!(args_both.windows(2).any(|w| w == ["-map_metadata", "0"]));
+        assert!(args_both.windows(2).any(|w| w == ["-map_chapters", "0"]));
+        assert!(args_both.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(args_both.windows(2).any(|w| w == ["-c:a:0", "copy"]));
+        assert!(args_both.windows(2).any(|w| w == ["-c:a:1", "copy"]));
+        assert!(args_both.windows(2).any(|w| w == ["-c:s:0", "copy"]));
+        assert!(args_both.windows(2).any(|w| w == ["-c:t", "copy"]));
+
+        // Output queue + matroska muxer directly before staging output path.
+        let tail = &args_both[args_both.len() - 7..];
+        assert_eq!(
+            tail,
+            [
+                "-max_interleave_delta",
+                "0",
+                "-thread_queue_size",
+                "4096",
+                "-f",
+                "matroska",
+                out_part.to_str().unwrap()
+            ]
+        );
+
+        // Case 2: FFmpeg 9+ style (output-only -thread_queue_size).
+        let args_out_only: Vec<String> = build_remux_args(
+            master,
+            Some(1),
+            Some("eng"),
+            &dubs,
+            out_part,
+            None,
+            DubCodec::Opus,
+            &[Some(256)],
+            0,
+            false,
+            0,
+            &[],
+            ThreadQueueSupport {
+                input: false,
+                output: true,
+            },
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(
+            args_out_only
+                .iter()
+                .filter(|a| *a == "-thread_queue_size")
+                .count(),
+            1
+        );
+        assert!(args_out_only
+            .windows(2)
+            .any(|w| w == ["-probesize", "256k"]));
+        assert!(args_out_only
+            .windows(2)
+            .any(|w| w == ["-analyzeduration", "500000"]));
+        assert_eq!(
+            &args_out_only[args_out_only.len() - 5..],
+            [
+                "-thread_queue_size",
+                "4096",
+                "-f",
+                "matroska",
+                out_part.to_str().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn remux_writes_in_same_parent_dir_commits_atomically_and_cleans_partial_on_error() {
+        let final_out = Path::new("/storage/emulated/0/Movies/episode.synced.mkv");
+        let staging = remux_staging_path(final_out);
+        assert_eq!(staging.parent(), final_out.parent());
+        let name = staging.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with('.'));
+        assert!(name.ends_with(".part.mkv"));
+
+        if !has_ffmpeg() {
+            eprintln!("skipping real remux test: ffmpeg not in PATH");
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let master_mkv = dir.path().join("master.mkv");
+        let dub_mka = dir.path().join("synced_dub_1.mka");
+        let out_dir = dir.path().join("out_target");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let output_mkv = out_dir.join("final.mkv");
+
+        // Build tiny synthetic master (video + 1 FLAC audio) and pre-encoded Opus dub (.mka).
+        let mk_master = crate::binpath::ffmpeg_command()
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x64:rate=24:duration=0.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.5",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "flac",
+            ])
+            .arg(&master_mkv)
+            .output()
+            .expect("create synthetic master");
+        assert!(
+            mk_master.status.success(),
+            "master build failed: {}",
+            String::from_utf8_lossy(&mk_master.stderr)
+        );
+
+        let mut enc = PipeAudioEncoder::spawn(
+            48_000,
+            2,
+            DubCodec::Opus,
+            Some(128),
+            0,
+            None,
+            &dub_mka,
+        )
+        .expect("spawn opus pipe encoder");
+        enc.write_silence_frames(24_000).expect("write silence");
+        enc.finalize().expect("finalize opus");
+
+        let synced_dub = SyncedDub {
+            donor_index: 1,
+            wav: dub_mka,
+            pre_encoded: true,
+        };
+        let for_remux = [DubForRemux {
+            synced: &synced_dub,
+            language: Some("por".to_string()),
+            title: Some("Dub PT".to_string()),
+        }];
+
+        remux(
+            &master_mkv,
+            Some(1),
+            Some("eng"),
+            &for_remux,
+            &output_mkv,
+            Some(0.5),
+            &|_| {},
+            DubCodec::Opus,
+            &[Some(128)],
+            0,
+            true,
+            &[],
+        )
+        .expect("real remux must succeed");
+
+        assert!(output_mkv.exists(), "final MKV must exist after O(1) rename");
+        assert!(
+            !remux_staging_path(&output_mkv).exists(),
+            "staging .part.mkv must not remain after commit"
+        );
+        let streams = crate::ffprobe::list_audio_streams(&output_mkv).expect("probe remuxed mkv");
+        assert_eq!(streams.len(), 2);
+        assert_eq!(streams[0].codec_name, "flac");
+        assert_eq!(streams[1].codec_name, "opus");
+
+        // Error case: bogus dub input must fail and remove any partial .part.mkv.
+        let bad_dub = SyncedDub {
+            donor_index: 1,
+            wav: dir.path().join("does_not_exist.mka"),
+            pre_encoded: true,
+        };
+        let bad_remux = [DubForRemux {
+            synced: &bad_dub,
+            language: None,
+            title: None,
+        }];
+        let fail_out = out_dir.join("should_not_exist.mkv");
+        let res = remux(
+            &master_mkv,
+            Some(1),
+            Some("eng"),
+            &bad_remux,
+            &fail_out,
+            None,
+            &|_| {},
+            DubCodec::Opus,
+            &[Some(128)],
+            0,
+            false,
+            &[],
+        );
+        assert!(res.is_err(), "remux with missing input must fail");
+        assert!(!fail_out.exists(), "failed remux must not create final output");
+        assert!(
+            !remux_staging_path(&fail_out).exists(),
+            "failed remux must clean up partial .part.mkv"
+        );
+    }
+
+    #[test]
+    fn extraction_args_pass_threads_2_before_input_and_select_s16le_for_opus() {
+        let src = Path::new("/tmp/donor.mkv");
+        let anchor_out = Path::new("/tmp/donor_anchor.wav");
+        let dub_out = Path::new("/tmp/donor_dub_1.wav");
+
+        let to_strings = |v: Vec<OsString>| -> Vec<String> {
+            v.into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // 1. Anchor extraction: -threads 2 strictly before -i, pcm_f32le output.
+        let anc_args = to_strings(build_extract_anchor_args(src, 0, 16_000, anchor_out, Some(2)));
+        let anc_i = anc_args.iter().position(|a| a == "-i").expect("-i present");
+        let anc_t = anc_args
+            .windows(2)
+            .position(|w| w == ["-threads", "2"])
+            .expect("-threads 2 present");
+        assert!(anc_t + 1 < anc_i, "anchor -threads 2 must precede -i");
+        assert!(anc_args.windows(2).any(|w| w == ["-c:a", "pcm_f32le"]));
+
+        // 2. Single-pass donor extraction for Opus: -threads 2 before -i, anchor pcm_f32le, dub pcm_s16le.
+        let dub_pcm_opus = DubPcmFormat::for_codec(DubCodec::Opus);
+        assert_eq!(dub_pcm_opus, DubPcmFormat::S16Le);
+        let sp_args = to_strings(build_extract_donor_single_pass_args(
+            src,
+            0,
+            16_000,
+            anchor_out,
+            &[DonorDubOutput {
+                stream_index: 1,
+                out_path: dub_out,
+            }],
+            Some(2),
+            dub_pcm_opus,
+        ));
+        let sp_i = sp_args.iter().position(|a| a == "-i").expect("-i present");
+        let sp_t = sp_args
+            .windows(2)
+            .position(|w| w == ["-threads", "2"])
+            .expect("-threads 2 present");
+        assert!(sp_t + 1 < sp_i, "single-pass -threads 2 must precede -i");
+        assert!(sp_args.windows(2).any(|w| w == ["-c:a", "pcm_f32le"]));
+        assert!(sp_args.windows(2).any(|w| w == ["-c:a", "pcm_s16le"]));
+
+        // 3. Standalone dub extraction ([2/7]): -threads 2 before -i, pcm_s16le for Opus, pcm_f32le for FLAC.
+        let dub_opus = to_strings(build_extract_dub_args(
+            src,
+            1,
+            dub_out,
+            Some(2),
+            DubPcmFormat::for_codec(DubCodec::Opus),
+        ));
+        let d_i = dub_opus.iter().position(|a| a == "-i").expect("-i present");
+        let d_t = dub_opus
+            .windows(2)
+            .position(|w| w == ["-threads", "2"])
+            .expect("-threads 2 present");
+        assert!(d_t + 1 < d_i, "dub -threads 2 must precede -i");
+        assert!(dub_opus.windows(2).any(|w| w == ["-c:a", "pcm_s16le"]));
+
+        let dub_flac = to_strings(build_extract_dub_args(
+            src,
+            1,
+            dub_out,
+            Some(2),
+            DubPcmFormat::for_codec(DubCodec::Flac),
+        ));
+        assert!(dub_flac.windows(2).any(|w| w == ["-c:a", "pcm_f32le"]));
     }
 }
