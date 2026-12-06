@@ -349,12 +349,15 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
 
     // Optional detailed report file.
     if let Some(report_path) = cfg.report_path.as_ref() {
-        let report = OffsetMapReport::build(
+        let mut report = OffsetMapReport::build(
             summary.clone(),
             &offset_map,
             &master_silences,
             cfg.snap_radius_s,
         );
+        if let Some(first_dub) = synced.first() {
+            report.apply_effective_cuts(&first_dub.effective_cuts_master_s);
+        }
         match report::write_report(report_path, &report) {
             Ok(()) => tracing::info!(path = %report_path.display(), "report written"),
             Err(e) => {
@@ -1707,11 +1710,13 @@ mod tests {
                 donor_index: 2,
                 wav: synced_2.clone(),
                 pre_encoded: true,
+                effective_cuts_master_s: Vec::new(),
             },
             super::SyncedDub {
                 donor_index: 3,
                 wav: synced_3.clone(),
                 pre_encoded: true,
+                effective_cuts_master_s: Vec::new(),
             },
         ];
 

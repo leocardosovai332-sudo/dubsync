@@ -2062,6 +2062,7 @@ mod tests {
             donor_index: 2,
             wav: PathBuf::from("/tmp/dubsync-xyz/synced_dub_2.mka"),
             pre_encoded: true,
+            effective_cuts_master_s: Vec::new(),
         };
         let dubs = [DubForRemux {
             synced: &synced_dub,
@@ -2277,6 +2278,7 @@ mod tests {
             donor_index: 1,
             wav: dub_mka,
             pre_encoded: true,
+            effective_cuts_master_s: Vec::new(),
         };
         let for_remux = [DubForRemux {
             synced: &synced_dub,
@@ -2315,6 +2317,7 @@ mod tests {
             donor_index: 1,
             wav: dir.path().join("does_not_exist.mka"),
             pre_encoded: true,
+            effective_cuts_master_s: Vec::new(),
         };
         let bad_remux = [DubForRemux {
             synced: &bad_dub,

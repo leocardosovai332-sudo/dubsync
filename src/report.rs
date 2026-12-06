@@ -165,6 +165,10 @@ pub struct BoundaryRow {
     pub master_silence_at_s: Option<f32>,
     pub master_silence_width_s: Option<f32>,
     pub gap_s: f32,
+    /// Exact master timestamp where the per-dub splice was effectively applied
+    /// (populated once dub splicing completes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_cut_master_s: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -190,6 +194,14 @@ impl OffsetMapReport {
             summary,
             segments,
             boundaries,
+        }
+    }
+
+    /// Populate each boundary's `effective_cut_master_s` from the actual per-dub
+    /// cut timestamps applied during splicing.
+    pub fn apply_effective_cuts(&mut self, cuts_master_s: &[f64]) {
+        for (row, &cut_s) in self.boundaries.iter_mut().zip(cuts_master_s.iter()) {
+            row.effective_cut_master_s = Some(cut_s as f32);
         }
     }
 }
@@ -239,6 +251,7 @@ fn build_boundary_rows(
             master_silence_at_s: snap.map(|s| s.0 as f32),
             master_silence_width_s: snap.map(|s| s.1 as f32),
             gap_s,
+            effective_cut_master_s: None,
         });
     }
     rows
@@ -533,17 +546,22 @@ mod tests {
     fn json_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report.json");
-        let report = OffsetMapReport::build(
+        let mut report = OffsetMapReport::build(
             fake_summary(PathBuf::from("/tmp/out.mkv")),
             &fake_map(),
             &[],
             30.0,
         );
+        report.apply_effective_cuts(&[305.42]);
         write_report(&path, &report).unwrap();
         let parsed: serde_json::Value =
             serde_json::from_reader(std::fs::File::open(&path).unwrap()).unwrap();
         assert_eq!(parsed["summary"]["segments"], 4);
         assert_eq!(parsed["segments"].as_array().unwrap().len(), 2);
+        let eff = parsed["boundaries"][0]["effective_cut_master_s"]
+            .as_f64()
+            .expect("effective_cut_master_s must serialize when populated");
+        assert!((eff - 305.42).abs() < 1e-3);
     }
 
     #[test]
