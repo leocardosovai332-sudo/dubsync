@@ -1,4 +1,7 @@
-use super::gcc_phat::{PhatEngine, PhatResult, PhatWorkspace};
+use super::gcc_phat::{
+    PhatEngine, PhatResult, PhatWorkspace, FAST_PROBE_DRIFT_S, FAST_PROBE_MIN_WINDOW_S,
+    FAST_PROBE_WINDOW_S,
+};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,6 +38,18 @@ const NARROW_MAX_DEV_FROM_PRED_S: f32 = 0.25;
 /// Edge guard (seconds) inside the narrow search slice: if the winning peak sits
 /// within this margin of a non-EOF slice boundary, fall back to the full search.
 const NARROW_EDGE_MARGIN_S: f32 = 0.25;
+
+/// Tight lock requirements on the last two consecutive anchors to enable the
+/// 8.0 s Fast Lock-Probe outside the opening 90 s (`anchor_center_s >= 90.0`).
+const FAST_PROBE_SEED_MIN_CONF: f32 = 10.0;
+const FAST_PROBE_SEED_AGREE_TOL_S: f32 = 0.035;
+
+/// Strict acceptance gates for the 8.0 s Fast Lock-Probe (`expected_offset ± 1.5 s`).
+/// Any failure transparently falls back to the full `window_s` narrow/wide path.
+const FAST_PROBE_ACCEPT_CONF: f32 = 12.0;
+const FAST_PROBE_MIN_PEAK_TO_SECOND: f32 = 2.2;
+const FAST_PROBE_EDGE_MARGIN_S: f32 = 0.200;
+const FAST_PROBE_MAX_DEV_FROM_PRED_S: f32 = 0.15;
 
 /// Opening/recap horizon (seconds) where denser correlation sampling is applied
 /// automatically so short 10–25 s cold opens and recaps are resolved accurately
@@ -76,6 +91,8 @@ impl AnchorPoint {
 pub struct SlidingStats {
     pub total_windows: usize,
     pub opening_windows: usize,
+    pub fast_probe_hits: usize,
+    pub fast_probe_fallbacks: usize,
     pub narrow_hits: usize,
     pub wide_fallbacks: usize,
     pub wide_direct: usize,
@@ -222,6 +239,25 @@ fn build_window_schedule(
     schedule
 }
 
+/// Predict the next donor offset (in samples) for the 8.0 s Fast Lock-Probe
+/// when the last two consecutive anchors are tightly locked (`conf >= 10.0` and
+/// `|off_1 - off_2| <= 35 ms`).
+fn predict_fast_probe_offset_samps(anchors: &[AnchorPoint], sr: f32) -> Option<i64> {
+    if anchors.len() < 2 {
+        return None;
+    }
+    let prev2 = anchors[anchors.len() - 2];
+    let prev1 = anchors[anchors.len() - 1];
+    if prev1.confidence >= FAST_PROBE_SEED_MIN_CONF
+        && prev2.confidence >= FAST_PROBE_SEED_MIN_CONF
+        && (prev1.offset_s - prev2.offset_s).abs() <= FAST_PROBE_SEED_AGREE_TOL_S
+    {
+        Some((f64::from(prev1.offset_s) * f64::from(sr)).round() as i64)
+    } else {
+        None
+    }
+}
+
 /// Predict the next donor offset (in samples) when the last two consecutive
 /// anchors are both high-confidence and agree within `PREDICT_AGREE_TOL_S` (~50 ms).
 fn predict_offset_samps(anchors: &[AnchorPoint], sr: f32) -> Option<i64> {
@@ -277,6 +313,8 @@ pub fn correlate_sliding(
     tracing::info!(
         total_windows = stats.total_windows,
         opening_windows = stats.opening_windows,
+        fast_probe_hits = stats.fast_probe_hits,
+        fast_probe_fallbacks = stats.fast_probe_fallbacks,
         narrow_hits = stats.narrow_hits,
         wide_fallbacks = stats.wide_fallbacks,
         wide_direct = stats.wide_direct,
@@ -313,6 +351,10 @@ pub(crate) fn correlate_sliding_with_stats(
     let drift_samps = (max_drift_s * sr).round() as usize;
     let narrow_drift_samps = (NARROW_DRIFT_S.min(max_drift_s) * sr).round() as usize;
     let req_edge_margin = (NARROW_EDGE_MARGIN_S * sr).round() as usize;
+    let probe_samps = (FAST_PROBE_WINDOW_S * sr).round().max(1.0) as usize;
+    let probe_drift_samps = (FAST_PROBE_DRIFT_S.min(max_drift_s) * sr).round() as usize;
+    let probe_donor_samps = probe_samps + 2 * probe_drift_samps;
+    let probe_edge_margin = (FAST_PROBE_EDGE_MARGIN_S * sr).round() as usize;
 
     let steady_chunk_size = rayon::current_num_threads().max(1) * 2;
     let bootstrap_chunk_size = rayon::current_num_threads().clamp(2, 4);
@@ -321,6 +363,8 @@ pub(crate) fn correlate_sliding_with_stats(
     let mut seed_offset_samps: i64 = 0;
 
     let done = AtomicUsize::new(0);
+    let fast_probe_hits = AtomicUsize::new(0);
+    let fast_probe_fallbacks = AtomicUsize::new(0);
     let narrow_hits = AtomicUsize::new(0);
     let wide_fallbacks = AtomicUsize::new(0);
     let wide_direct = AtomicUsize::new(0);
@@ -377,7 +421,12 @@ pub(crate) fn correlate_sliding_with_stats(
             } else {
                 None
             };
-            let chunk_len = if predicted_offset.is_some() {
+            let fast_probe_pred = if enable_predictive && wide_engine.has_probe() {
+                predict_fast_probe_offset_samps(&anchors, sr)
+            } else {
+                None
+            };
+            let chunk_len = if predicted_offset.is_some() || fast_probe_pred.is_some() {
                 steady_chunk_size
             } else {
                 bootstrap_chunk_size
@@ -393,6 +442,79 @@ pub(crate) fn correlate_sliding_with_stats(
                         let master_slice =
                             &master[spec.master_start..spec.master_start + spec.window_samps];
                         let ws = guard.ws.as_mut().expect("FFT workspace lives until Drop");
+
+                        // 0. Fast Lock-Probe (8.0 s centered sub-window, expected_offset ± 1.5 s):
+                        //    ONLY outside the opening 90 s (`anchor_center_s >= 90.0`), when the
+                        //    previous two consecutive anchors are tightly locked (conf >= 10, |Δ| <= 35 ms).
+                        //    Reuses the preallocated probe FFT plan and existing PhatWorkspace (0 allocs).
+                        let anchor_center_s = (spec.master_start as f64
+                            + spec.window_samps as f64 * 0.5)
+                            / f64::from(sr);
+                        if !spec.is_opening
+                            && anchor_center_s >= f64::from(OPENING_DENSE_LIMIT_S)
+                            && spec.window_s >= FAST_PROBE_MIN_WINDOW_S
+                            && spec.window_samps >= probe_samps
+                        {
+                            if let Some(pred_samps) = fast_probe_pred {
+                                let probe_master_start =
+                                    spec.master_start + (spec.window_samps - probe_samps) / 2;
+                                let probe_master_slice =
+                                    &master[probe_master_start..probe_master_start + probe_samps];
+                                let probe_target: i64 = probe_master_start as i64 + pred_samps
+                                    - probe_drift_samps as i64;
+                                let probe_start = probe_target.max(0) as usize;
+                                let probe_end =
+                                    (probe_start + probe_donor_samps).min(donor.len());
+
+                                if probe_end > probe_start + probe_samps {
+                                    let probe_slice = &donor[probe_start..probe_end];
+                                    if let Some(res) = wide_engine.locate_probe(
+                                        probe_master_slice,
+                                        probe_slice,
+                                        ws,
+                                    ) {
+                                        let max_k = probe_slice.len() - probe_samps;
+                                        let left_ok = probe_start == 0
+                                            || res.donor_offset_in_slice > probe_edge_margin;
+                                        let right_ok = probe_end == donor.len()
+                                            || res
+                                                .donor_offset_in_slice
+                                                .saturating_add(probe_edge_margin)
+                                                < max_k;
+                                        let donor_index = probe_start as f64
+                                            + f64::from(res.donor_offset_exact);
+                                        let offset_samps =
+                                            donor_index - probe_master_start as f64;
+                                        let offset_s =
+                                            (offset_samps / f64::from(sr)) as f32;
+                                        let pred_offset_s =
+                                            (pred_samps as f64 / f64::from(sr)) as f32;
+                                        let near_pred = (offset_s - pred_offset_s).abs()
+                                            <= FAST_PROBE_MAX_DEV_FROM_PRED_S;
+
+                                        if res.confidence >= FAST_PROBE_ACCEPT_CONF
+                                            && res.peak_to_second_ratio
+                                                >= FAST_PROBE_MIN_PEAK_TO_SECOND
+                                            && left_ok
+                                            && right_ok
+                                            && near_pred
+                                        {
+                                            fast_probe_hits.fetch_add(1, Ordering::Relaxed);
+                                            report(&done);
+                                            return AnchorPoint {
+                                                master_time_s: (spec.master_start as f64
+                                                    / f64::from(sr))
+                                                    as f32,
+                                                offset_s,
+                                                confidence: res.confidence,
+                                                window_s: spec.window_s,
+                                            };
+                                        }
+                                        fast_probe_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
 
                         // 1. Try predictive narrow-window FFT when we have a stable offset
                         //    predictor and a strictly smaller narrow FFT plan.
@@ -493,6 +615,8 @@ pub(crate) fn correlate_sliding_with_stats(
     let stats = SlidingStats {
         total_windows,
         opening_windows: opening_end,
+        fast_probe_hits: fast_probe_hits.into_inner(),
+        fast_probe_fallbacks: fast_probe_fallbacks.into_inner(),
         narrow_hits: narrow_hits.into_inner(),
         wide_fallbacks: wide_fallbacks.into_inner(),
         wide_direct: wide_direct.into_inner(),
@@ -668,6 +792,86 @@ mod tests {
                 assert!(
                     (p.offset_s - w.offset_s).abs() < 0.005,
                     "predictive {:.4} != wide {:.4} at {start}s",
+                    p.offset_s,
+                    w.offset_s
+                );
+            }
+        }
+    }
+
+    /// Part B2 / Part C mandatory test:
+    /// Verifies that the 8.0 s Fast Lock-Probe activates strictly outside the opening
+    /// 90 s (`t >= 90s`), matches full-window offsets in steady segments, and falls back
+    /// immediately without error when a commercial jump of >= 0.5 s occurs.
+    #[test]
+    fn fast_lock_probe_matches_full_window_and_falls_back_on_jump() {
+        let sr = 2_000u32;
+        let total_s = 220usize;
+        let cut_s = 150usize;
+        let master_n = total_s * sr as usize;
+        let cut_samp = cut_s * sr as usize;
+        let off_a_s = 1.0_f32;
+        let off_b_s = 1.85_f32; // +0.85 s commercial jump (>= 0.5 s)
+        let off_a_samp = (off_a_s * sr as f32).round() as usize;
+        let off_b_samp = (off_b_s * sr as f32).round() as usize;
+
+        let mut rng = StdRng::seed_from_u64(0x5A17_BEEF);
+        let master: Vec<f32> = (0..master_n)
+            .map(|_| rng.gen_range(-0.5_f32..0.5))
+            .collect();
+
+        let donor_n = master_n + off_b_samp + 4 * sr as usize;
+        let mut donor: Vec<f32> = (0..donor_n).map(|_| rng.gen_range(-0.03_f32..0.03)).collect();
+        for i in 0..cut_samp {
+            donor[off_a_samp + i] += master[i];
+        }
+        for i in cut_samp..master_n {
+            donor[off_b_samp + i] += master[i];
+        }
+
+        // window_s = 16.0 (>= 14.0) preallocates the 8.0 s Fast Lock-Probe plan.
+        let (pred_anchors, pred_stats) =
+            correlate_sliding_with_stats(&master, &donor, sr, 16.0, 8.0, 12.0, true, &|_| {});
+        let (wide_anchors, wide_stats) =
+            correlate_sliding_with_stats(&master, &donor, sr, 16.0, 8.0, 12.0, false, &|_| {});
+
+        assert_eq!(pred_anchors.len(), wide_anchors.len());
+        assert_eq!(wide_stats.fast_probe_hits, 0);
+        assert!(
+            pred_stats.fast_probe_hits > 0,
+            "8.0s Fast Lock-Probe should fire on steady anchors at t >= 90s: {pred_stats:?}"
+        );
+        assert!(
+            pred_stats.fast_probe_fallbacks > 0,
+            "commercial jump (+0.85s >= 0.5s) must trigger immediate probe fallback: {pred_stats:?}"
+        );
+
+        for (p, w) in pred_anchors.iter().zip(wide_anchors.iter()) {
+            let start = p.master_time_s;
+            let end = start + p.window_s;
+            if end <= cut_s as f32 {
+                assert!(p.confidence >= MIN_CONF_FOR_SEED, "pre-cut low conf at {start}s");
+                assert!(
+                    (p.offset_s - off_a_s).abs() < 0.01,
+                    "pre-cut offset {:.4} != {off_a_s} at {start}s",
+                    p.offset_s
+                );
+                assert!(
+                    (p.offset_s - w.offset_s).abs() < 0.005,
+                    "probe/pred {:.4} != wide {:.4} at {start}s",
+                    p.offset_s,
+                    w.offset_s
+                );
+            } else if start >= cut_s as f32 {
+                assert!(p.confidence >= MIN_CONF_FOR_SEED, "post-cut low conf at {start}s");
+                assert!(
+                    (p.offset_s - off_b_s).abs() < 0.01,
+                    "post-cut offset {:.4} != {off_b_s} at {start}s",
+                    p.offset_s
+                );
+                assert!(
+                    (p.offset_s - w.offset_s).abs() < 0.005,
+                    "probe/pred {:.4} != wide {:.4} at {start}s",
                     p.offset_s,
                     w.offset_s
                 );

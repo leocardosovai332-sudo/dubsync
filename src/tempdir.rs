@@ -14,23 +14,38 @@ enum WorkspaceInner {
     Persistent(PathBuf),
 }
 
+/// Returns true if `path` resides on Android's slow FUSE/sdcardfs shared storage
+/// (`/storage/emulated/...` or `/sdcard/...`), where intermediate audio extraction
+/// and pre-mux files must never be written.
+fn is_android_fuse_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with("/storage/emulated/")
+        || s == "/storage/emulated"
+        || s.starts_with("/sdcard/")
+        || s == "/sdcard"
+}
+
 impl Workspace {
     pub fn new(custom_root: Option<&Path>, keep_temp: bool) -> Result<Self> {
-        let inner = match custom_root {
-            Some(root) => {
-                std::fs::create_dir_all(root)?;
-                let td = tempfile::Builder::new()
-                    .prefix("dubsync-")
-                    .tempdir_in(root)?;
-                WorkspaceInner::Owned(td)
+        let native_tmp = std::env::temp_dir();
+        let effective_root = match custom_root {
+            Some(root) if is_android_fuse_path(root) => {
+                tracing::warn!(
+                    requested = %root.display(),
+                    fallback = %native_tmp.display(),
+                    "ignoring Android FUSE temp_dir — isolating intermediates in native $TMPDIR"
+                );
+                native_tmp.as_path()
             }
-            None => {
-                let td = tempfile::Builder::new().prefix("dubsync-").tempdir()?;
-                WorkspaceInner::Owned(td)
-            }
+            Some(root) => root,
+            None => native_tmp.as_path(),
         };
+        std::fs::create_dir_all(effective_root)?;
+        let td = tempfile::Builder::new()
+            .prefix("dubsync-")
+            .tempdir_in(effective_root)?;
         Ok(Self {
-            inner,
+            inner: WorkspaceInner::Owned(td),
             keep: keep_temp,
         })
     }

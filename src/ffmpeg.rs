@@ -1,9 +1,10 @@
+use crate::audio::wav::PcmBlockSink;
 use crate::cli::DubCodec;
 use crate::error::{DubsyncError, Result};
 use crate::sync::SyncedDub;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, ChildStdin, Stdio};
 
 /// Where the extracted PCM WAVs live.
 #[derive(Debug, Clone)]
@@ -42,8 +43,26 @@ pub struct ExtractedDonorSub {
 
 /// Extract one mono f32le WAV at `anchor_rate` Hz, suitable for FFT correlation.
 pub fn extract_anchor(src: &Path, stream_index: u32, anchor_rate: u32, out: &Path) -> Result<()> {
-    let status = crate::binpath::ffmpeg_command()
-        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+    extract_anchor_with_threads(src, stream_index, anchor_rate, out, None)
+}
+
+/// Extract one mono f32le WAV at `anchor_rate` Hz, optionally pinning FFmpeg's
+/// `-threads` count (e.g. `Some(2)` during concurrent master + donor extraction).
+/// Passes `-vn -sn -dn` at the input level so heavy H.265/H.264 video parsers
+/// are never initialized.
+pub fn extract_anchor_with_threads(
+    src: &Path,
+    stream_index: u32,
+    anchor_rate: u32,
+    out: &Path,
+    threads: Option<u32>,
+) -> Result<()> {
+    let mut cmd = crate::binpath::ffmpeg_command();
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]);
+    if let Some(n) = threads {
+        cmd.args(["-threads", &n.to_string()]);
+    }
+    cmd.args(["-vn", "-sn", "-dn", "-i"])
         .arg(src)
         .args([
             "-map",
@@ -60,9 +79,9 @@ pub fn extract_anchor(src: &Path, stream_index: u32, anchor_rate: u32, out: &Pat
             "-f",
             "wav",
         ])
-        .arg(out)
-        .output()?;
+        .arg(out);
 
+    let status = cmd.output()?;
     if !status.status.success() {
         return Err(DubsyncError::FfmpegFailed {
             stderr: String::from_utf8_lossy(&status.stderr).into_owned(),
@@ -85,8 +104,28 @@ pub fn extract_donor_tracks_single_pass(
     anchor_out: &Path,
     dub_outputs: &[DonorDubOutput<'_>],
 ) -> Result<()> {
+    extract_donor_tracks_single_pass_with_threads(
+        src,
+        anchor_stream_index,
+        anchor_rate,
+        anchor_out,
+        dub_outputs,
+        None,
+    )
+}
+
+/// Same as [`extract_donor_tracks_single_pass`], with an optional `-threads` cap
+/// for concurrent master + donor extraction and input-level `-vn -sn -dn`.
+pub fn extract_donor_tracks_single_pass_with_threads(
+    src: &Path,
+    anchor_stream_index: u32,
+    anchor_rate: u32,
+    anchor_out: &Path,
+    dub_outputs: &[DonorDubOutput<'_>],
+    threads: Option<u32>,
+) -> Result<()> {
     if dub_outputs.is_empty() {
-        return extract_anchor(src, anchor_stream_index, anchor_rate, anchor_out);
+        return extract_anchor_with_threads(src, anchor_stream_index, anchor_rate, anchor_out, threads);
     }
 
     // Refuse duplicate destination paths (two FFmpeg outputs writing the same
@@ -105,8 +144,11 @@ pub fn extract_donor_tracks_single_pass(
     }
 
     let mut cmd = crate::binpath::ffmpeg_command();
-    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(src);
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]);
+    if let Some(n) = threads {
+        cmd.args(["-threads", &n.to_string()]);
+    }
+    cmd.args(["-vn", "-sn", "-dn", "-i"]).arg(src);
 
     // Output 0: mono f32le anchor WAV at `anchor_rate`.
     cmd.args([
@@ -281,11 +323,17 @@ pub fn remux(
     }
     let synced_first_idx = audio_idx;
     let codec_name = dub_codec.ffmpeg_name();
-    for (i, bitrate) in bitrate_per_dub_kbps.iter().enumerate() {
+    for (i, (d, bitrate)) in synced.iter().zip(bitrate_per_dub_kbps.iter()).enumerate() {
         let n = synced_first_idx + i;
-        cmd.args([format!("-c:a:{n}").as_str(), codec_name]);
-        if let Some(kbps) = bitrate {
-            cmd.args([format!("-b:a:{n}").as_str(), &format!("{kbps}k")]);
+        if d.synced.pre_encoded {
+            // Track was already encoded directly via PipeAudioEncoder during splice;
+            // stream-copy into the final MKV without a second encode pass.
+            cmd.args([format!("-c:a:{n}").as_str(), "copy"]);
+        } else {
+            cmd.args([format!("-c:a:{n}").as_str(), codec_name]);
+            if let Some(kbps) = bitrate {
+                cmd.args([format!("-b:a:{n}").as_str(), &format!("{kbps}k")]);
+            }
         }
     }
 
@@ -459,7 +507,17 @@ pub fn remux(
 /// Extract one dub track at native sample rate / channel layout as f32le PCM.
 pub fn extract_dub(src: &Path, stream_index: u32, out: &Path) -> Result<()> {
     let status = crate::binpath::ffmpeg_command()
-        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-vn",
+            "-sn",
+            "-dn",
+            "-i",
+        ])
         .arg(src)
         .args([
             "-map",
@@ -737,6 +795,236 @@ pub fn adjust_fps_wav(
 
     progress(1.0);
     Ok(method)
+}
+
+/// Pipe buffer size (`1 MiB`) for streaming raw PCM blocks directly into FFmpeg `stdin`.
+const PIPE_ENCODER_BUF_BYTES: usize = 1024 * 1024;
+/// Batch size (`64 KiB`, multiple of 4) for LE float conversion and silence writes.
+const PIPE_BATCH_BYTES: usize = 64 * 1024;
+const PIPE_BATCH_SAMPLES: usize = PIPE_BATCH_BYTES / 4;
+
+/// Streaming FFmpeg audio encoder fed directly via `pipe:0` (`Stdio::piped()`),
+/// eliminating giant temporary WAV/RF64 files on disk for AC3/E-AC3/AAC/FLAC outputs.
+///
+/// Drains `stderr` on a dedicated lightweight thread while PCM streams into `stdin`,
+/// guaranteeing that the child process can never deadlock on a full pipe buffer on
+/// Android/Linux and always surfaces the full FFmpeg diagnostic on failure.
+pub struct PipeAudioEncoder {
+    child: Option<Child>,
+    stdin: Option<BufWriter<ChildStdin>>,
+    stderr_thread: Option<std::thread::JoinHandle<String>>,
+    channels: u64,
+    byte_buf: Vec<u8>,
+}
+
+impl PipeAudioEncoder {
+    /// Spawn FFmpeg reading raw interleaved `f32le` PCM from `pipe:0` at
+    /// `sample_rate` Hz / `channels` channels and encoding into `out_path`
+    /// (which should live inside the `$TMPDIR` workspace).
+    ///
+    /// Optional `audio_filter` injects `-af <filter>` (e.g. `atempo`/`asetrate`/
+    /// `rubberband`) directly into the encoder command when requested.
+    pub fn spawn(
+        sample_rate: u32,
+        channels: u16,
+        codec: DubCodec,
+        bitrate_kbps: Option<u32>,
+        audio_filter: Option<&str>,
+        out_path: &Path,
+    ) -> Result<Self> {
+        let mut cmd = crate::binpath::ffmpeg_command();
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "f32le",
+            "-ar",
+            &sample_rate.to_string(),
+            "-ac",
+            &channels.to_string(),
+            "-i",
+            "pipe:0",
+            "-vn",
+            "-sn",
+            "-dn",
+        ]);
+        if let Some(af) = audio_filter {
+            if !af.is_empty() {
+                cmd.args(["-af", af]);
+            }
+        }
+        cmd.args(["-c:a", codec.ffmpeg_name()]);
+        if let Some(kbps) = bitrate_kbps {
+            cmd.args(["-b:a", &format!("{kbps}k")]);
+        }
+        cmd.args(["-f", codec.temp_container_format()])
+            .arg(out_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        tracing::info!(
+            codec = codec.ffmpeg_name(),
+            bitrate_kbps = ?bitrate_kbps,
+            sample_rate,
+            channels,
+            out = %out_path.display(),
+            "spawning streaming pipe audio encoder"
+        );
+
+        let mut child = cmd.spawn()?;
+        let child_stdin = child.stdin.take().ok_or_else(|| DubsyncError::FfmpegFailed {
+            stderr: "failed to capture ffmpeg stdin pipe".into(),
+        })?;
+        let stderr_thread = child.stderr.take().map(|mut stderr| {
+            std::thread::Builder::new()
+                .name("dubsync-ffmpeg-pipe-stderr".into())
+                .spawn(move || {
+                    let mut buf = String::new();
+                    let _ = stderr.read_to_string(&mut buf);
+                    buf
+                })
+                .expect("spawn ffmpeg stderr drain thread")
+        });
+
+        Ok(Self {
+            child: Some(child),
+            stdin: Some(BufWriter::with_capacity(PIPE_ENCODER_BUF_BYTES, child_stdin)),
+            stderr_thread,
+            channels: channels as u64,
+            byte_buf: vec![0u8; PIPE_BATCH_BYTES],
+        })
+    }
+
+    fn handle_write_error(&mut self, io_err: std::io::Error) -> DubsyncError {
+        drop(self.stdin.take());
+        let mut stderr_text = String::new();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            if let Ok(s) = handle.join() {
+                stderr_text = s;
+            }
+        }
+        if !stderr_text.trim().is_empty() {
+            DubsyncError::FfmpegFailed {
+                stderr: stderr_text,
+            }
+        } else {
+            io_err.into()
+        }
+    }
+
+    fn write_all_checked(&mut self, bytes: &[u8]) -> Result<()> {
+        let res = match self.stdin.as_mut() {
+            Some(w) => w.write_all(bytes),
+            None => {
+                return Err(DubsyncError::FfmpegFailed {
+                    stderr: "pipe audio encoder stdin already closed".into(),
+                });
+            }
+        };
+        if let Err(io_err) = res {
+            return Err(self.handle_write_error(io_err));
+        }
+        Ok(())
+    }
+}
+
+impl PcmBlockSink for PipeAudioEncoder {
+    fn write_raw_le_f32_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        debug_assert_eq!(bytes.len() % 4, 0);
+        self.write_all_checked(bytes)
+    }
+
+    fn write_samples(&mut self, samples: &[f32]) -> Result<()> {
+        for chunk in samples.chunks(PIPE_BATCH_SAMPLES) {
+            let n_bytes = chunk.len() * 4;
+            for (dst, &s) in self.byte_buf[..n_bytes]
+                .chunks_exact_mut(4)
+                .zip(chunk.iter())
+            {
+                dst.copy_from_slice(&s.to_le_bytes());
+            }
+            let res = match self.stdin.as_mut() {
+                Some(w) => w.write_all(&self.byte_buf[..n_bytes]),
+                None => {
+                    return Err(DubsyncError::FfmpegFailed {
+                        stderr: "pipe audio encoder stdin already closed".into(),
+                    });
+                }
+            };
+            if let Err(io_err) = res {
+                return Err(self.handle_write_error(io_err));
+            }
+        }
+        Ok(())
+    }
+
+    fn write_silence_frames(&mut self, frame_count: usize) -> Result<()> {
+        static ZEROS: [u8; PIPE_BATCH_BYTES] = [0u8; PIPE_BATCH_BYTES];
+        let mut remaining_bytes = (frame_count as u64)
+            .saturating_mul(self.channels)
+            .saturating_mul(4);
+        while remaining_bytes > 0 {
+            let chunk = (ZEROS.len() as u64).min(remaining_bytes) as usize;
+            self.write_all_checked(&ZEROS[..chunk])?;
+            remaining_bytes -= chunk as u64;
+        }
+        Ok(())
+    }
+
+    fn finalize(mut self) -> Result<()> {
+        let flush_res = if let Some(mut w) = self.stdin.take() {
+            let r = w.flush();
+            drop(w);
+            r
+        } else {
+            Ok(())
+        };
+
+        let status = match self.child.take() {
+            Some(mut child) => child.wait()?,
+            None => {
+                return Err(DubsyncError::FfmpegFailed {
+                    stderr: "pipe audio encoder child already waited".into(),
+                });
+            }
+        };
+        let stderr_text = self
+            .stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        if !status.success() {
+            return Err(DubsyncError::FfmpegFailed {
+                stderr: if stderr_text.trim().is_empty() {
+                    format!("ffmpeg pipe encoder exited with status {status}")
+                } else {
+                    stderr_text
+                },
+            });
+        }
+        flush_res?;
+        Ok(())
+    }
+}
+
+impl Drop for PipeAudioEncoder {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[cfg(test)]

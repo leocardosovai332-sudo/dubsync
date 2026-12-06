@@ -42,6 +42,14 @@ pub struct PhatResult {
     pub peak_to_second_ratio: f32,
 }
 
+/// Minimum full correlation window duration (seconds) for preallocating the
+/// 8.0 s Fast Lock-Probe FFT plan inside [`PhatEngine`].
+pub const FAST_PROBE_MIN_WINDOW_S: f32 = 14.0;
+/// Sub-window length (seconds) of the Fast Lock-Probe.
+pub const FAST_PROBE_WINDOW_S: f32 = 8.0;
+/// Half-width (seconds) of the Fast Lock-Probe donor search window (`±1.5 s`).
+pub const FAST_PROBE_DRIFT_S: f32 = 1.5;
+
 /// Reusable per-thread scratch buffers for [`PhatEngine`].
 ///
 /// Using real-to-complex (`R2C`) and complex-to-real (`C2R`) transforms halves
@@ -66,9 +74,8 @@ impl PhatWorkspace {
     }
 }
 
-/// Reusable forward R2C + inverse C2R real FFT pair sized for one (master, donor)
-/// length pair. Build once; share across rayon workers (`realfft` plans are `Sync`).
-pub struct PhatEngine {
+/// Internal real-FFT plan pair (R2C + C2R) for one FFT length.
+struct FftPlan {
     n: usize,
     spec_len: usize,
     sample_rate: u32,
@@ -78,8 +85,8 @@ pub struct PhatEngine {
     c2r: Arc<dyn ComplexToReal<f32>>,
 }
 
-impl PhatEngine {
-    pub fn new(master_len: usize, donor_len: usize, sample_rate: u32) -> Self {
+impl FftPlan {
+    fn new(master_len: usize, donor_len: usize, sample_rate: u32) -> Self {
         // Linear (non-circular) cross-correlation needs N >= master_len + donor_len - 1.
         // realfft requires an even FFT length (>= 2).
         let need = master_len + donor_len;
@@ -100,27 +107,11 @@ impl PhatEngine {
         }
     }
 
-    pub fn fft_len(&self) -> usize {
-        self.n
-    }
-
-    pub fn spectrum_len(&self) -> usize {
-        self.spec_len
-    }
-
-    pub fn scratch_len(&self) -> usize {
+    fn scratch_len(&self) -> usize {
         self.r2c.get_scratch_len().max(self.c2r.get_scratch_len())
     }
 
-    pub fn make_workspace(&self) -> PhatWorkspace {
-        PhatWorkspace::new(self.n, self.spec_len, self.scratch_len())
-    }
-
-    /// Precompute the forward R2C spectrum of a `master` window into `master_spec`.
-    ///
-    /// Call this once and pass `master_spec` to [`Self::locate_with_master_spectrum`]
-    /// whenever the same master window is correlated against multiple donor slices.
-    pub fn prepare_master_spectrum(
+    fn prepare_master_spectrum(
         &self,
         master: &[f32],
         time_buf: &mut Vec<f32>,
@@ -145,9 +136,7 @@ impl PhatEngine {
             .expect("realfft forward R2C length mismatch");
     }
 
-    /// Correlate a precomputed `master_spec` (from [`Self::prepare_master_spectrum`])
-    /// against `donor`, reusing caller-owned `time_buf`, `donor_spec`, and `scratch`.
-    pub fn locate_with_master_spectrum(
+    fn locate_with_master_spectrum(
         &self,
         master_len: usize,
         master_spec: &[Complex<f32>],
@@ -262,9 +251,7 @@ impl PhatEngine {
         }
     }
 
-    /// Locate `master` inside `donor`. `donor.len()` must be `>= master.len()`.
-    /// Returns the donor-relative starting index of the best match.
-    pub fn locate(&self, master: &[f32], donor: &[f32], ws: &mut PhatWorkspace) -> PhatResult {
+    fn locate(&self, master: &[f32], donor: &[f32], ws: &mut PhatWorkspace) -> PhatResult {
         self.prepare_master_spectrum(master, &mut ws.time_buf, &mut ws.spec_b, &mut ws.scratch);
         self.locate_with_master_spectrum(
             master.len(),
@@ -274,6 +261,121 @@ impl PhatEngine {
             &mut ws.spec_a,
             &mut ws.scratch,
         )
+    }
+}
+
+/// Reusable forward R2C + inverse C2R real FFT pair sized for one (master, donor)
+/// length pair, plus an optional preallocated 8.0 s Fast Lock-Probe plan when
+/// `window_s >= 14.0`. Build once; share across rayon workers (`realfft` plans are `Sync`).
+pub struct PhatEngine {
+    main: FftPlan,
+    probe: Option<FftPlan>,
+}
+
+impl PhatEngine {
+    pub fn new(master_len: usize, donor_len: usize, sample_rate: u32) -> Self {
+        let main = FftPlan::new(master_len, donor_len, sample_rate);
+        let window_s = master_len as f32 / sample_rate.max(1) as f32;
+        let probe = if window_s >= FAST_PROBE_MIN_WINDOW_S {
+            let sr = sample_rate as f32;
+            let probe_master_len = (FAST_PROBE_WINDOW_S * sr).round().max(1.0) as usize;
+            let probe_drift_samps = (FAST_PROBE_DRIFT_S * sr).round() as usize;
+            let probe_donor_len = probe_master_len + 2 * probe_drift_samps;
+            let probe_n = (probe_master_len + probe_donor_len)
+                .next_power_of_two()
+                .max(2);
+            if probe_n < main.n {
+                Some(FftPlan::new(probe_master_len, probe_donor_len, sample_rate))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Self { main, probe }
+    }
+
+    pub fn fft_len(&self) -> usize {
+        self.main.n
+    }
+
+    pub fn spectrum_len(&self) -> usize {
+        self.main.spec_len
+    }
+
+    pub fn scratch_len(&self) -> usize {
+        let probe_scratch = self.probe.as_ref().map_or(0, FftPlan::scratch_len);
+        self.main.scratch_len().max(probe_scratch)
+    }
+
+    pub fn has_probe(&self) -> bool {
+        self.probe.is_some()
+    }
+
+    pub fn probe_fft_len(&self) -> Option<usize> {
+        self.probe.as_ref().map(|p| p.n)
+    }
+
+    pub fn make_workspace(&self) -> PhatWorkspace {
+        PhatWorkspace::new(self.main.n, self.main.spec_len, self.scratch_len())
+    }
+
+    /// Precompute the forward R2C spectrum of a `master` window into `master_spec`.
+    ///
+    /// Call this once and pass `master_spec` to [`Self::locate_with_master_spectrum`]
+    /// whenever the same master window is correlated against multiple donor slices.
+    pub fn prepare_master_spectrum(
+        &self,
+        master: &[f32],
+        time_buf: &mut Vec<f32>,
+        master_spec: &mut Vec<Complex<f32>>,
+        scratch: &mut Vec<Complex<f32>>,
+    ) {
+        self.main
+            .prepare_master_spectrum(master, time_buf, master_spec, scratch);
+    }
+
+    /// Correlate a precomputed `master_spec` (from [`Self::prepare_master_spectrum`])
+    /// against `donor`, reusing caller-owned `time_buf`, `donor_spec`, and `scratch`.
+    pub fn locate_with_master_spectrum(
+        &self,
+        master_len: usize,
+        master_spec: &[Complex<f32>],
+        donor: &[f32],
+        time_buf: &mut Vec<f32>,
+        donor_spec: &mut Vec<Complex<f32>>,
+        scratch: &mut Vec<Complex<f32>>,
+    ) -> PhatResult {
+        self.main.locate_with_master_spectrum(
+            master_len,
+            master_spec,
+            donor,
+            time_buf,
+            donor_spec,
+            scratch,
+        )
+    }
+
+    /// Locate `master` inside `donor`. `donor.len()` must be `>= master.len()`.
+    /// Returns the donor-relative starting index of the best match.
+    pub fn locate(&self, master: &[f32], donor: &[f32], ws: &mut PhatWorkspace) -> PhatResult {
+        self.main.locate(master, donor, ws)
+    }
+
+    /// Run the preallocated 8.0 s Fast Lock-Probe plan reusing the existing
+    /// per-thread [`PhatWorkspace`] buffers (zero heap allocations per anchor).
+    /// Returns `None` if this engine has no probe plan or the slice exceeds its FFT size.
+    pub fn locate_probe(
+        &self,
+        master: &[f32],
+        donor: &[f32],
+        ws: &mut PhatWorkspace,
+    ) -> Option<PhatResult> {
+        let plan = self.probe.as_ref()?;
+        if donor.len() < master.len() || master.len() + donor.len() > plan.n {
+            return None;
+        }
+        Some(plan.locate(master, donor, ws))
     }
 }
 

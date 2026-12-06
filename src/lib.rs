@@ -274,6 +274,12 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         gap_fill_max_ratio: cfg.gap_fill_max_ratio,
         gap_fill_silence_fade_ms: cfg.gap_fill_silence_fade_ms,
         keep_tail: cfg.keep_tail,
+        master_anchor_wav: Some(anchors.master_anchor_wav.clone()),
+        direct_encode: Some(sync::DirectEncodeConfig {
+            codec: cfg.dub_codec,
+            bitrate_override_kbps: cfg.dub_bitrate_kbps,
+            audio_filter: None,
+        }),
     };
     let synced = match sync::apply_to_dubs(
         &dubs,
@@ -885,79 +891,102 @@ fn extract_anchors_and_maybe_dubs(
     let master_anchor_wav = ws.child(&format!("master_anchor_{}.wav", cfg.master_anchor_track));
     let donor_anchor_wav = ws.child(&format!("donor_anchor_{}.wav", cfg.donor_anchor_track));
 
-    tracing::info!(out = %master_anchor_wav.display(), "extracting master anchor");
-    ffmpeg::extract_anchor(
-        &cfg.master_file,
-        cfg.master_anchor_track,
-        cfg.anchor_rate,
-        &master_anchor_wav,
-    )
-    .context("extract master anchor")?;
+    // Extract master anchor and donor (single-pass anchor + dubs) concurrently
+    // on two distinct input MKVs using `-threads 2` each to share ARM64 cores
+    // cleanly without context-switch thrashing.
+    let (master_res, donor_res) = std::thread::scope(|scope| {
+        let master_out = master_anchor_wav.as_path();
+        let master_handle = scope.spawn(move || -> Result<()> {
+            tracing::info!(out = %master_out.display(), "extracting master anchor");
+            ffmpeg::extract_anchor_with_threads(
+                &cfg.master_file,
+                cfg.master_anchor_track,
+                cfg.anchor_rate,
+                master_out,
+                Some(2),
+            )
+            .context("extract master anchor")
+        });
 
-    // Extract donor anchor + all selected dub tracks in ONE ffmpeg pass so large
-    // donor MKVs are only demuxed once over Android/FUSE storage. Falls back
-    // cleanly to separate per-track extractions on any error.
-    let pre_extracted_dubs = if !cfg.donor_dub_tracks.is_empty() {
-        let dub_targets: Vec<(u32, PathBuf)> = cfg
-            .donor_dub_tracks
-            .iter()
-            .map(|&idx| (idx, ws.child(&format!("donor_dub_{idx}.wav"))))
-            .collect();
-        let dub_outputs: Vec<ffmpeg::DonorDubOutput<'_>> = dub_targets
-            .iter()
-            .map(|(idx, path)| ffmpeg::DonorDubOutput {
-                stream_index: *idx,
-                out_path: path.as_path(),
-            })
-            .collect();
+        let donor_out = donor_anchor_wav.as_path();
+        let donor_handle = scope.spawn(move || -> Result<Option<Vec<ExtractedDub>>> {
+            if !cfg.donor_dub_tracks.is_empty() {
+                let dub_targets: Vec<(u32, PathBuf)> = cfg
+                    .donor_dub_tracks
+                    .iter()
+                    .map(|&idx| (idx, ws.child(&format!("donor_dub_{idx}.wav"))))
+                    .collect();
+                let dub_outputs: Vec<ffmpeg::DonorDubOutput<'_>> = dub_targets
+                    .iter()
+                    .map(|(idx, path)| ffmpeg::DonorDubOutput {
+                        stream_index: *idx,
+                        out_path: path.as_path(),
+                    })
+                    .collect();
 
-        match ffmpeg::extract_donor_tracks_single_pass(
-            &cfg.donor_file,
-            cfg.donor_anchor_track,
-            cfg.anchor_rate,
-            &donor_anchor_wav,
-            &dub_outputs,
-        ) {
-            Ok(()) => Some(
-                dub_targets
-                    .into_iter()
-                    .map(|(donor_index, wav)| ExtractedDub { donor_index, wav })
-                    .collect(),
-            ),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "single-pass donor extraction failed — falling back to sequential extraction"
-                );
-                let _ = std::fs::remove_file(&donor_anchor_wav);
-                for (_, path) in &dub_targets {
-                    let _ = std::fs::remove_file(path);
-                }
-                tracing::info!(
-                    out = %donor_anchor_wav.display(),
-                    "extracting donor anchor (fallback)"
-                );
-                ffmpeg::extract_anchor(
+                match ffmpeg::extract_donor_tracks_single_pass_with_threads(
                     &cfg.donor_file,
                     cfg.donor_anchor_track,
                     cfg.anchor_rate,
-                    &donor_anchor_wav,
+                    donor_out,
+                    &dub_outputs,
+                    Some(2),
+                ) {
+                    Ok(()) => Ok(Some(
+                        dub_targets
+                            .into_iter()
+                            .map(|(donor_index, wav)| ExtractedDub { donor_index, wav })
+                            .collect(),
+                    )),
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "single-pass donor extraction failed — falling back to sequential extraction"
+                        );
+                        let _ = std::fs::remove_file(donor_out);
+                        for (_, path) in &dub_targets {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        tracing::info!(
+                            out = %donor_out.display(),
+                            "extracting donor anchor (fallback)"
+                        );
+                        ffmpeg::extract_anchor_with_threads(
+                            &cfg.donor_file,
+                            cfg.donor_anchor_track,
+                            cfg.anchor_rate,
+                            donor_out,
+                            Some(2),
+                        )
+                        .context("extract donor anchor")?;
+                        Ok(None)
+                    }
+                }
+            } else {
+                tracing::info!(out = %donor_out.display(), "extracting donor anchor");
+                ffmpeg::extract_anchor_with_threads(
+                    &cfg.donor_file,
+                    cfg.donor_anchor_track,
+                    cfg.anchor_rate,
+                    donor_out,
+                    Some(2),
                 )
                 .context("extract donor anchor")?;
-                None
+                Ok(None)
             }
-        }
-    } else {
-        tracing::info!(out = %donor_anchor_wav.display(), "extracting donor anchor");
-        ffmpeg::extract_anchor(
-            &cfg.donor_file,
-            cfg.donor_anchor_track,
-            cfg.anchor_rate,
-            &donor_anchor_wav,
-        )
-        .context("extract donor anchor")?;
-        None
-    };
+        });
+
+        let m = master_handle
+            .join()
+            .unwrap_or_else(|_| Err(anyhow!("master anchor extraction thread panicked")));
+        let d = donor_handle
+            .join()
+            .unwrap_or_else(|_| Err(anyhow!("donor extraction thread panicked")));
+        (m, d)
+    });
+
+    master_res?;
+    let pre_extracted_dubs = donor_res?;
 
     Ok((
         ExtractedAnchors {

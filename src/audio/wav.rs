@@ -4,10 +4,10 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-/// Streaming I/O buffer size (512 KiB) for `BufReader` / `BufWriter` in
-/// [`WavStreamReader`] and [`WavStreamWriter`]. Keeps RAM overhead tiny (~1 MiB
-/// total for reader + writer) while minimizing syscalls on Android FUSE.
-const STREAM_IO_BUF_BYTES: usize = 512 * 1024;
+/// Streaming I/O buffer size (1 MiB) for `BufReader` / `BufWriter` in
+/// [`WavStreamReader`] and [`WavStreamWriter`]. Keeps RAM overhead tiny (~2 MiB
+/// total for reader + writer) while minimizing syscalls on Termux / Android.
+const STREAM_IO_BUF_BYTES: usize = 1024 * 1024;
 
 /// Reusable batch size in bytes (64 KiB, multiple of 4) for bulk LE float
 /// conversion and raw PCM block copies.
@@ -453,9 +453,20 @@ pub fn probe_frames(path: &Path) -> Result<WavInfo> {
     })
 }
 
+/// Streaming sink accepting interleaved `f32le` PCM blocks (raw bytes, decoded
+/// sample slices, or silent frame spans). Implemented by both [`WavStreamWriter`]
+/// (canonical RIFF / RF64 WAV on disk) and [`crate::ffmpeg::PipeAudioEncoder`]
+/// (direct FFmpeg `pipe:0` encoder without intermediate WAV).
+pub trait PcmBlockSink {
+    fn write_raw_le_f32_bytes(&mut self, bytes: &[u8]) -> Result<()>;
+    fn write_samples(&mut self, samples: &[f32]) -> Result<()>;
+    fn write_silence_frames(&mut self, frame_count: usize) -> Result<()>;
+    fn finalize(self) -> Result<()>;
+}
+
 /// Streaming block reader for interleaved f32le WAVs.
 ///
-/// Always uses a large-buffer (`512 KiB`) raw `BufReader<File>` positioned via
+/// Always uses a large-buffer (`1 MiB`) raw `BufReader<File>` positioned via
 /// [`parse_wav_header`], eliminating `hound`'s per-sample iterator overhead on
 /// canonical <4 GiB WAVs while also supporting >4 GiB RF64 / overflow-placeholder
 /// / truncated WAVs uniformly. Tracks the current frame position so sequential
@@ -564,11 +575,11 @@ impl WavStreamReader {
     /// Stream `frame_count` in-bounds interleaved f32le frames starting at
     /// `start_frame` directly into `writer` in raw byte batches, skipping
     /// float decoding/encoding entirely for continuous unity-gain splice spans.
-    pub fn copy_raw_frames_to(
+    pub fn copy_raw_frames_to<S: PcmBlockSink>(
         &mut self,
         start_frame: u64,
         frame_count: usize,
-        writer: &mut WavStreamWriter,
+        writer: &mut S,
     ) -> Result<()> {
         debug_assert!(start_frame.saturating_add(frame_count as u64) <= self.total_frames);
         if frame_count == 0 {
@@ -626,7 +637,7 @@ enum WavContainer {
 
 /// Streaming bulk block writer for interleaved f32le WAVs.
 ///
-/// Writes directly through a 512 KiB `BufWriter<File>` in 64 KiB batches (no
+/// Writes directly through a 1 MiB `BufWriter<File>` in 64 KiB batches (no
 /// per-sample `hound::WavWriter::write_sample` overhead), emitting canonical
 /// RIFF for sub-4 GiB outputs and automatically switching to RF64 when
 /// `expected_total_frames` would overflow the 32-bit RIFF size fields.
@@ -782,6 +793,24 @@ impl WavStreamWriter {
         }
         self.writer.flush()?;
         Ok(())
+    }
+}
+
+impl PcmBlockSink for WavStreamWriter {
+    fn write_raw_le_f32_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        WavStreamWriter::write_raw_le_f32_bytes(self, bytes)
+    }
+
+    fn write_samples(&mut self, samples: &[f32]) -> Result<()> {
+        WavStreamWriter::write_samples(self, samples)
+    }
+
+    fn write_silence_frames(&mut self, frame_count: usize) -> Result<()> {
+        WavStreamWriter::write_silence_frames(self, frame_count)
+    }
+
+    fn finalize(self) -> Result<()> {
+        WavStreamWriter::finalize(self)
     }
 }
 

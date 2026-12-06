@@ -16,19 +16,35 @@
 
 use crate::audio::stretch;
 use crate::audio::vad::{self, SilenceInterval, Verdict};
-use crate::audio::wav::{WavStreamReader, WavStreamWriter};
+use crate::audio::wav::{PcmBlockSink, WavStreamReader, WavStreamWriter};
+use crate::cli::DubCodec;
 use crate::correlation::OffsetMap;
 use crate::error::Result;
-use crate::ffmpeg::ExtractedDub;
+use crate::ffmpeg::{ExtractedDub, PipeAudioEncoder};
 use crate::progress::{PhaseId, PipelineEvent, ProgressReporter};
 use std::path::{Path, PathBuf};
 
-/// Result of applying the OffsetMap to one dub. The output WAV is f32le interleaved
-/// at the dub's native sample rate / channel count, matching the master duration.
+/// Result of applying the OffsetMap to one dub. The output file lives in the
+/// temporary workspace — either a f32le WAV/RF64 (`pre_encoded == false`) or an
+/// already-encoded track streamed directly via FFmpeg `pipe:0` (`pre_encoded == true`).
 #[derive(Debug, Clone)]
 pub struct SyncedDub {
     pub donor_index: u32,
     pub wav: PathBuf,
+    pub pre_encoded: bool,
+}
+
+/// Optional direct-to-FFmpeg pipe encoding settings. When set on [`SpliceConfig`],
+/// [`apply_to_dubs`] streams synced PCM blocks directly into FFmpeg `pipe:0`
+/// (producing `.ac3`/`.eac3`/`.m4a`/`.flac` inside `$TMPDIR`) without writing a
+/// multi-hundred-MB intermediate WAV/RF64 to disk.
+#[derive(Debug, Clone)]
+pub struct DirectEncodeConfig {
+    pub codec: DubCodec,
+    pub bitrate_override_kbps: Option<u32>,
+    /// Optional FFmpeg `-af` filter (e.g. `atempo`/`asetrate`/`rubberband`)
+    /// injected directly into the pipe encoder command when active.
+    pub audio_filter: Option<String>,
 }
 
 /// All splice-related configuration. Kept in one struct so adding future tunables
@@ -75,6 +91,14 @@ pub struct SpliceConfig {
     /// until the end of the master (silencing only if the donor WAV ends earlier).
     /// Default false.
     pub keep_tail: bool,
+    /// Optional path to the extracted mono master-anchor WAV. When provided, the
+    /// positive-delta cut-point selector builds a tiny local O(N) energy prefix sum
+    /// on the master around each interior boundary to detect mute-over-active holes
+    /// with 5 ms precision (falling back to `master_silences` intervals when `None`).
+    pub master_anchor_wav: Option<PathBuf>,
+    /// When `Some`, stream synced PCM blocks straight into an FFmpeg `pipe:0`
+    /// encoder instead of writing an intermediate WAV/RF64 file on disk.
+    pub direct_encode: Option<DirectEncodeConfig>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +148,32 @@ const INTERIOR_SNAP_MIN_TIME_S: f64 = 0.5;
 /// interior segment boundary snap.
 const OPENING_SILENCE_EPS_S: f64 = 0.15;
 
+/// Maximum backward margin (seconds) beyond `boundary - max(delta, 0)` that
+/// `best_master_silence` may search after boundary refinement.
+const MASTER_SNAP_BACK_MARGIN_S: f64 = 2.5;
+
+/// Maximum forward margin (seconds) past `boundary` that `best_master_silence`
+/// may search, preventing jumps into unrelated dialogue pauses inside the next scene.
+const MASTER_SNAP_FWD_MARGIN_S: f64 = 2.5;
+
+/// Candidate search margins (seconds) around `[boundary - delta, boundary]` for
+/// the positive-delta (`delta > 0`) discarded-window optimizer on `dub_pcm`.
+const DUB_POS_BACK_MARGIN_S: f64 = 2.5;
+const DUB_POS_FWD_MARGIN_S: f64 = 3.5;
+
+/// Maximum radius (seconds) around `boundary` for the negative-delta (`delta < 0`)
+/// local minimum-RMS splice placement search on `dub_pcm`.
+const DUB_NEG_RADIUS_S: f64 = 3.0;
+
+/// Bin duration (5 ms) for local O(N) per-channel energy prefix sums.
+const ENERGY_BIN_S: f64 = 0.005;
+/// Step size (10 ms) for candidate `t_cut` evaluation.
+const CANDIDATE_STEP_S: f64 = 0.010;
+/// Sub-window duration (40 ms) used to detect speech/voiceover inside `[d0, d1]`.
+const SPEECH_SUBWIN_S: f64 = 0.040;
+/// Half-width (`±20 ms`) for splice-edge smoothness RMS around `d0` and `d1`.
+const EDGE_SMOOTH_HALF_S: f64 = 0.020;
+
 fn clamp_crossfade_ms(cfg: &SpliceConfig) -> u32 {
     cfg.crossfade_ms.clamp(MIN_CROSSFADE_MS, MAX_CROSSFADE_MS)
 }
@@ -166,6 +216,24 @@ pub fn apply_to_dubs(
         master_snap_per_boundary(map, master_silences, radius);
     log_master_snaps(map, &master_decisions);
 
+    // Open the mono master anchor WAV lazily (if provided) so positive-delta
+    // boundaries can inspect exact local master energy via O(N) prefix sums
+    // (~16 KiB per boundary) without reloading the full anchor into RAM.
+    let mut master_reader = match cfg.master_anchor_wav.as_deref() {
+        Some(path) => match WavStreamReader::open(path) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "failed to open master anchor WAV for splice audit — falling back to master_silences"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+
     let total = dubs.len().max(1);
     let mut synced = Vec::with_capacity(dubs.len());
 
@@ -173,9 +241,9 @@ pub fn apply_to_dubs(
         let mut reader = WavStreamReader::open(&dub.wav)?;
         let mut segments = build_segments(map);
 
-        // Only scan local donor windows around boundaries that did not snap to a
-        // master-anchor silence — avoids reading the full dub twice when master
-        // silences cover every boundary, and keeps RAM bounded to a small block.
+        // Only scan local donor silence intervals for negative-delta fallback
+        // boundaries that did not snap to a master-anchor silence; positive-delta
+        // boundaries are audited and optimized directly via O(N) local prefix sums.
         let local_ranges = collect_dub_silence_ranges(
             map,
             &segments,
@@ -198,8 +266,17 @@ pub fn apply_to_dubs(
             "applying offset map"
         );
 
-        let strategies =
-            classify_strategies(map, &segments, &master_decisions, &dub_silences, radius);
+        let strategies = classify_strategies_for_dub(
+            map,
+            &segments,
+            &master_decisions,
+            master_silences,
+            &dub_silences,
+            &mut reader,
+            master_reader.as_mut(),
+            cfg,
+            dub.donor_index,
+        )?;
         for (i, strat) in strategies.iter().enumerate() {
             tracing::info!(
                 track = dub.donor_index,
@@ -211,19 +288,52 @@ pub fn apply_to_dubs(
         let xfade_s = crossfade_s(cfg);
         apply_segment_geometry(&mut segments, &strategies, xfade_s);
 
-        let out_path = out_dir.join(format!("synced_dub_{}.wav", dub.donor_index));
-        render_and_fill_streaming(
-            &mut reader,
-            &out_path,
-            &segments,
-            map.master_duration_s as f64,
-            map.valid_master_start_s as f64,
-            map.valid_master_end_s as f64,
-            xfade_s,
-            cfg,
-            out_dir,
-            dub.donor_index,
-        )?;
+        let (out_path, pre_encoded) = if let Some(enc) = cfg.direct_encode.as_ref() {
+            let out_path = out_dir.join(format!(
+                "synced_dub_{}.{}",
+                dub.donor_index,
+                enc.codec.temp_extension()
+            ));
+            let bitrate = enc
+                .bitrate_override_kbps
+                .or_else(|| enc.codec.default_bitrate_kbps(reader.channels() as u32));
+            let pipe_sink = PipeAudioEncoder::spawn(
+                reader.sample_rate(),
+                reader.channels() as u16,
+                enc.codec,
+                bitrate,
+                enc.audio_filter.as_deref(),
+                &out_path,
+            )?;
+            render_and_fill_streaming_to_sink(
+                &mut reader,
+                pipe_sink,
+                &segments,
+                map.master_duration_s as f64,
+                map.valid_master_start_s as f64,
+                map.valid_master_end_s as f64,
+                xfade_s,
+                cfg,
+                out_dir,
+                dub.donor_index,
+            )?;
+            (out_path, true)
+        } else {
+            let out_path = out_dir.join(format!("synced_dub_{}.wav", dub.donor_index));
+            render_and_fill_streaming(
+                &mut reader,
+                &out_path,
+                &segments,
+                map.master_duration_s as f64,
+                map.valid_master_start_s as f64,
+                map.valid_master_end_s as f64,
+                xfade_s,
+                cfg,
+                out_dir,
+                dub.donor_index,
+            )?;
+            (out_path, false)
+        };
         // Drop the reader explicitly before moving on to the next track.
         drop(reader);
 
@@ -237,6 +347,7 @@ pub fn apply_to_dubs(
         synced.push(SyncedDub {
             donor_index: dub.donor_index,
             wav: out_path,
+            pre_encoded,
         });
     }
 
@@ -300,9 +411,12 @@ fn collect_dub_silence_ranges(
         if master_decisions.get(i).and_then(|x| x.as_ref()).is_some() {
             continue;
         }
-        let (lo_m, hi_m) = snap_search_bounds(map, i, radius);
         let off_a = segs[i].donor_offset_s;
         let off_b = segs[i + 1].donor_offset_s;
+        if off_b - off_a > 0.0 {
+            continue;
+        }
+        let (lo_m, hi_m) = snap_search_bounds(map, i, radius);
         ranges.push((lo_m + off_a - pad, hi_m + off_a + pad));
         ranges.push((lo_m + off_b - pad, hi_m + off_b + pad));
     }
@@ -318,8 +432,35 @@ struct MasterSnap {
     silence_width_s: f64,
 }
 
+/// Compute the tightened post-refinement master-silence search window around
+/// interior boundary `boundary_idx`:
+/// `[boundary - min(radius, max(delta, 0) + 2.5), boundary + min(radius, 2.5)]`,
+/// intersected with `snap_search_bounds` (flanking confirmed anchors & segment
+/// limits) and kept strictly above `OPENING_SILENCE_EPS_S` (`0.15 s`).
+///
+/// Prevents a refined interior boundary from jumping 8–20 s into the next scene
+/// just to grab a wider dialogue pause when `--snap-radius-s` is large.
+fn master_silence_search_bounds(
+    map: &OffsetMap,
+    boundary_idx: usize,
+    delta: f64,
+    radius: f64,
+) -> (f64, f64) {
+    let boundary = map.segments[boundary_idx].master_end_s as f64;
+    let (guard_lo, guard_hi) = snap_search_bounds(map, boundary_idx, radius);
+    let pos_delta = delta.max(0.0);
+    let max_back = radius.min(pos_delta + MASTER_SNAP_BACK_MARGIN_S);
+    let max_fwd = radius.min(MASTER_SNAP_FWD_MARGIN_S);
+    let lo = guard_lo
+        .max(boundary - max_back)
+        .max(OPENING_SILENCE_EPS_S);
+    let hi = guard_hi.min(boundary + max_fwd);
+    (lo.min(boundary), hi.max(boundary))
+}
+
 /// Find the best master-anchor silence for interior boundary `boundary_idx`
-/// respecting both `--snap-radius-s` and the anchor/opening-silence safety locks.
+/// respecting `--snap-radius-s`, post-refinement tight local reach, and the
+/// anchor/opening-silence safety locks.
 /// Returns `Some((snap_master_s, silence_width_s))` when a qualifying silence exists.
 pub fn best_master_silence_for_boundary(
     map: &OffsetMap,
@@ -330,7 +471,7 @@ pub fn best_master_silence_for_boundary(
     let boundary = map.segments[boundary_idx].master_end_s as f64;
     let delta = map.segments[boundary_idx + 1].donor_offset_s as f64
         - map.segments[boundary_idx].donor_offset_s as f64;
-    let (search_lo, search_hi) = snap_search_bounds(map, boundary_idx, radius);
+    let (search_lo, search_hi) = master_silence_search_bounds(map, boundary_idx, delta, radius);
     best_master_silence(
         boundary,
         delta,
@@ -355,7 +496,7 @@ fn master_snap_per_boundary(
             let boundary = map.segments[i].master_end_s as f64;
             let delta =
                 map.segments[i + 1].donor_offset_s as f64 - map.segments[i].donor_offset_s as f64;
-            let (search_lo, search_hi) = snap_search_bounds(map, i, radius);
+            let (search_lo, search_hi) = master_silence_search_bounds(map, i, delta, radius);
             best_master_silence(boundary, delta, master_silences, radius, search_lo, search_hi)
         })
         .collect()
@@ -367,11 +508,13 @@ fn master_snap_per_boundary(
 /// and is therefore inaudible.
 ///
 /// The candidate centre must stay within `[search_lo, search_hi]` (enforcing
-/// `--snap-radius-s`, flanking confirmed anchors, and non-zero floor) and must
-/// never target the file-opening silence (`start <= OPENING_SILENCE_EPS_S`).
+/// post-refinement local bounds, `--snap-radius-s`, flanking confirmed anchors,
+/// and non-zero floor) and must never target the file-opening silence
+/// (`start <= OPENING_SILENCE_EPS_S`).
 ///
-/// Among qualifying silences, we prefer the one closest to the boundary (smallest
-/// visual splice movement); ties broken by width (wider = more headroom).
+/// Scoring heavily penalizes distance outside the transition interval
+/// `[boundary - max(delta, 0), boundary]` so a wider unrelated pause never beats
+/// the real transition; ties prefer proximity to the cut start and extra width.
 fn best_master_silence(
     boundary: f64,
     delta: f64,
@@ -382,7 +525,10 @@ fn best_master_silence(
 ) -> Option<MasterSnap> {
     let needed = delta.abs();
     let gap_s = if delta < 0.0 { needed } else { 0.0 };
-    let mut best: Option<(f64, f64, f64)> = None; // (distance, width, center)
+    let trans_lo = boundary - delta.max(0.0);
+    let trans_hi = boundary;
+    let target = if delta > 0.0 { trans_lo } else { boundary };
+    let mut best: Option<(f64, f64, f64)> = None; // (score, width, center)
     for s in silences {
         let start = s.start_s as f64;
         let end = s.end_s as f64;
@@ -395,7 +541,7 @@ fn best_master_silence(
             continue;
         }
         let center = (start + end) * 0.5;
-        if center < search_lo || center > search_hi {
+        if center <= OPENING_SILENCE_EPS_S || center < search_lo || center > search_hi {
             continue;
         }
         // Keep the inserted silence gap away from t = 0.0 as well.
@@ -406,12 +552,23 @@ fn best_master_silence(
         if dist > radius {
             continue;
         }
+        let out_dist = if center < trans_lo {
+            trans_lo - center
+        } else if center > trans_hi {
+            center - trans_hi
+        } else {
+            0.0
+        };
+        let target_dist = (center - target).abs();
+        let score = out_dist * 10.0 + target_dist - (width - needed).min(2.0) * 0.05;
         let better = match best {
             None => true,
-            Some((d, w, _)) => dist < d || (dist == d && width > w),
+            Some((best_score, best_w, _)) => {
+                score < best_score || ((score - best_score).abs() < 1e-9 && width > best_w)
+            }
         };
         if better {
-            best = Some((dist, width, center));
+            best = Some((score, width, center));
         }
     }
     best.map(|(_, w, c)| MasterSnap {
@@ -461,6 +618,7 @@ fn build_segments(map: &OffsetMap) -> Vec<AdjSegment> {
 /// Decide one strategy per interior boundary by combining the precomputed master-
 /// silence decisions with this dub's own silence intervals. Master silence is
 /// preferred; mutual dub silence is the second choice; AtBoundary is the fallback.
+#[cfg(test)]
 fn classify_strategies(
     map: &OffsetMap,
     segs: &[AdjSegment],
@@ -506,6 +664,571 @@ fn classify_strategies(
             }
         })
         .collect()
+}
+
+/// Local O(N) per-channel energy prefix sum built from a small streaming read of
+/// `WavStreamReader` around one interior boundary. Keeps peak memory to < 256 KiB
+/// even for 5.1/7.1 tracks while answering arbitrary RMS window queries in O(1).
+struct LocalEnergyPrefix {
+    start_s: f64,
+    bin_s: f64,
+    num_bins: usize,
+    channels: usize,
+    /// Flattened `[channel][bin + 1]` cumulative sums of per-bin mean squared energy.
+    prefix: Vec<f64>,
+}
+
+impl LocalEnergyPrefix {
+    fn from_reader(reader: &mut WavStreamReader, start_s: f64, end_s: f64) -> Result<Self> {
+        let sr = reader.sample_rate().max(1) as f64;
+        let channels = reader.channels().max(1);
+        let bin_frames = (ENERGY_BIN_S * sr).round().max(1.0) as usize;
+        let bin_s = bin_frames as f64 / sr;
+
+        let start_frame = (start_s * sr).floor() as i64;
+        let end_frame = (end_s * sr).ceil() as i64;
+        let total_frames = (end_frame - start_frame).max(bin_frames as i64) as usize;
+        let num_bins = total_frames.div_ceil(bin_frames);
+        let stride = num_bins + 1;
+        let mut prefix = vec![0.0_f64; channels * stride];
+
+        let bins_per_block = (STREAM_BLOCK_FRAMES / bin_frames).max(1);
+        let mut buf: Vec<f32> = Vec::new();
+        let mut bin_idx = 0usize;
+        while bin_idx < num_bins {
+            let batch_bins = bins_per_block.min(num_bins - bin_idx);
+            let batch_frames = batch_bins * bin_frames;
+            let req_frame = start_frame + (bin_idx * bin_frames) as i64;
+            reader.read_frames_into(req_frame, batch_frames, &mut buf)?;
+
+            for b in 0..batch_bins {
+                let global_b = bin_idx + b;
+                let frame_lo = b * bin_frames;
+                let frame_hi = frame_lo + bin_frames;
+                for c in 0..channels {
+                    let mut sum_sq = 0.0_f64;
+                    for f in frame_lo..frame_hi {
+                        let s = buf[f * channels + c] as f64;
+                        sum_sq += s * s;
+                    }
+                    let mean_sq = sum_sq / bin_frames as f64;
+                    let base = c * stride;
+                    prefix[base + global_b + 1] = prefix[base + global_b] + mean_sq;
+                }
+            }
+            bin_idx += batch_bins;
+        }
+
+        Ok(Self {
+            start_s: start_frame as f64 / sr,
+            bin_s,
+            num_bins,
+            channels,
+            prefix,
+        })
+    }
+
+    fn bin_floor(&self, t_s: f64) -> usize {
+        if t_s <= self.start_s {
+            0
+        } else {
+            (((t_s - self.start_s) / self.bin_s).floor() as usize).min(self.num_bins)
+        }
+    }
+
+    fn bin_ceil(&self, t_s: f64) -> usize {
+        if t_s <= self.start_s {
+            0
+        } else {
+            (((t_s - self.start_s) / self.bin_s).ceil() as usize).min(self.num_bins)
+        }
+    }
+
+    /// O(1) maximum per-channel mean-squared amplitude over `[lo_s, hi_s]`.
+    /// For mono this equals the exact mean-squared amplitude; for 5.1/7.1 it
+    /// detects center-channel voiceovers without ~7.8 dB surround dilution.
+    fn max_channel_mean_sq(&self, lo_s: f64, hi_s: f64) -> f64 {
+        if self.num_bins == 0 {
+            return 0.0;
+        }
+        let b0 = self.bin_floor(lo_s).min(self.num_bins.saturating_sub(1));
+        let mut b1 = self.bin_ceil(hi_s);
+        if b1 <= b0 {
+            b1 = (b0 + 1).min(self.num_bins);
+        }
+        let count = b1.saturating_sub(b0);
+        if count == 0 {
+            return 0.0;
+        }
+        let stride = self.num_bins + 1;
+        let inv_count = 1.0 / count as f64;
+        let mut best = 0.0_f64;
+        for c in 0..self.channels {
+            let base = c * stride;
+            let mean_sq = ((self.prefix[base + b1] - self.prefix[base + b0]) * inv_count).max(0.0);
+            if mean_sq > best {
+                best = mean_sq;
+            }
+        }
+        best
+    }
+
+    fn max_channel_rms(&self, lo_s: f64, hi_s: f64) -> f64 {
+        self.max_channel_mean_sq(lo_s, hi_s).sqrt()
+    }
+}
+
+enum MasterActivity<'a> {
+    Prefix {
+        energy: LocalEnergyPrefix,
+        silence_sq: f64,
+    },
+    Silences(&'a [SilenceInterval]),
+}
+
+impl MasterActivity<'_> {
+    fn is_active(&self, lo_s: f64, hi_s: f64) -> bool {
+        match self {
+            MasterActivity::Prefix { energy, silence_sq } => {
+                energy.max_channel_mean_sq(lo_s, hi_s) >= *silence_sq
+            }
+            MasterActivity::Silences(silences) => {
+                let mid = (lo_s + hi_s) * 0.5;
+                !silences
+                    .iter()
+                    .any(|s| s.start_s as f64 <= mid && mid <= s.end_s as f64)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DiscardSliceStats {
+    speech_frac: f64,
+    active_frac: f64,
+    discard_rms: f64,
+}
+
+fn eval_discard_slice(
+    dub_energy: &LocalEnergyPrefix,
+    d0: f64,
+    d1: f64,
+    speech_sq: f64,
+    silence_sq: f64,
+) -> DiscardSliceStats {
+    let mut total_win = 0usize;
+    let mut speech_win = 0usize;
+    let mut active_win = 0usize;
+    let mut w_start = d0;
+    while w_start < d1 - 1e-6 {
+        let w_end = (w_start + SPEECH_SUBWIN_S).min(d1);
+        let sq = dub_energy.max_channel_mean_sq(w_start, w_end);
+        total_win += 1;
+        if sq > speech_sq {
+            speech_win += 1;
+        }
+        if sq > silence_sq {
+            active_win += 1;
+        }
+        w_start += SPEECH_SUBWIN_S;
+    }
+    let denom = total_win.max(1) as f64;
+    DiscardSliceStats {
+        speech_frac: speech_win as f64 / denom,
+        active_frac: active_win as f64 / denom,
+        discard_rms: dub_energy.max_channel_rms(d0, d1),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PositiveCutCandidate {
+    t_cut: f64,
+    cost: f64,
+    stats: DiscardSliceStats,
+    mute_before_s: f64,
+}
+
+fn db_to_linear_sq(db: f32) -> f64 {
+    let lin = 10_f64.powf(f64::from(db) / 20.0);
+    lin * lin
+}
+
+/// Per-dub surgical cut-point selection combining:
+/// - A1: Post-refinement tightened `master_decisions`.
+/// - A2: `dub_pcm` audit before accepting `InMasterSilence` when `delta > 0`.
+/// - A3: O(N) prefix-sum discarded-window optimizer `[t_cut + off_a, t_cut + off_b]`
+///   for `delta > 0` (protects dub-only voiceovers & eliminates mute holes over active scenes).
+/// - A4: Local minimum-RMS splice placement within `±3.0 s` for `delta < 0`
+///   (with `find_dub_mutual_silence` and `AtBoundary` fallbacks).
+#[allow(clippy::too_many_arguments)]
+fn classify_strategies_for_dub(
+    map: &OffsetMap,
+    segs: &[AdjSegment],
+    master_decisions: &[Option<MasterSnap>],
+    master_silences: &[SilenceInterval],
+    dub_silences: &[SilenceInterval],
+    dub_reader: &mut WavStreamReader,
+    mut master_reader: Option<&mut WavStreamReader>,
+    cfg: &SpliceConfig,
+    track_id: u32,
+) -> Result<Vec<SpliceStrategy>> {
+    if segs.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let radius = cfg.snap_radius_s as f64;
+    let silence_sq = db_to_linear_sq(cfg.silence_db);
+    let speech_sq = db_to_linear_sq(cfg.speech_db);
+    let silence_lin = silence_sq.sqrt();
+    let speech_lin = speech_sq.sqrt();
+
+    let mut out = Vec::with_capacity(segs.len() - 1);
+    for i in 0..segs.len() - 1 {
+        let boundary = segs[i].master_end_s;
+        let off_a = segs[i].donor_offset_s;
+        let off_b = segs[i + 1].donor_offset_s;
+        let delta = off_b - off_a;
+        let abs_delta = delta.abs();
+
+        if delta > 1e-6 {
+            let strat = select_positive_delta_strategy(
+                map,
+                i,
+                boundary,
+                off_a,
+                off_b,
+                delta,
+                master_decisions.get(i).and_then(|x| x.as_ref()),
+                master_silences,
+                dub_reader,
+                master_reader.as_deref_mut(),
+                radius,
+                silence_sq,
+                speech_sq,
+                track_id,
+            )?;
+            out.push(strat);
+            continue;
+        }
+
+        if let Some(m) = master_decisions.get(i).and_then(|x| x.as_ref()) {
+            out.push(SpliceStrategy::InMasterSilence {
+                snap_master_s: m.snap_master_s,
+                gap_s: m.gap_s,
+            });
+            continue;
+        }
+
+        if delta < -1e-6 {
+            if let Some(t_cut) = select_negative_delta_dub_cut(
+                map,
+                i,
+                boundary,
+                off_a,
+                off_b,
+                abs_delta,
+                dub_reader,
+                radius,
+                silence_lin,
+                speech_lin,
+            )? {
+                out.push(SpliceStrategy::InDubSilence {
+                    snap_master_s: t_cut,
+                    gap_s: abs_delta,
+                });
+                continue;
+            }
+            let (search_lo, search_hi) = snap_search_bounds(map, i, radius);
+            if let Some(t) = find_dub_mutual_silence(
+                boundary,
+                off_a,
+                off_b,
+                dub_silences,
+                search_lo,
+                search_hi,
+            ) {
+                out.push(SpliceStrategy::InDubSilence {
+                    snap_master_s: t,
+                    gap_s: abs_delta,
+                });
+                continue;
+            }
+        }
+
+        out.push(SpliceStrategy::AtBoundary {
+            gap_s: if delta < 0.0 { abs_delta } else { 0.0 },
+        });
+    }
+    Ok(out)
+}
+
+/// Positive-delta (`delta > 0`) audit (A2) and O(N) prefix-sum discarded-window
+/// optimizer (A3) on `dub_pcm`.
+#[allow(clippy::too_many_arguments)]
+fn select_positive_delta_strategy(
+    map: &OffsetMap,
+    boundary_idx: usize,
+    boundary: f64,
+    off_a: f64,
+    off_b: f64,
+    delta: f64,
+    master_snap: Option<&MasterSnap>,
+    master_silences: &[SilenceInterval],
+    dub_reader: &mut WavStreamReader,
+    master_reader: Option<&mut WavStreamReader>,
+    radius: f64,
+    silence_sq: f64,
+    speech_sq: f64,
+    track_id: u32,
+) -> Result<SpliceStrategy> {
+    let (guard_lo, guard_hi) = snap_search_bounds(map, boundary_idx, radius);
+    let donor_dur_s = dub_reader.duration_s();
+    // Never treat pre-SOF (< 0) or post-EOF (> donor_dur_s) zero-padding as real dub silence.
+    let donor_valid_lo = -off_a;
+    let donor_valid_hi = donor_dur_s - off_b;
+    let mut cand_lo = guard_lo
+        .max(boundary - delta - DUB_POS_BACK_MARGIN_S)
+        .max(OPENING_SILENCE_EPS_S);
+    let mut cand_hi = guard_hi.min(boundary + DUB_POS_FWD_MARGIN_S);
+    if donor_valid_lo <= donor_valid_hi {
+        cand_lo = cand_lo.max(donor_valid_lo);
+        cand_hi = cand_hi.min(donor_valid_hi);
+    }
+    let (cand_lo, cand_hi) = if cand_lo <= cand_hi {
+        (cand_lo, cand_hi)
+    } else {
+        let clamped = boundary.max(OPENING_SILENCE_EPS_S);
+        (clamped, clamped)
+    };
+
+    // Cover both the candidate grid and `master_snap` (if any) plus edge margins.
+    let mut scan_lo_m = cand_lo;
+    let mut scan_hi_m = cand_hi;
+    if let Some(ms) = master_snap {
+        scan_lo_m = scan_lo_m.min(ms.snap_master_s);
+        scan_hi_m = scan_hi_m.max(ms.snap_master_s);
+    }
+
+    let dub_lo_s = scan_lo_m + off_a - EDGE_SMOOTH_HALF_S - 0.05;
+    let dub_hi_s = scan_hi_m + off_b + EDGE_SMOOTH_HALF_S + 0.05;
+    let dub_energy = LocalEnergyPrefix::from_reader(dub_reader, dub_lo_s, dub_hi_s)?;
+
+    let master_activity = match master_reader {
+        Some(mr) => MasterActivity::Prefix {
+            energy: LocalEnergyPrefix::from_reader(mr, scan_lo_m - 0.05, scan_hi_m + 0.05)?,
+            silence_sq,
+        },
+        None => MasterActivity::Silences(master_silences),
+    };
+
+    // Build prefix sum of mute-over-active duration on the 10 ms candidate grid:
+    // intervals `[t, t + 10ms]` before `t_cut` where `dub_pcm` (at `t + off_a`)
+    // already dropped into commercial silence while `master` is active.
+    let num_steps = ((cand_hi - cand_lo) / CANDIDATE_STEP_S).floor().max(0.0) as usize;
+    let mut mute_prefix = vec![0.0_f64; num_steps + 1];
+    for k in 0..num_steps {
+        let t0 = cand_lo + k as f64 * CANDIDATE_STEP_S;
+        let t1 = (t0 + CANDIDATE_STEP_S).min(cand_hi);
+        let dub_silent = dub_energy.max_channel_mean_sq(t0 + off_a, t1 + off_a) < silence_sq;
+        let master_active = master_activity.is_active(t0, t1);
+        mute_prefix[k + 1] =
+            mute_prefix[k] + if dub_silent && master_active { t1 - t0 } else { 0.0 };
+    }
+
+    let mute_before_at = |t: f64| -> f64 {
+        if t <= cand_lo || num_steps == 0 {
+            return 0.0;
+        }
+        let step_f = ((t - cand_lo) / CANDIDATE_STEP_S).clamp(0.0, num_steps as f64);
+        let idx = (step_f.floor() as usize).min(num_steps);
+        mute_prefix[idx]
+    };
+
+    let trans_lo = boundary - delta;
+    let evaluate = |t_cut: f64| -> PositiveCutCandidate {
+        let d0 = t_cut + off_a;
+        let d1 = t_cut + off_b;
+        let stats = eval_discard_slice(&dub_energy, d0, d1, speech_sq, silence_sq);
+        let edge_rms_0 = dub_energy.max_channel_rms(d0 - EDGE_SMOOTH_HALF_S, d0 + EDGE_SMOOTH_HALF_S);
+        let edge_rms_1 = dub_energy.max_channel_rms(d1 - EDGE_SMOOTH_HALF_S, d1 + EDGE_SMOOTH_HALF_S);
+        let mute_before_s = mute_before_at(t_cut);
+        let out_dist = if t_cut < trans_lo {
+            trans_lo - t_cut
+        } else if t_cut > boundary {
+            t_cut - boundary
+        } else {
+            0.0
+        };
+        let start_dist = (t_cut - trans_lo).abs();
+
+        // Composite cost (strictly tiered):
+        // 1) Dominant speech/audio protection inside discarded slice `[d0, d1]`
+        // 2) Splice-edge smoothness at `d0` and `d1` (`±20 ms`)
+        // 3) Elimination of mute-over-active holes before `t_cut`
+        // 4) Gentle proximity tie-breaker toward transition start `boundary - delta`
+        let cost = 1000.0 * stats.speech_frac
+            + 100.0 * stats.active_frac
+            + 50.0 * stats.discard_rms
+            + 15.0 * (edge_rms_0 + edge_rms_1)
+            + 5.0 * mute_before_s
+            + 0.25 * out_dist
+            + 0.05 * start_dist;
+
+        PositiveCutCandidate {
+            t_cut,
+            cost,
+            stats,
+            mute_before_s,
+        }
+    };
+
+    let mut best = evaluate(cand_lo);
+    for k in 1..=num_steps {
+        let t_cut = (cand_lo + k as f64 * CANDIDATE_STEP_S).min(cand_hi);
+        let cand = evaluate(t_cut);
+        if cand.cost < best.cost {
+            best = cand;
+        }
+    }
+    if (cand_hi - (cand_lo + num_steps as f64 * CANDIDATE_STEP_S)).abs() > 1e-4 {
+        let cand = evaluate(cand_hi);
+        if cand.cost < best.cost {
+            best = cand;
+        }
+    }
+    // Also evaluate `trans_lo` and `boundary` directly if they fall inside `[cand_lo, cand_hi]`.
+    for special in [trans_lo, boundary] {
+        if special >= cand_lo && special <= cand_hi {
+            let cand = evaluate(special);
+            if cand.cost < best.cost {
+                best = cand;
+            }
+        }
+    }
+
+    // A2: Audit master_snap on `dub_pcm` before accepting it.
+    if let Some(ms) = master_snap {
+        let t_ms = ms.snap_master_s;
+        let ms_cand = evaluate(t_ms);
+        let cuts_speech = ms_cand.stats.speech_frac > 0.0;
+        let leaves_mute_hole =
+            ms_cand.mute_before_s > best.mute_before_s + 0.15 && best.stats.speech_frac == 0.0;
+        let cuts_active_while_clean_dub_exists = ms_cand.stats.active_frac > 0.05
+            && best.stats.active_frac == 0.0
+            && best.mute_before_s <= ms_cand.mute_before_s + 0.10;
+
+        if !cuts_speech && !leaves_mute_hole && !cuts_active_while_clean_dub_exists {
+            return Ok(SpliceStrategy::InMasterSilence {
+                snap_master_s: t_ms,
+                gap_s: 0.0,
+            });
+        }
+        tracing::info!(
+            track = track_id,
+            boundary = boundary_idx,
+            master_snap_s = format!("{:.3}", t_ms),
+            chosen_dub_s = format!("{:.3}", best.t_cut),
+            ms_speech_frac = format!("{:.2}", ms_cand.stats.speech_frac),
+            ms_mute_before_s = format!("{:.2}", ms_cand.mute_before_s),
+            best_mute_before_s = format!("{:.2}", best.mute_before_s),
+            "rejected master-silence snap after dub_pcm audit — using optimal dub cut"
+        );
+    }
+
+    let boundary_cand = evaluate(boundary.clamp(cand_lo, cand_hi));
+    // Only move away from the refined boundary when `best` actually finds a
+    // non-speech / lower-speech window in `dub_pcm` (never drift across continuous
+    // full-speech audio solely for minor RMS ripples).
+    if best.stats.speech_frac < 1.0
+        && (best.stats.speech_frac + 1e-6 < boundary_cand.stats.speech_frac
+            || best.stats.active_frac < 1.0
+            || best.cost + 1e-6 < boundary_cand.cost)
+    {
+        Ok(SpliceStrategy::InDubSilence {
+            snap_master_s: best.t_cut,
+            gap_s: 0.0,
+        })
+    } else {
+        Ok(SpliceStrategy::AtBoundary { gap_s: 0.0 })
+    }
+}
+
+/// Negative-delta (`delta < 0`) local minimum-RMS splice placement (A4) inside
+/// `[boundary - 3.0, boundary + 3.0]` clamped by `snap_search_bounds`.
+/// Picks the quietest donor point `d_splice = t_cut + (off_a + off_b) / 2` (and
+/// `d_next = t_cut + off_b`) so gap-fill / room-tone never splits a word in half.
+#[allow(clippy::too_many_arguments)]
+fn select_negative_delta_dub_cut(
+    map: &OffsetMap,
+    boundary_idx: usize,
+    boundary: f64,
+    off_a: f64,
+    off_b: f64,
+    gap_s: f64,
+    dub_reader: &mut WavStreamReader,
+    radius: f64,
+    silence_lin: f64,
+    speech_lin: f64,
+) -> Result<Option<f64>> {
+    let (guard_lo, guard_hi) = snap_search_bounds(map, boundary_idx, radius);
+    let donor_dur_s = dub_reader.duration_s();
+    let max_span = radius.min(DUB_NEG_RADIUS_S);
+    let min_safe_t = OPENING_SILENCE_EPS_S + gap_s * 0.5;
+    let mid_off = (off_a + off_b) * 0.5;
+    let mut cand_lo = guard_lo.max(boundary - max_span).max(min_safe_t);
+    let mut cand_hi = guard_hi.min(boundary + max_span);
+    let donor_valid_lo = -off_b.min(mid_off);
+    let donor_valid_hi = donor_dur_s - off_a.max(mid_off);
+    if donor_valid_lo <= donor_valid_hi {
+        cand_lo = cand_lo.max(donor_valid_lo);
+        cand_hi = cand_hi.min(donor_valid_hi);
+    }
+    if cand_lo > cand_hi {
+        return Ok(None);
+    }
+    let dub_lo_s = (cand_lo + off_b.min(mid_off)) - 0.05;
+    let dub_hi_s = (cand_hi + off_a.max(mid_off)) + 0.05;
+    let dub_energy = LocalEnergyPrefix::from_reader(dub_reader, dub_lo_s, dub_hi_s)?;
+
+    let eval_neg = |t_cut: f64| -> (f64, f64, f64) {
+        let d_splice = t_cut + mid_off;
+        let d_next = t_cut + off_b;
+        let rms_splice = dub_energy.max_channel_rms(d_splice - 0.030, d_splice + 0.030);
+        let rms_next = dub_energy.max_channel_rms(d_next - EDGE_SMOOTH_HALF_S, d_next + EDGE_SMOOTH_HALF_S);
+        let local_rms = rms_splice + 0.35 * rms_next;
+        let score = local_rms + 0.002 * (t_cut - boundary).abs();
+        (score, rms_splice, local_rms)
+    };
+
+    let num_steps = ((cand_hi - cand_lo) / CANDIDATE_STEP_S).floor().max(0.0) as usize;
+    let mut best_t = cand_lo;
+    let (mut best_score, mut best_rms_splice, mut best_local_rms) = eval_neg(cand_lo);
+    for k in 1..=num_steps {
+        let t_cut = (cand_lo + k as f64 * CANDIDATE_STEP_S).min(cand_hi);
+        let (score, rms_splice, local_rms) = eval_neg(t_cut);
+        if score < best_score {
+            best_t = t_cut;
+            best_score = score;
+            best_rms_splice = rms_splice;
+            best_local_rms = local_rms;
+        }
+    }
+    if boundary >= cand_lo && boundary <= cand_hi {
+        let (score, rms_splice, local_rms) = eval_neg(boundary);
+        if score < best_score {
+            best_t = boundary;
+            best_rms_splice = rms_splice;
+            best_local_rms = local_rms;
+        }
+    }
+
+    let (_, _, boundary_local_rms) = eval_neg(boundary.clamp(cand_lo, cand_hi));
+    if best_rms_splice < silence_lin
+        || (best_rms_splice < speech_lin && best_local_rms < boundary_local_rms * 0.75)
+    {
+        Ok(Some(best_t))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Mutual-silence search on the donor dub itself: find a master time `t'` inside
@@ -737,6 +1460,36 @@ fn render_and_fill_streaming(
     track_id: u32,
 ) -> Result<()> {
     let sr = reader.sample_rate() as f64;
+    let total_frames = (master_duration_s * sr).round().max(0.0) as u64;
+    let writer = WavStreamWriter::create(out_path, reader.spec(), total_frames)?;
+    render_and_fill_streaming_to_sink(
+        reader,
+        writer,
+        segments,
+        master_duration_s,
+        valid_start_s,
+        valid_end_s,
+        xfade_s,
+        cfg,
+        workspace,
+        track_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_and_fill_streaming_to_sink<S: PcmBlockSink>(
+    reader: &mut WavStreamReader,
+    mut writer: S,
+    segments: &[AdjSegment],
+    master_duration_s: f64,
+    valid_start_s: f64,
+    valid_end_s: f64,
+    xfade_s: f64,
+    cfg: &SpliceConfig,
+    workspace: &Path,
+    track_id: u32,
+) -> Result<()> {
+    let sr = reader.sample_rate() as f64;
     let channels = reader.channels();
     let total_frames = (master_duration_s * sr).round().max(0.0) as usize;
     let xfade = (xfade_s * sr).round() as usize;
@@ -790,7 +1543,6 @@ fn render_and_fill_streaming(
     };
     let mut active_patches: Vec<GapPatch> = Vec::new();
 
-    let mut writer = WavStreamWriter::create(out_path, reader.spec(), total_frames as u64)?;
     let mut block_out: Vec<f32> = Vec::new();
     let mut donor_buf: Vec<f32> = Vec::new();
     let donor_total_frames = reader.frames_u64();
@@ -1602,6 +2354,8 @@ mod tests {
             gap_fill_max_ratio: 1.2,
             gap_fill_silence_fade_ms: 100,
             keep_tail: false,
+            master_anchor_wav: None,
+            direct_encode: None,
         }
     }
 
@@ -2399,5 +3153,417 @@ mod tests {
             "dub fallback must NEVER snap an interior cut to file-opening silence [0..3s], got {:?}",
             unguarded_dub[0]
         );
+    }
+
+    /// Continuum S01E03 @ 18:20 regression test:
+    /// Transition at 1100.5s (`boundary_master_s = 1102.3s`, `delta = +1.80s`) with
+    /// continuous active audio in master around 1100.5s, a false dialogue pause in
+    /// master at 1110.36s (`width = 2.16s`), and commercial black silence in `dub_pcm`
+    /// at `[1100.5 + prev_off, 1102.3 + prev_off]`.
+    /// Verifies that 1110.36s is rejected and `t_cut` pins at `~1100.5s`, discarding
+    /// the commercial silence cleanly with zero mute hole over `[1100.5, 1102.3]`.
+    #[test]
+    fn commercial_break_positive_delta_cuts_at_silence_start_without_distant_snap() {
+        use crate::correlation::BoundaryAnchorGuard;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 1_000u32; // exact 5 ms bins (5 frames/bin) with tiny RAM (~4.5 MB for 1120 s)
+        let spec = float_spec(1, sr);
+        let prev_off = 0.0_f64;
+        let next_off = 1.80_f64; // delta = +1.80s
+        let boundary_master_s = 1102.3_f64;
+        let total_master_s = 1120.0_f64;
+        let donor_frames = ((total_master_s + next_off + 2.0) * sr as f64) as usize;
+
+        // Build dub_pcm: active Scene A (< 1100.5s), commercial silence [1100.5, 1102.3),
+        // active Scene B (>= 1102.3s) with distinct amplitude so we can verify exact content.
+        let mut dub = vec![0.0_f32; donor_frames];
+        let comm_start = ((1100.5 + prev_off) * sr as f64).round() as usize;
+        let comm_end = ((1102.3 + prev_off) * sr as f64).round() as usize;
+        for (f, slot) in dub.iter_mut().enumerate() {
+            let t = f as f32 / sr as f32;
+            if f < comm_start {
+                *slot = (2.0 * std::f32::consts::PI * 180.0 * t).sin() * 0.25;
+            } else if f >= comm_end {
+                *slot = (2.0 * std::f32::consts::PI * 310.0 * t).sin() * 0.35;
+            }
+        }
+        let dub_path = dir.path().join("donor_dub_1.wav");
+        wav::write_interleaved_f32(&dub_path, &dub, &spec).unwrap();
+
+        // Build master anchor: continuous audio everywhere EXCEPT a false pause at [1109.28, 1111.44] (center 1110.36s).
+        let master_frames = (total_master_s * sr as f64) as usize;
+        let false_lo = (1109.28 * sr as f64).round() as usize;
+        let false_hi = (1111.44 * sr as f64).round() as usize;
+        let mut master_pcm = vec![0.0_f32; master_frames];
+        for (f, slot) in master_pcm.iter_mut().enumerate() {
+            if f < false_lo || f >= false_hi {
+                let t = f as f32 / sr as f32;
+                *slot = (2.0 * std::f32::consts::PI * 240.0 * t).sin() * 0.30;
+            }
+        }
+        let master_path = dir.path().join("master_anchor.wav");
+        wav::write_interleaved_f32(&master_path, &master_pcm, &spec).unwrap();
+
+        let map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: boundary_master_s as f32,
+                    donor_offset_s: prev_off as f32,
+                },
+                Segment {
+                    master_start_s: boundary_master_s as f32,
+                    master_end_s: total_master_s as f32,
+                    donor_offset_s: next_off as f32,
+                },
+            ],
+            master_duration_s: total_master_s as f32,
+            anchor_count: 100,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: total_master_s as f32,
+            boundary_guards: vec![BoundaryAnchorGuard {
+                prev_anchor_start_s: 1085.0,
+                prev_anchor_window_s: 10.0, // center 1090.0 -> guard_lo 1090.5
+                next_anchor_start_s: 1112.0,
+                next_anchor_window_s: 10.0, // center 1117.0 -> guard_hi 1116.5
+            }],
+        };
+        let master_silences = vec![SilenceInterval {
+            start_s: 1109.28,
+            end_s: 1111.44, // center 1110.36s, width 2.16s > delta 1.80s!
+        }];
+
+        // 1. A1 must reject the distant 1110.36s master silence even with snap_radius_s = 20.0.
+        assert!(
+            best_master_silence_for_boundary(&map, 0, &master_silences, 20.0).is_none(),
+            "distant master silence at 1110.36s must be rejected for boundary 1102.3s"
+        );
+
+        // 2. End-to-end dub classification + render must pin t_cut at ~1100.5s.
+        let mut cfg = test_splice_cfg();
+        cfg.snap_radius_s = 20.0;
+        cfg.smooth_gaps = false;
+        cfg.master_anchor_wav = Some(master_path.clone());
+
+        let mut dub_reader = WavStreamReader::open(&dub_path).unwrap();
+        let mut master_reader = WavStreamReader::open(&master_path).unwrap();
+        let segs = build_segments(&map);
+        let master_decisions = master_snap_per_boundary(&map, &master_silences, 20.0);
+        let strategies = classify_strategies_for_dub(
+            &map,
+            &segs,
+            &master_decisions,
+            &master_silences,
+            &[],
+            &mut dub_reader,
+            Some(&mut master_reader),
+            &cfg,
+            1,
+        )
+        .unwrap();
+        match strategies[0] {
+            SpliceStrategy::InDubSilence {
+                snap_master_s,
+                gap_s,
+            } => {
+                assert!(
+                    (snap_master_s - 1100.5).abs() <= 0.05,
+                    "expected cut pinned at start of commercial silence (~1100.5s), got {snap_master_s:.3}s"
+                );
+                assert_eq!(gap_s, 0.0);
+            }
+            other => panic!("expected InDubSilence at ~1100.5s, got {other:?}"),
+        }
+
+        // 3. Full apply_to_dubs must leave NO mute hole over master [1100.55, 1102.25].
+        let dubs = vec![ExtractedDub {
+            donor_index: 1,
+            wav: dub_path,
+        }];
+        let synced =
+            apply_to_dubs(&dubs, &map, &master_silences, dir.path(), &cfg, &NullReporter).unwrap();
+        let out = wav::read_interleaved_f32(&synced[0].wav).unwrap();
+        let active_rms = rms_window(&out.samples, sr, 1100.60, 1102.20);
+        assert!(
+            active_rms > 0.15,
+            "expected active Scene B audio in [1100.60, 1102.20] (no mute hole!), got RMS={active_rms:.4}"
+        );
+    }
+
+    /// Continuum S01E03 @ 05:26 regression test:
+    /// End of opening at 326.0s (`delta = +1.29s`) where `dub_pcm` has a dub-only
+    /// studio voiceover ("Versão Brasileira...") in `[325.6 + prev_off, 326.9 + prev_off]`
+    /// followed by 1.5s of silence in `dub_pcm` (`[326.9, 328.4]`) before the next
+    /// anchor at 329.5s.
+    /// Verifies that the discarded window `[t_cut + prev_off, t_cut + next_off]` slides
+    /// into the post-voiceover silence (~326.90..328.40), preserving 100% of the studio
+    /// voiceover AND exact lip-sync from 328.3s onward — even if a master silence exists
+    /// at 326.0s.
+    #[test]
+    fn studio_voiceover_in_dub_only_is_preserved_across_positive_delta() {
+        use crate::correlation::BoundaryAnchorGuard;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 2_000u32;
+        let spec = float_spec(1, sr);
+        let prev_off = 0.0_f64;
+        let next_off = 1.29_f64; // delta = +1.29s
+        let boundary_master_s = 326.0_f64;
+        let total_master_s = 340.0_f64;
+        let donor_frames = ((total_master_s + next_off + 2.0) * sr as f64) as usize;
+
+        // Build dub_pcm:
+        // [0..325.6): opening theme
+        // [325.6..326.9): studio voiceover ("Versão Brasileira...") -> strong speech RMS > -25 dBFS
+        // [326.9..328.4): 1.5 s silence in dub_pcm
+        // [328.4..end): Scene B dialog/audio
+        let mut dub = vec![0.0_f32; donor_frames];
+        let vo_start = ((325.6 + prev_off) * sr as f64).round() as usize;
+        let vo_end = ((326.9 + prev_off) * sr as f64).round() as usize;
+        let sil_end = ((328.4 + prev_off) * sr as f64).round() as usize;
+        for (f, slot) in dub.iter_mut().enumerate() {
+            let t = f as f32 / sr as f32;
+            if f < vo_start {
+                *slot = (2.0 * std::f32::consts::PI * 160.0 * t).sin() * 0.20;
+            } else if f < vo_end {
+                // Distinct studio voiceover waveform (RMS ≈ 0.18 > speech_db = -25 dBFS ≈ 0.056).
+                *slot = (2.0 * std::f32::consts::PI * 275.0 * t).sin() * 0.25;
+            } else if f >= sil_end {
+                // Distinct Scene B waveform.
+                *slot = (2.0 * std::f32::consts::PI * 410.0 * t).sin() * 0.30;
+            }
+        }
+        let dub_path = dir.path().join("donor_dub_vo.wav");
+        wav::write_interleaved_f32(&dub_path, &dub, &spec).unwrap();
+
+        let map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: boundary_master_s as f32,
+                    donor_offset_s: prev_off as f32,
+                },
+                Segment {
+                    master_start_s: boundary_master_s as f32,
+                    master_end_s: total_master_s as f32,
+                    donor_offset_s: next_off as f32,
+                },
+            ],
+            master_duration_s: total_master_s as f32,
+            anchor_count: 40,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: total_master_s as f32,
+            boundary_guards: vec![BoundaryAnchorGuard {
+                prev_anchor_start_s: 310.0,
+                prev_anchor_window_s: 10.0, // center 315.0 -> guard_lo 315.5
+                next_anchor_start_s: 329.5,
+                next_anchor_window_s: 4.0, // center 331.5 -> guard_hi 331.0 (cand_hi capped at 329.5)
+            }],
+        };
+
+        let mut cfg = test_splice_cfg();
+        cfg.snap_radius_s = 20.0;
+        cfg.smooth_gaps = false;
+
+        // Test BOTH: (a) no master silence at 326.0s, and (b) misleading master silence
+        // centred at 326.0s (which A2 must reject because dub_pcm has voiceover there!).
+        for (label, master_silences) in [
+            ("no_master_silence", Vec::new()),
+            (
+                "misleading_master_silence_over_voiceover",
+                vec![SilenceInterval {
+                    start_s: 325.2,
+                    end_s: 326.8, // width 1.6s >= 1.29s, center 326.0s -> sits right on dub voiceover!
+                }],
+            ),
+        ] {
+            let mut dub_reader = WavStreamReader::open(&dub_path).unwrap();
+            let segs = build_segments(&map);
+            let master_decisions = master_snap_per_boundary(&map, &master_silences, 20.0);
+            let strategies = classify_strategies_for_dub(
+                &map,
+                &segs,
+                &master_decisions,
+                &master_silences,
+                &[],
+                &mut dub_reader,
+                None,
+                &cfg,
+                1,
+            )
+            .unwrap();
+
+            let t_cut = match strategies[0] {
+                SpliceStrategy::InDubSilence {
+                    snap_master_s,
+                    gap_s,
+                } => {
+                    assert_eq!(gap_s, 0.0);
+                    snap_master_s
+                }
+                other => panic!("[{label}] expected InDubSilence past voiceover, got {other:?}"),
+            };
+
+            let d0 = t_cut + prev_off;
+            let d1 = t_cut + next_off;
+            assert!(
+                d0 >= 326.89 && d1 <= 328.41,
+                "[{label}] discarded slice [{d0:.3}, {d1:.3}] must fall inside post-voiceover silence [326.90, 328.40]"
+            );
+        }
+
+        // Render full synced output and verify:
+        // 1) 100% of studio voiceover [325.60, 326.90) is preserved sample-for-sample.
+        // 2) From master 328.30s onward, output matches Scene B at donor offset +1.29s.
+        let dubs = vec![ExtractedDub {
+            donor_index: 1,
+            wav: dub_path,
+        }];
+        let synced = apply_to_dubs(&dubs, &map, &[], dir.path(), &cfg, &NullReporter).unwrap();
+        let out = wav::read_interleaved_f32(&synced[0].wav).unwrap();
+
+        for f in vo_start..vo_end {
+            assert!(
+                (out.samples[f] - dub[f]).abs() < 1e-5,
+                "studio voiceover sample mismatch at frame {f} ({:.3}s): out={} vs dub={}",
+                f as f64 / sr as f64,
+                out.samples[f],
+                dub[f]
+            );
+        }
+
+        let sync_check_lo = (328.3 * sr as f64).round() as usize;
+        let sync_check_hi = (335.0 * sr as f64).round() as usize;
+        let next_off_frames = (next_off * sr as f64).round() as usize;
+        for f in sync_check_lo..sync_check_hi {
+            assert!(
+                (out.samples[f] - dub[f + next_off_frames]).abs() < 1e-5,
+                "post-cut lip-sync mismatch at master frame {f} ({:.3}s)",
+                f as f64 / sr as f64
+            );
+        }
+    }
+
+    /// Part B3 / Part C mandatory test:
+    /// Validates that direct streaming encode via FFmpeg `stdin` (`pipe:0`) produces
+    /// a valid encoded file (`.eac3` / `.flac`) in `$TMPDIR` with duration matching
+    /// the traditional WAV path, without writing an intermediate WAV file.
+    #[test]
+    fn streaming_pipe_encode_matches_wav_path_duration() {
+        let has_ffmpeg = crate::binpath::ffmpeg_command()
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !has_ffmpeg {
+            eprintln!("skipping pipe encode test: ffmpeg not in PATH");
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let channels = 2u16;
+        let donor_dur_s = 3.5_f64;
+        let master_dur_s = 3.0_f64;
+        let donor_frames = (donor_dur_s * sr as f64).round() as usize;
+        let mut donor = Vec::with_capacity(donor_frames * channels as usize);
+        for f in 0..donor_frames {
+            let t = f as f64 / sr as f64;
+            donor.push((2.0 * std::f64::consts::PI * 330.0 * t).sin() as f32 * 0.35);
+            donor.push((2.0 * std::f64::consts::PI * 440.0 * t).cos() as f32 * 0.30);
+        }
+        let donor_path = dir.path().join("donor_dub_0.wav");
+        wav::write_interleaved_f32(&donor_path, &donor, &float_spec(channels, sr)).unwrap();
+
+        let map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 1.5,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 1.5,
+                    master_end_s: master_dur_s as f32,
+                    donor_offset_s: 0.25,
+                },
+            ],
+            master_duration_s: master_dur_s as f32,
+            anchor_count: 2,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: master_dur_s as f32,
+            boundary_guards: Vec::new(),
+        };
+        let dubs = vec![ExtractedDub {
+            donor_index: 0,
+            wav: donor_path,
+        }];
+
+        // 1. Traditional WAV path.
+        let wav_dir = dir.path().join("wav_out");
+        std::fs::create_dir_all(&wav_dir).unwrap();
+        let mut cfg_wav = test_splice_cfg();
+        cfg_wav.smooth_gaps = false;
+        cfg_wav.direct_encode = None;
+        let synced_wav =
+            apply_to_dubs(&dubs, &map, &[], &wav_dir, &cfg_wav, &NullReporter).unwrap();
+        assert!(!synced_wav[0].pre_encoded);
+        let wav_info = wav::probe_frames(&synced_wav[0].wav).unwrap();
+        let wav_dur_s = wav_info.frames as f64 / wav_info.sample_rate as f64;
+
+        // 2. Direct pipe encode path (FLAC + E-AC3) without intermediate WAV.
+        for codec in [DubCodec::Flac, DubCodec::Eac3] {
+            let pipe_dir = dir.path().join(format!("pipe_{}", codec.ffmpeg_name()));
+            std::fs::create_dir_all(&pipe_dir).unwrap();
+            let mut cfg_pipe = test_splice_cfg();
+            cfg_pipe.smooth_gaps = false;
+            cfg_pipe.direct_encode = Some(DirectEncodeConfig {
+                codec,
+                bitrate_override_kbps: None,
+                audio_filter: None,
+            });
+            let synced_pipe =
+                apply_to_dubs(&dubs, &map, &[], &pipe_dir, &cfg_pipe, &NullReporter).unwrap();
+            assert!(synced_pipe[0].pre_encoded);
+            assert!(synced_pipe[0].wav.exists());
+            assert!(
+                !pipe_dir.join("synced_dub_0.wav").exists(),
+                "pipe encode must NOT create an intermediate WAV on disk"
+            );
+
+            // Decode encoded stream via ffmpeg into a probe WAV to verify valid bitstream + duration.
+            let decoded_wav = pipe_dir.join("decoded_check.wav");
+            let dec = crate::binpath::ffmpeg_command()
+                .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+                .arg(&synced_pipe[0].wav)
+                .args(["-c:a", "pcm_f32le", "-f", "wav"])
+                .arg(&decoded_wav)
+                .output()
+                .expect("decode pipe output");
+            assert!(
+                dec.status.success(),
+                "pipe-encoded {} failed decode: {}",
+                codec.ffmpeg_name(),
+                String::from_utf8_lossy(&dec.stderr)
+            );
+            let dec_info = wav::probe_frames(&decoded_wav).unwrap();
+            assert_eq!(dec_info.channels, channels);
+            assert_eq!(dec_info.sample_rate, sr);
+            let pipe_dur_s = dec_info.frames as f64 / dec_info.sample_rate as f64;
+            assert!(
+                (pipe_dur_s - wav_dur_s).abs() < 0.05,
+                "pipe-encoded {} duration {:.4}s diverged from WAV path {:.4}s",
+                codec.ffmpeg_name(),
+                pipe_dur_s,
+                wav_dur_s
+            );
+        }
     }
 }

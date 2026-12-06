@@ -34,6 +34,26 @@ impl DubCodec {
         }
     }
 
+    /// FFmpeg muxer format (`-f <fmt>`) used for pre-mux encoded audio files in `$TMPDIR`.
+    pub fn temp_container_format(self) -> &'static str {
+        match self {
+            DubCodec::Flac => "flac",
+            DubCodec::Ac3 => "ac3",
+            DubCodec::Eac3 => "eac3",
+            DubCodec::Aac => "mp4",
+        }
+    }
+
+    /// File extension for pre-mux encoded audio files written into `$TMPDIR`.
+    pub fn temp_extension(self) -> &'static str {
+        match self {
+            DubCodec::Flac => "flac",
+            DubCodec::Ac3 => "ac3",
+            DubCodec::Eac3 => "eac3",
+            DubCodec::Aac => "m4a",
+        }
+    }
+
     /// Maximum supported channel count for this codec. Used by the pre-pipeline
     /// validation to fail fast when the donor has more channels than the codec
     /// can carry (so the user fixes their config before a 30-minute pipeline run).
