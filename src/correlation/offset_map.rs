@@ -376,7 +376,27 @@ impl OffsetMap {
             let seg_hi_bound = self.segments[i + 1].master_end_s;
             let guard = self.boundary_guards.get(i).copied();
 
-            // Stage 0 (Coarse-to-Fine Local PHAT): evaluate 4..6 short sub-windows
+            // Stage 0a (O(N) 0.25s regime-change sweep): wide correlation windows (e.g.
+            // 25s–30s) can lag `boundary_master_s` by 4–12s when the post-cut scene starts
+            // with quiet ambient audio. Sweep `[prev_anchor - 0.85*W, next_anchor + 0.85*W]`
+            // (clamped to neighbouring segment boundaries) in 0.25s blocks on the in-RAM
+            // 16 kHz anchors to locate the global optimal regime-change point `t*`
+            // (`max_k sum_{j<k} sim_A[j] + sum_{j>=k} sim_B[j]`) in <1 ms per boundary.
+            let regime = regime_change_sweep(
+                master,
+                donor,
+                sample_rate,
+                original,
+                half_hop_s,
+                seg_lo_bound,
+                seg_hi_bound,
+                guard,
+                off_a,
+                off_b,
+                donor_scale_ratio,
+            );
+
+            // Stage 0b (Coarse-to-Fine Local PHAT): evaluate 4..6 short sub-windows
             // (~4s–6s) across the uncertain interval between the last reliable anchor
             // of seg[i] and the first reliable anchor of seg[i+1]. Phase-invariant and
             // broadband, so it locates both speech and explosion/SFX transitions to
@@ -395,7 +415,11 @@ impl OffsetMap {
                 donor_scale_ratio,
             );
 
-            let (initial_lo, initial_hi) = if let (Some(la), Some(fb)) =
+            let (initial_lo, initial_hi) = if let Some(reg) = regime {
+                let lo = (reg.refined_s - edge_buffer_s - 1.0).max(seg_lo_bound);
+                let hi = (reg.refined_s + edge_buffer_s + 1.0).min(seg_hi_bound);
+                (lo, hi)
+            } else if let (Some(la), Some(fb)) =
                 (local_phat.last_a_center, local_phat.first_b_center)
             {
                 let lo = (la - edge_buffer_s).max(seg_lo_bound);
@@ -519,10 +543,33 @@ impl OffsetMap {
                 }
             }
 
-            // If time-domain Pearson failed (e.g. phase-shifted lossy codecs or
-            // transient-heavy SFX) or diverged sharply from the phase-invariant
-            // coarse-to-fine PHAT probe, prefer the local PHAT boundary.
-            if let Some(phat_r) = local_phat.refined_s {
+            // Reconcile the global O(N) 0.25s regime-change point `t*` with the
+            // fine/sub-frame passes and local PHAT probe:
+            // - When `regime` found a clear global regime change `t*`, allow sub-frame
+            //   or coarse to refine it within ±0.75s, otherwise keep `t*` (immune to
+            //   single-window outliers or lagged local-PHAT brackets).
+            // - When `regime` was inconclusive, fall back to the local PHAT reconciliation.
+            if let Some(reg) = regime {
+                if let Some(sub_r) = subframe_refined {
+                    if (sub_r - reg.refined_s).abs() <= REGIME_AGREEMENT_TOL_S {
+                        chosen_boundary = Some(sub_r);
+                    } else {
+                        chosen_boundary = Some(reg.refined_s);
+                        subframe_refined = None;
+                    }
+                } else if let Some(coarse_r) = coarse.refined_s {
+                    if (coarse_r - reg.refined_s).abs() <= REGIME_AGREEMENT_TOL_S {
+                        chosen_boundary = Some(coarse_r);
+                    } else {
+                        chosen_boundary = Some(reg.refined_s);
+                    }
+                } else {
+                    chosen_boundary = Some(reg.refined_s);
+                }
+            } else if let Some(phat_r) = local_phat.refined_s {
+                // If time-domain Pearson failed (e.g. phase-shifted lossy codecs or
+                // transient-heavy SFX) or diverged sharply from the phase-invariant
+                // coarse-to-fine PHAT probe, prefer the local PHAT boundary.
                 match chosen_boundary {
                     None => {
                         chosen_boundary = Some(phat_r);
@@ -548,6 +595,9 @@ impl OffsetMap {
                     tracing::info!(
                         boundary = i,
                         coarse_s = format!("{:.3}", original),
+                        regime_s = regime
+                            .map(|r| format!("{:.3}", r.refined_s))
+                            .unwrap_or_else(|| "—".into()),
                         local_phat_s = local_phat
                             .refined_s
                             .map(|v| format!("{:.3}", v))
@@ -1416,7 +1466,20 @@ fn refine_one_boundary(
             s_b,
         });
         if s_a.is_finite() || s_b.is_finite() {
-            if s_a >= s_b {
+            // Compare absolute correlation so phase-inverted codec downmixes
+            // (e.g. 5.1 EAC3 vs 2.0 AAC yielding r ≈ -0.7) classify the true side
+            // instead of losing to near-zero uncorrelated noise (+0.02).
+            let abs_a = if s_a.is_finite() {
+                s_a.abs()
+            } else {
+                f32::NEG_INFINITY
+            };
+            let abs_b = if s_b.is_finite() {
+                s_b.abs()
+            } else {
+                f32::NEG_INFINITY
+            };
+            if abs_a >= abs_b {
                 last_a_center = Some(center_s);
             } else if first_b_center.is_none() {
                 first_b_center = Some(center_s);
@@ -1435,6 +1498,310 @@ fn refine_one_boundary(
         first_b_center,
         trace,
     }
+}
+
+// Fast O(N) post-segmentation regime-change sweep parameters.
+const REGIME_BLOCK_S: f32 = 0.25;
+const REGIME_ZONE_WINDOW_FRAC: f32 = 0.85;
+const REGIME_LEVEL_WEIGHT: f64 = 0.30;
+const REGIME_MIN_GAIN: f64 = 0.45;
+const REGIME_SILENCE_FLOOR_DB: f64 = -65.0;
+const REGIME_AGREEMENT_TOL_S: f32 = 0.75;
+
+#[derive(Debug, Clone, Copy)]
+struct RegimeChangeResult {
+    refined_s: f32,
+}
+
+fn regime_msq_to_db(msq: f64) -> f64 {
+    if msq <= 1e-12 {
+        -120.0
+    } else {
+        10.0 * msq.log10()
+    }
+}
+
+/// Evaluate `max(|corr|)` over small micro-lags (`0`, then `±2` samples if `< 0.35`)
+/// together with block mean-squared energies of `master` and `donor` in a single
+/// decimated pass (O(block_len / step)). Phase-inversion and sub-millisecond jitter
+/// invariant.
+#[allow(clippy::too_many_arguments)]
+fn block_abs_corr_and_energy(
+    master: &[f32],
+    donor: &[f32],
+    master_start: usize,
+    offset_s: f32,
+    sample_rate: u32,
+    is_scaled: bool,
+    donor_scale_ratio: f64,
+    win: usize,
+    step: usize,
+) -> (f64, f64, f64, bool) {
+    if master_start + win > master.len() || donor.len() < 2 {
+        return (0.0, 0.0, 0.0, false);
+    }
+    let mut saa = 0.0_f64;
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < win {
+        let a = master[master_start + i] as f64;
+        saa += a * a;
+        count += 1;
+        i += step;
+    }
+    if count == 0 {
+        return (0.0, 0.0, 0.0, false);
+    }
+    let m_msq = saa / count as f64;
+
+    let eval_lag = |dlag: i64| -> (f64, f64, bool) {
+        if is_scaled {
+            let inv_ratio = 1.0 / donor_scale_ratio;
+            let off_samps = f64::from(offset_s) * f64::from(sample_rate) + dlag as f64;
+            let start_d = (master_start as f64 + off_samps) * inv_ratio;
+            let end_d = ((master_start + win - 1) as f64 + off_samps) * inv_ratio;
+            if start_d < 0.0 || end_d < 0.0 || (end_d.ceil() as usize) >= donor.len() {
+                return (0.0, 0.0, false);
+            }
+            let mut sab = 0.0_f64;
+            let mut sbb = 0.0_f64;
+            let mut j = 0usize;
+            while j < win {
+                let a = master[master_start + j] as f64;
+                let d = ((master_start + j) as f64 + off_samps) * inv_ratio;
+                let idx = d.floor() as usize;
+                let frac = d - idx as f64;
+                let b = donor[idx] as f64 * (1.0 - frac) + donor[idx + 1] as f64 * frac;
+                sab += a * b;
+                sbb += b * b;
+                j += step;
+            }
+            let d_msq = sbb / count as f64;
+            let denom = (saa * sbb).sqrt();
+            let c = if denom > 1e-12 {
+                (sab / denom).abs()
+            } else {
+                0.0
+            };
+            (c, d_msq, true)
+        } else {
+            let lag_samps = (f64::from(offset_s) * f64::from(sample_rate)).round() as i64 + dlag;
+            let d_start_i = master_start as i64 + lag_samps;
+            if d_start_i < 0 {
+                return (0.0, 0.0, false);
+            }
+            let d_start = d_start_i as usize;
+            if d_start + win > donor.len() {
+                return (0.0, 0.0, false);
+            }
+            let mut sab = 0.0_f64;
+            let mut sbb = 0.0_f64;
+            let mut j = 0usize;
+            while j < win {
+                let a = master[master_start + j] as f64;
+                let b = donor[d_start + j] as f64;
+                sab += a * b;
+                sbb += b * b;
+                j += step;
+            }
+            let d_msq = sbb / count as f64;
+            let denom = (saa * sbb).sqrt();
+            let c = if denom > 1e-12 {
+                (sab / denom).abs()
+            } else {
+                0.0
+            };
+            (c, d_msq, true)
+        }
+    };
+
+    let (mut best_c, d_msq0, valid0) = eval_lag(0);
+    if !valid0 {
+        return (0.0, m_msq, 0.0, false);
+    }
+    if best_c < 0.35 && saa > 1e-12 {
+        for dlag in [-2_i64, 2_i64] {
+            let (c, _, ok) = eval_lag(dlag);
+            if ok && c > best_c {
+                best_c = c;
+            }
+        }
+    }
+    (best_c, m_msq, d_msq0, true)
+}
+
+/// Fast O(N) regime-change refinement across `[prev_anchor - 0.85*W, next_anchor + 0.85*W]`
+/// in 0.25s blocks on the in-RAM anchor PCM. Maximizes cumulative normalized similarity
+/// `sum_{k < split} sim_A[k] + sum_{k >= split} sim_B[k]` where `sim` combines phase-invariant
+/// `|corr|` and RMS envelope level tracking.
+#[allow(clippy::too_many_arguments)]
+fn regime_change_sweep(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    original: f32,
+    half_hop_s: f32,
+    seg_lo_bound: f32,
+    seg_hi_bound: f32,
+    guard: Option<BoundaryAnchorGuard>,
+    off_a: f32,
+    off_b: f32,
+    donor_scale_ratio: f64,
+) -> Option<RegimeChangeResult> {
+    if sample_rate == 0 || master.is_empty() || donor.len() < 2 {
+        return None;
+    }
+    let sr = sample_rate as f32;
+    let master_dur_s = master.len() as f32 / sr;
+    let window_s = guard
+        .map(|g| g.prev_anchor_window_s.max(g.next_anchor_window_s))
+        .unwrap_or(half_hop_s * 4.0)
+        .max(half_hop_s * 4.0);
+    let (prev_ref, next_ref) = match guard {
+        Some(g) => (
+            g.prev_anchor_center_s().min(original),
+            g.next_anchor_center_s().max(original),
+        ),
+        None => (original - half_hop_s, original + half_hop_s),
+    };
+    let margin_s = window_s * REGIME_ZONE_WINDOW_FRAC;
+    let zone_lo = (prev_ref - margin_s).max(seg_lo_bound).max(0.0);
+    let zone_hi = (next_ref + margin_s).min(seg_hi_bound).min(master_dur_s);
+    if zone_hi <= zone_lo + REGIME_BLOCK_S * 4.0 {
+        return None;
+    }
+
+    let win = (REGIME_BLOCK_S * sr).round() as usize;
+    if win < 32 {
+        return None;
+    }
+    let lo_samp = (zone_lo * sr).round() as usize;
+    let hi_samp = ((zone_hi * sr).round() as usize).min(master.len());
+    let nb = hi_samp.saturating_sub(lo_samp) / win;
+    if nb < 4 {
+        return None;
+    }
+
+    let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
+    let step = (sample_rate / 8_000).max(1) as usize;
+
+    let mut ca = Vec::with_capacity(nb);
+    let mut cb = Vec::with_capacity(nb);
+    let mut m_db = Vec::with_capacity(nb);
+    let mut da_db = Vec::with_capacity(nb);
+    let mut db_db = Vec::with_capacity(nb);
+    let mut da_ok = Vec::with_capacity(nb);
+    let mut db_ok = Vec::with_capacity(nb);
+
+    for k in 0..nb {
+        let s0 = lo_samp + k * win;
+        let (corr_a, m_msq, da_msq, ok_a) = block_abs_corr_and_energy(
+            master,
+            donor,
+            s0,
+            off_a,
+            sample_rate,
+            is_scaled,
+            donor_scale_ratio,
+            win,
+            step,
+        );
+        let (corr_b, _, db_msq, ok_b) = block_abs_corr_and_energy(
+            master,
+            donor,
+            s0,
+            off_b,
+            sample_rate,
+            is_scaled,
+            donor_scale_ratio,
+            win,
+            step,
+        );
+        ca.push(corr_a);
+        cb.push(corr_b);
+        m_db.push(regime_msq_to_db(m_msq));
+        da_db.push(regime_msq_to_db(da_msq));
+        db_db.push(regime_msq_to_db(db_msq));
+        da_ok.push(ok_a);
+        db_ok.push(ok_b);
+    }
+
+    // Estimate global master-vs-donor level offset (dB) from outer quarters of the zone.
+    let q = (nb / 4).max(2).min(nb);
+    let mut gains = Vec::with_capacity(2 * q);
+    for k in 0..q {
+        if da_ok[k] && m_db[k] > -55.0 && da_db[k] > -60.0 {
+            gains.push(m_db[k] - da_db[k]);
+        }
+    }
+    for k in (nb - q)..nb {
+        if db_ok[k] && m_db[k] > -55.0 && db_db[k] > -60.0 {
+            gains.push(m_db[k] - db_db[k]);
+        }
+    }
+    let g_db = median_f64(&mut gains).unwrap_or(0.0);
+
+    let mut sim_a = Vec::with_capacity(nb);
+    let mut sim_b = Vec::with_capacity(nb);
+    for k in 0..nb {
+        if m_db[k] <= REGIME_SILENCE_FLOOR_DB {
+            sim_a.push(0.0);
+            sim_b.push(0.0);
+        } else {
+            let lvl_a = if da_ok[k] && da_db[k] > -70.0 {
+                (-((m_db[k] - da_db[k]) - g_db).abs() / 5.0).exp()
+            } else {
+                0.0
+            };
+            let lvl_b = if db_ok[k] && db_db[k] > -70.0 {
+                (-((m_db[k] - db_db[k]) - g_db).abs() / 5.0).exp()
+            } else {
+                0.0
+            };
+            sim_a.push(ca[k] + REGIME_LEVEL_WEIGHT * lvl_a);
+            sim_b.push(cb[k] + REGIME_LEVEL_WEIGHT * lvl_b);
+        }
+    }
+
+    let only_a: f64 = sim_a.iter().sum();
+    let only_b: f64 = sim_b.iter().sum();
+
+    let mut best_score = f64::NEG_INFINITY;
+    let mut cur_a = 0.0_f64;
+    let mut cur_b = only_b;
+    let mut scores = Vec::with_capacity(nb.saturating_sub(1));
+    for split in 1..nb {
+        cur_a += sim_a[split - 1];
+        cur_b -= sim_b[split - 1];
+        let s = cur_a + cur_b;
+        if s > best_score {
+            best_score = s;
+        }
+        scores.push(s);
+    }
+
+    let gain = best_score - only_a.max(only_b);
+    if !gain.is_finite() || gain < REGIME_MIN_GAIN {
+        return None;
+    }
+
+    // Center across any tied-score plateau (e.g. a silent break between Scene A and Scene B).
+    let tol = 1e-4;
+    let mut k_lo = None;
+    let mut k_hi = 0usize;
+    for (idx, &s) in scores.iter().enumerate() {
+        let split = idx + 1;
+        if s >= best_score - tol {
+            if k_lo.is_none() {
+                k_lo = Some(split);
+            }
+            k_hi = split;
+        }
+    }
+    let k_lo = k_lo?;
+    let split_mid = (k_lo + k_hi) as f32 * 0.5;
+    let refined_s = ((lo_samp as f32 + split_mid * win as f32) / sr).clamp(seg_lo_bound, seg_hi_bound);
+    Some(RegimeChangeResult { refined_s })
 }
 
 #[cfg(test)]
@@ -2103,6 +2470,91 @@ mod tests {
             "next anchor center {:.2}s must follow refined cut {:.2}s",
             guard.next_anchor_center_s(),
             final_cut
+        );
+    }
+
+    /// Continuum S01E03 `18:31 -> 18:20` regression test:
+    /// A 25s correlation window lags `boundary_master_s` by ~10.9s (`30.875s` instead of
+    /// the true scene cut at `20.0s`) when the post-cut scene starts with 10s of quiet
+    /// ambient audio (-48 dBFS vs -24 dBFS pre-cut) and the donor downmix is phase-inverted
+    /// relative to the master downmix.
+    /// Verifies that the O(N) 0.25s regime-change sweep pulls `boundary_master_s` back by
+    /// ~11s straight onto the true cut (`~20.0s`).
+    #[test]
+    fn regime_change_refinement_recovers_11s_lagged_boundary_with_quiet_post_cut_and_phase_flip() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let sr = 8_000u32;
+        let total_s = 50.0_f32;
+        let true_cut_s = 20.0_f32;
+        let lagged_boundary_s = 30.875_f32; // +10.875s lag (mirrors 18:30.88 vs 18:20.00)
+        let off_a = 1.0_f32;
+        let off_b = 2.5015_f32; // delta = +1.5015s
+        let window_s = 25.0_f32;
+
+        let n_master = (total_s * sr as f32) as usize;
+        let cut_samp = (true_cut_s * sr as f32) as usize;
+        let quiet_end_samp = ((true_cut_s + 10.0) * sr as f32) as usize;
+        let off_a_samp = (off_a * sr as f32).round() as usize;
+        let off_b_samp = (off_b * sr as f32).round() as usize;
+
+        let mut rng = StdRng::seed_from_u64(0x1820_1831);
+        let mut master = vec![0.0_f32; n_master];
+        for (i, slot) in master.iter_mut().enumerate() {
+            let amp = if i < cut_samp {
+                0.20_f32 // loud pre-cut scene (-20 dBFS)
+            } else if i < quiet_end_samp {
+                0.006_f32 // 10s of quiet post-cut ambient (-48 dBFS)
+            } else {
+                0.18_f32 // louder dialogue resumes after 10s
+            };
+            *slot = rng.gen_range(-1.0_f32..1.0) * amp;
+        }
+
+        // Donor anchor: -5 dB level offset AND phase-inverted (`-0.56 * master`), matching
+        // real 5.1 EAC3 vs 2.0 AAC downmixes where signed Pearson flips negative.
+        let mut donor = vec![0.0_f32; n_master + off_b_samp + sr as usize];
+        let donor_gain = -0.56_f32;
+        for i in 0..cut_samp {
+            donor[i + off_a_samp] = master[i] * donor_gain;
+        }
+        for i in cut_samp..n_master {
+            donor[i + off_b_samp] = master[i] * donor_gain;
+        }
+
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: lagged_boundary_s,
+                    donor_offset_s: off_a,
+                },
+                Segment {
+                    master_start_s: lagged_boundary_s,
+                    master_end_s: total_s,
+                    donor_offset_s: off_b,
+                },
+            ],
+            master_duration_s: total_s,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: total_s,
+            boundary_guards: vec![BoundaryAnchorGuard {
+                prev_anchor_start_s: lagged_boundary_s - window_s * 0.75,
+                prev_anchor_window_s: window_s,
+                next_anchor_start_s: lagged_boundary_s - window_s * 0.25,
+                next_anchor_window_s: window_s,
+            }],
+        };
+
+        let _traces = map.refine_transitions(&master, &donor, sr, window_s * 0.25);
+        let refined = map.segments[0].master_end_s;
+        assert!(
+            (refined - true_cut_s).abs() <= 0.5,
+            "expected regime-change refinement to recover true cut ~{true_cut_s}s from lagged {lagged_boundary_s}s, got {refined:.3}s"
         );
     }
 }

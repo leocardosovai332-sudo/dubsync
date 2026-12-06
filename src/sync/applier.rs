@@ -187,11 +187,17 @@ const POS_POCKET_MIN_BINS: usize = 30;
 const POS_TAIL_LOOKBACK_BINS: usize = 90;
 /// Half-width (`±400 ms` = 80 × 5 ms bins) for local 50 ms room-tone floor estimation.
 const POS_LOCAL_FLOOR_HALF_BINS: usize = 80;
-/// Minimum guaranteed local search reach (seconds) around `boundary` for `delta > 0`
-/// (`max(2.5, delta + 1.5)`), preventing premature clamping by a flanking anchor window center.
-const POS_SNAP_MIN_REACH_S: f64 = 2.5;
-/// Extra margin (seconds) added to `delta` for positive-delta minimum local search reach.
-const POS_SNAP_DELTA_MARGIN_S: f64 = 1.5;
+/// Level threshold (dBFS) above which an abrupt seam volume step `|seam1_db - seam0_db|`
+/// is penalized in `select_positive_delta_strategy` to avoid pasting low scene-entry audio
+/// directly into louder audio `delta` ahead.
+const POS_SEAM_STEP_ACTIVE_DB: f64 = -50.0;
+/// Level threshold (dBFS) above which a hard-cut splice (`gap_s == 0`) is treated as
+/// non-silent and automatically widens its crossfade to at least `ADAPTIVE_MIN_CROSSFADE_MS`
+/// using a zero-DC-step Hann/cosine curve.
+const ADAPTIVE_NON_SILENT_SEAM_DB: f64 = -48.0;
+/// Minimum effective crossfade duration (ms) applied automatically to non-silent hard-cut
+/// splices (`max(seam0_db, seam1_db) > -48.0 dBFS`).
+const ADAPTIVE_MIN_CROSSFADE_MS: u32 = 35;
 /// Half-width (`±20 ms`) for splice-edge smoothness RMS in negative-delta search.
 const EDGE_SMOOTH_HALF_S: f64 = 0.020;
 
@@ -320,7 +326,9 @@ pub fn apply_to_dubs(
             );
         }
         let xfade_s = crossfade_s(cfg);
-        apply_segment_geometry(&mut segments, &strategies, xfade_s);
+        let boundary_fades =
+            compute_boundary_fades(&segments, &strategies, &mut reader, xfade_s, cfg)?;
+        apply_segment_geometry_with_fades(&mut segments, &strategies, &boundary_fades, xfade_s);
 
         let (out_path, pre_encoded) = if let Some(enc) = cfg.direct_encode.as_ref() {
             let out_path = out_dir.join(format!(
@@ -340,10 +348,11 @@ pub fn apply_to_dubs(
                 enc.audio_filter.as_deref(),
                 &out_path,
             )?;
-            render_and_fill_streaming_to_sink(
+            render_and_fill_streaming_to_sink_with_fades(
                 &mut reader,
                 pipe_sink,
                 &segments,
+                &boundary_fades,
                 map.master_duration_s as f64,
                 map.valid_master_start_s as f64,
                 map.valid_master_end_s as f64,
@@ -355,10 +364,11 @@ pub fn apply_to_dubs(
             (out_path, true)
         } else {
             let out_path = out_dir.join(format!("synced_dub_{}.wav", dub.donor_index));
-            render_and_fill_streaming(
+            render_and_fill_streaming_with_fades(
                 &mut reader,
                 &out_path,
                 &segments,
+                &boundary_fades,
                 map.master_duration_s as f64,
                 map.valid_master_start_s as f64,
                 map.valid_master_end_s as f64,
@@ -423,12 +433,12 @@ pub fn snap_search_bounds(map: &OffsetMap, boundary_idx: usize, radius: f64) -> 
         let next_c = g.next_anchor_center_s() as f64;
         if delta > 0.0 {
             // An anchor timestamp is the center of an 8 s (opening) or 25 s (body)
-            // correlation window, so a real scene cut occurring in the second half of
-            // that window still lets the anchor centered before the cut report `off_b`.
-            // Guarantee at least `±max(2.5 s, delta + 1.5 s)` around `boundary` for
-            // positive-delta cuts while respecting `--snap-radius-s`, file limits, and
-            // non-overlap with adjacent interior splices.
-            let min_reach = radius.min(POS_SNAP_MIN_REACH_S.max(delta + POS_SNAP_DELTA_MARGIN_S));
+            // correlation window, so a real commercial-break silence pocket 3.5–6+ s
+            // away must never be blocked by `prev_c` / `next_c`. Allow the full
+            // `--snap-radius-s` reach for positive-delta cuts while respecting file/segment
+            // limits and non-overlap with adjacent interior splices (the progressive
+            // distance penalty in `select_positive_delta_strategy` prevents jumping to
+            // distant unrelated pauses).
             let non_overlap_lo = if boundary_idx > 0 {
                 base_lo.max((seg_a_start + boundary) * 0.5)
             } else {
@@ -439,12 +449,8 @@ pub fn snap_search_bounds(map: &OffsetMap, boundary_idx: usize, radius: f64) -> 
             } else {
                 base_hi
             };
-            let min_lo = (boundary - min_reach).max(non_overlap_lo).min(boundary);
-            let min_hi = (boundary + min_reach).min(non_overlap_hi).max(boundary);
-            let anchor_lo = (prev_c + ANCHOR_GUARD_MARGIN_S).min(min_lo);
-            let anchor_hi = (next_c - ANCHOR_GUARD_MARGIN_S).max(min_hi);
-            lo = lo.max(anchor_lo);
-            hi = hi.min(anchor_hi);
+            lo = non_overlap_lo;
+            hi = non_overlap_hi;
         } else {
             let anchor_lo = (prev_c + ANCHOR_GUARD_MARGIN_S).min(boundary);
             let anchor_hi = (next_c - ANCHOR_GUARD_MARGIN_S).max(boundary);
@@ -1489,12 +1495,32 @@ fn select_positive_delta_strategy(
         } else {
             0.0
         };
+        // Penalize abrupt seam level jumps (`|seam1_db - seam0_db|`) and ascending ramps
+        // when the splice does not sit in deep silence (`max(seam0_db, seam1_db) > -50 dBFS`),
+        // preventing pasting a quiet scene-entry tail directly into louder audio `delta` ahead.
+        let seam_max_db = seam0_db.max(seam1_db);
+        let seam_step_penalty_db = if seam_max_db > POS_SEAM_STEP_ACTIVE_DB {
+            let step_excess = ((seam1_db - seam0_db).abs() - 3.0).max(0.0);
+            let ramp_excess = (seam1_db - seam0_db - 3.0).max(0.0);
+            let raw_pen = 0.60 * step_excess + 0.30 * ramp_excess;
+            if right_spill_frac.is_some() {
+                // When a deep silence pocket after a decaying syllable is narrower than
+                // `delta`, `d_end` must absorb the next scene's onset; keep a mild tiebreaker
+                // without overriding the syllable-tail guard.
+                raw_pen * 0.25
+            } else {
+                raw_pen
+            }
+        } else {
+            0.0
+        };
         let distance_penalty_db =
             4.5 * out_dist + 0.45 * out_dist * out_dist + 0.15 * (t_cut - boundary).abs();
 
         let cost = audio_db
             + speech_penalty_db
             + left_trunc_penalty_db
+            + seam_step_penalty_db
             + distance_penalty_db
             + 6.0 * mute_before_s;
 
@@ -1740,6 +1766,140 @@ fn find_dub_mutual_silence(
     best.map(|(_, t)| t)
 }
 
+/// Per-interior-boundary adaptive crossfade configuration.
+#[derive(Debug, Clone, Copy)]
+struct BoundaryFade {
+    xfade_s: f64,
+    use_hann: bool,
+    left_overlap_s: f64,
+    right_overlap_s: f64,
+}
+
+impl BoundaryFade {
+    fn symmetric_sin(xfade_s: f64) -> Self {
+        Self {
+            xfade_s,
+            use_hann: false,
+            left_overlap_s: xfade_s * 0.5,
+            right_overlap_s: xfade_s * 0.5,
+        }
+    }
+}
+
+/// Measure local maximum per-channel RMS (dBFS) over `[lo_s, hi_s]`
+/// from `reader` using a tiny single-window read (~10–20 ms).
+fn measure_window_db(reader: &mut WavStreamReader, lo_s: f64, hi_s: f64) -> Result<f64> {
+    let sr = reader.sample_rate().max(1) as f64;
+    let ch = reader.channels().max(1);
+    let lo_f = (lo_s * sr).floor() as i64;
+    let hi_f = (hi_s * sr).ceil() as i64;
+    let frames = (hi_f - lo_f).max(1) as usize;
+    let mut buf = Vec::new();
+    reader.read_frames_into(lo_f, frames, &mut buf)?;
+    let mut max_msq = 0.0_f64;
+    for c in 0..ch {
+        let mut sum_sq = 0.0_f64;
+        for f in 0..frames {
+            let s = buf[f * ch + c] as f64;
+            sum_sq += s * s;
+        }
+        let msq = sum_sq / frames as f64;
+        if msq > max_msq {
+            max_msq = msq;
+        }
+    }
+    Ok(mean_sq_to_db(max_msq, POS_SCORE_DB_FLOOR))
+}
+
+/// Compute per-boundary adaptive crossfade parameters:
+/// - Clean silent cuts (where Segment A has already dropped into deep silence at
+///   `[d0, d0 + probe]` and Segment B is still in deep silence at `[d1 - probe, d1]`,
+///   both `<= -48 dBFS`) and all silence-gap cuts (`gap_s > 0`, i.e., `delta < 0`) keep
+///   the exact configured `crossfade_ms` (`10 ms`) and equal-power `sin` fade.
+/// - Non-silent hard cuts (`gap_s == 0` and `max(seam0_db, seam1_db) > -48 dBFS`) widen
+///   automatically to `max(crossfade_ms, 35 ms)` with a complementary Hann/cosine curve
+///   (`g_out + g_in == 1.0`, zero DC/amplitude step, C¹ edges) to eliminate clicks and
+///   abrupt level jumps. When only one side is non-silent, the extra width extends into
+///   the silent side so adjacent speech tails or attacks are never invaded.
+fn compute_boundary_fades(
+    segs: &[AdjSegment],
+    strategies: &[SpliceStrategy],
+    reader: &mut WavStreamReader,
+    base_xfade_s: f64,
+    cfg: &SpliceConfig,
+) -> Result<Vec<BoundaryFade>> {
+    if segs.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let adaptive_s = (clamp_crossfade_ms(cfg).max(ADAPTIVE_MIN_CROSSFADE_MS) as f64) * 0.001;
+    let probe_s = base_xfade_s.max(POS_MIN_SEAM_WINDOW_S);
+    let mut out = Vec::with_capacity(segs.len() - 1);
+
+    for i in 0..segs.len() - 1 {
+        let (snap, gap) = match strategies[i] {
+            SpliceStrategy::InMasterSilence {
+                snap_master_s,
+                gap_s,
+            }
+            | SpliceStrategy::InDubSilence {
+                snap_master_s,
+                gap_s,
+            } => (snap_master_s, gap_s),
+            SpliceStrategy::AtBoundary { gap_s } => (segs[i].master_end_s, gap_s),
+        };
+        if gap > 0.0 {
+            out.push(BoundaryFade::symmetric_sin(base_xfade_s));
+            continue;
+        }
+        let d0 = snap + segs[i].donor_offset_s;
+        let d1 = snap + segs[i + 1].donor_offset_s;
+        // Measure the exact audio being cut on each side:
+        // - `seam0_db`: `[d0, d0 + probe_s]` (the outgoing tail of Segment A being faded out).
+        // - `seam1_db`: `[d1 - probe_s, d1]` (the incoming pre-edge of Segment B being faded in).
+        // A clean cut inside a tight silence pocket (even 1–5 ms after a word ends or before
+        // an attack starts) reads <= -48 dBFS on both probes and keeps `crossfade_ms` intact.
+        let seam0_db = measure_window_db(reader, d0, d0 + probe_s)?;
+        let seam1_db = measure_window_db(reader, d1 - probe_s, d1)?;
+        let seam_max_db = seam0_db.max(seam1_db);
+
+        if seam_max_db > ADAPTIVE_NON_SILENT_SEAM_DB {
+            let seg_a_dur = (snap - segs[i].master_start_s).max(0.0);
+            let seg_b_dur = (segs[i + 1].master_end_s - snap).max(0.0);
+            let max_safe = (seg_a_dur.min(seg_b_dur) * 0.25).max(base_xfade_s);
+            let eff_s = adaptive_s.min(max_safe).max(base_xfade_s);
+            let (left_overlap_s, right_overlap_s) = if seam0_db <= ADAPTIVE_NON_SILENT_SEAM_DB {
+                // Left edge is already deep silence; extend the wider Hann fade forward
+                // so a preceding syllable decay tail is never touched.
+                let left = (base_xfade_s * 0.5).min(eff_s * 0.5);
+                (left, eff_s - left)
+            } else if seam1_db <= ADAPTIVE_NON_SILENT_SEAM_DB {
+                // Right edge is already deep silence; extend backward into Segment A.
+                let right = (base_xfade_s * 0.5).min(eff_s * 0.5);
+                (eff_s - right, right)
+            } else {
+                (eff_s * 0.5, eff_s * 0.5)
+            };
+            tracing::debug!(
+                boundary = i,
+                snap_s = format!("{:.3}", snap),
+                seam0_db = format!("{:.1}", seam0_db),
+                seam1_db = format!("{:.1}", seam1_db),
+                eff_xfade_ms = format!("{:.1}", eff_s * 1000.0),
+                "non-silent splice — widening adaptive Hann crossfade"
+            );
+            out.push(BoundaryFade {
+                xfade_s: eff_s,
+                use_hann: true,
+                left_overlap_s,
+                right_overlap_s,
+            });
+        } else {
+            out.push(BoundaryFade::symmetric_sin(base_xfade_s));
+        }
+    }
+    Ok(out)
+}
+
 /// Bake the per-strategy splice geometry into the segment endpoints.
 ///
 /// After this, each segment's `[master_start_s, master_end_s]` is the exact range
@@ -1750,7 +1910,17 @@ fn find_dub_mutual_silence(
 /// renders overlap by `xfade_s`. The renderer's fade-out and fade-in then form a
 /// true equal-power overlap-add (sum gain ≈ 1) instead of meeting at zero (which
 /// produced a 1-frame near-silent dip — audible as a click on loud splices).
+#[cfg_attr(not(test), allow(dead_code))]
 fn apply_segment_geometry(segs: &mut [AdjSegment], strategies: &[SpliceStrategy], xfade_s: f64) {
+    apply_segment_geometry_with_fades(segs, strategies, &[], xfade_s);
+}
+
+fn apply_segment_geometry_with_fades(
+    segs: &mut [AdjSegment],
+    strategies: &[SpliceStrategy],
+    boundary_fades: &[BoundaryFade],
+    xfade_s: f64,
+) {
     if segs.len() < 2 {
         return;
     }
@@ -1767,14 +1937,22 @@ fn apply_segment_geometry(segs: &mut [AdjSegment], strategies: &[SpliceStrategy]
             } => (snap_master_s, gap_s),
             SpliceStrategy::AtBoundary { gap_s } => (segs[i].master_end_s, gap_s),
         };
-        // For hard cuts (gap_s == 0) make the two segments overlap by xfade_s so the
-        // crossfade produces equal-power summing instead of two ramps meeting at zero.
+        let bf = boundary_fades
+            .get(i)
+            .copied()
+            .unwrap_or_else(|| BoundaryFade::symmetric_sin(xfade_s));
+        // For hard cuts (gap_s == 0) make the two segments overlap by `bf.xfade_s` so the
+        // crossfade produces seamless summing instead of two ramps meeting at zero.
         // For real gaps (gap_s > 0) the silence between them already separates the
         // fades — overlap is impossible and unnecessary there.
-        let overlap_each_side = if gap <= 0.0 { xfade_s * 0.5 } else { 0.0 };
+        let (left_ov, right_ov) = if gap <= 0.0 {
+            (bf.left_overlap_s, bf.right_overlap_s)
+        } else {
+            (0.0, 0.0)
+        };
         let half = gap * 0.5;
-        let new_end = (snap - half + overlap_each_side).max(segs[i].master_start_s);
-        let new_start = (snap + half - overlap_each_side).min(segs[i + 1].master_end_s);
+        let new_end = (snap - half + right_ov).max(segs[i].master_start_s);
+        let new_start = (snap + half - left_ov).min(segs[i + 1].master_end_s);
         if new_end > new_start && gap > 0.0 {
             tracing::warn!(
                 boundary = i,
@@ -1801,8 +1979,10 @@ struct SegFrames {
     m_end: i64,
     donor_start: i64,
     seg_len: usize,
-    fade_in: bool,
-    fade_out: bool,
+    fade_in_frames: usize,
+    fade_out_frames: usize,
+    fade_in_hann: bool,
+    fade_out_hann: bool,
 }
 
 /// Lightweight geometry description of one candidate `--smooth-gaps` boundary.
@@ -1896,6 +2076,7 @@ impl GapPatch {
 /// `Vec<f32>` and running a second `fill_gaps` pass, while keeping only the active
 /// render block (`STREAM_BLOCK_FRAMES`) and any active gap-fill window in RAM.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn render_and_fill_streaming(
     reader: &mut WavStreamReader,
     out_path: &Path,
@@ -1908,13 +2089,11 @@ fn render_and_fill_streaming(
     workspace: &Path,
     track_id: u32,
 ) -> Result<()> {
-    let sr = reader.sample_rate() as f64;
-    let total_frames = (master_duration_s * sr).round().max(0.0) as u64;
-    let writer = WavStreamWriter::create(out_path, reader.spec(), total_frames)?;
-    render_and_fill_streaming_to_sink(
+    render_and_fill_streaming_with_fades(
         reader,
-        writer,
+        out_path,
         segments,
+        &[],
         master_duration_s,
         valid_start_s,
         valid_end_s,
@@ -1926,10 +2105,72 @@ fn render_and_fill_streaming(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_and_fill_streaming_with_fades(
+    reader: &mut WavStreamReader,
+    out_path: &Path,
+    segments: &[AdjSegment],
+    boundary_fades: &[BoundaryFade],
+    master_duration_s: f64,
+    valid_start_s: f64,
+    valid_end_s: f64,
+    xfade_s: f64,
+    cfg: &SpliceConfig,
+    workspace: &Path,
+    track_id: u32,
+) -> Result<()> {
+    let sr = reader.sample_rate() as f64;
+    let total_frames = (master_duration_s * sr).round().max(0.0) as u64;
+    let writer = WavStreamWriter::create(out_path, reader.spec(), total_frames)?;
+    render_and_fill_streaming_to_sink_with_fades(
+        reader,
+        writer,
+        segments,
+        boundary_fades,
+        master_duration_s,
+        valid_start_s,
+        valid_end_s,
+        xfade_s,
+        cfg,
+        workspace,
+        track_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn render_and_fill_streaming_to_sink<S: PcmBlockSink>(
+    reader: &mut WavStreamReader,
+    writer: S,
+    segments: &[AdjSegment],
+    master_duration_s: f64,
+    valid_start_s: f64,
+    valid_end_s: f64,
+    xfade_s: f64,
+    cfg: &SpliceConfig,
+    workspace: &Path,
+    track_id: u32,
+) -> Result<()> {
+    render_and_fill_streaming_to_sink_with_fades(
+        reader,
+        writer,
+        segments,
+        &[],
+        master_duration_s,
+        valid_start_s,
+        valid_end_s,
+        xfade_s,
+        cfg,
+        workspace,
+        track_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
     reader: &mut WavStreamReader,
     mut writer: S,
     segments: &[AdjSegment],
+    boundary_fades: &[BoundaryFade],
     master_duration_s: f64,
     valid_start_s: f64,
     valid_end_s: f64,
@@ -1957,14 +2198,31 @@ fn render_and_fill_streaming_to_sink<S: PcmBlockSink>(
             continue;
         }
         let donor_start = ((seg.master_start_s + seg.donor_offset_s) * sr).round() as i64;
+        let (fade_in_frames, fade_in_hann) = if idx > 0 {
+            match boundary_fades.get(idx - 1) {
+                Some(bf) => ((bf.xfade_s * sr).round() as usize, bf.use_hann),
+                None => (xfade, false),
+            }
+        } else {
+            (0, false)
+        };
+        let (fade_out_frames, fade_out_hann) = if idx + 1 < segments.len() {
+            match boundary_fades.get(idx) {
+                Some(bf) => ((bf.xfade_s * sr).round() as usize, bf.use_hann),
+                None => (xfade, false),
+            }
+        } else {
+            (0, false)
+        };
         seg_frames.push(SegFrames {
             m_start,
             m_end,
             donor_start,
             seg_len: (m_end - m_start) as usize,
-            // Fades only at the splice boundaries — not at the master-timeline edges.
-            fade_in: idx > 0,
-            fade_out: idx + 1 < segments.len(),
+            fade_in_frames,
+            fade_out_frames,
+            fade_in_hann,
+            fade_out_hann,
         });
     }
     if cfg.keep_tail {
@@ -1973,7 +2231,8 @@ fn render_and_fill_streaming_to_sink<S: PcmBlockSink>(
             if last.m_end < master_end_frame {
                 last.m_end = master_end_frame;
                 last.seg_len = (last.m_end - last.m_start) as usize;
-                last.fade_out = false;
+                last.fade_out_frames = 0;
+                last.fade_out_hann = false;
             }
         }
     }
@@ -2067,12 +2326,13 @@ fn render_and_fill_streaming_to_sink<S: PcmBlockSink>(
             } else if overlap_count == 1 {
                 let (seg_idx, seg) = single_seg.unwrap();
                 let first_i = (block_start - seg.m_start) as usize;
-                let in_fade_in = seg.fade_in && xfade > 0 && first_i < xfade;
-                let fade_out_start_i = if seg.fade_out && xfade > 0 && seg.seg_len > xfade {
-                    seg.seg_len - xfade
-                } else {
-                    seg.seg_len
-                };
+                let in_fade_in = seg.fade_in_frames > 0 && first_i < seg.fade_in_frames;
+                let fade_out_start_i =
+                    if seg.fade_out_frames > 0 && seg.seg_len > seg.fade_out_frames {
+                        seg.seg_len - seg.fade_out_frames
+                    } else {
+                        seg.seg_len
+                    };
                 let in_fade_out = first_i >= fade_out_start_i;
                 let src_start = seg.donor_start + first_i as i64;
 
@@ -2153,11 +2413,10 @@ fn render_and_fill_streaming_to_sink<S: PcmBlockSink>(
             reader.read_frames_into(src_start, count, &mut donor_buf)?;
 
             let block_offset = (ov_lo - block_start) as usize;
-            let has_fade_in = seg.fade_in && xfade > 0 && first_i < xfade;
-            let has_fade_out = seg.fade_out
-                && xfade > 0
-                && seg.seg_len > xfade
-                && first_i + count > seg.seg_len - xfade;
+            let has_fade_in = seg.fade_in_frames > 0 && first_i < seg.fade_in_frames;
+            let has_fade_out = seg.fade_out_frames > 0
+                && seg.seg_len > seg.fade_out_frames
+                && first_i + count > seg.seg_len - seg.fade_out_frames;
 
             if !has_fade_in && !has_fade_out {
                 let dst_slice =
@@ -2170,18 +2429,27 @@ fn render_and_fill_streaming_to_sink<S: PcmBlockSink>(
                 for k in 0..count {
                     let i = first_i + k;
                     let mut gain = 1.0_f32;
-                    if seg.fade_in && xfade > 0 && i < xfade {
-                        let t = (i as f32 + 0.5) / xfade as f32;
-                        gain *= (t * std::f32::consts::FRAC_PI_2).sin();
+                    if seg.fade_in_frames > 0 && i < seg.fade_in_frames {
+                        let t = (i as f32 + 0.5) / seg.fade_in_frames as f32;
+                        let g = if seg.fade_in_hann {
+                            0.5 * (1.0 - (t * std::f32::consts::PI).cos())
+                        } else {
+                            (t * std::f32::consts::FRAC_PI_2).sin()
+                        };
+                        gain *= g;
                     }
-                    if seg.fade_out
-                        && xfade > 0
-                        && seg.seg_len > xfade
-                        && i >= seg.seg_len - xfade
+                    if seg.fade_out_frames > 0
+                        && seg.seg_len > seg.fade_out_frames
+                        && i >= seg.seg_len - seg.fade_out_frames
                     {
                         let pos = seg.seg_len - 1 - i;
-                        let t = (pos as f32 + 0.5) / xfade as f32;
-                        gain *= (t * std::f32::consts::FRAC_PI_2).sin();
+                        let t = (pos as f32 + 0.5) / seg.fade_out_frames as f32;
+                        let g = if seg.fade_out_hann {
+                            0.5 * (1.0 - (t * std::f32::consts::PI).cos())
+                        } else {
+                            (t * std::f32::consts::FRAC_PI_2).sin()
+                        };
+                        gain *= g;
                     }
 
                     let dst_base = (block_offset + k) * channels;
@@ -5002,5 +5270,272 @@ mod tests {
                 dub[f]
             );
         }
+    }
+
+    /// Continuum S01E03 `37:10` vs `37:13.75` (`delta = +1.43s`) regression test:
+    /// Real scene-change commercial pocket (`-75 dBFS` at both splice edges) lies 3.75s
+    /// before `boundary_master_s` (`30.0s` vs `33.75s`). After `30.0s`, donor audio returns
+    /// quietly (`-44 dBFS`) and ramps up to loud active audio (`-20 dBFS`) across `31.0..36.0s`.
+    /// Previously, `snap_search_bounds` clamped at `delta + 1.5s = 2.93s` (`30.82s`), forcing
+    /// the cut inside the ramp (`seam0 = -44 dBFS` pasted onto `seam1 = -20 dBFS`), causing an
+    /// audible click and volume step.
+    ///
+    /// Verifies that:
+    /// 1. `snap_search_bounds` reaches past `3.75s` despite a nearby `BoundaryAnchorGuard`.
+    /// 2. `seam_step_penalty_db` + `select_positive_delta_strategy` picks the silent pocket at
+    ///    `~30.0s`, preserving 100% of the quiet entry and natural ramp with zero click/step.
+    #[test]
+    fn positive_delta_reaches_3_75s_silent_pocket_and_avoids_rising_ambient_step() {
+        use crate::correlation::BoundaryAnchorGuard;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 16_000u32;
+        let spec = float_spec(1, sr);
+        let boundary_master_s = 33.75_f64;
+        let delta_s = 1.4312_f64;
+        let master_dur_s = 45.0_f64;
+        let donor_frames = ((master_dur_s + delta_s + 1.0) * sr as f64).round() as usize;
+
+        let db_amp = |db: f32| -> f32 { 10_f32.powf(db / 20.0) * std::f32::consts::SQRT_2 };
+        let scene_a_amp = db_amp(-22.0);
+        let pocket_amp = db_amp(-75.0);
+        let quiet_entry_amp = db_amp(-44.0);
+        let loud_scene_b_amp = db_amp(-20.0);
+
+        // Donor layout (off_a = 0.0, off_b = +1.4312s):
+        // [0..29.95): Scene A active (-22 dBFS)
+        // [29.95..31.48): Commercial silent pocket (-75 dBFS, covers 30.0..31.4312 cleanly!)
+        // [31.48..33.80): Quiet ambient entry (-44 dBFS)
+        // [33.80..35.00): Natural rising ramp (-44 dBFS -> -20 dBFS)
+        // [35.00..end): Active Scene B (-20 dBFS)
+        let mut dub = vec![0.0_f32; donor_frames];
+        let p_lo = (29.95 * sr as f64).round() as usize;
+        let p_hi = (31.48 * sr as f64).round() as usize;
+        let ramp_lo = (33.80 * sr as f64).round() as usize;
+        let ramp_hi = (35.00 * sr as f64).round() as usize;
+        for (f, slot) in dub.iter_mut().enumerate() {
+            let t = f as f32 / sr as f32;
+            let amp = if f < p_lo {
+                scene_a_amp
+            } else if f < p_hi {
+                pocket_amp
+            } else if f < ramp_lo {
+                quiet_entry_amp
+            } else if f < ramp_hi {
+                let frac = (f - ramp_lo) as f32 / (ramp_hi - ramp_lo) as f32;
+                db_amp(-44.0 + 24.0 * frac)
+            } else {
+                loud_scene_b_amp
+            };
+            *slot = (2.0 * std::f32::consts::PI * 240.0 * t).sin() * amp;
+        }
+        let dub_path = dir.path().join("donor_3710_ramp.wav");
+        wav::write_interleaved_f32(&dub_path, &dub, &spec).unwrap();
+
+        let map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: boundary_master_s as f32,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: boundary_master_s as f32,
+                    master_end_s: master_dur_s as f32,
+                    donor_offset_s: delta_s as f32,
+                },
+            ],
+            master_duration_s: master_dur_s as f32,
+            anchor_count: 20,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: master_dur_s as f32,
+            boundary_guards: vec![BoundaryAnchorGuard {
+                prev_anchor_start_s: 19.5,
+                prev_anchor_window_s: 25.0, // center 32.0 -> old clamp blocked at 30.82s!
+                next_anchor_start_s: 23.0,
+                next_anchor_window_s: 25.0, // center 35.5
+            }],
+        };
+
+        let (lo, hi) = snap_search_bounds(&map, 0, 30.0);
+        assert!(
+            lo <= 29.5 && hi >= 38.0,
+            "positive-delta snap_search_bounds must not clamp out 3.75s pocket, got [{lo:.2}, {hi:.2}]"
+        );
+
+        let mut cfg = test_splice_cfg();
+        cfg.snap_radius_s = 30.0;
+        cfg.crossfade_ms = 10;
+        cfg.smooth_gaps = false;
+
+        let synced = apply_to_dubs(
+            &[ExtractedDub {
+                donor_index: 1,
+                wav: dub_path,
+            }],
+            &map,
+            &[],
+            dir.path(),
+            &cfg,
+            &NullReporter,
+        )
+        .unwrap();
+        let eff_cut = synced[0].effective_cuts_master_s[0];
+        assert!(
+            (29.95..=30.06).contains(&eff_cut),
+            "expected effective_cut_master_s inside silent pocket ~30.0s (avoiding rising ramp), got {eff_cut:.4}s"
+        );
+
+        // Verify the rendered output preserves the quiet ambient entry at master [30.2..32.2]
+        // (corresponding to donor [31.63..33.63], -44 dBFS) with zero click at the splice!
+        let out = wav::read_interleaved_f32(&synced[0].wav).unwrap();
+        let splice_rms = rms_window(&out.samples, sr, eff_cut - 0.005, eff_cut + 0.005);
+        assert!(
+            splice_rms < 1e-3,
+            "splice at {eff_cut:.3}s must sit in deep silence (zero step/click), got RMS={splice_rms:.5}"
+        );
+        let quiet_entry_rms = rms_window(&out.samples, sr, 30.5, 32.0);
+        let expected_quiet = 10_f32.powf(-44.0 / 20.0);
+        assert!(
+            (quiet_entry_rms - expected_quiet).abs() < 0.002,
+            "quiet scene-entry ambient must remain intact: got RMS={quiet_entry_rms:.5}, expected ~{expected_quiet:.5}"
+        );
+    }
+
+    /// Adaptive anti-click crossfade test:
+    /// - On a forced non-silent splice (`max(seam0_db, seam1_db) > -48 dBFS`, e.g. continuous
+    ///   rising ambient `-32 dBFS -> -20 dBFS` with zero silence pockets), `apply_to_dubs`
+    ///   automatically widens the crossfade to at least `35 ms` using a complementary Hann/cosine
+    ///   curve (`g_out + g_in == 1.0`, zero DC/amplitude step, no click).
+    /// - On a clean silent splice (`<= -48 dBFS`), the configured `crossfade_ms` (`10 ms`) is
+    ///   preserved intact.
+    #[test]
+    fn adaptive_hann_crossfade_smooths_non_silent_ambient_step_while_keeping_silent_cuts_short() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 16_000u32;
+        let spec = float_spec(1, sr);
+        let master_dur_s = 12.0_f64;
+        let boundary_s = 6.0_f64;
+        let delta_s = 1.0_f64;
+        let donor_frames = ((master_dur_s + delta_s + 1.0) * sr as f64).round() as usize;
+
+        // 1) Continuous non-silent DC+ambient signal stepping from +0.04 (-28 dBFS) before
+        //    6.5s to +0.20 (-14 dBFS) after 6.5s, with NO silence pockets anywhere.
+        //    A Hann crossfade of 35 ms (560 frames) produces a smooth S-curve with zero
+        //    +3 dB equal-power hump and tiny max sample-to-sample derivative (~0.0005/sample).
+        let step_f = (6.5 * sr as f64).round() as usize;
+        let mut dub_active = vec![0.0_f32; donor_frames];
+        for (f, slot) in dub_active.iter_mut().enumerate() {
+            *slot = if f < step_f { 0.04_f32 } else { 0.20_f32 };
+        }
+        let active_path = dir.path().join("donor_active_step.wav");
+        wav::write_interleaved_f32(&active_path, &dub_active, &spec).unwrap();
+
+        let map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: boundary_s as f32,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: boundary_s as f32,
+                    master_end_s: master_dur_s as f32,
+                    donor_offset_s: delta_s as f32,
+                },
+            ],
+            master_duration_s: master_dur_s as f32,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: master_dur_s as f32,
+            boundary_guards: Vec::new(),
+        };
+
+        let mut cfg = test_splice_cfg();
+        cfg.snap_radius_s = 0.05; // force splice near 6.0s right across the 0.04 -> 0.20 step
+        cfg.crossfade_ms = 10;
+        cfg.smooth_gaps = false;
+
+        let synced_active = apply_to_dubs(
+            &[ExtractedDub {
+                donor_index: 1,
+                wav: active_path,
+            }],
+            &map,
+            &[],
+            dir.path(),
+            &cfg,
+            &NullReporter,
+        )
+        .unwrap();
+        let eff_cut = synced_active[0].effective_cuts_master_s[0];
+        let out_active = wav::read_interleaved_f32(&synced_active[0].wav).unwrap();
+
+        // Check transition across [eff_cut - 25ms .. eff_cut + 25ms]:
+        // - Monotonic with zero equal-power +3 dB overshoot (never exceeds 0.2001 or drops < 0.0399).
+        // - Smooth >= 35 ms transition: max sample-to-sample diff << 0.002 (a 10 ms linear/sin
+        //   fade across 0.16 jump would have a steeper jump and a +0.07 overshoot hump!).
+        // - Verify transition actually spans > 25 ms (i.e. widened from 10 ms to 35 ms).
+        let lo_f = ((eff_cut - 0.025) * sr as f64).round() as usize;
+        let hi_f = ((eff_cut + 0.025) * sr as f64).round() as usize;
+        let mut max_step = 0.0_f32;
+        let mut first_above = None;
+        let mut last_below = 0usize;
+        for f in (lo_f + 1)..hi_f {
+            let v = out_active.samples[f];
+            assert!(
+                (0.0395..=0.2005).contains(&v),
+                "Hann crossfade must have zero DC/equal-power overshoot, got {v:.5} at frame {f}"
+            );
+            let d = (v - out_active.samples[f - 1]).abs();
+            if d > max_step {
+                max_step = d;
+            }
+            if v > 0.041 && first_above.is_none() {
+                first_above = Some(f);
+            }
+            if v < 0.199 {
+                last_below = f;
+            }
+        }
+        let span_ms = (last_below.saturating_sub(first_above.unwrap_or(last_below))) as f64 * 1000.0
+            / sr as f64;
+        assert!(
+            span_ms >= 28.0,
+            "expected adaptive crossfade widened to ~35 ms on non-silent splice, measured span={span_ms:.1} ms"
+        );
+        assert!(
+            max_step < 0.001,
+            "expected click-free smooth Hann ramp (max sample diff < 0.001), got {max_step:.5}"
+        );
+
+        // 2) On a clean silent splice (<= -48 dBFS), `compute_boundary_fades` must keep the
+        //    configured 10 ms crossfade and `use_hann == false` intact.
+        let mut dub_silent = vec![0.20_f32; donor_frames];
+        let sil_lo = (5.90 * sr as f64).round() as usize;
+        let sil_hi = (7.10 * sr as f64).round() as usize;
+        for slot in &mut dub_silent[sil_lo..sil_hi] {
+            *slot = 0.0;
+        }
+        let silent_path = dir.path().join("donor_silent_cut.wav");
+        wav::write_interleaved_f32(&silent_path, &dub_silent, &spec).unwrap();
+        let mut reader = WavStreamReader::open(&silent_path).unwrap();
+        let segs = build_segments(&map);
+        let strats = vec![SpliceStrategy::InDubSilence {
+            snap_master_s: boundary_s,
+            gap_s: 0.0,
+        }];
+        let fades = compute_boundary_fades(&segs, &strats, &mut reader, 0.010, &cfg).unwrap();
+        assert_eq!(fades.len(), 1);
+        assert!(!fades[0].use_hann, "clean silent cut must keep standard sin crossfade");
+        assert!(
+            (fades[0].xfade_s - 0.010).abs() < 1e-6,
+            "clean silent cut must preserve configured 10 ms crossfade, got {:.1} ms",
+            fades[0].xfade_s * 1000.0
+        );
     }
 }

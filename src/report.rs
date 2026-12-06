@@ -17,11 +17,11 @@
 
 use crate::audio::vad::SilenceInterval;
 use crate::correlation::OffsetMap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSummary {
     pub master_duration_s: f32,
     pub master_fps: f64,
@@ -51,6 +51,16 @@ pub struct RunSummary {
     pub master_snap_count: usize,
     pub fallback_required_count: usize,
     pub total_silence_inserted_s: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donor_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_anchor_track: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donor_anchor_track: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donor_dub_tracks: Option<Vec<u32>>,
     pub output_file: PathBuf,
     pub elapsed_s: f64,
 }
@@ -146,7 +156,7 @@ impl RunSummary {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentRow {
     pub index: usize,
     pub master_start_s: f32,
@@ -156,7 +166,7 @@ pub struct SegmentRow {
     pub jump_from_prev_s: Option<f32>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoundaryRow {
     pub index: usize,
     pub boundary_master_s: f32,
@@ -167,11 +177,11 @@ pub struct BoundaryRow {
     pub gap_s: f32,
     /// Exact master timestamp where the per-dub splice was effectively applied
     /// (populated once dub splicing completes).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_cut_master_s: Option<f32>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OffsetMapReport {
     pub summary: RunSummary,
     pub segments: Vec<SegmentRow>,
@@ -463,6 +473,11 @@ mod tests {
             master_snap_count: 2,
             fallback_required_count: 1,
             total_silence_inserted_s: 3.250,
+            master_file: Some("/tmp/master.mkv".to_string()),
+            donor_file: Some("/tmp/donor.mkv".to_string()),
+            master_anchor_track: Some(1),
+            donor_anchor_track: Some(2),
+            donor_dub_tracks: Some(vec![1]),
             output_file: output,
             elapsed_s: 312.7,
         }
@@ -562,6 +577,64 @@ mod tests {
             .as_f64()
             .expect("effective_cut_master_s must serialize when populated");
         assert!((eff - 305.42).abs() < 1e-3);
+
+        // Verify new input metadata fields round-trip cleanly through JSON.
+        assert_eq!(parsed["summary"]["master_file"], "/tmp/master.mkv");
+        assert_eq!(parsed["summary"]["donor_file"], "/tmp/donor.mkv");
+        assert_eq!(parsed["summary"]["master_anchor_track"], 1);
+        assert_eq!(parsed["summary"]["donor_anchor_track"], 2);
+        assert_eq!(parsed["summary"]["donor_dub_tracks"], serde_json::json!([1]));
+
+        let deserialized: OffsetMapReport =
+            serde_json::from_reader(std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(
+            deserialized.summary.master_file.as_deref(),
+            Some("/tmp/master.mkv")
+        );
+        assert_eq!(
+            deserialized.summary.donor_file.as_deref(),
+            Some("/tmp/donor.mkv")
+        );
+        assert_eq!(deserialized.summary.master_anchor_track, Some(1));
+        assert_eq!(deserialized.summary.donor_anchor_track, Some(2));
+        assert_eq!(deserialized.summary.donor_dub_tracks, Some(vec![1]));
+    }
+
+    #[test]
+    fn json_omits_none_input_metadata_and_reads_legacy_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy_report.json");
+        let mut summary = fake_summary(PathBuf::from("/tmp/out.mkv"));
+        summary.master_file = None;
+        summary.donor_file = None;
+        summary.master_anchor_track = None;
+        summary.donor_anchor_track = None;
+        summary.donor_dub_tracks = None;
+
+        let report = OffsetMapReport::build(summary, &fake_map(), &[], 30.0);
+        write_report(&path, &report).unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        for key in [
+            "master_file",
+            "donor_file",
+            "master_anchor_track",
+            "donor_anchor_track",
+            "donor_dub_tracks",
+        ] {
+            assert!(
+                !raw.contains(key),
+                "None metadata field `{key}` must be omitted from JSON"
+            );
+        }
+
+        let deserialized: OffsetMapReport = serde_json::from_str(&raw).unwrap();
+        assert_eq!(deserialized.summary.master_file, None);
+        assert_eq!(deserialized.summary.donor_file, None);
+        assert_eq!(deserialized.summary.master_anchor_track, None);
+        assert_eq!(deserialized.summary.donor_anchor_track, None);
+        assert_eq!(deserialized.summary.donor_dub_tracks, None);
+        assert_eq!(deserialized.summary.segments, 4);
     }
 
     #[test]

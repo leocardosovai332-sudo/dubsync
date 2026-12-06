@@ -444,6 +444,11 @@ fn build_run_summary(
         master_snap_count,
         fallback_required_count,
         total_silence_inserted_s,
+        master_file: Some(cfg.master_file.to_string_lossy().into_owned()),
+        donor_file: Some(cfg.donor_file.to_string_lossy().into_owned()),
+        master_anchor_track: Some(cfg.master_anchor_track),
+        donor_anchor_track: Some(cfg.donor_anchor_track),
+        donor_dub_tracks: Some(cfg.donor_dub_tracks.clone()),
         output_file: cfg.output_file.clone(),
         elapsed_s: started.elapsed().as_secs_f64(),
     }
