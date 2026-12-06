@@ -110,6 +110,7 @@ mod tests {
             suppressed_jumps: 0,
             valid_master_start_s: 0.0,
             valid_master_end_s: last_end,
+            boundary_guards: Vec::new(),
         }
     }
 

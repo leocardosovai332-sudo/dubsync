@@ -7,6 +7,16 @@ use std::sync::Arc;
 /// otherwise inject random phase into the whitened spectrum).
 const PHAT_DENOM_EPS: f32 = 1e-12;
 
+/// Sub-rumble high-pass cutoff (Hz) applied directly in the R2C cross-spectrum.
+/// Strips DC and extreme LFE sub-bass differences (5.1 vs 2.0) while preserving
+/// the full audible broadband spectrum (explosions, gunshots, footsteps,
+/// impacts, music, and speech).
+pub const PHAT_MIN_FREQ_HZ: f32 = 30.0;
+
+/// Upper anti-aliasing guard as a fraction of Nyquist. Strips steep resampler /
+/// codec filter roll-off right at Nyquist without cutting broadband transients.
+pub const PHAT_MAX_NYQUIST_FRAC: f32 = 0.95;
+
 /// PSR guard width: samples on each side of the peak that are excluded from the
 /// noise-floor mean when computing confidence. PHAT peaks are very narrow but can
 /// have small adjacent sidelobes from spectral leakage — excluding them gives a
@@ -15,13 +25,21 @@ const PSR_GUARD_S: f32 = 0.020;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PhatResult {
-    /// Index into the donor slice where the best match for the master slice begins.
-    /// Range: [0, donor_slice.len() - master_slice.len()].
+    /// Integer index into the donor slice where the best match for the master
+    /// slice begins. Range: `[0, donor_slice.len() - master_slice.len()]`.
     pub donor_offset_in_slice: usize,
+    /// Sub-sample refined donor offset in samples via 3-point parabolic
+    /// interpolation around `donor_offset_in_slice` (equal to
+    /// `donor_offset_in_slice as f32` when the peak lies on an extreme boundary).
+    pub donor_offset_exact: f32,
     /// Peak-to-sidelobe ratio of the GCC-PHAT response (peak / mean-abs of the
     /// noise floor, with a 20 ms guard region around the peak excluded). Higher
     /// = sharper match.
     pub confidence: f32,
+    /// Ratio of the winning peak to the highest secondary peak outside the 20 ms
+    /// guard region. Invariant to partial-silence dilution (e.g. commercial black
+    /// gaps or sparse impulsive audio), making it a reliable uniqueness check.
+    pub peak_to_second_ratio: f32,
 }
 
 /// Reusable per-thread scratch buffers for [`PhatEngine`].
@@ -54,6 +72,8 @@ pub struct PhatEngine {
     n: usize,
     spec_len: usize,
     sample_rate: u32,
+    band_lo_bin: usize,
+    band_hi_bin_excl: usize,
     r2c: Arc<dyn RealToComplex<f32>>,
     c2r: Arc<dyn ComplexToReal<f32>>,
 }
@@ -64,13 +84,17 @@ impl PhatEngine {
         // realfft requires an even FFT length (>= 2).
         let need = master_len + donor_len;
         let n = need.next_power_of_two().max(2);
+        let spec_len = n / 2 + 1;
+        let (band_lo_bin, band_hi_bin_excl) = spectral_band_bins(n, sample_rate);
         let mut planner = RealFftPlanner::<f32>::new();
         let r2c = planner.plan_fft_forward(n);
         let c2r = planner.plan_fft_inverse(n);
         Self {
             n,
-            spec_len: n / 2 + 1,
+            spec_len,
             sample_rate,
+            band_lo_bin,
+            band_hi_bin_excl,
             r2c,
             c2r,
         }
@@ -157,10 +181,16 @@ impl PhatEngine {
             .expect("realfft forward R2C length mismatch");
 
         // Cross-spectrum with phase whitening on the half-spectrum [0..=N/2].
-        // Contiguous, branchless inner loop structured for SIMD/NEON vectorization:
-        // `mag.max(PHAT_DENOM_EPS)` avoids division by zero in masked-out lanes
-        // while preserving exact zeroing for bins with `mag <= PHAT_DENOM_EPS`.
-        for (a, &b) in spec_a.iter_mut().zip(spec_b.iter()) {
+        // Zero out only DC / extreme sub-rumble (< 30 Hz, LFE 5.1 vs 2.0 mismatch)
+        // and the anti-aliasing roll-off edge (> 0.95 * Nyquist) so broadband
+        // transients (explosions, gunshots, footsteps) remain intact while skipping
+        // sqrt/division on those extreme bins.
+        let zero = Complex::new(0.0_f32, 0.0_f32);
+        spec_a[..self.band_lo_bin].fill(zero);
+        for (a, &b) in spec_a[self.band_lo_bin..self.band_hi_bin_excl]
+            .iter_mut()
+            .zip(spec_b[self.band_lo_bin..self.band_hi_bin_excl].iter())
+        {
             let re = a.re * b.re + a.im * b.im;
             let im = a.im * b.re - a.re * b.im;
             let mag = (re * re + im * im).sqrt();
@@ -171,6 +201,7 @@ impl PhatEngine {
             };
             *a = Complex::new(re * inv, im * inv);
         }
+        spec_a[self.band_hi_bin_excl..].fill(zero);
         // realfft C2R requires DC and Nyquist bins to have strictly zero imaginary part.
         spec_a[0].im = 0.0;
         spec_a[self.spec_len - 1].im = 0.0;
@@ -192,6 +223,7 @@ impl PhatEngine {
                 peak_idx = k;
             }
         }
+        let donor_offset_exact = parabolic_peak_offset(search, peak_idx);
 
         // Pass 2: noise-floor mean-abs, excluding ±guard around the peak.
         // Split into two contiguous branchless slices `[..lo]` and `[hi + 1..]`
@@ -200,21 +232,33 @@ impl PhatEngine {
         let lo = peak_idx.saturating_sub(guard);
         let hi = (peak_idx + guard).min(max_k);
         let mut sum_abs = 0.0_f64;
+        let mut second_peak = 0.0_f32;
         for &sample in &search[..lo] {
             sum_abs += sample.abs() as f64;
+            second_peak = second_peak.max(sample);
         }
         if hi < max_k {
             for &sample in &search[hi + 1..] {
                 sum_abs += sample.abs() as f64;
+                second_peak = second_peak.max(sample);
             }
         }
         let count = lo + (max_k - hi);
         let mean_abs = (sum_abs / count.max(1) as f64).max(PHAT_DENOM_EPS as f64) as f32;
         let confidence = peak_val / mean_abs;
+        let peak_to_second_ratio = if second_peak > PHAT_DENOM_EPS {
+            peak_val / second_peak
+        } else if peak_val > PHAT_DENOM_EPS {
+            f32::INFINITY
+        } else {
+            0.0
+        };
 
         PhatResult {
             donor_offset_in_slice: peak_idx,
+            donor_offset_exact,
             confidence,
+            peak_to_second_ratio,
         }
     }
 
@@ -231,6 +275,40 @@ impl PhatEngine {
             &mut ws.scratch,
         )
     }
+}
+
+/// Compute the half-spectrum bin range `[lo, hi_excl)` kept by PHAT whitening:
+/// strictly above `PHAT_MIN_FREQ_HZ` (and never including DC bin 0) and up to
+/// `PHAT_MAX_NYQUIST_FRAC * nyquist`.
+fn spectral_band_bins(fft_len: usize, sample_rate: u32) -> (usize, usize) {
+    let spec_len = fft_len / 2 + 1;
+    let nyquist_bin = fft_len / 2;
+    let lo = ((f64::from(PHAT_MIN_FREQ_HZ) * fft_len as f64 / f64::from(sample_rate.max(1)))
+        .ceil() as usize)
+        .clamp(1, spec_len);
+    let hi_excl = (((f64::from(PHAT_MAX_NYQUIST_FRAC) * nyquist_bin as f64).floor() as usize) + 1)
+        .min(spec_len)
+        .max(lo);
+    (lo, hi_excl)
+}
+
+/// 3-point parabolic peak interpolation around `peak_idx` for sub-sample lag
+/// refinement. Leaves boundary peaks (`0` or `len - 1`) untouched.
+fn parabolic_peak_offset(search: &[f32], peak_idx: usize) -> f32 {
+    if peak_idx == 0 || peak_idx + 1 >= search.len() {
+        return peak_idx as f32;
+    }
+    let y_m1 = f64::from(search[peak_idx - 1]);
+    let y_0 = f64::from(search[peak_idx]);
+    let y_p1 = f64::from(search[peak_idx + 1]);
+    let denom = y_m1 - 2.0 * y_0 + y_p1;
+    if denom < -1e-12 {
+        let delta = (0.5 * (y_m1 - y_p1) / denom).clamp(-0.5, 0.5);
+        if delta.is_finite() {
+            return (peak_idx as f64 + delta) as f32;
+        }
+    }
+    peak_idx as f32
 }
 
 fn ensure_f32_len(v: &mut Vec<f32>, n: usize) {
@@ -280,7 +358,13 @@ mod tests {
         fft.process_with_scratch(&mut buf_a, &mut scratch);
         fft.process_with_scratch(&mut buf_b, &mut scratch);
 
+        let (band_lo, band_hi_excl) = spectral_band_bins(n, sample_rate);
         for i in 0..n {
+            let mirror = i.min(n - i);
+            if mirror < band_lo || mirror >= band_hi_excl {
+                buf_a[i] = Complex::new(0.0, 0.0);
+                continue;
+            }
             let prod = buf_a[i] * buf_b[i].conj();
             let mag = prod.norm();
             buf_a[i] = if mag > PHAT_DENOM_EPS {
@@ -295,28 +379,42 @@ mod tests {
         let max_k = donor.len() - master.len();
         let mut peak_idx = 0usize;
         let mut peak_val = buf_a[0].re;
+        let mut search_re = Vec::with_capacity(max_k + 1);
         for (k, sample) in buf_a.iter().take(max_k + 1).enumerate() {
+            search_re.push(sample.re);
             if sample.re > peak_val {
                 peak_val = sample.re;
                 peak_idx = k;
             }
         }
+        let donor_offset_exact = parabolic_peak_offset(&search_re, peak_idx);
         let guard = (PSR_GUARD_S * sample_rate as f32).round() as usize;
         let lo = peak_idx.saturating_sub(guard);
         let hi = (peak_idx + guard).min(max_k);
         let (mut sum_abs, mut count) = (0.0_f64, 0usize);
+        let mut second_peak = 0.0_f32;
         for (k, sample) in buf_a.iter().take(max_k + 1).enumerate() {
             if k >= lo && k <= hi {
                 continue;
             }
             sum_abs += sample.re.abs() as f64;
+            second_peak = second_peak.max(sample.re);
             count += 1;
         }
         let mean_abs = (sum_abs / count.max(1) as f64).max(PHAT_DENOM_EPS as f64) as f32;
         let confidence = peak_val / mean_abs;
+        let peak_to_second_ratio = if second_peak > PHAT_DENOM_EPS {
+            peak_val / second_peak
+        } else if peak_val > PHAT_DENOM_EPS {
+            f32::INFINITY
+        } else {
+            0.0
+        };
         PhatResult {
             donor_offset_in_slice: peak_idx,
+            donor_offset_exact,
             confidence,
+            peak_to_second_ratio,
         }
     }
 
@@ -454,7 +552,109 @@ mod tests {
             );
             assert_eq!(reused.donor_offset_in_slice, lag);
             assert_eq!(reused.donor_offset_in_slice, direct.donor_offset_in_slice);
+            assert_eq!(
+                reused.donor_offset_exact.to_bits(),
+                direct.donor_offset_exact.to_bits()
+            );
             assert_eq!(reused.confidence.to_bits(), direct.confidence.to_bits());
         }
+    }
+
+    /// Sub-rumble (< 30 Hz, e.g. LFE 5.1 vs 2.0) and near-Nyquist (> 0.95*nyquist)
+    /// interference must be zeroed without hurting broadband impulsive/explosion cues.
+    #[test]
+    fn sub_rumble_and_nyquist_mask_preserves_broadband_impulses() {
+        let sample_rate = 16_000u32;
+        let master_len = 8_192;
+        let donor_len = master_len + 4_096;
+        let true_lag = 1_537;
+
+        let mut rng = StdRng::seed_from_u64(0xB00B_1E55);
+        // Simulate an action scene without dialog: sparse high-energy broadband
+        // explosion/gunshot transients (40 Hz .. 7 kHz).
+        let mut master = vec![0.0_f32; master_len];
+        for &center in &[1200usize, 3600, 6100] {
+            for dt in 0..480 {
+                let env = (-(dt as f32) / 90.0).exp();
+                let burst = rng.gen_range(-1.0_f32..1.0)
+                    + 0.4 * (2.0 * std::f32::consts::PI * 5200.0 * dt as f32 / sample_rate as f32).sin();
+                master[center + dt] += env * burst * 0.6;
+            }
+        }
+
+        // Donor contains the same transients at `true_lag`, PLUS heavy mismatched
+        // DC + 15 Hz LFE sub-rumble and 7.85 kHz near-Nyquist aliasing tone.
+        let mut donor = vec![0.0_f32; donor_len];
+        for i in 0..master_len {
+            donor[true_lag + i] += master[i];
+        }
+        for (i, s) in donor.iter_mut().enumerate() {
+            let t = i as f32 / sample_rate as f32;
+            *s += 0.35
+                + 0.8 * (2.0 * std::f32::consts::PI * 15.0 * t).sin()
+                + 0.8 * (2.0 * std::f32::consts::PI * 7850.0 * t).sin();
+        }
+
+        let engine = PhatEngine::new(master_len, donor_len, sample_rate);
+        let mut ws = engine.make_workspace();
+        let res = engine.locate(&master, &donor, &mut ws);
+        assert_eq!(res.donor_offset_in_slice, true_lag);
+        assert!(
+            res.confidence > 15.0,
+            "broadband impulse match should remain high confidence despite <30Hz/>0.95*Nyq noise, got {}",
+            res.confidence
+        );
+    }
+
+    /// 3-point parabolic interpolation refines fractional delays to sub-sample precision.
+    #[test]
+    fn parabolic_interpolation_recovers_fractional_lag() {
+        let sample_rate = 16_000u32;
+        let master_len = 8_192;
+        let donor_len = master_len + 2_048;
+        let true_lag_f = 742.35_f64;
+
+        // Band-limited multi-tone + broadband signal evaluated analytically at
+        // continuous time so the fractional delay is exact.
+        let freqs = [120.0_f64, 310.0, 740.0, 1450.0, 2600.0, 4100.0, 5800.0];
+        let eval = |sample_idx: f64| -> f32 {
+            let t = sample_idx / f64::from(sample_rate);
+            let mut sum = 0.0_f64;
+            for (k, &f) in freqs.iter().enumerate() {
+                let phase = 0.37 * k as f64;
+                sum += (2.0 * std::f64::consts::PI * f * t + phase).sin();
+            }
+            (sum / freqs.len() as f64) as f32
+        };
+
+        // Window with a smooth Hann taper so edges don't create integer-sample leakage.
+        let master: Vec<f32> = (0..master_len)
+            .map(|i| {
+                let w = 0.5
+                    * (1.0
+                        - (2.0 * std::f64::consts::PI * i as f64 / (master_len - 1) as f64).cos());
+                eval(i as f64) * w as f32
+            })
+            .collect();
+        let mut donor = vec![0.0_f32; donor_len];
+        for i in 0..donor_len {
+            let m_pos = i as f64 - true_lag_f;
+            if m_pos >= 0.0 && m_pos <= (master_len - 1) as f64 {
+                let w = 0.5
+                    * (1.0 - (2.0 * std::f64::consts::PI * m_pos / (master_len - 1) as f64).cos());
+                donor[i] = eval(m_pos) * w as f32;
+            }
+        }
+
+        let engine = PhatEngine::new(master_len, donor_len, sample_rate);
+        let mut ws = engine.make_workspace();
+        let res = engine.locate(&master, &donor, &mut ws);
+        assert_eq!(res.donor_offset_in_slice, 742);
+        let err = (f64::from(res.donor_offset_exact) - true_lag_f).abs();
+        assert!(
+            err < 0.12,
+            "parabolic lag {:.4} too far from true {true_lag_f:.2} (err={err:.4})",
+            res.donor_offset_exact
+        );
     }
 }

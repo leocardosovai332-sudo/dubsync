@@ -1,5 +1,7 @@
+use super::gcc_phat::PhatEngine;
 use super::sliding::AnchorPoint;
 use crate::error::Result;
+use realfft::num_complex::Complex;
 use serde::Serialize;
 use std::path::Path;
 use thiserror::Error;
@@ -23,6 +25,44 @@ pub struct Segment {
     pub donor_offset_s: f32,
 }
 
+/// Confirmed high-confidence anchor bounds flanking interior boundary `i`
+/// (between `segments[i]` and `segments[i + 1]`).
+///
+/// Populated automatically by [`OffsetMap::build`] and tightened against the
+/// refined boundaries by [`OffsetMap::update_boundary_guards`]. Used both by
+/// local coarse-to-fine boundary refinement (to bracket the uncertain zone)
+/// and by the splicer's silence-snap safety lock (so snapping never crosses a
+/// confirmed anchor of either segment).
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct BoundaryAnchorGuard {
+    /// Start timestamp (master seconds) of the last confirmed anchor in `segments[i]`.
+    pub prev_anchor_start_s: f32,
+    /// Effective correlation window duration (seconds) of that anchor.
+    pub prev_anchor_window_s: f32,
+    /// Start timestamp (master seconds) of the first confirmed anchor in `segments[i + 1]`.
+    pub next_anchor_start_s: f32,
+    /// Effective correlation window duration (seconds) of that anchor.
+    pub next_anchor_window_s: f32,
+}
+
+impl BoundaryAnchorGuard {
+    pub fn prev_anchor_center_s(self) -> f32 {
+        self.prev_anchor_start_s + self.prev_anchor_window_s * 0.5
+    }
+
+    pub fn prev_anchor_end_s(self) -> f32 {
+        self.prev_anchor_start_s + self.prev_anchor_window_s
+    }
+
+    pub fn next_anchor_center_s(self) -> f32 {
+        self.next_anchor_start_s + self.next_anchor_window_s * 0.5
+    }
+
+    pub fn next_anchor_end_s(self) -> f32 {
+        self.next_anchor_start_s + self.next_anchor_window_s
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct OffsetMap {
     pub segments: Vec<Segment>,
@@ -41,6 +81,10 @@ pub struct OffsetMap {
     /// avoid playing extrapolated garbage (e.g. mismatched intros).
     pub valid_master_start_s: f32,
     pub valid_master_end_s: f32,
+    /// Per-interior-boundary confirmed anchor guards (`len == segments.len() - 1`
+    /// when built from anchors; may be empty for synthetic maps).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_guards: Vec<BoundaryAnchorGuard>,
 }
 
 impl OffsetMap {
@@ -85,20 +129,21 @@ impl OffsetMap {
 
         let frame_threshold = 1.0 / frame_rate;
         let mut segments: Vec<Segment> = Vec::new();
+        let mut run_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut run_start_idx = 0usize;
         let mut seg_start_s = 0.0_f32;
         let mut current_offset = smoothed[0].offset_s;
         let mut suppressed_jumps = 0usize;
 
         // A window of length W starting at master time t reports the *dominant* offset
         // across [t, t+W], so a 50/50 split (where the reported offset flips between
-        // adjacent anchors) happens at t + W/2 — not at t. Therefore the true transition
-        // for the pair (t_a, t_b) lies in (t_a + W/2, t_b + W/2), and the midpoint estimate
-        // is (t_a + t_b)/2 + W/2. Failing to add this term puts every coarse boundary
-        // exactly W/2 seconds too early.
-        let half_window = correlation_window_s * 0.5;
-        for w in smoothed.windows(2) {
-            let prev = w[0];
-            let curr = w[1];
+        // adjacent anchors) happens near the midpoint of their window centers:
+        //   center(a) = a.master_time_s + a.effective_window_s(W) * 0.5
+        // When both anchors use the global window W this reduces identically to
+        // (t_a + t_b) / 2 + W / 2, while staying accurate for denser opening windows.
+        for idx in 1..smoothed.len() {
+            let prev = smoothed[idx - 1];
+            let curr = smoothed[idx];
             let jump = curr.offset_s - current_offset;
             let jump_abs = jump.abs();
             if jump_abs <= frame_threshold {
@@ -123,13 +168,18 @@ impl OffsetMap {
                 suppressed_jumps += 1;
                 continue;
             }
-            let boundary = (prev.master_time_s + curr.master_time_s) * 0.5 + half_window;
-            let boundary = boundary.min(master_duration_s);
+            let prev_center =
+                prev.master_time_s + prev.effective_window_s(correlation_window_s) * 0.5;
+            let curr_center =
+                curr.master_time_s + curr.effective_window_s(correlation_window_s) * 0.5;
+            let boundary = ((prev_center + curr_center) * 0.5).min(master_duration_s);
             segments.push(Segment {
                 master_start_s: seg_start_s,
                 master_end_s: boundary,
                 donor_offset_s: current_offset,
             });
+            run_ranges.push((run_start_idx, idx));
+            run_start_idx = idx;
             seg_start_s = boundary;
             current_offset = curr.offset_s;
         }
@@ -138,12 +188,43 @@ impl OffsetMap {
             master_end_s: master_duration_s,
             donor_offset_s: current_offset,
         });
+        run_ranges.push((run_start_idx, smoothed.len()));
+
+        // Record the confirmed high-confidence anchor flanking each interior boundary.
+        let anchor_tol = frame_threshold.max(0.05);
+        let mut boundary_guards = Vec::with_capacity(segments.len().saturating_sub(1));
+        for i in 0..segments.len().saturating_sub(1) {
+            let (a_lo, a_hi) = run_ranges[i];
+            let (b_lo, b_hi) = run_ranges[i + 1];
+            let off_a = segments[i].donor_offset_s;
+            let off_b = segments[i + 1].donor_offset_s;
+
+            let last_a = kept[a_lo..a_hi]
+                .iter()
+                .rev()
+                .find(|a| (a.offset_s - off_a).abs() <= anchor_tol)
+                .copied()
+                .unwrap_or(kept[a_hi - 1]);
+            let first_b = kept[b_lo..b_hi]
+                .iter()
+                .find(|a| (a.offset_s - off_b).abs() <= anchor_tol)
+                .copied()
+                .unwrap_or(kept[b_lo]);
+
+            boundary_guards.push(BoundaryAnchorGuard {
+                prev_anchor_start_s: last_a.master_time_s,
+                prev_anchor_window_s: last_a.effective_window_s(correlation_window_s),
+                next_anchor_start_s: first_b.master_time_s,
+                next_anchor_window_s: first_b.effective_window_s(correlation_window_s),
+            });
+        }
 
         // Anchor at master_time T correlated content over [T, T + window]. The first kept
         // anchor backs from its own start; the last extends evidence one window forward.
         let first_t = kept.first().unwrap().master_time_s;
-        let last_t = kept.last().unwrap().master_time_s;
-        let valid_master_end_s = (last_t + correlation_window_s).min(master_duration_s);
+        let last_anchor = kept.last().unwrap();
+        let last_w = last_anchor.effective_window_s(correlation_window_s);
+        let valid_master_end_s = (last_anchor.master_time_s + last_w).min(master_duration_s);
 
         Ok(OffsetMap {
             segments,
@@ -153,7 +234,98 @@ impl OffsetMap {
             suppressed_jumps,
             valid_master_start_s: first_t,
             valid_master_end_s,
+            boundary_guards,
         })
+    }
+
+    /// Refresh per-boundary confirmed anchor guards against the final (refined)
+    /// segment boundaries so the splicer's silence-snap lock uses the tightest
+    /// confirmed high-confidence anchor strictly on each side of every refined cut.
+    pub fn update_boundary_guards(
+        &mut self,
+        anchors: &[AnchorPoint],
+        frame_rate: f32,
+        default_window_s: f32,
+        min_confidence: f32,
+    ) {
+        if self.segments.len() < 2 {
+            self.boundary_guards.clear();
+            return;
+        }
+        let tol = (1.0 / frame_rate).max(0.05);
+        let kept: Vec<AnchorPoint> = anchors
+            .iter()
+            .copied()
+            .filter(|a| {
+                a.confidence >= min_confidence
+                    && a.master_time_s.is_finite()
+                    && a.offset_s.is_finite()
+            })
+            .collect();
+        if kept.is_empty() {
+            return;
+        }
+
+        let mut updated = Vec::with_capacity(self.segments.len() - 1);
+        for i in 0..self.segments.len() - 1 {
+            let existing = self.boundary_guards.get(i).copied();
+            let boundary = self.segments[i].master_end_s;
+            let seg_a_start = self.segments[i].master_start_s;
+            let seg_b_end = self.segments[i + 1].master_end_s;
+            let off_a = self.segments[i].donor_offset_s;
+            let off_b = self.segments[i + 1].donor_offset_s;
+
+            let prev_a = kept
+                .iter()
+                .rev()
+                .find(|a| {
+                    let w = a.effective_window_s(default_window_s);
+                    let c = a.master_time_s + w * 0.5;
+                    c >= seg_a_start && c < boundary && (a.offset_s - off_a).abs() <= tol
+                })
+                .copied();
+
+            let next_b = kept
+                .iter()
+                .find(|a| {
+                    let w = a.effective_window_s(default_window_s);
+                    let c = a.master_time_s + w * 0.5;
+                    c > boundary && c <= seg_b_end && (a.offset_s - off_b).abs() <= tol
+                })
+                .copied();
+
+            let guard = match (prev_a, next_b, existing) {
+                (Some(a), Some(b), _) => Some(BoundaryAnchorGuard {
+                    prev_anchor_start_s: a.master_time_s,
+                    prev_anchor_window_s: a.effective_window_s(default_window_s),
+                    next_anchor_start_s: b.master_time_s,
+                    next_anchor_window_s: b.effective_window_s(default_window_s),
+                }),
+                (Some(a), None, Some(ex)) => Some(BoundaryAnchorGuard {
+                    prev_anchor_start_s: a.master_time_s,
+                    prev_anchor_window_s: a.effective_window_s(default_window_s),
+                    ..ex
+                }),
+                (None, Some(b), Some(ex)) => Some(BoundaryAnchorGuard {
+                    next_anchor_start_s: b.master_time_s,
+                    next_anchor_window_s: b.effective_window_s(default_window_s),
+                    ..ex
+                }),
+                (_, _, Some(ex)) => Some(ex),
+                _ => None,
+            };
+
+            if let Some(g) = guard {
+                updated.push(g);
+            } else {
+                // Keep alignment if we somehow lack both sides for any boundary.
+                updated.clear();
+                break;
+            }
+        }
+        if updated.len() == self.segments.len() - 1 {
+            self.boundary_guards = updated;
+        }
     }
 
     /// Refine each interior segment boundary in two passes:
@@ -200,11 +372,40 @@ impl OffsetMap {
             let original = self.segments[i].master_end_s;
             let off_a = self.segments[i].donor_offset_s;
             let off_b = self.segments[i + 1].donor_offset_s;
-            let initial_lo = (original - half_hop_s - edge_buffer_s)
-                .max(self.segments[i].master_start_s)
-                .max(0.0);
-            let initial_hi =
-                (original + half_hop_s + edge_buffer_s).min(self.segments[i + 1].master_end_s);
+            let seg_lo_bound = self.segments[i].master_start_s.max(0.0);
+            let seg_hi_bound = self.segments[i + 1].master_end_s;
+            let guard = self.boundary_guards.get(i).copied();
+
+            // Stage 0 (Coarse-to-Fine Local PHAT): evaluate 4..6 short sub-windows
+            // (~4s–6s) across the uncertain interval between the last reliable anchor
+            // of seg[i] and the first reliable anchor of seg[i+1]. Phase-invariant and
+            // broadband, so it locates both speech and explosion/SFX transitions to
+            // within ~1–2s and narrows the downstream fine/sub-frame bracket.
+            let local_phat = local_phat_coarse_to_fine(
+                master,
+                donor,
+                sample_rate,
+                original,
+                half_hop_s,
+                seg_lo_bound,
+                seg_hi_bound,
+                guard,
+                off_a,
+                off_b,
+                donor_scale_ratio,
+            );
+
+            let (initial_lo, initial_hi) = if let (Some(la), Some(fb)) =
+                (local_phat.last_a_center, local_phat.first_b_center)
+            {
+                let lo = (la - edge_buffer_s).max(seg_lo_bound);
+                let hi = (fb + edge_buffer_s).min(seg_hi_bound);
+                (lo, hi)
+            } else {
+                let lo = (original - half_hop_s - edge_buffer_s).max(seg_lo_bound);
+                let hi = (original + half_hop_s + edge_buffer_s).min(seg_hi_bound);
+                (lo, hi)
+            };
             if initial_hi <= initial_lo {
                 continue;
             }
@@ -213,8 +414,6 @@ impl OffsetMap {
             // (a `last_a` with no `first_b`, or vice versa) the true cut is past that
             // edge — extend in steps and re-sweep until both sides are seen, the cap
             // is hit, or we run out of segment to extend into.
-            let seg_lo_bound = self.segments[i].master_start_s.max(0.0);
-            let seg_hi_bound = self.segments[i + 1].master_end_s;
             let mut bracket_lo = initial_lo;
             let mut bracket_hi = initial_hi;
             let mut extended_lo_s = 0.0_f32;
@@ -320,11 +519,39 @@ impl OffsetMap {
                 }
             }
 
+            // If time-domain Pearson failed (e.g. phase-shifted lossy codecs or
+            // transient-heavy SFX) or diverged sharply from the phase-invariant
+            // coarse-to-fine PHAT probe, prefer the local PHAT boundary.
+            if let Some(phat_r) = local_phat.refined_s {
+                match chosen_boundary {
+                    None => {
+                        chosen_boundary = Some(phat_r);
+                    }
+                    Some(pearson_r)
+                        if (pearson_r - phat_r).abs() > LOCAL_PHAT_DISAGREEMENT_LIMIT_S =>
+                    {
+                        tracing::info!(
+                            boundary = i,
+                            local_phat_s = format!("{:.3}", phat_r),
+                            pearson_s = format!("{:.3}", pearson_r),
+                            "time-domain refinement diverged from local PHAT probe — keeping local PHAT boundary"
+                        );
+                        chosen_boundary = Some(phat_r);
+                        subframe_refined = None;
+                    }
+                    _ => {}
+                }
+            }
+
             match chosen_boundary {
                 Some(refined) => {
                     tracing::info!(
                         boundary = i,
                         coarse_s = format!("{:.3}", original),
+                        local_phat_s = local_phat
+                            .refined_s
+                            .map(|v| format!("{:.3}", v))
+                            .unwrap_or_else(|| "—".into()),
                         refined_s = format!("{:.3}", refined),
                         shift_s = format!("{:+.3}", refined - original),
                         bracket = %bracket_str,
@@ -373,6 +600,7 @@ impl OffsetMap {
                 boundary_idx: i,
                 coarse_boundary_s: original,
                 bracket_s: (bracket_lo, bracket_hi),
+                refined_local_phat_s: local_phat.refined_s,
                 refined_coarse_s: coarse.refined_s,
                 refined_subframe_s: subframe_refined,
                 last_a_center_s: coarse.last_a_center,
@@ -611,6 +839,7 @@ fn median_filter_offsets(anchors: &[AnchorPoint], k: usize) -> Vec<AnchorPoint> 
             master_time_s: anchors[i].master_time_s,
             offset_s: median,
             confidence: anchors[i].confidence,
+            window_s: anchors[i].window_s,
         });
     }
     out
@@ -696,6 +925,366 @@ fn corr_at_lag_scaled(
     }
 }
 
+// Coarse-to-fine local GCC-PHAT probe parameters: evaluates 4..6 short
+// sub-windows (~4s–6s) across the uncertain transition interval between
+// adjacent confirmed anchors. Phase-invariant and broadband (speech + SFX).
+const LOCAL_PHAT_WIN_MIN_S: f32 = 4.0;
+const LOCAL_PHAT_WIN_MAX_S: f32 = 6.0;
+const LOCAL_PHAT_PROBE_MARGIN_S: f32 = 0.08;
+const LOCAL_PHAT_MIN_CONF: f32 = 4.5;
+const LOCAL_PHAT_WIN_RATIO: f32 = 1.15;
+const LOCAL_PHAT_DISAGREEMENT_LIMIT_S: f32 = 3.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeSide {
+    A,
+    B,
+}
+
+#[derive(Debug, Default)]
+struct LocalPhatResult {
+    refined_s: Option<f32>,
+    last_a_center: Option<f32>,
+    first_b_center: Option<f32>,
+}
+
+/// Evaluate 4 to 6 short (~4s–6s) GCC-PHAT sub-windows inside the uncertain
+/// interval between the last reliable anchor of `seg[i]` and the first reliable
+/// anchor of `seg[i+1]`. Works equally well on dialog and broadband SFX/explosions
+/// and is invariant to codec phase shifts.
+#[allow(clippy::too_many_arguments)]
+fn local_phat_coarse_to_fine(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    original: f32,
+    half_hop_s: f32,
+    seg_lo_bound: f32,
+    seg_hi_bound: f32,
+    guard: Option<BoundaryAnchorGuard>,
+    off_a: f32,
+    off_b: f32,
+    donor_scale_ratio: f64,
+) -> LocalPhatResult {
+    let sr = sample_rate as f32;
+    let master_dur_s = master.len() as f32 / sr;
+    let hi_cap = seg_hi_bound.min(master_dur_s);
+    if hi_cap <= seg_lo_bound + 2.0 {
+        return LocalPhatResult::default();
+    }
+
+    // Choose sub-window duration in [4s, 6s] when interval permits (gracefully
+    // shrinking on short synthetic signals).
+    let raw_span = match guard {
+        Some(g) => (g.next_anchor_center_s() - g.prev_anchor_center_s()).max(0.0),
+        None => half_hop_s * 2.0,
+    };
+    let mut sub_win_s = if raw_span >= 18.0 {
+        LOCAL_PHAT_WIN_MAX_S
+    } else if raw_span >= 12.0 {
+        5.0
+    } else {
+        LOCAL_PHAT_WIN_MIN_S
+    };
+
+    let (uncertain_lo, uncertain_hi) = match guard {
+        Some(g) => {
+            let lo = (g.prev_anchor_center_s().min(original) - sub_win_s).max(seg_lo_bound);
+            let hi = (g.next_anchor_center_s().max(original) + sub_win_s).min(hi_cap);
+            (lo, hi)
+        }
+        None => {
+            let lo = (original - half_hop_s - sub_win_s).max(seg_lo_bound);
+            let hi = (original + half_hop_s + sub_win_s).min(hi_cap);
+            (lo, hi)
+        }
+    };
+
+    let span = (uncertain_hi - uncertain_lo).max(0.0);
+    if span < 3.0 {
+        return LocalPhatResult::default();
+    }
+    sub_win_s = sub_win_s.min(span * 0.45).max(1.5);
+
+    let pass1 = run_local_phat_probes(
+        master,
+        donor,
+        sample_rate,
+        uncertain_lo,
+        uncertain_hi,
+        sub_win_s,
+        6,
+        off_a,
+        off_b,
+        donor_scale_ratio,
+    );
+
+    // If pass 1 found a clean transition whose bracket is still wider than 3s
+    // (e.g. a wide gap between anchors), run one quick 4-probe local refinement
+    // with 4s sub-windows to tighten precision to ~1–2s.
+    if let (Some(la), Some(fb)) = (pass1.last_a_center, pass1.first_b_center) {
+        if fb - la > 3.0 {
+            let fine_win = LOCAL_PHAT_WIN_MIN_S.min((hi_cap - seg_lo_bound) * 0.4).max(1.5);
+            let r_lo = (la - fine_win * 0.5).max(seg_lo_bound);
+            let r_hi = (fb + fine_win * 0.5).min(hi_cap);
+            if r_hi - r_lo > fine_win + 0.5 {
+                let pass2 = run_local_phat_probes(
+                    master,
+                    donor,
+                    sample_rate,
+                    r_lo,
+                    r_hi,
+                    fine_win,
+                    4,
+                    off_a,
+                    off_b,
+                    donor_scale_ratio,
+                );
+                if pass2.refined_s.is_some() {
+                    return pass2;
+                }
+            }
+        }
+    }
+
+    pass1
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_local_phat_probes(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    lo_s: f32,
+    hi_s: f32,
+    sub_win_s: f32,
+    num_probes: usize,
+    off_a: f32,
+    off_b: f32,
+    donor_scale_ratio: f64,
+) -> LocalPhatResult {
+    let sr = sample_rate as f32;
+    let win_samps = (sub_win_s * sr).round() as usize;
+    if win_samps < 64 || master.len() < win_samps || donor.len() < win_samps {
+        return LocalPhatResult::default();
+    }
+
+    let max_start_s = (hi_s - sub_win_s).min((master.len() - win_samps) as f32 / sr);
+    let min_start_s = lo_s.max(0.0);
+    if max_start_s <= min_start_s {
+        return LocalPhatResult::default();
+    }
+
+    let count = num_probes.clamp(4, 6);
+    let probe_margin_samps = (LOCAL_PHAT_PROBE_MARGIN_S * sr).round() as usize;
+    let donor_probe_len = win_samps + 2 * probe_margin_samps;
+    let lag_tol_s = ((off_b - off_a).abs() * 0.4).clamp(0.005, 0.04);
+    let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
+
+    let engine = PhatEngine::new(win_samps, donor_probe_len, sample_rate);
+    let mut time_buf = vec![0.0_f32; engine.fft_len()];
+    let mut master_spec = vec![Complex::new(0.0_f32, 0.0); engine.spectrum_len()];
+    let mut donor_spec = vec![Complex::new(0.0_f32, 0.0); engine.spectrum_len()];
+    let mut scratch = vec![Complex::new(0.0_f32, 0.0); engine.scratch_len()];
+    let mut scaled_buf: Vec<f32> = Vec::new();
+
+    let mut classified: Vec<(f32, ProbeSide)> = Vec::with_capacity(count);
+
+    for k in 0..count {
+        let frac = if count > 1 {
+            k as f32 / (count - 1) as f32
+        } else {
+            0.5
+        };
+        let start_s = min_start_s + frac * (max_start_s - min_start_s);
+        let master_start = (start_s * sr).round() as usize;
+        if master_start + win_samps > master.len() {
+            continue;
+        }
+        let center_s = (master_start as f32 + win_samps as f32 * 0.5) / sr;
+        let master_slice = &master[master_start..master_start + win_samps];
+
+        engine.prepare_master_spectrum(
+            master_slice,
+            &mut time_buf,
+            &mut master_spec,
+            &mut scratch,
+        );
+
+        let score_a = score_probe_offset(
+            &engine,
+            win_samps,
+            &master_spec,
+            donor,
+            master_start,
+            off_a,
+            probe_margin_samps,
+            donor_probe_len,
+            lag_tol_s,
+            sr,
+            is_scaled,
+            donor_scale_ratio,
+            &mut scaled_buf,
+            &mut time_buf,
+            &mut donor_spec,
+            &mut scratch,
+        );
+        let score_b = score_probe_offset(
+            &engine,
+            win_samps,
+            &master_spec,
+            donor,
+            master_start,
+            off_b,
+            probe_margin_samps,
+            donor_probe_len,
+            lag_tol_s,
+            sr,
+            is_scaled,
+            donor_scale_ratio,
+            &mut scaled_buf,
+            &mut time_buf,
+            &mut donor_spec,
+            &mut scratch,
+        );
+
+        if score_a >= LOCAL_PHAT_MIN_CONF && score_a >= score_b * LOCAL_PHAT_WIN_RATIO {
+            classified.push((center_s, ProbeSide::A));
+        } else if score_b >= LOCAL_PHAT_MIN_CONF && score_b >= score_a * LOCAL_PHAT_WIN_RATIO {
+            classified.push((center_s, ProbeSide::B));
+        }
+    }
+
+    if classified.is_empty() {
+        return LocalPhatResult::default();
+    }
+
+    let has_a = classified.iter().any(|&(_, s)| s == ProbeSide::A);
+    let has_b = classified.iter().any(|&(_, s)| s == ProbeSide::B);
+    if !has_a {
+        return LocalPhatResult {
+            refined_s: None,
+            last_a_center: None,
+            first_b_center: classified.first().map(|&(t, _)| t),
+        };
+    }
+    if !has_b {
+        return LocalPhatResult {
+            refined_s: None,
+            last_a_center: classified.last().map(|&(t, _)| t),
+            first_b_center: None,
+        };
+    }
+
+    // Pick the split index `split` (1..classified.len()) maximizing A's on the left
+    // and B's on the right, making the transition immune to an isolated noisy probe.
+    let mut best_split = 1usize;
+    let mut best_score = 0usize;
+    for split in 1..classified.len() {
+        let a_left = classified[..split]
+            .iter()
+            .filter(|&&(_, s)| s == ProbeSide::A)
+            .count();
+        let b_right = classified[split..]
+            .iter()
+            .filter(|&&(_, s)| s == ProbeSide::B)
+            .count();
+        let score = a_left + b_right;
+        if score > best_score {
+            best_score = score;
+            best_split = split;
+        }
+    }
+
+    let last_a = classified[..best_split]
+        .iter()
+        .rev()
+        .find(|&&(_, s)| s == ProbeSide::A)
+        .map(|&(t, _)| t);
+    let first_b = classified[best_split..]
+        .iter()
+        .find(|&&(_, s)| s == ProbeSide::B)
+        .map(|&(t, _)| t);
+    let refined_s = match (last_a, first_b) {
+        (Some(a), Some(b)) if b >= a => Some((a + b) * 0.5),
+        _ => None,
+    };
+
+    LocalPhatResult {
+        refined_s,
+        last_a_center: last_a,
+        first_b_center: first_b,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_probe_offset(
+    engine: &PhatEngine,
+    win_samps: usize,
+    master_spec: &[Complex<f32>],
+    donor: &[f32],
+    master_start: usize,
+    expected_offset_s: f32,
+    probe_margin_samps: usize,
+    donor_probe_len: usize,
+    lag_tol_s: f32,
+    sr: f32,
+    is_scaled: bool,
+    donor_scale_ratio: f64,
+    scaled_buf: &mut Vec<f32>,
+    time_buf: &mut Vec<f32>,
+    donor_spec: &mut Vec<Complex<f32>>,
+    scratch: &mut Vec<Complex<f32>>,
+) -> f32 {
+    let off_samps = (f64::from(expected_offset_s) * f64::from(sr)).round() as i64;
+    let target_start = master_start as i64 + off_samps - probe_margin_samps as i64;
+    let donor_start = target_start.max(0) as usize;
+
+    let donor_slice: &[f32] = if is_scaled {
+        let inv_ratio = 1.0 / donor_scale_ratio;
+        let max_scaled_len = ((donor.len().saturating_sub(1) as f64) * donor_scale_ratio).floor();
+        if max_scaled_len <= donor_start as f64 + win_samps as f64 {
+            return 0.0;
+        }
+        let avail_end = (donor_start + donor_probe_len).min(max_scaled_len as usize);
+        if avail_end <= donor_start + win_samps {
+            return 0.0;
+        }
+        let len = avail_end - donor_start;
+        scaled_buf.resize(len, 0.0_f32);
+        for (i, dst) in scaled_buf.iter_mut().enumerate() {
+            let d = (donor_start + i) as f64 * inv_ratio;
+            let idx = d.floor() as usize;
+            let frac = (d - idx as f64) as f32;
+            *dst = donor[idx] * (1.0 - frac) + donor[idx + 1] * frac;
+        }
+        scaled_buf.as_slice()
+    } else {
+        let donor_end = (donor_start + donor_probe_len).min(donor.len());
+        if donor_end <= donor_start + win_samps {
+            return 0.0;
+        }
+        &donor[donor_start..donor_end]
+    };
+
+    let res = engine.locate_with_master_spectrum(
+        win_samps,
+        master_spec,
+        donor_slice,
+        time_buf,
+        donor_spec,
+        scratch,
+    );
+    let measured_offset_s =
+        ((donor_start as f64 + f64::from(res.donor_offset_exact) - master_start as f64)
+            / f64::from(sr)) as f32;
+    if (measured_offset_s - expected_offset_s).abs() <= lag_tol_s {
+        res.confidence
+    } else {
+        0.0
+    }
+}
+
 const FINE_WINDOW_MAX_S: f32 = 4.0;
 const FINE_WINDOW_MIN_S: f32 = 0.5;
 const FINE_HOP_S: f32 = 0.25;
@@ -733,6 +1322,8 @@ pub struct BoundaryTrace {
     pub boundary_idx: usize,
     pub coarse_boundary_s: f32,
     pub bracket_s: (f32, f32),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refined_local_phat_s: Option<f32>,
     pub refined_coarse_s: Option<f32>,
     pub refined_subframe_s: Option<f32>,
     pub last_a_center_s: Option<f32>,
@@ -861,6 +1452,7 @@ mod tests {
                 master_time_s: i as f32 * 15.0,
                 offset_s: if i < 10 { 0.5 } else { 1.7 },
                 confidence: 50.0,
+                window_s: 0.0,
             });
         }
         let map = OffsetMap::build(&anchors, 25.0, 300.0, 30.0, 6.0, 10.0).expect("build");
@@ -888,6 +1480,7 @@ mod tests {
                 // First half: offset 0; second half: offset -58 (simulated credits region).
                 offset_s: if i < 13 { 0.0 } else { -58.0 },
                 confidence: 50.0,
+                window_s: 0.0,
             });
         }
         let map = OffsetMap::build(&anchors, 25.0, 300.0, 30.0, 6.0, 10.0).expect("build");
@@ -917,6 +1510,7 @@ mod tests {
                 master_time_s: i as f32 * 15.0,
                 offset_s: if i < 10 { 0.0 } else { 5.0 },
                 confidence: 50.0,
+                window_s: 0.0,
             });
         }
         let map = OffsetMap::build(&anchors, 25.0, 300.0, 30.0, 6.0, 10.0).expect("build");
@@ -937,6 +1531,7 @@ mod tests {
                 master_time_s: i as f32 * 15.0,
                 offset_s: 0.5 + jitter,
                 confidence: 50.0,
+                window_s: 0.0,
             });
         }
         let map = OffsetMap::build(&anchors, 25.0, 300.0, 30.0, 6.0, 10.0).expect("build");
@@ -950,16 +1545,19 @@ mod tests {
                 master_time_s: 0.0,
                 offset_s: 0.5,
                 confidence: 50.0,
+                window_s: 0.0,
             },
             AnchorPoint {
                 master_time_s: 15.0,
                 offset_s: 100.0,
                 confidence: 1.0,
+                window_s: 0.0,
             }, // outlier
             AnchorPoint {
                 master_time_s: 30.0,
                 offset_s: 0.5,
                 confidence: 50.0,
+                window_s: 0.0,
             },
         ];
         let map = OffsetMap::build(&anchors, 25.0, 60.0, 30.0, 6.0, 10.0).expect("build");
@@ -974,21 +1572,25 @@ mod tests {
                 master_time_s: 0.0,
                 offset_s: 0.5,
                 confidence: 1.0, // dropped
+                window_s: 0.0,
             },
             AnchorPoint {
                 master_time_s: 60.0,
                 offset_s: 0.5,
                 confidence: 50.0, // first kept
+                window_s: 0.0,
             },
             AnchorPoint {
                 master_time_s: 240.0,
                 offset_s: 0.5,
                 confidence: 50.0, // last kept
+                window_s: 0.0,
             },
             AnchorPoint {
                 master_time_s: 300.0,
                 offset_s: 99.0,
                 confidence: 0.5, // dropped
+                window_s: 0.0,
             },
         ];
         let map = OffsetMap::build(&anchors, 25.0, 360.0, 30.0, 6.0, 10.0).expect("build");
@@ -1050,6 +1652,7 @@ mod tests {
             suppressed_jumps: 0,
             valid_master_start_s: 0.0,
             valid_master_end_s: total_s,
+            boundary_guards: Vec::new(),
         };
 
         // half_hop=2 → strict bracket [5, 9]. With the +/-FINE_WINDOW_MAX_S buffer the
@@ -1110,6 +1713,7 @@ mod tests {
             suppressed_jumps: 0,
             valid_master_start_s: 0.0,
             valid_master_end_s: total_s,
+            boundary_guards: Vec::new(),
         };
 
         let traces = map.refine_transitions(&signal, &donor, sr, 2.0);
@@ -1183,6 +1787,7 @@ mod tests {
             suppressed_jumps: 0,
             valid_master_start_s: 0.0,
             valid_master_end_s: total_s,
+            boundary_guards: Vec::new(),
         };
 
         let traces = map.refine_transitions(&signal, &donor, sr, 2.0);
@@ -1214,6 +1819,7 @@ mod tests {
                 master_time_s: t_m as f32,
                 offset_s: (t_d - t_m) as f32,
                 confidence: 40.0,
+                window_s: 0.0,
             });
         }
         let est = detect_linear_drift(&anchors, 6.0).expect("should detect 24->23.976 drift");
@@ -1258,6 +1864,7 @@ mod tests {
                 master_time_s: t_m as f32,
                 offset_s: (t_d - t_m) as f32,
                 confidence: 45.0,
+                window_s: 0.0,
             });
         }
 
@@ -1295,6 +1902,7 @@ mod tests {
                 master_time_s: t_m,
                 offset_s: seg * 2.0,
                 confidence: 50.0,
+                window_s: 0.0,
             });
         }
         assert!(
@@ -1311,6 +1919,7 @@ mod tests {
                 master_time_s: i as f32 * 15.0,
                 offset_s: 1.0 + if i % 2 == 0 { 0.005 } else { -0.005 },
                 confidence: 50.0,
+                window_s: 0.0,
             })
             .collect();
         assert!(detect_linear_drift(&noisy, 6.0).is_none());
@@ -1323,6 +1932,7 @@ mod tests {
                     master_time_s: t,
                     offset_s: 0.00005 * t,
                     confidence: 50.0,
+                    window_s: 0.0,
                 }
             })
             .collect();
@@ -1336,6 +1946,7 @@ mod tests {
                     master_time_s: t,
                     offset_s: -0.08 * t,
                     confidence: 50.0,
+                    window_s: 0.0,
                 }
             })
             .collect();
@@ -1395,6 +2006,7 @@ mod tests {
             suppressed_jumps: 0,
             valid_master_start_s: 0.0,
             valid_master_end_s: total_s as f32,
+            boundary_guards: Vec::new(),
         };
 
         let traces = map.refine_transitions_with_ratio(&master, &donor, sr, 2.5, ratio);
@@ -1403,6 +2015,94 @@ mod tests {
         assert!(
             (refined - 10.0).abs() < 0.15,
             "scaled refinement should pin cut near 10.0s, got {refined:.3}s"
+        );
+    }
+
+    /// Requirement (b): End-to-end opening dense sampling + coarse-to-fine local
+    /// boundary refinement on a short 18s recap followed by a +1.0s jump, even
+    /// when the global `--correlation-window-s` is 28s.
+    #[test]
+    fn short_18s_recap_with_1s_jump_is_detected_and_refined_locally() {
+        use crate::correlation::sliding::correlate_sliding;
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let sr = 4_000u32;
+        let total_s = 120.0_f32;
+        let recap_cut_s = 18.0_f32;
+        let jump_s = 1.0_f32;
+        let n_master = (total_s * sr as f32) as usize;
+        let cut_samp = (recap_cut_s * sr as f32) as usize;
+        let jump_samp = (jump_s * sr as f32) as usize;
+
+        let mut rng = StdRng::seed_from_u64(0x1818_BEEF);
+        // Broadband signal mixing speech-like band energy and impulsive action bursts.
+        let mut master: Vec<f32> = (0..n_master)
+            .map(|_| rng.gen_range(-0.35_f32..0.35))
+            .collect();
+        for sec in (1..total_s as usize).step_by(2) {
+            let start = sec * sr as usize;
+            for dt in 0..240 {
+                if start + dt < n_master {
+                    let env = (-(dt as f32) / 50.0).exp();
+                    master[start + dt] += env * rng.gen_range(-0.8_f32..0.8);
+                }
+            }
+        }
+
+        // Donor: offset 0.0s for [0..18s], then +1.0s insertion at t=18s, offset +1.0s for [18..120s].
+        let mut donor = vec![0.0_f32; n_master + jump_samp + 2 * sr as usize];
+        donor[..cut_samp].copy_from_slice(&master[..cut_samp]);
+        donor[cut_samp + jump_samp..cut_samp + jump_samp + (n_master - cut_samp)]
+            .copy_from_slice(&master[cut_samp..]);
+        for s in donor.iter_mut() {
+            *s += rng.gen_range(-0.02_f32..0.02);
+        }
+
+        // Global window 28s / hop 14s — without dense opening sampling, an 18s recap
+        // would be wiped out by the median filter!
+        let anchors = correlate_sliding(&master, &donor, sr, 28.0, 14.0, 10.0, &|_| {});
+        let mut map = OffsetMap::build(&anchors, 24.0, total_s, 28.0, 6.0, 10.0)
+            .expect("offset map must build cleanly");
+
+        assert_eq!(
+            map.segments.len(),
+            2,
+            "18s recap + 1s jump must produce 2 segments even with 28s global window; got {:?}",
+            map.segments
+        );
+        assert!(map.segments[0].donor_offset_s.abs() < 0.02);
+        assert!((map.segments[1].donor_offset_s - jump_s).abs() < 0.02);
+        assert_eq!(map.boundary_guards.len(), 1);
+
+        let traces = map.refine_transitions(&master, &donor, sr, 7.0);
+        assert_eq!(traces.len(), 1);
+        let phat_r = traces[0]
+            .refined_local_phat_s
+            .expect("coarse-to-fine local PHAT probe should locate the 18s cut");
+        assert!(
+            (phat_r - recap_cut_s).abs() <= 2.0,
+            "local PHAT boundary {phat_r:.3}s should be within 2s of true {recap_cut_s}s"
+        );
+        let final_cut = map.segments[0].master_end_s;
+        assert!(
+            (final_cut - recap_cut_s).abs() <= 1.0,
+            "refined boundary {final_cut:.3}s should be within 1s of true {recap_cut_s}s"
+        );
+
+        map.update_boundary_guards(&anchors, 24.0, 28.0, 6.0);
+        let guard = map.boundary_guards[0];
+        assert!(
+            guard.prev_anchor_center_s() < final_cut,
+            "prev anchor center {:.2}s must precede refined cut {:.2}s",
+            guard.prev_anchor_center_s(),
+            final_cut
+        );
+        assert!(
+            guard.next_anchor_center_s() > final_cut,
+            "next anchor center {:.2}s must follow refined cut {:.2}s",
+            guard.next_anchor_center_s(),
+            final_cut
         );
     }
 }

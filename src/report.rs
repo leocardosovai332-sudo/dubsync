@@ -224,9 +224,9 @@ fn build_boundary_rows(
     for i in 0..map.segments.len() - 1 {
         let boundary = map.segments[i].master_end_s;
         let delta = map.segments[i + 1].donor_offset_s - map.segments[i].donor_offset_s;
-        let snap = best_master_silence_summary(
-            f64::from(boundary),
-            f64::from(delta),
+        let snap = crate::sync::applier::best_master_silence_for_boundary(
+            map,
+            i,
             master_silences,
             snap_radius_s,
         );
@@ -242,39 +242,6 @@ fn build_boundary_rows(
         });
     }
     rows
-}
-
-/// Mirror of `sync::applier::best_master_silence` but returns just (center, width)
-/// to keep this module decoupled from the splicer's internal types.
-fn best_master_silence_summary(
-    boundary: f64,
-    delta: f64,
-    silences: &[SilenceInterval],
-    radius: f64,
-) -> Option<(f64, f64)> {
-    let needed = delta.abs();
-    let mut best: Option<(f64, f64, f64)> = None;
-    for s in silences {
-        let start = s.start_s as f64;
-        let end = s.end_s as f64;
-        let width = end - start;
-        if width < needed {
-            continue;
-        }
-        let center = (start + end) * 0.5;
-        let dist = (center - boundary).abs();
-        if dist > radius {
-            continue;
-        }
-        let better = match best {
-            None => true,
-            Some((d, w, _)) => dist < d || (dist == d && width > w),
-        };
-        if better {
-            best = Some((dist, width, center));
-        }
-    }
-    best.map(|(_, w, c)| (c, w))
 }
 
 /// Write `report` to `path`. Format dispatched on extension; unknown extensions
@@ -508,6 +475,7 @@ mod tests {
             suppressed_jumps: 0,
             valid_master_start_s: 0.0,
             valid_master_end_s: 1830.5,
+            boundary_guards: Vec::new(),
         }
     }
 

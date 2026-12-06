@@ -4,11 +4,89 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+/// Minimum GCC-PHAT confidence to trust an anchor as a seed / predictor.
+const MIN_CONF_FOR_SEED: f32 = 6.0;
+
+/// Maximum offset disagreement (seconds) between two consecutive valid anchors
+/// required to activate predictive narrow-window correlation (~50 ms).
+const PREDICT_AGREE_TOL_S: f32 = 0.050;
+
+/// Half-width (seconds) of the predictive narrow donor search window centered on
+/// the predicted offset (`expected_offset ± 2.5s`).
+pub const NARROW_DRIFT_S: f32 = 2.5;
+
+/// Minimum GCC-PHAT confidence required to accept a narrow-window correlation
+/// immediately without falling back to the full `±max_drift_s` FFT.
+const NARROW_ACCEPT_CONF: f32 = 10.0;
+
+/// Minimum ratio between the winning peak and the highest secondary peak
+/// (outside the ±20 ms guard) required to accept a narrow-window hit.
+/// Completely immune to PSR dilution across silent commercial gaps or sparse
+/// impulsive/periodic action audio.
+const NARROW_MIN_PEAK_TO_SECOND: f32 = 2.0;
+
+/// Maximum deviation (seconds) from the predicted offset allowed to accept a
+/// narrow-window match without wide-search verification. Covers normal jitter
+/// and subtle clock/FPS drift (e.g. 24 <-> 23.976 across an entire chunk) while
+/// guaranteeing that any jump or commercial-break mismatch verifies against the
+/// full `±max_drift_s` range.
+const NARROW_MAX_DEV_FROM_PRED_S: f32 = 0.25;
+
+/// Edge guard (seconds) inside the narrow search slice: if the winning peak sits
+/// within this margin of a non-EOF slice boundary, fall back to the full search.
+const NARROW_EDGE_MARGIN_S: f32 = 0.25;
+
+/// Opening/recap horizon (seconds) where denser correlation sampling is applied
+/// automatically so short 10–25 s cold opens and recaps are resolved accurately
+/// even when global `--correlation-window-s` is 20–30 s.
+pub const OPENING_DENSE_LIMIT_S: f32 = 90.0;
+
+/// Maximum effective correlation window length (seconds) in the opening 90 s.
+pub const OPENING_MAX_WINDOW_S: f32 = 10.0;
+
+/// Maximum effective hop/step (seconds) in the opening 90 s.
+pub const OPENING_MAX_HOP_S: f32 = 4.0;
+
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct AnchorPoint {
     pub master_time_s: f32,
     pub offset_s: f32,
     pub confidence: f32,
+    /// Effective correlation window duration (seconds) used for this anchor.
+    /// Defaults to 0.0 for legacy/hand-built anchors (treated as the global
+    /// `correlation_window_s` by `OffsetMap::build`).
+    #[serde(default)]
+    pub window_s: f32,
+}
+
+impl AnchorPoint {
+    /// Effective correlation window duration for this anchor, falling back to
+    /// `default_window_s` when `self.window_s <= 0.0`.
+    pub fn effective_window_s(self, default_window_s: f32) -> f32 {
+        if self.window_s > 0.0 {
+            self.window_s
+        } else {
+            default_window_s
+        }
+    }
+}
+
+/// Diagnostic counters reported by [`correlate_sliding_with_stats`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SlidingStats {
+    pub total_windows: usize,
+    pub opening_windows: usize,
+    pub narrow_hits: usize,
+    pub wide_fallbacks: usize,
+    pub wide_direct: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WindowSpec {
+    master_start: usize,
+    window_samps: usize,
+    window_s: f32,
+    is_opening: bool,
 }
 
 /// Scoped pool of per-thread real-FFT work buffers used with `rayon::map_init`.
@@ -16,22 +94,22 @@ pub struct AnchorPoint {
 /// Unlike `thread_local!` storage (which leaks multi-MiB FFT buffers for the
 /// entire lifetime of the rayon worker pool), every workspace checked out here is
 /// returned to `free` on Drop and freed immediately when `correlate_sliding`
-/// finishes, while still being reused across windows and chunks without
-/// reallocation.
+/// finishes, while still being reused across windows, phases (opening -> main),
+/// and narrow/wide fallbacks without holding duplicate buffers per thread.
 struct FftBufferPool {
     free: Mutex<Vec<PhatWorkspace>>,
-    fft_len: usize,
-    spectrum_len: usize,
-    scratch_len: usize,
+    init_fft_len: usize,
+    init_spectrum_len: usize,
+    init_scratch_len: usize,
 }
 
 impl FftBufferPool {
-    fn new(fft_len: usize, spectrum_len: usize, scratch_len: usize) -> Self {
+    fn new(init_fft_len: usize, init_spectrum_len: usize, init_scratch_len: usize) -> Self {
         Self {
             free: Mutex::new(Vec::new()),
-            fft_len,
-            spectrum_len,
-            scratch_len,
+            init_fft_len,
+            init_spectrum_len,
+            init_scratch_len,
         }
     }
 
@@ -42,7 +120,11 @@ impl FftBufferPool {
             .unwrap_or_else(|e| e.into_inner())
             .pop()
             .unwrap_or_else(|| {
-                PhatWorkspace::new(self.fft_len, self.spectrum_len, self.scratch_len)
+                PhatWorkspace::new(
+                    self.init_fft_len,
+                    self.init_spectrum_len,
+                    self.init_scratch_len,
+                )
             });
         PooledFftBuffers {
             pool: self,
@@ -68,15 +150,111 @@ impl Drop for PooledFftBuffers<'_> {
     }
 }
 
+/// Build the master-timeline correlation schedule:
+/// - In the first `OPENING_DENSE_LIMIT_S` (90 s), automatically uses
+///   `min(window_s, 10.0)` and `min(hop_s, 4.0)` when those are finer than the
+///   global settings, capturing short cold opens / recaps without inflating the
+///   anchor count across the rest of the episode.
+/// - From 90 s onward (or from 0 s when global settings are already <= 10s / 4s),
+///   uses the global `(window_s, hop_s)`.
+fn build_window_schedule(
+    master_len: usize,
+    sample_rate: u32,
+    window_s: f32,
+    hop_s: f32,
+) -> Vec<WindowSpec> {
+    let sr = sample_rate as f32;
+    let main_window_samps = (window_s * sr).round().max(1.0) as usize;
+    let main_hop_samps = (hop_s * sr).round().max(1.0) as usize;
+
+    let open_window_s = window_s.min(OPENING_MAX_WINDOW_S);
+    let open_hop_s = hop_s.min(OPENING_MAX_HOP_S);
+    let use_dense_opening = open_window_s < window_s || open_hop_s < hop_s;
+
+    let mut schedule = Vec::new();
+    if !use_dense_opening {
+        if master_len < main_window_samps {
+            return schedule;
+        }
+        let mut pos = 0usize;
+        while pos + main_window_samps <= master_len {
+            schedule.push(WindowSpec {
+                master_start: pos,
+                window_samps: main_window_samps,
+                window_s,
+                is_opening: false,
+            });
+            pos += main_hop_samps;
+        }
+        return schedule;
+    }
+
+    let open_window_samps = (open_window_s * sr).round().max(1.0) as usize;
+    let open_hop_samps = (open_hop_s * sr).round().max(1.0) as usize;
+    let open_limit_samps = (OPENING_DENSE_LIMIT_S * sr).round() as usize;
+
+    if master_len < open_window_samps {
+        return schedule;
+    }
+
+    let mut pos = 0usize;
+    while pos < open_limit_samps && pos + open_window_samps <= master_len {
+        schedule.push(WindowSpec {
+            master_start: pos,
+            window_samps: open_window_samps,
+            window_s: open_window_s,
+            is_opening: true,
+        });
+        pos += open_hop_samps;
+    }
+
+    let mut main_pos = open_limit_samps;
+    while main_pos + main_window_samps <= master_len {
+        schedule.push(WindowSpec {
+            master_start: main_pos,
+            window_samps: main_window_samps,
+            window_s,
+            is_opening: false,
+        });
+        main_pos += main_hop_samps;
+    }
+
+    schedule
+}
+
+/// Predict the next donor offset (in samples) when the last two consecutive
+/// anchors are both high-confidence and agree within `PREDICT_AGREE_TOL_S` (~50 ms).
+fn predict_offset_samps(anchors: &[AnchorPoint], sr: f32) -> Option<i64> {
+    if anchors.len() < 2 {
+        return None;
+    }
+    let prev2 = anchors[anchors.len() - 2];
+    let prev1 = anchors[anchors.len() - 1];
+    if prev1.confidence >= MIN_CONF_FOR_SEED
+        && prev2.confidence >= MIN_CONF_FOR_SEED
+        && (prev1.offset_s - prev2.offset_s).abs() <= PREDICT_AGREE_TOL_S
+    {
+        Some((f64::from(prev1.offset_s) * f64::from(sr)).round() as i64)
+    } else {
+        None
+    }
+}
+
 /// Sliding-window GCC-PHAT correlation between two mono anchor signals at the same sample rate.
 ///
-/// Strategy: process in chunks of `chunk_size` windows. All windows in a chunk share a seed
-/// offset (taken from the previous chunk's last high-confidence anchor); within a chunk we
-/// dispatch via `rayon::par_iter`. This buys real parallelism on the FFT cost while keeping
-/// the seed adaptive across the timeline so accumulated drift > max_drift_s still tracks.
+/// Strategy:
+/// - Denser sampling in the opening 90 s (`min(window_s, 10s)`, `min(hop_s, 4s)`)
+///   so short cold opens and recaps are accurately resolved without inflating the
+///   anchor count over the rest of the episode.
+/// - Predictive narrow-window correlation (`expected_offset ± 2.5s`) whenever at
+///   least two consecutive prior valid anchors agree within ~50 ms, using a smaller
+///   FFT plan while reusing the same per-thread [`PhatWorkspace`]. Any low-confidence
+///   or edge-ambiguous narrow result transparently falls back to the full `±max_drift_s`
+///   search with zero loss of recall.
+/// - Process in chunks via `rayon::par_iter` while updating the adaptive seed offset
+///   between chunks so accumulated drift > `max_drift_s` still tracks.
 ///
-/// `progress` is called with `fraction` in `[0.0, 1.0]` after each window. The callback
-/// must be cheap (the inner loop calls it once per FFT window across all rayon threads).
+/// `progress` is called with `fraction` in `[0.0, 1.0]` after each window.
 pub fn correlate_sliding(
     master: &[f32],
     donor: &[f32],
@@ -86,90 +264,240 @@ pub fn correlate_sliding(
     max_drift_s: f32,
     progress: &(dyn Fn(f32) + Sync),
 ) -> Vec<AnchorPoint> {
-    let sr = sample_rate as f32;
-    let window_samps = (window_s * sr).round() as usize;
-    let drift_samps = (max_drift_s * sr).round() as usize;
-    let donor_slice_samps = window_samps + 2 * drift_samps;
+    let (anchors, stats) = correlate_sliding_with_stats(
+        master,
+        donor,
+        sample_rate,
+        window_s,
+        hop_s,
+        max_drift_s,
+        true,
+        progress,
+    );
+    tracing::info!(
+        total_windows = stats.total_windows,
+        opening_windows = stats.opening_windows,
+        narrow_hits = stats.narrow_hits,
+        wide_fallbacks = stats.wide_fallbacks,
+        wide_direct = stats.wide_direct,
+        "sliding correlation complete"
+    );
+    anchors
+}
 
-    if master.len() < window_samps {
+/// Core sliding-window correlation returning both anchors and search statistics.
+/// `enable_predictive` is exposed for unit tests to verify equivalence against
+/// full-wide-only correlation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn correlate_sliding_with_stats(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    window_s: f32,
+    hop_s: f32,
+    max_drift_s: f32,
+    enable_predictive: bool,
+    progress: &(dyn Fn(f32) + Sync),
+) -> (Vec<AnchorPoint>, SlidingStats) {
+    let sr = sample_rate as f32;
+    let schedule = build_window_schedule(master.len(), sample_rate, window_s, hop_s);
+    let total_windows = schedule.len();
+
+    if total_windows == 0 {
         tracing::warn!("master shorter than correlation window; skipping correlation");
         progress(1.0);
-        return Vec::new();
+        return (Vec::new(), SlidingStats::default());
     }
 
-    let hop_samps = (hop_s * sr).round() as usize;
-    let total_windows = ((master.len() - window_samps) / hop_samps) + 1;
+    let opening_end = schedule.partition_point(|w| w.is_opening);
+    let drift_samps = (max_drift_s * sr).round() as usize;
+    let narrow_drift_samps = (NARROW_DRIFT_S.min(max_drift_s) * sr).round() as usize;
+    let req_edge_margin = (NARROW_EDGE_MARGIN_S * sr).round() as usize;
 
-    let engine = PhatEngine::new(window_samps, donor_slice_samps, sample_rate);
-    let pool = FftBufferPool::new(engine.fft_len(), engine.spectrum_len(), engine.scratch_len());
+    let steady_chunk_size = rayon::current_num_threads().max(1) * 2;
+    let bootstrap_chunk_size = rayon::current_num_threads().clamp(2, 4);
 
-    let chunk_size = rayon::current_num_threads().max(1) * 2;
     let mut anchors: Vec<AnchorPoint> = Vec::with_capacity(total_windows);
     let mut seed_offset_samps: i64 = 0;
-    const MIN_CONF_FOR_SEED: f32 = 6.0;
 
     let done = AtomicUsize::new(0);
+    let narrow_hits = AtomicUsize::new(0);
+    let wide_fallbacks = AtomicUsize::new(0);
+    let wide_direct = AtomicUsize::new(0);
+
     let report = |done: &AtomicUsize| {
         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
         let frac = (n as f32 / total_windows as f32).min(1.0);
         progress(frac);
     };
 
-    for chunk_start in (0..total_windows).step_by(chunk_size) {
-        let chunk_end = (chunk_start + chunk_size).min(total_windows);
+    // Single reusable workspace pool shared across opening and main groups.
+    // Starts sized for the smallest FFT needed and grows lazily in-place only on
+    // threads that execute a larger FFT — never allocates two workspaces per thread.
+    let first_win_samps = schedule[0].window_samps;
+    let init_donor_samps = if enable_predictive && narrow_drift_samps < drift_samps {
+        first_win_samps + 2 * narrow_drift_samps
+    } else {
+        first_win_samps + 2 * drift_samps
+    };
+    let init_engine = PhatEngine::new(first_win_samps, init_donor_samps, sample_rate);
+    let pool = FftBufferPool::new(
+        init_engine.fft_len(),
+        init_engine.spectrum_len(),
+        init_engine.scratch_len(),
+    );
+    drop(init_engine);
 
-        let chunk: Vec<AnchorPoint> = (chunk_start..chunk_end)
-            .into_par_iter()
-            .map_init(
-                || pool.checkout(),
-                |guard, i| {
-                    let master_start = i * hop_samps;
-                    let master_slice = &master[master_start..master_start + window_samps];
+    let groups: [&[WindowSpec]; 2] = [&schedule[..opening_end], &schedule[opening_end..]];
 
-                    // Search range in donor: [master_start + seed - drift, ... + window + 2*drift].
-                    let target_start: i64 =
-                        master_start as i64 + seed_offset_samps - drift_samps as i64;
-                    let donor_start = target_start.max(0) as usize;
-                    let donor_end = (donor_start + donor_slice_samps).min(donor.len());
-
-                    if donor_end <= donor_start + window_samps {
-                        report(&done);
-                        return AnchorPoint {
-                            master_time_s: master_start as f32 / sr,
-                            offset_s: seed_offset_samps as f32 / sr,
-                            confidence: 0.0,
-                        };
-                    }
-                    let donor_slice = &donor[donor_start..donor_end];
-
-                    let ws = guard.ws.as_mut().expect("FFT workspace lives until Drop");
-                    let res = engine.locate(master_slice, donor_slice, ws);
-
-                    let anchor = anchor_from_phat(&res, master_start, donor_start, sr);
-                    report(&done);
-                    anchor
-                },
-            )
-            .collect();
-
-        // Update seed from the last good anchor in this chunk so the next chunk's
-        // search window centres on the actual offset rather than drifting away.
-        if let Some(last_good) = chunk
-            .iter()
-            .rev()
-            .find(|a| a.confidence >= MIN_CONF_FOR_SEED)
-        {
-            seed_offset_samps = (last_good.offset_s * sr).round() as i64;
+    for group in groups {
+        if group.is_empty() {
+            continue;
         }
+        let group_win_samps = group[0].window_samps;
+        let wide_donor_samps = group_win_samps + 2 * drift_samps;
+        let narrow_donor_samps = group_win_samps + 2 * narrow_drift_samps;
 
-        anchors.extend(chunk);
+        let wide_engine = PhatEngine::new(group_win_samps, wide_donor_samps, sample_rate);
+        let narrow_engine = if enable_predictive && narrow_drift_samps < drift_samps {
+            let candidate = PhatEngine::new(group_win_samps, narrow_donor_samps, sample_rate);
+            if candidate.fft_len() < wide_engine.fft_len() {
+                Some(candidate)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut idx = 0usize;
+        while idx < group.len() {
+            let predicted_offset = if narrow_engine.is_some() {
+                predict_offset_samps(&anchors, sr)
+            } else {
+                None
+            };
+            let chunk_len = if predicted_offset.is_some() {
+                steady_chunk_size
+            } else {
+                bootstrap_chunk_size
+            };
+            let chunk_end = (idx + chunk_len).min(group.len());
+            let slice = &group[idx..chunk_end];
+
+            let chunk: Vec<AnchorPoint> = slice
+                .par_iter()
+                .map_init(
+                    || pool.checkout(),
+                    |guard, &spec| {
+                        let master_slice =
+                            &master[spec.master_start..spec.master_start + spec.window_samps];
+                        let ws = guard.ws.as_mut().expect("FFT workspace lives until Drop");
+
+                        // 1. Try predictive narrow-window FFT when we have a stable offset
+                        //    predictor and a strictly smaller narrow FFT plan.
+                        let mut tried_narrow = false;
+                        if let (Some(pred_samps), Some(narrow_eng)) =
+                            (predicted_offset, narrow_engine.as_ref())
+                        {
+                            let narrow_target: i64 =
+                                spec.master_start as i64 + pred_samps - narrow_drift_samps as i64;
+                            let narrow_start = narrow_target.max(0) as usize;
+                            let narrow_end = (narrow_start + narrow_donor_samps).min(donor.len());
+
+                            if narrow_end > narrow_start + spec.window_samps {
+                                tried_narrow = true;
+                                let narrow_slice = &donor[narrow_start..narrow_end];
+                                let res = narrow_eng.locate(master_slice, narrow_slice, ws);
+                                let max_k = narrow_slice.len() - spec.window_samps;
+                                let left_ok =
+                                    narrow_start == 0 || res.donor_offset_in_slice >= req_edge_margin;
+                                let right_ok = narrow_end == donor.len()
+                                    || res.donor_offset_in_slice.saturating_add(req_edge_margin)
+                                        <= max_k;
+                                let candidate = anchor_from_phat(
+                                    &res,
+                                    spec.master_start,
+                                    narrow_start,
+                                    sr,
+                                    spec.window_s,
+                                );
+                                let pred_offset_s = (pred_samps as f64 / f64::from(sr)) as f32;
+                                let near_pred = (candidate.offset_s - pred_offset_s).abs()
+                                    <= NARROW_MAX_DEV_FROM_PRED_S;
+                                if res.confidence >= NARROW_ACCEPT_CONF
+                                    && res.peak_to_second_ratio >= NARROW_MIN_PEAK_TO_SECOND
+                                    && left_ok
+                                    && right_ok
+                                    && near_pred
+                                {
+                                    narrow_hits.fetch_add(1, Ordering::Relaxed);
+                                    report(&done);
+                                    return candidate;
+                                }
+                            }
+                        }
+
+                        if tried_narrow {
+                            wide_fallbacks.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            wide_direct.fetch_add(1, Ordering::Relaxed);
+                        }
+
+                        // 2. Full `±max_drift_s` search (initial chunks or automatic fallback).
+                        let target_start: i64 =
+                            spec.master_start as i64 + seed_offset_samps - drift_samps as i64;
+                        let donor_start = target_start.max(0) as usize;
+                        let donor_end = (donor_start + wide_donor_samps).min(donor.len());
+
+                        if donor_end <= donor_start + spec.window_samps {
+                            report(&done);
+                            return AnchorPoint {
+                                master_time_s: (spec.master_start as f64 / f64::from(sr)) as f32,
+                                offset_s: (seed_offset_samps as f64 / f64::from(sr)) as f32,
+                                confidence: 0.0,
+                                window_s: spec.window_s,
+                            };
+                        }
+                        let donor_slice = &donor[donor_start..donor_end];
+                        let res = wide_engine.locate(master_slice, donor_slice, ws);
+                        let anchor = anchor_from_phat(
+                            &res,
+                            spec.master_start,
+                            donor_start,
+                            sr,
+                            spec.window_s,
+                        );
+                        report(&done);
+                        anchor
+                    },
+                )
+                .collect();
+
+            if let Some(last_good) = chunk
+                .iter()
+                .rev()
+                .find(|a| a.confidence >= MIN_CONF_FOR_SEED)
+            {
+                seed_offset_samps = (f64::from(last_good.offset_s) * f64::from(sr)).round() as i64;
+            }
+
+            anchors.extend(chunk);
+            idx = chunk_end;
+        }
     }
 
     drop(pool);
-    drop(engine);
-
     progress(1.0);
-    anchors
+
+    let stats = SlidingStats {
+        total_windows,
+        opening_windows: opening_end,
+        narrow_hits: narrow_hits.into_inner(),
+        wide_fallbacks: wide_fallbacks.into_inner(),
+        wide_direct: wide_direct.into_inner(),
+    };
+    (anchors, stats)
 }
 
 fn anchor_from_phat(
@@ -177,15 +505,17 @@ fn anchor_from_phat(
     master_start: usize,
     donor_start: usize,
     sr: f32,
+    window_s: f32,
 ) -> AnchorPoint {
-    // donor index of master content = donor_start + res.donor_offset_in_slice.
+    // donor index of master content = donor_start + res.donor_offset_exact (sub-sample).
     // offset_s = donor_time - master_time at that anchor.
-    let donor_index = donor_start + res.donor_offset_in_slice;
-    let offset_samps = donor_index as i64 - master_start as i64;
+    let donor_index = donor_start as f64 + f64::from(res.donor_offset_exact);
+    let offset_samps = donor_index - master_start as f64;
     AnchorPoint {
-        master_time_s: master_start as f32 / sr,
-        offset_s: offset_samps as f32 / sr,
+        master_time_s: (master_start as f64 / f64::from(sr)) as f32,
+        offset_s: (offset_samps / f64::from(sr)) as f32,
         confidence: res.confidence,
+        window_s,
     }
 }
 
@@ -224,6 +554,124 @@ mod tests {
                 "offset {} != {true_offset_s}",
                 a.offset_s
             );
+        }
+    }
+
+    #[test]
+    fn opening_schedule_is_denser_only_in_first_90s() {
+        let sr = 4_000u32;
+        let master_n = 300 * sr as usize; // 5 minutes
+        let sched = build_window_schedule(master_n, sr, 28.0, 14.0);
+        let opening: Vec<_> = sched.iter().filter(|w| w.is_opening).collect();
+        let main: Vec<_> = sched.iter().filter(|w| !w.is_opening).collect();
+
+        // Opening [0..90s) at 4s hop => 23 windows of 10s.
+        assert_eq!(opening.len(), 23);
+        assert!(opening.iter().all(|w| (w.window_s - 10.0).abs() < 1e-3));
+        assert!(opening
+            .windows(2)
+            .all(|w| w[1].master_start - w[0].master_start == 4 * sr as usize));
+
+        // Main [90..300s] keeps global 28s window / 14s hop without extra inflation.
+        assert!(!main.is_empty());
+        assert_eq!(main[0].master_start, 90 * sr as usize);
+        assert!(main.iter().all(|w| (w.window_s - 28.0).abs() < 1e-3));
+        assert!(main
+            .windows(2)
+            .all(|w| w[1].master_start - w[0].master_start == 14 * sr as usize));
+    }
+
+    /// Requirement (a): Verify predictive narrow-window correlation + automatic
+    /// fallback across a simulated commercial-break jump (> ±2.5s) AND broadband
+    /// impulsive / explosion transients without dialog, asserting equivalence with
+    /// full-wide-only correlation.
+    #[test]
+    fn predictive_narrow_search_and_fallback_across_commercial_jump_and_impulses() {
+        let sr = 4_000u32;
+        let total_s = 60usize;
+        let master_n = total_s * sr as usize;
+        let cut_s = 30usize;
+        let cut_samp = cut_s * sr as usize;
+        let off_a_s = 1.0_f32;
+        let off_b_s = 7.5_f32; // +6.5s jump — far outside ±2.5s narrow window!
+        let off_a_samp = (off_a_s * sr as f32) as usize;
+        let off_b_samp = (off_b_s * sr as f32) as usize;
+
+        let mut rng = StdRng::seed_from_u64(0xA1B2_C3D4);
+        // Mix broadband impulsive bursts (explosions/gunshots/footsteps) with
+        // low-level room texture so action-scene transients drive correlation.
+        let mut master = vec![0.0_f32; master_n];
+        for s in master.iter_mut() {
+            *s = rng.gen_range(-0.02_f32..0.02);
+        }
+        // Inject sharp broadband impulses every ~0.45 s across the entire clip.
+        let mut t_samp = 200usize;
+        while t_samp + 400 < master_n {
+            for dt in 0..320 {
+                let env = (-(dt as f32) / 55.0).exp();
+                master[t_samp + dt] += env * rng.gen_range(-0.9_f32..0.9);
+            }
+            t_samp += (0.45 * sr as f32) as usize;
+        }
+
+        // Build donor with offset +1.0s before t=30s and +7.5s after t=30s
+        // (6.5s commercial insertion) plus small additive noise.
+        let donor_n = master_n + off_b_samp + 4 * sr as usize;
+        let mut donor: Vec<f32> = (0..donor_n).map(|_| rng.gen_range(-0.02_f32..0.02)).collect();
+        for i in 0..cut_samp {
+            donor[off_a_samp + i] += master[i];
+        }
+        for i in cut_samp..master_n {
+            donor[off_b_samp + i] += master[i];
+        }
+
+        let (pred_anchors, pred_stats) =
+            correlate_sliding_with_stats(&master, &donor, sr, 4.0, 2.0, 15.0, true, &|_| {});
+        let (wide_anchors, wide_stats) =
+            correlate_sliding_with_stats(&master, &donor, sr, 4.0, 2.0, 15.0, false, &|_| {});
+
+        assert_eq!(pred_anchors.len(), wide_anchors.len());
+        assert_eq!(wide_stats.narrow_hits, 0);
+        assert!(
+            pred_stats.narrow_hits > 0,
+            "predictive search should accept narrow hits in steady segments: {pred_stats:?}"
+        );
+        assert!(
+            pred_stats.wide_fallbacks > 0,
+            "commercial jump (+6.5s > ±2.5s) must trigger automatic wide fallback: {pred_stats:?}"
+        );
+
+        // Every non-straddling anchor must match both ground truth and wide-only reference.
+        for (p, w) in pred_anchors.iter().zip(wide_anchors.iter()) {
+            let start = p.master_time_s;
+            let end = start + p.window_s;
+            if end <= cut_s as f32 {
+                assert!(p.confidence >= MIN_CONF_FOR_SEED, "pre-cut low conf at {start}s");
+                assert!(
+                    (p.offset_s - off_a_s).abs() < 0.01,
+                    "pre-cut offset {:.4} != {off_a_s} at {start}s",
+                    p.offset_s
+                );
+                assert!(
+                    (p.offset_s - w.offset_s).abs() < 0.005,
+                    "predictive {:.4} != wide {:.4} at {start}s",
+                    p.offset_s,
+                    w.offset_s
+                );
+            } else if start >= cut_s as f32 {
+                assert!(p.confidence >= MIN_CONF_FOR_SEED, "post-cut low conf at {start}s");
+                assert!(
+                    (p.offset_s - off_b_s).abs() < 0.01,
+                    "post-cut offset {:.4} != {off_b_s} at {start}s",
+                    p.offset_s
+                );
+                assert!(
+                    (p.offset_s - w.offset_s).abs() < 0.005,
+                    "predictive {:.4} != wide {:.4} at {start}s",
+                    p.offset_s,
+                    w.offset_s
+                );
+            }
         }
     }
 }

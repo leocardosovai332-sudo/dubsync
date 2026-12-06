@@ -392,7 +392,6 @@ fn build_run_summary(
     if map.segments.len() >= 2 {
         let radius = f64::from(cfg.snap_radius_s);
         for i in 0..map.segments.len() - 1 {
-            let boundary = f64::from(map.segments[i].master_end_s);
             let delta = f64::from(map.segments[i + 1].donor_offset_s)
                 - f64::from(map.segments[i].donor_offset_s);
             let needed = delta.abs();
@@ -401,22 +400,9 @@ fn build_run_summary(
             if delta < 0.0 {
                 total_silence_inserted_s += needed as f32;
             }
-            // Mirror of `sync::applier::best_master_silence`'s qualifying condition:
-            // any master silence wider than |Δ| within `snap_radius_s` of the boundary.
-            let mut found = false;
-            for s in master_silences {
-                let start = f64::from(s.start_s);
-                let end = f64::from(s.end_s);
-                if end - start < needed {
-                    continue;
-                }
-                let center = (start + end) * 0.5;
-                if (center - boundary).abs() <= radius {
-                    found = true;
-                    break;
-                }
-            }
-            if found {
+            if sync::applier::best_master_silence_for_boundary(map, i, master_silences, radius)
+                .is_some()
+            {
                 master_snap_count += 1;
             } else {
                 fallback_required_count += 1;
@@ -833,7 +819,6 @@ fn build_offset_map(
         cfg.max_segment_jump_s,
     )
     .context("offset-map construction failed")?;
-    drop(raw);
 
     let half_hop_s = cfg.correlation_window_s * 0.25;
     let traces = match detected_drift {
@@ -846,6 +831,8 @@ fn build_offset_map(
         ),
         None => map.refine_transitions(&master_samples, &donor_samples, master_sr, half_hop_s),
     };
+    map.update_boundary_guards(&raw, master_fps as f32, cfg.correlation_window_s, 6.0);
+    drop(raw);
     // Donor anchor PCM is no longer needed once transitions are refined.
     drop(donor_samples);
 

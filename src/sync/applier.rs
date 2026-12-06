@@ -111,6 +111,19 @@ const MIN_CROSSFADE_MS: u32 = 1;
 /// eating into segment audio.
 const MAX_CROSSFADE_MS: u32 = 50;
 
+/// Safety margin (seconds) kept between a snapped splice and the flanking
+/// confirmed high-confidence anchors of the adjacent segments.
+const ANCHOR_GUARD_MARGIN_S: f64 = 0.5;
+
+/// Minimum master timestamp (seconds) allowed for any interior boundary snap,
+/// preventing an interior cut from ever being pulled onto `t = 0.0`.
+const INTERIOR_SNAP_MIN_TIME_S: f64 = 0.5;
+
+/// Silence intervals starting at or before this timestamp are treated as the
+/// file-opening silence (`t = 0.0`) and are never eligible targets for an
+/// interior segment boundary snap.
+const OPENING_SILENCE_EPS_S: f64 = 0.15;
+
 fn clamp_crossfade_ms(cfg: &SpliceConfig) -> u32 {
     cfg.crossfade_ms.clamp(MIN_CROSSFADE_MS, MAX_CROSSFADE_MS)
 }
@@ -164,6 +177,7 @@ pub fn apply_to_dubs(
         // master-anchor silence — avoids reading the full dub twice when master
         // silences cover every boundary, and keeps RAM bounded to a small block.
         let local_ranges = collect_dub_silence_ranges(
+            map,
             &segments,
             &master_decisions,
             radius,
@@ -184,7 +198,8 @@ pub fn apply_to_dubs(
             "applying offset map"
         );
 
-        let strategies = classify_strategies(&segments, &master_decisions, &dub_silences, radius);
+        let strategies =
+            classify_strategies(map, &segments, &master_decisions, &dub_silences, radius);
         for (i, strat) in strategies.iter().enumerate() {
             tracing::info!(
                 track = dub.donor_index,
@@ -228,9 +243,47 @@ pub fn apply_to_dubs(
     Ok(synced)
 }
 
+/// Compute the safe master-time search interval `[lo, hi]` for silence snapping
+/// around interior boundary `boundary_idx` (between `map.segments[boundary_idx]`
+/// and `map.segments[boundary_idx + 1]`).
+///
+/// Intersects `--snap-radius-s` with:
+/// - Adjacent segment bounds (with a non-zero floor so an interior boundary can
+///   never be pulled to `t = 0.0` or collapse a segment).
+/// - Confirmed high-confidence flanking anchors in `map.boundary_guards` (with
+///   `ANCHOR_GUARD_MARGIN_S` headroom) so snapping never crosses into verified
+///   synchronized dialogue or SFX of either segment, even with large `--snap-radius-s`.
+pub fn snap_search_bounds(map: &OffsetMap, boundary_idx: usize, radius: f64) -> (f64, f64) {
+    let seg_a = map.segments[boundary_idx];
+    let seg_b = map.segments[boundary_idx + 1];
+    let boundary = seg_a.master_end_s as f64;
+    let seg_a_start = seg_a.master_start_s as f64;
+    let seg_b_end = seg_b.master_end_s as f64;
+
+    let seg_a_floor = (seg_a_start + INTERIOR_SNAP_MIN_TIME_S).min(boundary);
+    let seg_b_ceil = (seg_b_end - INTERIOR_SNAP_MIN_TIME_S).max(boundary);
+
+    let mut lo = (boundary - radius)
+        .max(seg_a_floor)
+        .max(INTERIOR_SNAP_MIN_TIME_S.min(boundary));
+    let mut hi = (boundary + radius).min(seg_b_ceil);
+
+    if let Some(g) = map.boundary_guards.get(boundary_idx) {
+        let prev_c = g.prev_anchor_center_s() as f64;
+        let next_c = g.next_anchor_center_s() as f64;
+        let anchor_lo = (prev_c + ANCHOR_GUARD_MARGIN_S).min(boundary);
+        let anchor_hi = (next_c - ANCHOR_GUARD_MARGIN_S).max(boundary);
+        lo = lo.max(anchor_lo);
+        hi = hi.min(anchor_hi);
+    }
+
+    (lo.min(boundary), hi.max(boundary))
+}
+
 /// Build the local donor-time search windows needed by `find_dub_mutual_silence` for
 /// every interior boundary that did not resolve via a master-anchor silence.
 fn collect_dub_silence_ranges(
+    map: &OffsetMap,
     segs: &[AdjSegment],
     master_decisions: &[Option<MasterSnap>],
     radius: f64,
@@ -239,20 +292,19 @@ fn collect_dub_silence_ranges(
     if segs.len() < 2 {
         return Vec::new();
     }
-    // Pad beyond `radius` by `silence_min_s + 2*hop_s` (0.04 s) so any silence
-    // straddling `center ± radius` still satisfies `min_duration_s` and preserves
-    // exact endpoints inside the search radius.
-    let pad = radius + silence_min_s + 0.04;
+    // Pad beyond the guarded search interval by `silence_min_s + 2*hop_s` (0.04 s)
+    // so any silence straddling the edges still satisfies `min_duration_s`.
+    let pad = silence_min_s + 0.04;
     let mut ranges = Vec::new();
     for i in 0..segs.len() - 1 {
         if master_decisions.get(i).and_then(|x| x.as_ref()).is_some() {
             continue;
         }
-        let boundary = segs[i].master_end_s;
-        let center_a = boundary + segs[i].donor_offset_s;
-        let center_b = boundary + segs[i + 1].donor_offset_s;
-        ranges.push((center_a - pad, center_a + pad));
-        ranges.push((center_b - pad, center_b + pad));
+        let (lo_m, hi_m) = snap_search_bounds(map, i, radius);
+        let off_a = segs[i].donor_offset_s;
+        let off_b = segs[i + 1].donor_offset_s;
+        ranges.push((lo_m + off_a - pad, hi_m + off_a + pad));
+        ranges.push((lo_m + off_b - pad, hi_m + off_b + pad));
     }
     ranges
 }
@@ -264,6 +316,30 @@ struct MasterSnap {
     snap_master_s: f64,
     gap_s: f64,
     silence_width_s: f64,
+}
+
+/// Find the best master-anchor silence for interior boundary `boundary_idx`
+/// respecting both `--snap-radius-s` and the anchor/opening-silence safety locks.
+/// Returns `Some((snap_master_s, silence_width_s))` when a qualifying silence exists.
+pub fn best_master_silence_for_boundary(
+    map: &OffsetMap,
+    boundary_idx: usize,
+    master_silences: &[SilenceInterval],
+    radius: f64,
+) -> Option<(f64, f64)> {
+    let boundary = map.segments[boundary_idx].master_end_s as f64;
+    let delta = map.segments[boundary_idx + 1].donor_offset_s as f64
+        - map.segments[boundary_idx].donor_offset_s as f64;
+    let (search_lo, search_hi) = snap_search_bounds(map, boundary_idx, radius);
+    best_master_silence(
+        boundary,
+        delta,
+        master_silences,
+        radius,
+        search_lo,
+        search_hi,
+    )
+    .map(|m| (m.snap_master_s, m.silence_width_s))
 }
 
 fn master_snap_per_boundary(
@@ -279,7 +355,8 @@ fn master_snap_per_boundary(
             let boundary = map.segments[i].master_end_s as f64;
             let delta =
                 map.segments[i + 1].donor_offset_s as f64 - map.segments[i].donor_offset_s as f64;
-            best_master_silence(boundary, delta, master_silences, radius)
+            let (search_lo, search_hi) = snap_search_bounds(map, i, radius);
+            best_master_silence(boundary, delta, master_silences, radius, search_lo, search_hi)
         })
         .collect()
 }
@@ -289,25 +366,42 @@ fn master_snap_per_boundary(
 /// the silence — the 20 ms crossfade at the gap edges then lands in silent content
 /// and is therefore inaudible.
 ///
-/// Among qualifying silences within `radius` of the refined boundary, we prefer the
-/// one closest to the boundary (smallest visual splice movement); ties broken by
-/// width (wider = more headroom).
+/// The candidate centre must stay within `[search_lo, search_hi]` (enforcing
+/// `--snap-radius-s`, flanking confirmed anchors, and non-zero floor) and must
+/// never target the file-opening silence (`start <= OPENING_SILENCE_EPS_S`).
+///
+/// Among qualifying silences, we prefer the one closest to the boundary (smallest
+/// visual splice movement); ties broken by width (wider = more headroom).
 fn best_master_silence(
     boundary: f64,
     delta: f64,
     silences: &[SilenceInterval],
     radius: f64,
+    search_lo: f64,
+    search_hi: f64,
 ) -> Option<MasterSnap> {
     let needed = delta.abs();
+    let gap_s = if delta < 0.0 { needed } else { 0.0 };
     let mut best: Option<(f64, f64, f64)> = None; // (distance, width, center)
     for s in silences {
         let start = s.start_s as f64;
         let end = s.end_s as f64;
+        // Never snap an interior boundary into the file-opening silence at t = 0.0.
+        if start <= OPENING_SILENCE_EPS_S {
+            continue;
+        }
         let width = end - start;
         if width < needed {
             continue;
         }
         let center = (start + end) * 0.5;
+        if center < search_lo || center > search_hi {
+            continue;
+        }
+        // Keep the inserted silence gap away from t = 0.0 as well.
+        if gap_s > 0.0 && center - gap_s * 0.5 <= OPENING_SILENCE_EPS_S {
+            continue;
+        }
         let dist = (center - boundary).abs();
         if dist > radius {
             continue;
@@ -322,7 +416,7 @@ fn best_master_silence(
     }
     best.map(|(_, w, c)| MasterSnap {
         snap_master_s: c,
-        gap_s: if delta < 0.0 { needed } else { 0.0 },
+        gap_s,
         silence_width_s: w,
     })
 }
@@ -368,6 +462,7 @@ fn build_segments(map: &OffsetMap) -> Vec<AdjSegment> {
 /// silence decisions with this dub's own silence intervals. Master silence is
 /// preferred; mutual dub silence is the second choice; AtBoundary is the fallback.
 fn classify_strategies(
+    map: &OffsetMap,
     segs: &[AdjSegment],
     master_decisions: &[Option<MasterSnap>],
     dub_silences: &[SilenceInterval],
@@ -391,7 +486,15 @@ fn classify_strategies(
                 };
             }
 
-            if let Some(t) = find_dub_mutual_silence(boundary, off_a, off_b, dub_silences, radius) {
+            let (search_lo, search_hi) = snap_search_bounds(map, i, radius);
+            if let Some(t) = find_dub_mutual_silence(
+                boundary,
+                off_a,
+                off_b,
+                dub_silences,
+                search_lo,
+                search_hi,
+            ) {
                 return SpliceStrategy::InDubSilence {
                     snap_master_s: t,
                     gap_s: if delta < 0.0 { abs_delta } else { 0.0 },
@@ -405,27 +508,35 @@ fn classify_strategies(
         .collect()
 }
 
-/// Mutual-silence search on the donor dub itself: find a master time `t'` near the
-/// boundary such that *both* donor reads (`t' + off_a` and `t' + off_b`) sit inside
-/// detected dub silence intervals.
+/// Mutual-silence search on the donor dub itself: find a master time `t'` inside
+/// `[search_lo, search_hi]` (enforcing `--snap-radius-s`, anchor safety locks,
+/// and non-zero floor) such that *both* donor reads (`t' + off_a` and `t' + off_b`)
+/// sit inside detected dub silence intervals, never snapping into file-opening silence.
 fn find_dub_mutual_silence(
     boundary: f64,
     off_a: f64,
     off_b: f64,
     silences: &[SilenceInterval],
-    radius: f64,
+    search_lo: f64,
+    search_hi: f64,
 ) -> Option<f64> {
-    let center_a = boundary + off_a;
-    let center_b = boundary + off_b;
+    let delta = off_b - off_a;
+    let gap_s = if delta < 0.0 { delta.abs() } else { 0.0 };
     let s_a_iter = silences.iter().filter(|s| {
         let (ss, se) = (s.start_s as f64, s.end_s as f64);
-        se >= center_a - radius && ss <= center_a + radius
+        let m_start = ss - off_a;
+        !(ss <= OPENING_SILENCE_EPS_S && m_start <= OPENING_SILENCE_EPS_S)
+            && se >= search_lo + off_a
+            && ss <= search_hi + off_a
     });
     let s_b_set: Vec<&SilenceInterval> = silences
         .iter()
         .filter(|s| {
             let (ss, se) = (s.start_s as f64, s.end_s as f64);
-            se >= center_b - radius && ss <= center_b + radius
+            let m_start = ss - off_b;
+            !(ss <= OPENING_SILENCE_EPS_S && m_start <= OPENING_SILENCE_EPS_S)
+                && se >= search_lo + off_b
+                && ss <= search_hi + off_b
         })
         .collect();
 
@@ -436,12 +547,18 @@ fn find_dub_mutual_silence(
         for s_b in &s_b_set {
             let m_b_lo = s_b.start_s as f64 - off_b;
             let m_b_hi = s_b.end_s as f64 - off_b;
-            let lo = m_a_lo.max(m_b_lo);
-            let hi = m_a_hi.min(m_b_hi);
+            let lo = m_a_lo.max(m_b_lo).max(search_lo);
+            let hi = m_a_hi.min(m_b_hi).min(search_hi);
             if lo > hi {
                 continue;
             }
             let t_prime = boundary.clamp(lo, hi);
+            if t_prime <= OPENING_SILENCE_EPS_S {
+                continue;
+            }
+            if gap_s > 0.0 && t_prime - gap_s * 0.5 <= OPENING_SILENCE_EPS_S {
+                continue;
+            }
             let dev = (t_prime - boundary).abs();
             if best.map_or(true, |(d, _)| dev < d) {
                 best = Some((dev, t_prime));
@@ -1256,6 +1373,7 @@ mod tests {
             suppressed_jumps: 0,
             valid_master_start_s: 0.0,
             valid_master_end_s: 5.0,
+            boundary_guards: Vec::new(),
         };
         let segs = build_segments(&map);
         let mut cfg = test_splice_cfg();
@@ -1301,6 +1419,7 @@ mod tests {
             suppressed_jumps: 0,
             valid_master_start_s: 0.0,
             valid_master_end_s: 200.0,
+            boundary_guards: Vec::new(),
         };
         let decisions = master_snap_per_boundary(&map, &silences, 30.0);
         assert_eq!(decisions.len(), 1);
@@ -1335,6 +1454,7 @@ mod tests {
             suppressed_jumps: 0,
             valid_master_start_s: 0.0,
             valid_master_end_s: 200.0,
+            boundary_guards: Vec::new(),
         };
         let decisions = master_snap_per_boundary(&map, &silences, 30.0);
         assert!(decisions[0].is_none());
@@ -1342,19 +1462,29 @@ mod tests {
 
     #[test]
     fn classify_falls_back_to_at_boundary() {
-        let segs = vec![
-            AdjSegment {
-                master_start_s: 0.0,
-                master_end_s: 100.0,
-                donor_offset_s: 0.0,
-            },
-            AdjSegment {
-                master_start_s: 100.0,
-                master_end_s: 200.0,
-                donor_offset_s: -1.0,
-            },
-        ];
-        let strategies = classify_strategies(&segs, &[None], &[], 30.0);
+        let map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 100.0,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 100.0,
+                    master_end_s: 200.0,
+                    donor_offset_s: -1.0,
+                },
+            ],
+            master_duration_s: 200.0,
+            anchor_count: 2,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 200.0,
+            boundary_guards: Vec::new(),
+        };
+        let segs = build_segments(&map);
+        let strategies = classify_strategies(&map, &segs, &[None], &[], 30.0);
         match strategies[0] {
             SpliceStrategy::AtBoundary { gap_s } => assert!((gap_s - 1.0).abs() < 1e-6),
             other => panic!("expected AtBoundary, got {other:?}"),
@@ -1390,10 +1520,11 @@ mod tests {
             suppressed_jumps: 0,
             valid_master_start_s: 0.0,
             valid_master_end_s: 200.0,
+            boundary_guards: Vec::new(),
         };
         let segs = build_segments(&map);
         let master_decisions = master_snap_per_boundary(&map, &master, 30.0);
-        let strategies = classify_strategies(&segs, &master_decisions, &dub, 30.0);
+        let strategies = classify_strategies(&map, &segs, &master_decisions, &dub, 30.0);
         assert!(matches!(
             strategies[0],
             SpliceStrategy::InMasterSilence { .. }
@@ -1790,6 +1921,7 @@ mod tests {
             suppressed_jumps: 0,
             valid_master_start_s: 0.0,
             valid_master_end_s: 10.0,
+            boundary_guards: Vec::new(),
         };
         let mut cfg = test_splice_cfg();
         cfg.smooth_gaps = false;
@@ -1938,6 +2070,7 @@ mod tests {
             suppressed_jumps: 0,
             valid_master_start_s: 0.0,
             valid_master_end_s: 2.5,
+            boundary_guards: Vec::new(),
         };
 
         let mut cfg = test_splice_cfg();
@@ -2094,5 +2227,177 @@ mod tests {
                 "keep_tail=true bit mismatch at sample {idx}: {a} vs {e}"
             );
         }
+    }
+
+    /// Requirement (c): Anchor safety lock prevents master-silence snap and dub
+    /// fallback snap from crossing confirmed flanking anchors OR pulling a
+    /// ~15–20s interior cut back to the file-opening silence at `t = 0.0`, even
+    /// when `--snap-radius-s` is 30.0.
+    #[test]
+    fn snap_safety_lock_blocks_crossing_anchors_and_opening_silence() {
+        use crate::correlation::BoundaryAnchorGuard;
+
+        // Short 18s recap [0..18s] (offset 0.0s) followed by main episode [18..120s]
+        // (offset -1.0s), with confirmed anchors centered at 13.0s and 23.0s.
+        let guarded_map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 18.0,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 18.0,
+                    master_end_s: 120.0,
+                    donor_offset_s: -1.0,
+                },
+            ],
+            master_duration_s: 120.0,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 120.0,
+            boundary_guards: vec![BoundaryAnchorGuard {
+                prev_anchor_start_s: 8.0,
+                prev_anchor_window_s: 10.0, // center = 13.0s -> lo = 13.5s
+                next_anchor_start_s: 18.0,
+                next_anchor_window_s: 10.0, // center = 23.0s -> hi = 22.5s
+            }],
+        };
+
+        // 1. Silences outside the anchor lock (at t=0..3s opening, t=9..12s before
+        //    prev anchor, and t=25..28s past next anchor) must ALL be rejected
+        //    even with snap_radius_s = 30.0!
+        let forbidden_master_silences = vec![
+            SilenceInterval {
+                start_s: 0.0,
+                end_s: 3.0,
+            },
+            SilenceInterval {
+                start_s: 9.0,
+                end_s: 12.0,
+            },
+            SilenceInterval {
+                start_s: 25.0,
+                end_s: 28.0,
+            },
+        ];
+        let master_decisions =
+            master_snap_per_boundary(&guarded_map, &forbidden_master_silences, 30.0);
+        assert!(
+            master_decisions[0].is_none(),
+            "master snap must NOT cross confirmed anchors or pull to t=0.0, got {:?}",
+            master_decisions[0]
+        );
+
+        // Dub mutual silence fallback must enforce the EXACT same anchor lock and
+        // fall back cleanly to AtBoundary when only out-of-bounds dub silences exist.
+        let forbidden_dub_silences = vec![
+            SilenceInterval {
+                start_s: 0.0,
+                end_s: 3.5,
+            },
+            SilenceInterval {
+                start_s: 7.0,
+                end_s: 12.5,
+            },
+            SilenceInterval {
+                start_s: 24.0,
+                end_s: 29.0,
+            },
+        ];
+        let segs = build_segments(&guarded_map);
+        let strategies = classify_strategies(
+            &guarded_map,
+            &segs,
+            &master_decisions,
+            &forbidden_dub_silences,
+            30.0,
+        );
+        assert!(
+            matches!(strategies[0], SpliceStrategy::AtBoundary { .. }),
+            "dub fallback must NOT cross confirmed anchors or pull to t=0.0, got {:?}",
+            strategies[0]
+        );
+
+        // 2. When a valid silence DOES exist inside [13.5, 22.5], both master snap
+        //    and dub fallback accept it cleanly!
+        let valid_master_silences = vec![
+            SilenceInterval {
+                start_s: 0.0,
+                end_s: 3.0,
+            },
+            SilenceInterval {
+                start_s: 17.5,
+                end_s: 19.5, // center 18.5s inside [13.5, 22.5]
+            },
+        ];
+        let master_ok = master_snap_per_boundary(&guarded_map, &valid_master_silences, 30.0);
+        let snap = master_ok[0].expect("valid silence between anchors should be accepted");
+        assert!((snap.snap_master_s - 18.5).abs() < 1e-6);
+
+        let valid_dub_silences = vec![SilenceInterval {
+            start_s: 16.5,
+            end_s: 20.5, // covers t'+0 and t'-1 for t'=18.0
+        }];
+        let dub_ok =
+            classify_strategies(&guarded_map, &segs, &[None], &valid_dub_silences, 30.0);
+        match dub_ok[0] {
+            SpliceStrategy::InDubSilence { snap_master_s, .. } => {
+                assert!(
+                    (13.5..=22.5).contains(&snap_master_s),
+                    "dub snap {snap_master_s} escaped anchor guard"
+                );
+            }
+            other => panic!("expected InDubSilence inside guard, got {other:?}"),
+        }
+
+        // 3. Even WITHOUT boundary_guards (e.g. legacy/synthetic map), an interior
+        //    cut around 16s must NEVER be pulled into the file-opening silence at t=0.0!
+        let unguarded_map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 16.0,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 16.0,
+                    master_end_s: 120.0,
+                    donor_offset_s: -1.0,
+                },
+            ],
+            master_duration_s: 120.0,
+            anchor_count: 2,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 120.0,
+            boundary_guards: Vec::new(),
+        };
+        let opening_only = vec![SilenceInterval {
+            start_s: 0.0,
+            end_s: 3.0, // center 1.5s, distance 14.5s <= 30.0s radius!
+        }];
+        let unguarded_master = master_snap_per_boundary(&unguarded_map, &opening_only, 30.0);
+        assert!(
+            unguarded_master[0].is_none(),
+            "interior cut at 16s must NEVER snap to file-opening silence [0..3s], got {:?}",
+            unguarded_master[0]
+        );
+        let unguarded_segs = build_segments(&unguarded_map);
+        let unguarded_dub = classify_strategies(
+            &unguarded_map,
+            &unguarded_segs,
+            &unguarded_master,
+            &opening_only,
+            30.0,
+        );
+        assert!(
+            matches!(unguarded_dub[0], SpliceStrategy::AtBoundary { .. }),
+            "dub fallback must NEVER snap an interior cut to file-opening silence [0..3s], got {:?}",
+            unguarded_dub[0]
+        );
     }
 }
