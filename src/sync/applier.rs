@@ -21,7 +21,8 @@ use crate::cli::DubCodec;
 use crate::correlation::OffsetMap;
 use crate::error::Result;
 use crate::ffmpeg::{
-    ExtractedDub, MasterRecapPipe, PipeAudioEncoder, MASTER_RECAP_PIPE_BUF_BYTES,
+    DonorDubPipe, DubPcmFormat, ExtractedDub, MasterRecapPipe, PipeAudioEncoder,
+    DONOR_DUB_PIPE_BUF_BYTES, MASTER_RECAP_PIPE_BUF_BYTES, S16_TO_F32_SCALE,
 };
 use crate::progress::{PhaseId, PipelineEvent, ProgressReporter};
 use std::path::{Path, PathBuf};
@@ -316,6 +317,163 @@ fn crossfade_s(cfg: &SpliceConfig) -> f64 {
 /// Number of interleaved frames processed per streaming render block.
 /// 16,384 frames @ 48 kHz ≈ 341 ms (~384 KiB for 5.1 f32, ~128 KiB for stereo).
 const STREAM_BLOCK_FRAMES: usize = 16_384;
+
+/// Lightweight metadata for one donor dub track obtained via `ffprobe` (zero audio
+/// extraction to disk). Used by [`apply_to_dubs_direct_pipe`] when `Segments == 1`.
+#[derive(Debug, Clone, Copy)]
+pub struct DirectPipeDubTrack {
+    pub donor_index: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+/// Direct Pipe Fast-Path for single-segment episodes (`map.segments.len() == 1`,
+/// zero interior boundaries): streams each donor dub track sequentially from `t = 0`
+/// via [`DonorDubPipe`] (`64 KiB` chunk buffer) directly into [`PipeAudioEncoder`]
+/// (or [`WavStreamWriter`] when `cfg.direct_encode` is `None`), avoiding any multi-GB
+/// temporary `.wav`/`.raw` file in `$TMPDIR` while staying `O(1)` in RAM (`<= 128 KiB`
+/// of pipe buffers) and bit-identical to the disk `RawS16Le`/`RawF32Le` path.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_to_dubs_direct_pipe(
+    donor_file: &Path,
+    tracks: &[DirectPipeDubTrack],
+    map: &OffsetMap,
+    out_dir: &Path,
+    cfg: &SpliceConfig,
+    fps_stretch_ratio: Option<f64>,
+    keep_pitch: bool,
+    decode_threads: Option<u32>,
+    reporter: &dyn ProgressReporter,
+) -> Result<Vec<SyncedDub>> {
+    if map.segments.len() != 1 {
+        return Err(crate::error::DubsyncError::FfmpegFailed {
+            stderr: format!(
+                "direct pipe fast-path requires exactly 1 segment, got {}",
+                map.segments.len()
+            ),
+        });
+    }
+    if cfg.crossfade_ms != clamp_crossfade_ms(cfg) {
+        tracing::warn!(
+            requested = cfg.crossfade_ms,
+            applied = clamp_crossfade_ms(cfg),
+            "crossfade_ms clamped to allowed range [1, 50]"
+        );
+    }
+
+    let seg = build_segments(map)[0];
+    let xfade_s = crossfade_s(cfg);
+    let dub_pcm = cfg
+        .direct_encode
+        .as_ref()
+        .map(|enc| DubPcmFormat::for_codec(enc.codec))
+        .unwrap_or(DubPcmFormat::S16Le);
+    let total = tracks.len().max(1);
+    let mut synced = Vec::with_capacity(tracks.len());
+
+    for (idx, track) in tracks.iter().enumerate() {
+        let audio_filter = fps_stretch_ratio.map(|ratio| {
+            let method = crate::ffmpeg::select_fps_adjust_method(ratio, keep_pitch);
+            crate::ffmpeg::build_fps_audio_filter(track.sample_rate, ratio, method, None)
+        });
+
+        tracing::info!(
+            track = track.donor_index,
+            channels = track.channels,
+            rate = track.sample_rate,
+            offset_s = format!("{:+.4}", seg.donor_offset_s),
+            pcm = dub_pcm.ffmpeg_codec(),
+            fps_filter = ?audio_filter,
+            "applying single-segment offset map via direct donor pipe (0 temp PCM)"
+        );
+
+        let mut pipe = DonorDubPipe::spawn(
+            donor_file,
+            track.donor_index,
+            track.sample_rate,
+            track.channels,
+            dub_pcm,
+            audio_filter.as_deref(),
+            decode_threads,
+        )?;
+
+        let (out_path, pre_encoded, master_recap_filled_s) =
+            if let Some(enc) = cfg.direct_encode.as_ref() {
+                let out_path = out_dir.join(format!(
+                    "synced_dub_{}.{}",
+                    track.donor_index,
+                    enc.codec.temp_extension()
+                ));
+                let bitrate = enc
+                    .bitrate_override_kbps
+                    .or_else(|| enc.codec.default_bitrate_kbps(track.channels as u32));
+                let pipe_sink = PipeAudioEncoder::spawn(
+                    track.sample_rate,
+                    track.channels,
+                    enc.codec,
+                    bitrate,
+                    enc.opus_complexity,
+                    enc.audio_filter.as_deref(),
+                    &out_path,
+                )?;
+                let filled_s = render_single_segment_from_donor_pipe(
+                    &mut pipe,
+                    pipe_sink,
+                    seg,
+                    map.master_duration_s as f64,
+                    map.valid_master_start_s as f64,
+                    map.valid_master_end_s as f64,
+                    xfade_s,
+                    cfg,
+                    track.donor_index,
+                )?;
+                (out_path, true, filled_s)
+            } else {
+                let out_path = out_dir.join(format!("synced_dub_{}.wav", track.donor_index));
+                let sr = track.sample_rate as f64;
+                let total_frames = (map.master_duration_s as f64 * sr).round().max(0.0) as u64;
+                let spec = hound::WavSpec {
+                    channels: track.channels,
+                    sample_rate: track.sample_rate,
+                    bits_per_sample: 32,
+                    sample_format: hound::SampleFormat::Float,
+                };
+                let writer = WavStreamWriter::create(&out_path, spec, total_frames)?;
+                let filled_s = render_single_segment_from_donor_pipe(
+                    &mut pipe,
+                    writer,
+                    seg,
+                    map.master_duration_s as f64,
+                    map.valid_master_start_s as f64,
+                    map.valid_master_end_s as f64,
+                    xfade_s,
+                    cfg,
+                    track.donor_index,
+                )?;
+                (out_path, false, filled_s)
+            };
+
+        let allow_early_stop = !pipe.hit_eof();
+        pipe.close(allow_early_stop)?;
+
+        let n = idx + 1;
+        reporter.emit(PipelineEvent::PhaseProgress {
+            id: PhaseId::Splice,
+            fraction: n as f32 / total as f32,
+            detail: Some(format!("{n}/{total} tracks (direct pipe)")),
+        });
+
+        synced.push(SyncedDub {
+            donor_index: track.donor_index,
+            wav: out_path,
+            pre_encoded,
+            effective_cuts_master_s: Vec::new(),
+            master_recap_filled_s,
+        });
+    }
+
+    Ok(synced)
+}
 
 /// Apply the offset map to every dub **sequentially** (one track at a time) using
 /// blockwise WAV streaming so peak RSS stays bounded to a few MiB regardless of
@@ -1942,12 +2100,23 @@ impl BoundaryFade {
 /// from `reader` using a tiny single-window read (~10–20 ms).
 fn measure_window_db(reader: &mut WavStreamReader, lo_s: f64, hi_s: f64) -> Result<f64> {
     let sr = reader.sample_rate().max(1) as f64;
-    let ch = reader.channels().max(1);
     let lo_f = (lo_s * sr).floor() as i64;
     let hi_f = (hi_s * sr).ceil() as i64;
     let frames = (hi_f - lo_f).max(1) as usize;
+    measure_window_db_frames(reader, lo_f, frames)
+}
+
+/// Measure local maximum per-channel RMS (dBFS) over exact `[start_frame .. start_frame + frames)`
+/// from `reader`. Shared with the `DonorDubPipe` onset check for bit-identical threshold decisions.
+fn measure_window_db_frames(
+    reader: &mut WavStreamReader,
+    start_frame: i64,
+    frames: usize,
+) -> Result<f64> {
+    let ch = reader.channels().max(1);
+    let frames = frames.max(1);
     let mut buf = Vec::new();
-    reader.read_frames_into(lo_f, frames, &mut buf)?;
+    reader.read_frames_into(start_frame, frames, &mut buf)?;
     let mut max_msq = 0.0_f64;
     for c in 0..ch {
         let mut sum_sq = 0.0_f64;
@@ -1961,6 +2130,45 @@ fn measure_window_db(reader: &mut WavStreamReader, lo_s: f64, hi_s: f64) -> Resu
         }
     }
     Ok(mean_sq_to_db(max_msq, POS_SCORE_DB_FLOOR))
+}
+
+/// Measure local maximum per-channel RMS (dBFS) directly from raw interleaved PCM bytes
+/// (`got_frames` present in `raw`, zero-padded conceptually up to `window_frames`), matching
+/// [`measure_window_db_frames`] bit-for-bit.
+fn compute_raw_window_db(
+    raw: &[u8],
+    got_frames: usize,
+    window_frames: usize,
+    channels: usize,
+    pcm_format: DubPcmFormat,
+) -> f64 {
+    let ch = channels.max(1);
+    let denom = window_frames.max(1) as f64;
+    let used_frames = got_frames.min(window_frames);
+    let sample_bytes = pcm_format.bytes_per_sample();
+    let frame_bytes = ch * sample_bytes;
+    let mut max_msq = 0.0_f64;
+
+    for c in 0..ch {
+        let mut sum_sq = 0.0_f64;
+        for f in 0..used_frames {
+            let off = f * frame_bytes + c * sample_bytes;
+            let s = match pcm_format {
+                DubPcmFormat::S16Le => {
+                    (i16::from_le_bytes([raw[off], raw[off + 1]]) as f32 * S16_TO_F32_SCALE) as f64
+                }
+                DubPcmFormat::F32Le => {
+                    f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as f64
+                }
+            };
+            sum_sq += s * s;
+        }
+        let msq = sum_sq / denom;
+        if msq > max_msq {
+            max_msq = msq;
+        }
+    }
+    mean_sq_to_db(max_msq, POS_SCORE_DB_FLOOR)
 }
 
 /// Compute per-boundary adaptive crossfade parameters:
@@ -2126,6 +2334,7 @@ fn apply_segment_geometry_with_fades(
 }
 
 /// Precomputed integer-frame segment span used inside the streaming render loop.
+#[derive(Debug, Clone, Copy)]
 struct SegFrames {
     m_start: i64,
     m_end: i64,
@@ -2368,11 +2577,14 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
                 Some(bf) => ((bf.xfade_s * sr).round() as usize, bf.use_hann),
                 None => (xfade, false),
             }
-        } else if has_negative_lead_in {
-            // Apply a gentle anti-click Hann fade-in at donor t=0 ONLY when the
-            // donor track does not already start in silence; silent openings keep
+        } else if has_negative_lead_in || donor_start > 0 {
+            // Apply a gentle anti-click Hann fade-in at the donor entry point
+            // (`donor_start`: either donor t=0 after a negative lead-in or after
+            // trimming an initial donor-only segment) ONLY when the donor does not
+            // already start in silence (`<= -48 dBFS`); silent openings keep
             // `fade_in_frames = 0` for immediate zero-copy raw passthrough.
-            let onset_db = measure_window_db(reader, 0.0, 0.020)?;
+            let probe_frames = (0.020 * sr).ceil().max(1.0) as usize;
+            let onset_db = measure_window_db_frames(reader, donor_start, probe_frames)?;
             if onset_db > ADAPTIVE_NON_SILENT_SEAM_DB {
                 (xfade, true)
             } else {
@@ -3041,6 +3253,383 @@ fn try_stream_master_recap_zone<S: PcmBlockSink>(
         filled_s
     );
     Ok(Some(filled_s))
+}
+
+/// Stream an initial exclusive Master recap zone (Case A, `Segments == 1`) directly
+/// from `source` (`MasterRecapPipe`) and crossfade into `donor_pipe` (`DonorDubPipe`)
+/// over `zone.right_cf_frames` with complementary Hann weights.
+///
+/// Pre-flights `MasterRecapPipe` BEFORE writing any bytes to `writer` or consuming
+/// any frames from `donor_pipe`, so failure cleanly falls back to digital silence +
+/// conditional fade-in with zero lost frames.
+#[allow(clippy::too_many_arguments)]
+fn try_stream_master_recap_zone_with_donor_pipe<S: PcmBlockSink>(
+    source: &MasterRecapSource,
+    zone: &MasterRecapZone,
+    donor_pipe: &mut DonorDubPipe,
+    donor_cursor_frame: &mut i64,
+    writer: &mut S,
+    sf: &SegFrames,
+    sr: f64,
+    channels: usize,
+    track_id: u32,
+) -> Result<Option<f64>> {
+    let zone_start = zone.zone_start_frame();
+    let zone_end = zone.zone_end_frame();
+    let total_zone_frames = (zone_end - zone_start).max(0) as usize;
+    let body_frames = (zone.gap_end_frame - zone.gap_start_frame).max(0) as usize;
+    if total_zone_frames == 0 || body_frames == 0 {
+        return Ok(None);
+    }
+
+    let start_s = zone_start as f64 / sr;
+    let duration_s = total_zone_frames as f64 / sr;
+    let mut recap_pipe = match MasterRecapPipe::spawn(
+        &source.master_file,
+        source.master_anchor_track,
+        start_s,
+        duration_s,
+        donor_pipe.sample_rate(),
+        channels as u16,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(
+                track = track_id,
+                error = %e,
+                "failed to spawn master recap pipe — falling back to silence"
+            );
+            return Ok(None);
+        }
+    };
+
+    let recap_frame_bytes = recap_pipe.frame_bytes();
+    let mut io_buf = vec![0u8; MASTER_RECAP_PIPE_BUF_BYTES];
+
+    // Pre-flight read BEFORE committing any frames to `writer` or advancing `donor_pipe`.
+    let preloaded_body_frames = match recap_pipe.read_frames_s16le(&mut io_buf, body_frames) {
+        Ok(0) => {
+            let stderr = recap_pipe.close();
+            tracing::warn!(
+                track = track_id,
+                stderr = %stderr.trim(),
+                "master recap pipe produced 0 frames — falling back to silence"
+            );
+            return Ok(None);
+        }
+        Ok(n) => n,
+        Err(e) => {
+            let _ = recap_pipe.close();
+            tracing::warn!(
+                track = track_id,
+                error = %e,
+                "master recap pipe read error — falling back to silence"
+            );
+            return Ok(None);
+        }
+    };
+
+    // 1. Main recap body: direct 64 KiB `s16le` streaming for exact `body_frames`.
+    let mut written_body = 0usize;
+    if preloaded_body_frames > 0 {
+        writer.write_raw_s16le_bytes(&io_buf[..preloaded_body_frames * recap_frame_bytes])?;
+        written_body += preloaded_body_frames;
+    }
+    while written_body < body_frames {
+        let rem = body_frames - written_body;
+        match recap_pipe.read_frames_s16le(&mut io_buf, rem) {
+            Ok(0) => break,
+            Ok(got) => {
+                writer.write_raw_s16le_bytes(&io_buf[..got * recap_frame_bytes])?;
+                written_body += got;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    track = track_id,
+                    error = %e,
+                    written_body,
+                    body_frames,
+                    "master recap pipe ended early — padding remaining frames with silence"
+                );
+                break;
+            }
+        }
+    }
+    if written_body < body_frames {
+        writer.write_silence_frames(body_frames - written_body)?;
+    }
+
+    // 2. Right crossfade (master recap -> incoming donor dub from `DonorDubPipe`).
+    if zone.right_cf_frames > 0 {
+        let want_samples = zone.right_cf_frames * channels;
+        let mut master_edge_f32: Vec<f32> = Vec::new();
+        let _ = recap_pipe.read_frames_f32(&mut master_edge_f32, zone.right_cf_frames, &mut io_buf);
+        if master_edge_f32.len() < want_samples {
+            master_edge_f32.resize(want_samples, 0.0_f32);
+        }
+
+        let mut dub_edge_f32: Vec<f32> = Vec::new();
+        if zone.right_seg_idx.is_some() {
+            let want_donor_frame = sf.donor_start + (zone.gap_end_frame - sf.m_start);
+            if want_donor_frame > *donor_cursor_frame {
+                let skipped = donor_pipe
+                    .skip_frames((want_donor_frame - *donor_cursor_frame) as u64, &mut io_buf)?;
+                *donor_cursor_frame += skipped as i64;
+            }
+            if *donor_cursor_frame == want_donor_frame {
+                let got =
+                    donor_pipe.read_frames_f32(&mut dub_edge_f32, zone.right_cf_frames, &mut io_buf)?;
+                *donor_cursor_frame += got as i64;
+            }
+        }
+        if dub_edge_f32.len() < want_samples {
+            dub_edge_f32.resize(want_samples, 0.0_f32);
+        }
+
+        for k in 0..zone.right_cf_frames {
+            let t = (k as f32 + 0.5) / zone.right_cf_frames as f32;
+            let g_in = 0.5 * (1.0 - (t * std::f32::consts::PI).cos());
+            let g_out = 1.0 - g_in;
+            let base = k * channels;
+            for c in 0..channels {
+                dub_edge_f32[base + c] =
+                    master_edge_f32[base + c] * g_out + dub_edge_f32[base + c] * g_in;
+            }
+        }
+        writer.write_samples(&dub_edge_f32[..want_samples])?;
+    }
+
+    let _ = recap_pipe.close();
+
+    let start_gap_s = zone.gap_start_frame as f64 / sr;
+    let end_gap_s = zone.gap_end_frame as f64 / sr;
+    let filled_s = written_body as f64 / sr;
+    tracing::info!(
+        track = track_id,
+        "[sync] Initial master recap patched from master audio: {:.3}s..{:.3}s ({:.3}s)",
+        start_gap_s,
+        end_gap_s,
+        filled_s
+    );
+    Ok(Some(filled_s))
+}
+
+/// Render a single-segment (`Segments == 1`) dub timeline sequentially from
+/// [`DonorDubPipe`] directly into any [`PcmBlockSink`] (`PipeAudioEncoder` or
+/// `WavStreamWriter`) with `O(1)` RAM (`64 KiB` chunk buffer) and bit-exact
+/// sample parity against [`render_and_fill_streaming_to_sink_with_fades`].
+#[allow(clippy::too_many_arguments)]
+fn render_single_segment_from_donor_pipe<S: PcmBlockSink>(
+    pipe: &mut DonorDubPipe,
+    mut writer: S,
+    seg: AdjSegment,
+    master_duration_s: f64,
+    valid_start_s: f64,
+    valid_end_s: f64,
+    xfade_s: f64,
+    cfg: &SpliceConfig,
+    track_id: u32,
+) -> Result<f64> {
+    let sr = pipe.sample_rate() as f64;
+    let channels = pipe.channels();
+    let frame_bytes = pipe.frame_bytes();
+    let pcm_format = pipe.pcm_format();
+    let total_frames = (master_duration_s * sr).round().max(0.0) as usize;
+    let total_i64 = total_frames as i64;
+    let xfade = (xfade_s * sr).round() as usize;
+    let valid_lo_frame = (valid_start_s * sr).round() as i64;
+    let valid_hi_frame = if cfg.keep_tail {
+        total_i64
+    } else {
+        (valid_end_s * sr).round() as i64
+    };
+
+    let mut m_start = (seg.master_start_s * sr).round() as i64;
+    let mut m_end = (seg.master_end_s * sr).round() as i64;
+    let mut io_buf = vec![0u8; DONOR_DUB_PIPE_BUF_BYTES];
+    let mut donor_cursor_frame: i64 = 0;
+
+    let mut sf_opt: Option<SegFrames> = None;
+    if m_end > m_start {
+        let mut donor_start = ((seg.master_start_s + seg.donor_offset_s) * sr).round() as i64;
+        let mut has_negative_lead_in = false;
+        if donor_start < 0 {
+            let shift = -donor_start;
+            m_start = m_start.saturating_add(shift);
+            donor_start = 0;
+            has_negative_lead_in = true;
+        }
+        if m_end > m_start {
+            if donor_start > 0 {
+                let skipped = pipe.skip_frames(donor_start as u64, &mut io_buf)?;
+                donor_cursor_frame = skipped as i64;
+            }
+
+            let (fade_in_frames, fade_in_hann) = if has_negative_lead_in || donor_start > 0 {
+                let probe_frames = (0.020 * sr).ceil().max(1.0) as usize;
+                let onset_db = if donor_cursor_frame == donor_start {
+                    let got = pipe.peek_onset_frames(probe_frames)?;
+                    compute_raw_window_db(
+                        pipe.lookahead_bytes(),
+                        got,
+                        probe_frames,
+                        channels,
+                        pcm_format,
+                    )
+                } else {
+                    POS_SCORE_DB_FLOOR
+                };
+                if onset_db > ADAPTIVE_NON_SILENT_SEAM_DB {
+                    (xfade, true)
+                } else {
+                    (0, false)
+                }
+            } else {
+                (0, false)
+            };
+
+            if cfg.keep_tail && m_end < total_i64 {
+                m_end = total_i64;
+            }
+            sf_opt = Some(SegFrames {
+                m_start,
+                m_end,
+                donor_start,
+                seg_len: (m_end - m_start) as usize,
+                fade_in_frames,
+                fade_out_frames: 0,
+                fade_in_hann,
+                fade_out_hann: false,
+            });
+        }
+    }
+
+    let Some(sf) = sf_opt else {
+        if total_frames > 0 {
+            writer.write_silence_frames(total_frames)?;
+        }
+        writer.finalize()?;
+        return Ok(0.0);
+    };
+
+    let segments_slice = [seg];
+    let seg_frames_slice = [sf];
+    let recap_zone = detect_initial_master_recap_zone(
+        &segments_slice,
+        &seg_frames_slice,
+        total_frames,
+        valid_lo_frame,
+        valid_hi_frame,
+        sr,
+        cfg,
+    );
+
+    let mut master_cursor: i64 = 0;
+    let mut master_recap_filled_s = 0.0_f64;
+
+    // 1. Optional Case A initial Master recap streaming (`off <= -5.0 s`).
+    if let (Some(zone), Some(source)) = (recap_zone, cfg.master_recap_source.as_ref()) {
+        if zone.zone_start_frame() == 0 {
+            if let Some(filled_s) = try_stream_master_recap_zone_with_donor_pipe(
+                source,
+                &zone,
+                pipe,
+                &mut donor_cursor_frame,
+                &mut writer,
+                &sf,
+                sr,
+                channels,
+                track_id,
+            )? {
+                master_recap_filled_s = filled_s;
+                master_cursor = zone.zone_end_frame();
+            }
+        }
+    }
+
+    // 2. Active segment span `[eff_lo .. eff_hi)` within master `[0 .. total_frames)`.
+    let eff_lo = sf.m_start.max(valid_lo_frame).max(0).min(total_i64);
+    let eff_hi = sf.m_end.min(valid_hi_frame).min(total_i64);
+
+    if eff_hi > eff_lo {
+        // Lead-in digital silence when recap fill was disabled, short (`> -5.0s`), or fell back.
+        if master_cursor < eff_lo {
+            writer.write_silence_frames((eff_lo - master_cursor) as usize)?;
+            master_cursor = eff_lo;
+        }
+
+        if master_cursor < eff_hi {
+            let want_donor_frame = sf.donor_start + (master_cursor - sf.m_start);
+            if want_donor_frame > donor_cursor_frame {
+                let skipped = pipe
+                    .skip_frames((want_donor_frame - donor_cursor_frame) as u64, &mut io_buf)?;
+                donor_cursor_frame += skipped as i64;
+            }
+
+            // 2a. Conditional fade-in frames (only when donor onset > -48 dBFS).
+            let first_i = (master_cursor - sf.m_start) as usize;
+            if sf.fade_in_frames > 0 && first_i < sf.fade_in_frames {
+                let fade_rem = (sf.fade_in_frames - first_i).min((eff_hi - master_cursor) as usize);
+                let mut fade_f32: Vec<f32> = Vec::new();
+                if donor_cursor_frame == want_donor_frame {
+                    let got = pipe.read_frames_f32(&mut fade_f32, fade_rem, &mut io_buf)?;
+                    donor_cursor_frame += got as i64;
+                }
+                let want_samples = fade_rem * channels;
+                if fade_f32.len() < want_samples {
+                    fade_f32.resize(want_samples, 0.0_f32);
+                }
+                for k in 0..fade_rem {
+                    let i = first_i + k;
+                    let t = (i as f32 + 0.5) / sf.fade_in_frames as f32;
+                    let g = if sf.fade_in_hann {
+                        0.5 * (1.0 - (t * std::f32::consts::PI).cos())
+                    } else {
+                        (t * std::f32::consts::FRAC_PI_2).sin()
+                    };
+                    let base = k * channels;
+                    for c in 0..channels {
+                        fade_f32[base + c] *= g;
+                    }
+                }
+                writer.write_samples(&fade_f32[..want_samples])?;
+                master_cursor += fade_rem as i64;
+            }
+
+            // 2b. Unity-gain direct raw PCM passthrough in fixed 64 KiB chunks.
+            let mut rem_body = (eff_hi - master_cursor).max(0) as usize;
+            let expected_donor_at_body = sf.donor_start + (master_cursor - sf.m_start);
+            if rem_body > 0 && donor_cursor_frame == expected_donor_at_body {
+                while rem_body > 0 {
+                    let got = pipe.read_frames_raw(&mut io_buf, rem_body)?;
+                    if got == 0 {
+                        break;
+                    }
+                    let n_bytes = got * frame_bytes;
+                    match pcm_format {
+                        DubPcmFormat::S16Le => writer.write_raw_s16le_bytes(&io_buf[..n_bytes])?,
+                        DubPcmFormat::F32Le => writer.write_raw_le_f32_bytes(&io_buf[..n_bytes])?,
+                    }
+                    master_cursor += got as i64;
+                    rem_body -= got;
+                }
+            }
+
+            // Pad with silence if donor ended before `eff_hi`.
+            if rem_body > 0 {
+                writer.write_silence_frames(rem_body)?;
+                master_cursor += rem_body as i64;
+            }
+        }
+    }
+
+    // 3. Tail-out digital silence (when `keep_tail == false` or segment ended early).
+    if master_cursor < total_i64 {
+        writer.write_silence_frames((total_i64 - master_cursor) as usize)?;
+    }
+
+    writer.finalize()?;
+    Ok(master_recap_filled_s)
 }
 
 /// Precompute lightweight descriptors for every interior gap eligible for `--smooth-gaps`.
@@ -6631,6 +7220,429 @@ mod tests {
             &out_b[e0 * channels..e1 * channels],
             &donor_pcm[(e0 - d_shift) * channels..(e1 - d_shift) * channels],
             "Case B post-recap dub must align with ZERO sample drift"
+        );
+    }
+
+    /// Helper for bit-exact Direct Pipe Fast-Path vs disk `RawS16Le` parity tests.
+    /// Runs both `apply_to_dubs_direct_pipe` (`DonorDubPipe` -> `WavStreamWriter`)
+    /// and `apply_to_dubs` (`WavStreamReader::RawS16Le` -> `WavStreamWriter`) on the
+    /// exact same `pcm_s16le` donor WAV, asserting:
+    /// - `output_fast.len() == output_disk.len()` (0 samples difference)
+    /// - `max_abs_diff == 0.0` AND `a.to_bits() == b.to_bits()` (bit-exact parity)
+    /// - identical `master_recap_filled_s`
+    fn assert_direct_pipe_matches_disk_s16le_bit_exact(
+        label: &str,
+        donor_s16_wav: &Path,
+        sr: u32,
+        channels: u16,
+        map: &OffsetMap,
+        cfg: &SpliceConfig,
+    ) -> (Vec<f32>, f64) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fast_dir = dir.path().join("fast");
+        let disk_dir = dir.path().join("disk");
+        std::fs::create_dir_all(&fast_dir).unwrap();
+        std::fs::create_dir_all(&disk_dir).unwrap();
+
+        let reader_check = WavStreamReader::open(donor_s16_wav).expect("open donor s16le wav");
+        assert!(
+            reader_check.is_raw_s16le(),
+            "{label}: donor WAV must exercise RawS16Le disk path"
+        );
+        drop(reader_check);
+
+        let reporter = NullReporter;
+        let tracks = [DirectPipeDubTrack {
+            donor_index: 0,
+            sample_rate: sr,
+            channels,
+        }];
+        let synced_fast = apply_to_dubs_direct_pipe(
+            donor_s16_wav,
+            &tracks,
+            map,
+            &fast_dir,
+            cfg,
+            None,
+            false,
+            Some(2),
+            &reporter,
+        )
+        .unwrap_or_else(|e| panic!("{label}: direct pipe fast-path failed: {e}"));
+
+        let dubs = [ExtractedDub {
+            donor_index: 0,
+            wav: donor_s16_wav.to_path_buf(),
+        }];
+        let synced_disk = apply_to_dubs(&dubs, map, &[], &disk_dir, cfg, &reporter)
+            .unwrap_or_else(|e| panic!("{label}: disk RawS16Le path failed: {e}"));
+
+        assert_eq!(synced_fast.len(), 1);
+        assert_eq!(synced_disk.len(), 1);
+        assert!(
+            (synced_fast[0].master_recap_filled_s - synced_disk[0].master_recap_filled_s).abs()
+                < 1e-9,
+            "{label}: master_recap_filled_s mismatch: fast={} vs disk={}",
+            synced_fast[0].master_recap_filled_s,
+            synced_disk[0].master_recap_filled_s
+        );
+
+        let output_fast = wav::read_interleaved_f32(&synced_fast[0].wav)
+            .expect("read fast wav")
+            .samples;
+        let output_disk = wav::read_interleaved_f32(&synced_disk[0].wav)
+            .expect("read disk wav")
+            .samples;
+
+        assert_eq!(
+            output_fast.len(),
+            output_disk.len(),
+            "{label}: sample count mismatch (0 samples difference required): fast={} vs disk={}",
+            output_fast.len(),
+            output_disk.len()
+        );
+
+        let mut max_abs_diff = 0.0_f32;
+        for (idx, (&a, &b)) in output_fast.iter().zip(output_disk.iter()).enumerate() {
+            let diff = (a - b).abs();
+            if diff > max_abs_diff {
+                max_abs_diff = diff;
+            }
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{label}: bit mismatch at sample {idx}: fast={a} ({:#x}) vs disk={b} ({:#x})",
+                a.to_bits(),
+                b.to_bits()
+            );
+        }
+        assert_eq!(
+            max_abs_diff, 0.0_f32,
+            "{label}: expected bit-exact parity max_abs_diff == 0, got {max_abs_diff}"
+        );
+
+        (output_fast, synced_fast[0].master_recap_filled_s)
+    }
+
+    fn synth_s16_donor_samples(sr: u32, channels: u16, duration_s: f64, silent_prefix_s: f64) -> Vec<i16> {
+        let frames = (duration_s * sr as f64).round() as usize;
+        let silent_frames = (silent_prefix_s * sr as f64).round() as usize;
+        let ch = channels as usize;
+        let mut out = Vec::with_capacity(frames * ch);
+        for f in 0..frames {
+            if f < silent_frames {
+                for _ in 0..ch {
+                    out.push(0);
+                }
+            } else {
+                let t = f as f64 / sr as f64;
+                for c in 0..ch {
+                    let freq = 210.0 + 115.0 * c as f64;
+                    let v = ((2.0 * std::f64::consts::PI * freq * t).sin() * 14_000.0
+                        + (2.0 * std::f64::consts::PI * (freq * 1.5) * t).cos() * 4_000.0)
+                        .round()
+                        .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn direct_pipe_fast_path_matches_disk_s16le_bit_exact_all_five_scenarios() {
+        if !crate::binpath::ffmpeg_command()
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            eprintln!("skipping direct pipe parity tests: ffmpeg not in PATH");
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 16_000u32;
+        let channels = 2u16; // 64 KiB = 16,384 frames (~1.024 s), so multi-second tests span many 64 KiB chunks.
+        let ch = channels as usize;
+
+        // 20 s loud donor WAV (non-silent from frame 0, exercises conditional fade-in + >14.25s skip).
+        let loud_donor_wav = dir.path().join("donor_loud_s16le.wav");
+        let loud_samples = synth_s16_donor_samples(sr, channels, 20.0, 0.0);
+        wav::write_interleaved_s16_with_format(&loud_donor_wav, &loud_samples, channels, sr, false, false)
+            .expect("write loud donor s16le wav");
+
+        // 20 s donor WAV with silence at [0..0.5s) AND at [14.20..14.40s) to verify silent-onset zero-fade path too.
+        let quiet_onset_wav = dir.path().join("donor_quiet_onset_s16le.wav");
+        let mut quiet_samples = synth_s16_donor_samples(sr, channels, 20.0, 0.5);
+        let q0 = (14.20 * sr as f64) as usize;
+        let q1 = (14.40 * sr as f64) as usize;
+        quiet_samples[q0 * ch..q1 * ch].fill(0);
+        wav::write_interleaved_s16_with_format(&quiet_onset_wav, &quiet_samples, channels, sr, false, false)
+            .expect("write quiet-onset donor s16le wav");
+
+        // 16 s master WAV (distinct 440/550 Hz tones) for --fill-recap-from-master true.
+        let master_wav = dir.path().join("master_recap_s16le.wav");
+        let master_frames = (16.0 * sr as f64).round() as usize;
+        let mut master_pcm = Vec::with_capacity(master_frames * ch);
+        for f in 0..master_frames {
+            let t = f as f32 / sr as f32;
+            master_pcm.push((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.45);
+            master_pcm.push((2.0 * std::f32::consts::PI * 550.0 * t).cos() * 0.35);
+        }
+        wav::write_interleaved_f32(&master_wav, &master_pcm, &float_spec(channels, sr))
+            .expect("write master wav");
+
+        let mut base_cfg = test_splice_cfg();
+        base_cfg.smooth_gaps = true; // Must stay safe & no-op for Segments == 1
+        base_cfg.crossfade_ms = 10;
+        base_cfg.direct_encode = None; // Render to WavStreamWriter for exact PCM comparison
+
+        // ── Scenario 1: donor_offset_s = 0.0s ──
+        let map_zero = OffsetMap {
+            segments: vec![Segment {
+                master_start_s: 0.0,
+                master_end_s: 4.5,
+                donor_offset_s: 0.0,
+            }],
+            master_duration_s: 4.5,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 4.5,
+            boundary_guards: Vec::new(),
+        };
+        let (out_zero, filled_zero) = assert_direct_pipe_matches_disk_s16le_bit_exact(
+            "offset_0.0s",
+            &loud_donor_wav,
+            sr,
+            channels,
+            &map_zero,
+            &base_cfg,
+        );
+        assert_eq!(filled_zero, 0.0);
+        assert_eq!(out_zero.len(), (4.5 * sr as f64).round() as usize * ch);
+
+        // ── Scenario 2: donor_offset_s = +14.25s (initial donor trim + conditional fade-in) ──
+        let map_pos = OffsetMap {
+            segments: vec![Segment {
+                master_start_s: 0.0,
+                master_end_s: 4.0,
+                donor_offset_s: 14.25,
+            }],
+            master_duration_s: 4.0,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 4.0,
+            boundary_guards: Vec::new(),
+        };
+        // 2a: non-silent at donor 14.25s -> conditional Hann fade-in applied bit-identically.
+        let (out_pos_loud, _) = assert_direct_pipe_matches_disk_s16le_bit_exact(
+            "offset_+14.25s_loud_fade_in",
+            &loud_donor_wav,
+            sr,
+            channels,
+            &map_pos,
+            &base_cfg,
+        );
+        assert!(
+            out_pos_loud[0].abs() < 0.01,
+            "non-silent +14.25s trim must apply soft Hann fade-in at frame 0, got {}",
+            out_pos_loud[0]
+        );
+        // 2b: silent at donor 14.25s -> zero fade-in, raw passthrough bit-identically.
+        assert_direct_pipe_matches_disk_s16le_bit_exact(
+            "offset_+14.25s_silent_no_fade",
+            &quiet_onset_wav,
+            sr,
+            channels,
+            &map_pos,
+            &base_cfg,
+        );
+
+        // ── Scenario 3: donor_offset_s = -1.5s (short negative lead-in in silence) ──
+        let map_short_neg = OffsetMap {
+            segments: vec![Segment {
+                master_start_s: 0.0,
+                master_end_s: 5.0,
+                donor_offset_s: -1.5,
+            }],
+            master_duration_s: 5.0,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 1.5,
+            valid_master_end_s: 5.0,
+            boundary_guards: Vec::new(),
+        };
+        let mut cfg_short_neg = base_cfg.clone();
+        cfg_short_neg.fill_recap_from_master = true; // Must NOT trigger for -1.5s (> -5.0s)
+        cfg_short_neg.master_recap_source = Some(MasterRecapSource {
+            master_file: master_wav.clone(),
+            master_anchor_track: 0,
+        });
+        let (out_neg_loud, filled_neg) = assert_direct_pipe_matches_disk_s16le_bit_exact(
+            "offset_-1.5s_loud",
+            &loud_donor_wav,
+            sr,
+            channels,
+            &map_short_neg,
+            &cfg_short_neg,
+        );
+        assert_eq!(filled_neg, 0.0);
+        let lead_frames = (1.5 * sr as f64).round() as usize;
+        assert!(
+            out_neg_loud[..lead_frames * ch].iter().all(|&s| s == 0.0),
+            "short negative lead-in must be bit-zero silence"
+        );
+        assert_direct_pipe_matches_disk_s16le_bit_exact(
+            "offset_-1.5s_silent",
+            &quiet_onset_wav,
+            sr,
+            channels,
+            &map_short_neg,
+            &cfg_short_neg,
+        );
+
+        // ── Scenario 4: donor_offset_s = -12.0s with --fill-recap-from-master true AND false ──
+        let map_recap = OffsetMap {
+            segments: vec![Segment {
+                master_start_s: 0.0,
+                master_end_s: 16.0,
+                donor_offset_s: -12.0,
+            }],
+            master_duration_s: 16.0,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 12.0,
+            valid_master_end_s: 16.0,
+            boundary_guards: Vec::new(),
+        };
+        let mut cfg_recap_on = base_cfg.clone();
+        cfg_recap_on.fill_recap_from_master = true;
+        cfg_recap_on.master_recap_source = Some(MasterRecapSource {
+            master_file: master_wav.clone(),
+            master_anchor_track: 0,
+        });
+        let (_out_recap_on, filled_recap_on) = assert_direct_pipe_matches_disk_s16le_bit_exact(
+            "offset_-12.0s_fill_recap_true",
+            &loud_donor_wav,
+            sr,
+            channels,
+            &map_recap,
+            &cfg_recap_on,
+        );
+        assert!(
+            (filled_recap_on - 12.0).abs() < 1e-6,
+            "expected master_recap_filled_s == 12.0, got {filled_recap_on}"
+        );
+
+        let mut cfg_recap_off = cfg_recap_on.clone();
+        cfg_recap_off.fill_recap_from_master = false;
+        let (out_recap_off, filled_recap_off) = assert_direct_pipe_matches_disk_s16le_bit_exact(
+            "offset_-12.0s_fill_recap_false",
+            &loud_donor_wav,
+            sr,
+            channels,
+            &map_recap,
+            &cfg_recap_off,
+        );
+        assert_eq!(filled_recap_off, 0.0);
+        let recap_frames = (12.0 * sr as f64).round() as usize;
+        assert!(
+            out_recap_off[..recap_frames * ch].iter().all(|&s| s == 0.0),
+            "--fill-recap-from-master false must emit bit-zero silence in [0..12s)"
+        );
+
+        // ── Scenario 5: --keep-tail true vs false (exact master truncation + tail padding past donor EOF) ──
+        // 5a: Donor (20s) longer than master (5.0s), valid_end_s = 3.0s -> tests keep_tail=false silence vs keep_tail=true exact truncation at 5.0s.
+        let map_tail_trunc = OffsetMap {
+            segments: vec![Segment {
+                master_start_s: 0.0,
+                master_end_s: 3.0,
+                donor_offset_s: 0.5,
+            }],
+            master_duration_s: 5.0,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 3.0,
+            boundary_guards: Vec::new(),
+        };
+        let mut cfg_tail_false = base_cfg.clone();
+        cfg_tail_false.keep_tail = false;
+        let (out_tail_false, _) = assert_direct_pipe_matches_disk_s16le_bit_exact(
+            "keep_tail_false_silences_tail",
+            &loud_donor_wav,
+            sr,
+            channels,
+            &map_tail_trunc,
+            &cfg_tail_false,
+        );
+        let tail_start = (3.0 * sr as f64).round() as usize;
+        assert!(
+            out_tail_false[tail_start * ch..].iter().all(|&s| s == 0.0),
+            "keep_tail=false must silence [3.0..5.0s)"
+        );
+
+        let mut cfg_tail_true = base_cfg.clone();
+        cfg_tail_true.keep_tail = true;
+        let (out_tail_true, _) = assert_direct_pipe_matches_disk_s16le_bit_exact(
+            "keep_tail_true_truncates_at_master_duration",
+            &loud_donor_wav,
+            sr,
+            channels,
+            &map_tail_trunc,
+            &cfg_tail_true,
+        );
+        assert_eq!(out_tail_true.len(), (5.0 * sr as f64).round() as usize * ch);
+        assert!(
+            out_tail_true[tail_start * ch..].iter().any(|&s| s != 0.0),
+            "keep_tail=true must keep donor tail audio in [3.0..5.0s)"
+        );
+
+        // 5b: Donor shorter than master (3.5s donor, +0.5s offset -> donor ends at master 3.0s, master is 5.0s) -> pads trailing silence past donor EOF!
+        let short_donor_wav = dir.path().join("donor_short_s16le.wav");
+        let short_samples = synth_s16_donor_samples(sr, channels, 3.5, 0.0);
+        wav::write_interleaved_s16_with_format(&short_donor_wav, &short_samples, channels, sr, false, false)
+            .expect("write short donor s16le wav");
+        let map_tail_pad = OffsetMap {
+            segments: vec![Segment {
+                master_start_s: 0.0,
+                master_end_s: 5.0,
+                donor_offset_s: 0.5,
+            }],
+            master_duration_s: 5.0,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 2.0,
+            boundary_guards: Vec::new(),
+        };
+        let (out_tail_pad, _) = assert_direct_pipe_matches_disk_s16le_bit_exact(
+            "keep_tail_true_pads_silence_after_donor_eof",
+            &short_donor_wav,
+            sr,
+            channels,
+            &map_tail_pad,
+            &cfg_tail_true,
+        );
+        let eof_frame = (3.0 * sr as f64).round() as usize;
+        assert!(
+            out_tail_pad[(2.0 * sr as f64) as usize * ch..eof_frame * ch]
+                .iter()
+                .any(|&s| s != 0.0),
+            "keep_tail=true must keep donor audio in [2.0..3.0s) before donor EOF"
+        );
+        assert!(
+            out_tail_pad[eof_frame * ch..].iter().all(|&s| s == 0.0),
+            "keep_tail=true must pad exact silence after donor EOF [3.0..5.0s)"
         );
     }
 }

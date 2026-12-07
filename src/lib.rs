@@ -75,8 +75,10 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
 
     // Validate codec × donor channel count before doing any work. Catches
     // "ac3 + 7.1 source" upfront so a config typo fails in <1 s instead of
-    // after a 30-minute pipeline run.
-    validate_codec_against_channels(&cfg).context("output codec validation failed")?;
+    // after a 30-minute pipeline run, and captures lightweight ffprobe metadata
+    // (`sample_rate`, `channels`) for deferred `[6/7]` direct-pipe streaming.
+    let donor_audio_streams =
+        validate_codec_against_channels(&cfg).context("output codec validation failed")?;
     // Validate explicit donor subtitle picks (existence + non-image-based).
     validate_donor_subs(&cfg).context("donor subtitle validation failed")?;
 
@@ -120,62 +122,51 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             cfg.master_anchor_track, cfg.donor_anchor_track
         )),
     });
-    let (anchors, pre_extracted_dubs) =
-        match extract_anchors_and_maybe_dubs(&cfg, &workspace).context("anchor extraction failed") {
-            Ok(pair) => pair,
-            Err(e) => {
-                reporter.emit(PipelineEvent::PhaseFailed {
-                    id: PhaseId::ExtractAnchors,
-                    error: format!("{e:#}"),
-                });
-                return Err(e);
-            }
-        };
+    let mut anchors = match extract_anchors_only(&cfg).context("anchor extraction failed") {
+        Ok(a) => a,
+        Err(e) => {
+            reporter.emit(PipelineEvent::PhaseFailed {
+                id: PhaseId::ExtractAnchors,
+                error: format!("{e:#}"),
+            });
+            return Err(e);
+        }
+    };
     tracing::info!(
         master_samples = anchors.master_samples.len(),
         donor_samples = anchors.donor_samples.len(),
         sample_rate = anchors.sample_rate,
-        single_pass_dubs = pre_extracted_dubs.as_ref().map(Vec::len).unwrap_or(0),
-        "anchors extracted via parallel s16le pipes"
+        "anchors extracted via parallel s16le pipes (0 temp PCM written)"
     );
-    let anchor_summary = pre_extracted_dubs
-        .as_ref()
-        .map(|d| format!("single-pass donor demux (+{} dub track(s))", d.len()));
     reporter.emit(PipelineEvent::PhaseFinished {
         id: PhaseId::ExtractAnchors,
-        summary: anchor_summary,
+        summary: Some("parallel s16le pipes (0 temp PCM)".into()),
     });
 
     reporter.emit(PipelineEvent::PhaseStarted {
         id: PhaseId::ExtractDubs,
-        title: format!("Extracting {} dub track(s)", cfg.donor_dub_tracks.len()),
+        title: format!("Probing {} dub track(s)", cfg.donor_dub_tracks.len()),
         eta_hint: None,
         detail: Some(format!("{:?}", cfg.donor_dub_tracks)),
     });
-    let mut dubs = match pre_extracted_dubs {
-        Some(pre) => {
-            let total = pre.len().max(1);
-            reporter.emit(PipelineEvent::PhaseProgress {
-                id: PhaseId::ExtractDubs,
-                fraction: 1.0,
-                detail: Some(format!("{}/{total} tracks (single-pass)", pre.len())),
-            });
-            pre
-        }
-        None => match extract_dubs(&cfg, &workspace, reporter).context("dub extraction failed") {
-            Ok(d) => d,
-            Err(e) => {
-                reporter.emit(PipelineEvent::PhaseFailed {
-                    id: PhaseId::ExtractDubs,
-                    error: format!("{e:#}"),
-                });
-                return Err(e);
-            }
-        },
-    };
-    tracing::info!(dub_count = dubs.len(), "dubs extracted");
-    // Forced subtitle extraction shares the ExtractDubs card — it's another
-    // round of donor I/O and runs in well under a second per track.
+    let direct_pipe_tracks =
+        resolve_direct_pipe_tracks(&cfg.donor_dub_tracks, &donor_audio_streams);
+    let total_dubs = cfg.donor_dub_tracks.len().max(1);
+    reporter.emit(PipelineEvent::PhaseProgress {
+        id: PhaseId::ExtractDubs,
+        fraction: 1.0,
+        detail: Some(format!(
+            "{}/{total_dubs} tracks (deferred to splice)",
+            cfg.donor_dub_tracks.len()
+        )),
+    });
+    tracing::info!(
+        dub_count = cfg.donor_dub_tracks.len(),
+        direct_pipe_ready = direct_pipe_tracks.is_some(),
+        "dub audio extraction deferred to [6/7]"
+    );
+    // Forced subtitle extraction shares the ExtractDubs card — tiny SRT text
+    // files that run in well under a second per track.
     let donor_selected_subs = match extract_donor_selected_subs(&cfg, &workspace)
         .context("donor subtitle extraction failed")
     {
@@ -189,11 +180,11 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         }
     };
     let summary = if donor_selected_subs.is_empty() {
-        format!("{} track(s)", dubs.len())
+        format!("{} track(s) (deferred to splice)", cfg.donor_dub_tracks.len())
     } else {
         format!(
-            "{} track(s) + {} sub(s)",
-            dubs.len(),
+            "{} track(s) (deferred to splice) + {} sub(s)",
+            cfg.donor_dub_tracks.len(),
             donor_selected_subs.len()
         )
     };
@@ -202,19 +193,19 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         summary: Some(summary),
     });
 
-    let mut anchors = anchors;
-    let mut fps_info = match fps_normalize_donor(&cfg, &mut anchors, &mut dubs, &workspace, reporter)
-        .context("fps-normalize phase failed")
-    {
-        Ok(fps) => fps,
-        Err(e) => {
-            reporter.emit(PipelineEvent::PhaseFailed {
-                id: PhaseId::FpsNormalize,
-                error: format!("{e:#}"),
-            });
-            return Err(e);
-        }
-    };
+    let mut fps_info =
+        match fps_normalize_donor(&cfg, &mut anchors, &donor_audio_streams, reporter)
+            .context("fps-normalize phase failed")
+        {
+            Ok(fps) => fps,
+            Err(e) => {
+                reporter.emit(PipelineEvent::PhaseFailed {
+                    id: PhaseId::FpsNormalize,
+                    error: format!("{e:#}"),
+                });
+                return Err(e);
+            }
+        };
 
     reporter.emit(PipelineEvent::PhaseStarted {
         id: PhaseId::Correlate,
@@ -248,15 +239,10 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
     };
     if let Some(est) = detected_drift {
         fps_info.stretch_ratio = Some(est.ratio);
-        if let Err(e) = run_dubs_fps_adjust(&cfg, &mut dubs, &workspace, reporter, est.ratio)
-            .context("post-correlation dub FPS drift adjustment failed")
-        {
-            reporter.emit(PipelineEvent::PhaseFailed {
-                id: PhaseId::Correlate,
-                error: format!("{e:#}"),
-            });
-            return Err(e);
-        }
+        tracing::info!(
+            ratio = format!("{:.6}", est.ratio),
+            "post-correlation drift ratio recorded — will be applied on demand in [6/7]"
+        );
     }
     log_offset_map(&offset_map, cfg.keep_tail);
     let correlate_summary = match detected_drift {
@@ -277,11 +263,16 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         summary: Some(correlate_summary),
     });
 
+    let use_direct_pipe = offset_map.segments.len() == 1 && direct_pipe_tracks.is_some();
     reporter.emit(PipelineEvent::PhaseStarted {
         id: PhaseId::Splice,
         title: "Splicing dubs onto master timeline".into(),
         eta_hint: None,
-        detail: Some(format!("{} track(s)", dubs.len())),
+        detail: Some(if use_direct_pipe {
+            format!("{} track(s) (direct pipe)", cfg.donor_dub_tracks.len())
+        } else {
+            format!("{} track(s)", cfg.donor_dub_tracks.len())
+        }),
     });
     let splice_cfg = sync::SpliceConfig {
         silence_db: cfg.silence_db,
@@ -308,40 +299,102 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             audio_filter: None,
         }),
     };
-    let synced = match sync::apply_to_dubs(
-        &dubs,
-        &offset_map,
-        &master_silences,
-        workspace.path(),
-        &splice_cfg,
-        reporter,
-    )
-    .context("sync application failed")
+    let decode_threads = cfg.threads.map(|n| (n as u32).clamp(1, 4)).or(Some(4));
+    let (synced, extracted_dubs_for_cleanup) = if let (true, Some(tracks)) =
+        (offset_map.segments.len() == 1, direct_pipe_tracks.as_deref())
     {
-        Ok(s) => s,
-        Err(e) => {
-            reporter.emit(PipelineEvent::PhaseFailed {
-                id: PhaseId::Splice,
-                error: format!("{e:#}"),
-            });
-            return Err(e);
+        match sync::apply_to_dubs_direct_pipe(
+            &cfg.donor_file,
+            tracks,
+            &offset_map,
+            workspace.path(),
+            &splice_cfg,
+            fps_info.stretch_ratio,
+            cfg.keep_pitch,
+            decode_threads,
+            reporter,
+        )
+        .context("direct-pipe sync application failed")
+        {
+            Ok(s) => (s, Vec::new()),
+            Err(e) => {
+                reporter.emit(PipelineEvent::PhaseFailed {
+                    id: PhaseId::Splice,
+                    error: format!("{e:#}"),
+                });
+                return Err(e);
+            }
+        }
+    } else {
+        // Fallback for multi-segment episodes (`Segments > 1`, requiring random-access
+        // silence scans / `--smooth-gaps` / splice crossfades) or missing probe metadata:
+        // extract donor dubs on demand now that anchor PCM buffers have been freed.
+        let dubs = match extract_dubs_on_demand(
+            &cfg,
+            &donor_audio_streams,
+            fps_info.stretch_ratio,
+            decode_threads,
+            &workspace,
+            reporter,
+        )
+        .context("on-demand dub extraction failed")
+        {
+            Ok(d) => d,
+            Err(e) => {
+                reporter.emit(PipelineEvent::PhaseFailed {
+                    id: PhaseId::Splice,
+                    error: format!("{e:#}"),
+                });
+                return Err(e);
+            }
+        };
+        match sync::apply_to_dubs(
+            &dubs,
+            &offset_map,
+            &master_silences,
+            workspace.path(),
+            &splice_cfg,
+            reporter,
+        )
+        .context("sync application failed")
+        {
+            Ok(s) => (s, dubs),
+            Err(e) => {
+                reporter.emit(PipelineEvent::PhaseFailed {
+                    id: PhaseId::Splice,
+                    error: format!("{e:#}"),
+                });
+                return Err(e);
+            }
         }
     };
-    tracing::info!(count = synced.len(), "dubs synced");
+    tracing::info!(
+        count = synced.len(),
+        direct_pipe = use_direct_pipe,
+        "dubs synced"
+    );
     reporter.emit(PipelineEvent::PhaseFinished {
         id: PhaseId::Splice,
-        summary: Some(format!("{} track(s)", synced.len())),
+        summary: Some(if use_direct_pipe {
+            format!("{} track(s) (direct pipe, 0 temp PCM)", synced.len())
+        } else {
+            format!("{} track(s)", synced.len())
+        }),
     });
 
-    // Free heavy intermediate WAVs extracted in [1/7]–[5/7] before spawning the
-    // [7/7] FFmpeg remux so hundreds of MiB of Android kernel page cache are
-    // immediately available for the final MKV mux. Anchors were streamed via
-    // s16le pipes (no anchor WAVs on disk), so only donor dub WAVs remain.
+    // Free any heavy intermediate WAVs extracted on demand for multi-segment
+    // fallback BEFORE spawning the [7/7] FFmpeg remux so Android kernel page
+    // cache is immediately available for the final MKV mux.
     let no_anchor_wavs = ExtractedAnchors {
         master_anchor_wav: PathBuf::new(),
         donor_anchor_wav: PathBuf::new(),
     };
-    cleanup_intermediate_wavs_before_remux(&no_anchor_wavs, &dubs, &synced, cfg.keep_temp);
+    cleanup_intermediate_wavs_before_remux(
+        &no_anchor_wavs,
+        &extracted_dubs_for_cleanup,
+        &synced,
+        cfg.keep_temp,
+    );
 
     let total_duration_s = offset_map.master_duration_s as f64;
     reporter.emit(PipelineEvent::PhaseStarted {
@@ -525,7 +578,7 @@ fn build_run_summary(
 /// has more channels than the codec can carry (ffmpeg caps both at 6). The
 /// error message names the offending track and suggests `flac`, which always
 /// preserves the full layout.
-fn validate_codec_against_channels(cfg: &RunConfig) -> Result<()> {
+fn validate_codec_against_channels(cfg: &RunConfig) -> Result<Vec<ffprobe::AudioStream>> {
     let max = cfg.dub_codec.max_channels();
     let donor_streams = ffprobe::list_audio_streams(&cfg.donor_file)?;
     for &idx in &cfg.donor_dub_tracks {
@@ -542,7 +595,28 @@ fn validate_codec_against_channels(cfg: &RunConfig) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(donor_streams)
+}
+
+/// Resolve lightweight `(donor_index, sample_rate, channels)` metadata for every
+/// requested donor dub track from `ffprobe` output (zero audio decoding). Returns
+/// `None` if any track lacks valid stream metadata, triggering the safe disk fallback.
+fn resolve_direct_pipe_tracks(
+    requested: &[u32],
+    donor_streams: &[ffprobe::AudioStream],
+) -> Option<Vec<sync::DirectPipeDubTrack>> {
+    let mut out = Vec::with_capacity(requested.len());
+    for &idx in requested {
+        let s = donor_streams.iter().find(|s| s.index == idx)?;
+        let sr = s.sample_rate.trim().parse::<u32>().ok().filter(|&r| r > 0)?;
+        let ch = u16::try_from(s.channels).ok().filter(|&c| c > 0)?;
+        out.push(sync::DirectPipeDubTrack {
+            donor_index: idx,
+            sample_rate: sr,
+            channels: ch,
+        });
+    }
+    Some(out)
 }
 
 /// Pre-pipeline guard for `--include-donor-subs <IDX[,IDX...]>` (Phase C of
@@ -1032,10 +1106,10 @@ fn build_offset_map(
     Ok((map, master_silences, detected_drift, master_anchor_windows))
 }
 
-fn extract_anchors_and_maybe_dubs(
-    cfg: &RunConfig,
-    ws: &Workspace,
-) -> Result<(AnchorPcm, Option<Vec<ExtractedDub>>)> {
+/// Extract ONLY `master_anchor` and `donor_anchor` concurrently via `s16le` pipes
+/// directly into RAM (`AnchorPcm`), without decoding or writing any `dub_pcm`
+/// temporary file to `$TMPDIR` during `[2/7]`.
+fn extract_anchors_only(cfg: &RunConfig) -> Result<AnchorPcm> {
     // Lightweight duration probes let each pipe reader pre-allocate Vec<f32> to its
     // final capacity in one shot, eliminating 2x doubling reallocations on 168 MiB buffers.
     let (master_est_dur_s, donor_est_dur_s) = std::thread::scope(|scope| {
@@ -1044,14 +1118,20 @@ fn extract_anchors_and_maybe_dubs(
         (m.join().unwrap_or(None), d.join().unwrap_or(None))
     });
 
-    // Extract master anchor and donor (single-pass s16le anchor pipe + dub WAVs)
-    // concurrently on two distinct input MKVs using `-threads 2` each to share ARM64
-    // cores cleanly with zero temporary anchor WAVs written to disk.
+    // Two single-stream anchor FFmpeg processes run in parallel on distinct input MKVs;
+    // grant 3 threads each (or half of `--threads` clamped to 1..=3) for fast decoding
+    // with zero temporary anchor or dub WAV written to disk.
+    let anchor_threads = cfg
+        .threads
+        .map(|n| (n / 2).clamp(1, 3) as u32)
+        .unwrap_or(3);
+
     let (master_res, donor_res) = std::thread::scope(|scope| {
         let master_handle = scope.spawn(move || -> Result<Vec<f32>> {
             tracing::info!(
                 track = cfg.master_anchor_track,
                 rate = cfg.anchor_rate,
+                threads = anchor_threads,
                 est_dur_s = ?master_est_dur_s,
                 "streaming master anchor via s16le pipe"
             );
@@ -1059,87 +1139,28 @@ fn extract_anchors_and_maybe_dubs(
                 &cfg.master_file,
                 cfg.master_anchor_track,
                 cfg.anchor_rate,
-                Some(2),
+                Some(anchor_threads),
                 master_est_dur_s,
             )
             .context("extract master anchor via s16le pipe")
         });
 
-        let donor_handle = scope.spawn(move || -> Result<(Vec<f32>, Option<Vec<ExtractedDub>>)> {
-            if !cfg.donor_dub_tracks.is_empty() {
-                let dub_targets: Vec<(u32, PathBuf)> = cfg
-                    .donor_dub_tracks
-                    .iter()
-                    .map(|&idx| (idx, ws.child(&format!("donor_dub_{idx}.wav"))))
-                    .collect();
-                let dub_outputs: Vec<ffmpeg::DonorDubOutput<'_>> = dub_targets
-                    .iter()
-                    .map(|(idx, path)| ffmpeg::DonorDubOutput {
-                        stream_index: *idx,
-                        out_path: path.as_path(),
-                    })
-                    .collect();
-
-                let dub_pcm = ffmpeg::DubPcmFormat::for_codec(cfg.dub_codec);
-                match ffmpeg::extract_donor_single_pass_pipe_with_options(
-                    &cfg.donor_file,
-                    cfg.donor_anchor_track,
-                    cfg.anchor_rate,
-                    &dub_outputs,
-                    Some(2),
-                    dub_pcm,
-                    donor_est_dur_s,
-                ) {
-                    Ok(donor_samples) => Ok((
-                        donor_samples,
-                        Some(
-                            dub_targets
-                                .into_iter()
-                                .map(|(donor_index, wav)| ExtractedDub { donor_index, wav })
-                                .collect(),
-                        ),
-                    )),
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "single-pass donor pipe extraction failed — falling back to standalone anchor pipe + sequential dubs"
-                        );
-                        for (_, path) in &dub_targets {
-                            let _ = std::fs::remove_file(path);
-                        }
-                        tracing::info!(
-                            track = cfg.donor_anchor_track,
-                            rate = cfg.anchor_rate,
-                            "streaming donor anchor via s16le pipe (fallback)"
-                        );
-                        let donor_samples = ffmpeg::extract_anchor_s16le_pipe_with_threads(
-                            &cfg.donor_file,
-                            cfg.donor_anchor_track,
-                            cfg.anchor_rate,
-                            Some(2),
-                            donor_est_dur_s,
-                        )
-                        .context("extract donor anchor via s16le pipe")?;
-                        Ok((donor_samples, None))
-                    }
-                }
-            } else {
-                tracing::info!(
-                    track = cfg.donor_anchor_track,
-                    rate = cfg.anchor_rate,
-                    est_dur_s = ?donor_est_dur_s,
-                    "streaming donor anchor via s16le pipe"
-                );
-                let donor_samples = ffmpeg::extract_anchor_s16le_pipe_with_threads(
-                    &cfg.donor_file,
-                    cfg.donor_anchor_track,
-                    cfg.anchor_rate,
-                    Some(2),
-                    donor_est_dur_s,
-                )
-                .context("extract donor anchor via s16le pipe")?;
-                Ok((donor_samples, None))
-            }
+        let donor_handle = scope.spawn(move || -> Result<Vec<f32>> {
+            tracing::info!(
+                track = cfg.donor_anchor_track,
+                rate = cfg.anchor_rate,
+                threads = anchor_threads,
+                est_dur_s = ?donor_est_dur_s,
+                "streaming donor anchor via s16le pipe"
+            );
+            ffmpeg::extract_anchor_s16le_pipe_with_threads(
+                &cfg.donor_file,
+                cfg.donor_anchor_track,
+                cfg.anchor_rate,
+                Some(anchor_threads),
+                donor_est_dur_s,
+            )
+            .context("extract donor anchor via s16le pipe")
         });
 
         let m = master_handle
@@ -1147,21 +1168,18 @@ fn extract_anchors_and_maybe_dubs(
             .unwrap_or_else(|_| Err(anyhow!("master anchor extraction thread panicked")));
         let d = donor_handle
             .join()
-            .unwrap_or_else(|_| Err(anyhow!("donor extraction thread panicked")));
+            .unwrap_or_else(|_| Err(anyhow!("donor anchor extraction thread panicked")));
         (m, d)
     });
 
     let master_samples = master_res?;
-    let (donor_samples, pre_extracted_dubs) = donor_res?;
+    let donor_samples = donor_res?;
 
-    Ok((
-        AnchorPcm {
-            master_samples,
-            donor_samples,
-            sample_rate: cfg.anchor_rate,
-        },
-        pre_extracted_dubs,
-    ))
+    Ok(AnchorPcm {
+        master_samples,
+        donor_samples,
+        sample_rate: cfg.anchor_rate,
+    })
 }
 
 /// Extract donor subtitle tracks selected via either the auto-forced filter
@@ -1232,27 +1250,115 @@ fn extract_donor_selected_subs(cfg: &RunConfig, ws: &Workspace) -> Result<Vec<Ex
     Ok(out)
 }
 
-fn extract_dubs(
+/// Extract donor dub tracks to temporary WAVs in `$TMPDIR` on demand at the start
+/// of `[6/7]` when random-access splicing is required (`Segments > 1` or missing
+/// stream probe metadata). Anchors have already been freed from RAM, so FFmpeg gets
+/// full decoding threads and applies any active FPS stretch filter in a single pass.
+fn extract_dubs_on_demand(
     cfg: &RunConfig,
+    donor_streams: &[ffprobe::AudioStream],
+    fps_stretch_ratio: Option<f64>,
+    decode_threads: Option<u32>,
     ws: &Workspace,
     reporter: &dyn ProgressReporter,
 ) -> Result<Vec<ExtractedDub>> {
     let total = cfg.donor_dub_tracks.len().max(1);
     let mut dubs = Vec::with_capacity(cfg.donor_dub_tracks.len());
     let dub_pcm = ffmpeg::DubPcmFormat::for_codec(cfg.dub_codec);
+
     for (i, &idx) in cfg.donor_dub_tracks.iter().enumerate() {
         let out = ws.child(&format!("donor_dub_{idx}.wav"));
-        tracing::info!(track = idx, out = %out.display(), "extracting dub");
-        ffmpeg::extract_dub_with_options(&cfg.donor_file, idx, &out, Some(2), dub_pcm)
-            .with_context(|| format!("extract dub track {idx}"))?;
-        dubs.push(ExtractedDub {
-            donor_index: idx,
-            wav: out,
-        });
+        let stream_sr = donor_streams
+            .iter()
+            .find(|s| s.index == idx)
+            .and_then(|s| s.sample_rate.trim().parse::<u32>().ok())
+            .filter(|&sr| sr > 0);
+
+        match (fps_stretch_ratio, stream_sr) {
+            (Some(ratio), Some(in_sr)) => {
+                let method = ffmpeg::select_fps_adjust_method(ratio, cfg.keep_pitch);
+                let filter = ffmpeg::build_fps_audio_filter(in_sr, ratio, method, None);
+                tracing::info!(
+                    track = idx,
+                    out = %out.display(),
+                    ratio = format!("{ratio:.6}"),
+                    filter = %filter,
+                    threads = ?decode_threads,
+                    "extracting dub on demand with FPS filter (multi-segment fallback)"
+                );
+                ffmpeg::extract_dub_with_filter(
+                    &cfg.donor_file,
+                    idx,
+                    &out,
+                    decode_threads,
+                    dub_pcm,
+                    Some(&filter),
+                )
+                .with_context(|| format!("extract dub track {idx} with FPS filter"))?;
+                dubs.push(ExtractedDub {
+                    donor_index: idx,
+                    wav: out,
+                });
+            }
+            (Some(ratio), None) => {
+                let raw_out = ws.child(&format!("donor_dub_{idx}_raw.wav"));
+                tracing::info!(
+                    track = idx,
+                    out = %raw_out.display(),
+                    threads = ?decode_threads,
+                    "extracting dub on demand (unprobed sample rate, will apply FPS pass)"
+                );
+                ffmpeg::extract_dub_with_options(
+                    &cfg.donor_file,
+                    idx,
+                    &raw_out,
+                    decode_threads,
+                    dub_pcm,
+                )
+                .with_context(|| format!("extract dub track {idx}"))?;
+                ffmpeg::adjust_fps_wav_with_pcm(
+                    &raw_out,
+                    &out,
+                    ratio,
+                    cfg.keep_pitch,
+                    None,
+                    dub_pcm,
+                    &|_| {},
+                )
+                .with_context(|| format!("FPS adjust dub track {idx}"))?;
+                if !cfg.keep_temp {
+                    let _ = std::fs::remove_file(&raw_out);
+                }
+                dubs.push(ExtractedDub {
+                    donor_index: idx,
+                    wav: out,
+                });
+            }
+            (None, _) => {
+                tracing::info!(
+                    track = idx,
+                    out = %out.display(),
+                    threads = ?decode_threads,
+                    "extracting dub on demand (multi-segment fallback)"
+                );
+                ffmpeg::extract_dub_with_options(
+                    &cfg.donor_file,
+                    idx,
+                    &out,
+                    decode_threads,
+                    dub_pcm,
+                )
+                .with_context(|| format!("extract dub track {idx}"))?;
+                dubs.push(ExtractedDub {
+                    donor_index: idx,
+                    wav: out,
+                });
+            }
+        }
         reporter.emit(PipelineEvent::PhaseProgress {
-            id: PhaseId::ExtractDubs,
-            fraction: (i + 1) as f32 / total as f32,
-            detail: Some(format!("{}/{total} tracks", i + 1)),
+            id: PhaseId::Splice,
+            fraction: ((i + 1) as f32 / (total * 2) as f32).clamp(0.0, 0.5),
+            detail: Some(format!("extracted {}/{total} dub track(s)", i + 1)),
         });
     }
     Ok(dubs)
@@ -1326,15 +1432,15 @@ fn emit_fps_skip(reporter: &dyn ProgressReporter, title: &str, summary: &str) {
 
 /// Branch on the user's chosen `FpsMode` and either skip the adjustment entirely
 /// (Disabled, identity ratio, or false pulldown mismatch), or run
-/// [`run_donor_stretch`] via streaming FFmpeg.
+/// [`run_donor_anchor_stretch`] via streaming FFmpeg pipe.
 ///
-/// Returns the FPS info used downstream (offset-map jump threshold) and surfaced
-/// in the run summary.
+/// Dub tracks are deferred to `[6/7]` so no temporary dub WAVs exist yet — the
+/// returned `stretch_ratio` is applied directly in `[6/7]` (either in `DonorDubPipe`
+/// for `Segments == 1` or during on-demand extraction for `Segments > 1`).
 fn fps_normalize_donor(
     cfg: &RunConfig,
     anchors: &mut AnchorPcm,
-    dubs: &mut [ExtractedDub],
-    workspace: &Workspace,
+    donor_streams: &[ffprobe::AudioStream],
     reporter: &dyn ProgressReporter,
 ) -> Result<FpsInfo> {
     let master_fps = ffprobe::probe_video_fps(&cfg.master_file)
@@ -1375,7 +1481,8 @@ fn fps_normalize_donor(
                 });
             }
             let title = format!("Adjusting donor audio FPS (forced ratio {ratio:.6})");
-            let method = run_donor_stretch(cfg, anchors, dubs, workspace, reporter, ratio, title)?;
+            let method =
+                run_donor_anchor_stretch(cfg, anchors, donor_streams, reporter, ratio, title)?;
             Ok(FpsInfo {
                 master_fps,
                 donor_fps: Some(master_fps * ratio),
@@ -1458,7 +1565,8 @@ fn fps_normalize_donor(
                 "Adjusting donor audio FPS ({:.3} → {:.3} fps, ratio {:.6})",
                 donor_fps, master_fps, ratio
             );
-            let method = run_donor_stretch(cfg, anchors, dubs, workspace, reporter, ratio, title)?;
+            let method =
+                run_donor_anchor_stretch(cfg, anchors, donor_streams, reporter, ratio, title)?;
             Ok(FpsInfo {
                 master_fps,
                 donor_fps: Some(donor_fps),
@@ -1471,62 +1579,24 @@ fn fps_normalize_donor(
 }
 
 /// Apply streaming FFmpeg FPS speed adjustment (`-threads 4`) to the donor anchor
-/// (re-streamed directly via `s16le` pipe after freeing the un-adjusted donor anchor
-/// buffer so peak RSS never increases and zero anchor WAV hits disk) and every
-/// extracted dub WAV (preserving all original channels and native sample rate).
-fn run_donor_stretch(
+/// via `s16le` pipe (freeing the previous `donor_samples` buffer FIRST so peak RSS
+/// never increases and zero temporary WAV hits disk). Dub tracks receive the exact
+/// same FPS filter on demand in `[6/7]`.
+fn run_donor_anchor_stretch(
     cfg: &RunConfig,
     anchors: &mut AnchorPcm,
-    dubs: &mut [ExtractedDub],
-    workspace: &Workspace,
+    donor_streams: &[ffprobe::AudioStream],
     reporter: &dyn ProgressReporter,
     ratio: f64,
     title: String,
 ) -> Result<ffmpeg::FpsAdjustMethod> {
-    let stretched_dir = workspace.child("stretched");
-    if !stretched_dir.exists() {
-        std::fs::create_dir_all(&stretched_dir).context("create stretched workspace dir")?;
-    }
-
-    struct Job {
-        in_path: PathBuf,
-        out_path: PathBuf,
-        in_dur_s: f64,
-    }
-
     let anchor_in_dur_s = anchors.donor_duration_s();
-    let mut jobs: Vec<Job> = Vec::with_capacity(dubs.len());
-    let mut total_in_duration_s: f64 = anchor_in_dur_s;
-
-    for dub in dubs.iter() {
-        let info = audio::wav::probe_frames(&dub.wav)
-            .with_context(|| format!("probe WAV {}", dub.wav.display()))?;
-        let in_dur_s = info.frames as f64 / info.sample_rate.max(1) as f64;
-        let stem = dub
-            .wav
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("stretched");
-        let out_path = stretched_dir.join(format!("{stem}_stretched.wav"));
-        jobs.push(Job {
-            in_path: dub.wav.clone(),
-            out_path,
-            in_dur_s,
-        });
-        total_in_duration_s += in_dur_s;
-    }
-
     let method = ffmpeg::select_fps_adjust_method(ratio, cfg.keep_pitch);
     let method_label = match method {
         ffmpeg::FpsAdjustMethod::PureResample => "pure resample (asetrate/aresample)",
         ffmpeg::FpsAdjustMethod::KeepPitch => "pitch-preserving (atempo)",
     };
-    let total_files = 1 + jobs.len();
-    let detail = format!(
-        "{} file(s), {:.1} min total, {method_label}",
-        total_files,
-        total_in_duration_s / 60.0,
-    );
+    let detail = format!("donor anchor ({:.1} min), {method_label}", anchor_in_dur_s / 60.0);
     reporter.emit(PipelineEvent::PhaseStarted {
         id: PhaseId::FpsNormalize,
         title,
@@ -1534,23 +1604,16 @@ fn run_donor_stretch(
         detail: Some(detail),
     });
 
-    let total_dur_denom = total_in_duration_s.max(1e-6);
-
-    // 1. Re-stream the donor anchor with FPS filter directly over s16le pipe.
-    // Free the previous donor_samples buffer FIRST so peak RSS stays identical.
-    let anchor_in_sr = ffprobe::list_audio_streams(&cfg.donor_file)
-        .ok()
-        .and_then(|streams| {
-            streams
-                .into_iter()
-                .find(|s| s.index == cfg.donor_anchor_track)
-                .and_then(|s| s.sample_rate.trim().parse::<u32>().ok())
-        })
+    let anchor_in_sr = donor_streams
+        .iter()
+        .find(|s| s.index == cfg.donor_anchor_track)
+        .and_then(|s| s.sample_rate.trim().parse::<u32>().ok())
         .filter(|&sr| sr > 0)
         .unwrap_or(48_000);
     let anchor_filter =
         ffmpeg::build_fps_audio_filter(anchor_in_sr, ratio, method, Some(cfg.anchor_rate));
     let est_stretched_dur_s = (anchor_in_dur_s * ratio).max(0.0);
+    // Free the previous donor_samples buffer FIRST so peak RSS never increases.
     anchors.donor_samples = Vec::new();
     anchors.donor_samples = ffmpeg::extract_anchor_s16le_pipe_with_filter(
         &cfg.donor_file,
@@ -1562,64 +1625,14 @@ fn run_donor_stretch(
     )
     .context("ffmpeg FPS adjust donor anchor via s16le pipe")?;
 
-    let mut completed_dur_s = anchor_in_dur_s;
     reporter.emit(PipelineEvent::PhaseProgress {
         id: PhaseId::FpsNormalize,
-        fraction: (completed_dur_s / total_dur_denom).clamp(0.0, 1.0) as f32,
-        detail: Some(format!("1/{total_files} files")),
+        fraction: 1.0,
+        detail: Some("donor anchor adjusted (dubs deferred to [6/7])".into()),
     });
 
-    // 2. Stretch each dub WAV in streaming fashion.
-    let dub_pcm = ffmpeg::DubPcmFormat::for_codec(cfg.dub_codec);
-    for (idx, job) in jobs.iter().enumerate() {
-        let base_dur = completed_dur_s;
-        let job_dur = job.in_dur_s;
-        let file_idx = idx + 1;
-        let progress_fn = |frac: f32| {
-            let overall = ((base_dur + job_dur * f64::from(frac)) / total_dur_denom).clamp(0.0, 1.0)
-                as f32;
-            reporter.emit(PipelineEvent::PhaseProgress {
-                id: PhaseId::FpsNormalize,
-                fraction: overall,
-                detail: Some(format!("{file_idx}/{total_files} files")),
-            });
-        };
-        ffmpeg::adjust_fps_wav_with_pcm(
-            &job.in_path,
-            &job.out_path,
-            ratio,
-            cfg.keep_pitch,
-            None,
-            dub_pcm,
-            &progress_fn,
-        )
-        .with_context(|| format!("ffmpeg FPS adjust {}", job.in_path.display()))?;
-        completed_dur_s += job_dur;
-    }
-
-    for job in &jobs {
-        if !job.out_path.exists() {
-            return Err(anyhow!(
-                "ffmpeg FPS adjustment did not produce expected output: {}",
-                job.out_path.display()
-            ));
-        }
-    }
-
-    for (dub, job) in dubs.iter_mut().zip(jobs.iter()) {
-        dub.wav = job.out_path.clone();
-    }
-
-    if !cfg.keep_temp {
-        for job in &jobs {
-            let _ = std::fs::remove_file(&job.in_path);
-        }
-    }
-
     let summary = format!(
-        "adjusted {} file(s) by ratio {:.6} ({method_label})",
-        total_files,
-        ratio,
+        "adjusted donor anchor by ratio {ratio:.6} ({method_label}; dubs deferred to [6/7])"
     );
     reporter.emit(PipelineEvent::PhaseFinished {
         id: PhaseId::FpsNormalize,
@@ -1627,82 +1640,6 @@ fn run_donor_stretch(
     });
 
     Ok(method)
-}
-
-/// Apply streaming FFmpeg FPS adjustment (`-threads 4`) ONLY to the extracted dub
-/// WAVs after post-correlation linear drift detection in [5/7].
-///
-/// Called after anchor PCM buffers have been dropped from RAM so peak memory does
-/// not increase, and without repeating correlation on the anchor track.
-fn run_dubs_fps_adjust(
-    cfg: &RunConfig,
-    dubs: &mut [ExtractedDub],
-    workspace: &Workspace,
-    reporter: &dyn ProgressReporter,
-    ratio: f64,
-) -> Result<()> {
-    if dubs.is_empty() {
-        return Ok(());
-    }
-    let stretched_dir = workspace.child("stretched");
-    if !stretched_dir.exists() {
-        std::fs::create_dir_all(&stretched_dir).context("create stretched workspace dir")?;
-    }
-
-    let method = ffmpeg::select_fps_adjust_method(ratio, cfg.keep_pitch);
-    tracing::info!(
-        tracks = dubs.len(),
-        ratio = format!("{ratio:.6}"),
-        ?method,
-        keep_pitch = cfg.keep_pitch,
-        "resampling dub WAVs for post-correlation linear drift correction"
-    );
-
-    let dub_pcm = ffmpeg::DubPcmFormat::for_codec(cfg.dub_codec);
-    let mut out_paths: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(dubs.len());
-    let total = dubs.len();
-    for (idx, dub) in dubs.iter().enumerate() {
-        let stem = dub
-            .wav
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("dub");
-        let out_path = stretched_dir.join(format!("{stem}_drift.wav"));
-        let progress_fn = |frac: f32| {
-            let overall = ((idx as f32 + frac) / total as f32).clamp(0.0, 1.0);
-            reporter.emit(PipelineEvent::PhaseProgress {
-                id: PhaseId::Correlate,
-                fraction: overall,
-                detail: Some(format!("drift-adjust dub {}/{total}", idx + 1)),
-            });
-        };
-        ffmpeg::adjust_fps_wav_with_pcm(
-            &dub.wav,
-            &out_path,
-            ratio,
-            cfg.keep_pitch,
-            None,
-            dub_pcm,
-            &progress_fn,
-        )
-        .with_context(|| format!("ffmpeg post-drift adjust {}", dub.wav.display()))?;
-        if !out_path.exists() {
-            return Err(anyhow!(
-                "ffmpeg post-drift adjustment did not produce expected output: {}",
-                out_path.display()
-            ));
-        }
-        out_paths.push((dub.wav.clone(), out_path));
-    }
-
-    for (dub, (old_path, new_path)) in dubs.iter_mut().zip(out_paths) {
-        dub.wav = new_path;
-        if !cfg.keep_temp {
-            let _ = std::fs::remove_file(&old_path);
-        }
-    }
-
-    Ok(())
 }
 
 /// Pretty-print `value` as JSON to `path`. Logs success or failure; never panics —
