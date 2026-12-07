@@ -21,7 +21,8 @@ use crate::cli::DubCodec;
 use crate::correlation::OffsetMap;
 use crate::error::Result;
 use crate::ffmpeg::{
-    ExtractedDub, MasterRecapPipe, PipeAudioEncoder, MASTER_RECAP_PIPE_BUF_BYTES,
+    DonorDubPipe, DubPcmFormat, ExtractedDub, MasterRecapPipe, PipeAudioEncoder,
+    DONOR_DUB_PIPE_BUF_BYTES, MASTER_RECAP_PIPE_BUF_BYTES, S16_TO_F32_SCALE,
 };
 use crate::progress::{PhaseId, PipelineEvent, ProgressReporter};
 use std::path::{Path, PathBuf};
@@ -316,6 +317,188 @@ fn crossfade_s(cfg: &SpliceConfig) -> f64 {
 /// Number of interleaved frames processed per streaming render block.
 /// 16,384 frames @ 48 kHz ≈ 341 ms (~384 KiB for 5.1 f32, ~128 KiB for stereo).
 const STREAM_BLOCK_FRAMES: usize = 16_384;
+
+/// Track descriptor for [`apply_to_dubs_direct_pipe`] (`Segments == 1` fast-path).
+/// Points at the fast local `$TMPDIR/donor_dub_<track>.mka` cache (with `stream_index = 0`)
+/// or directly at a donor container/WAV in unit tests.
+#[derive(Debug, Clone)]
+pub struct DirectPipeDubTrack {
+    pub donor_index: u32,
+    pub source_path: PathBuf,
+    pub stream_index: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// When `true`, delete `source_path` immediately once this track finishes
+    /// encoding (used for local `$TMPDIR/donor_dub_<track>.mka` when `--keep-temp`
+    /// is disabled).
+    pub remove_source_after: bool,
+}
+
+/// Local-pipe Fast-Path for single-segment episodes (`map.segments.len() == 1`,
+/// zero interior boundaries): decodes each track sequentially from `t = 0` via
+/// [`DonorDubPipe`] (`64 KiB` chunk buffer) directly into [`PipeAudioEncoder`]
+/// (or [`WavStreamWriter`] when `cfg.direct_encode` is `None`), running decode
+/// and encode in parallel across separate CPU cores with `O(1)` RAM (`<= 128 KiB`
+/// of pipe buffers) and bit-exact sample parity against the disk `RawS16Le`/`RawF32Le` path.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_to_dubs_direct_pipe(
+    tracks: &[DirectPipeDubTrack],
+    map: &OffsetMap,
+    out_dir: &Path,
+    cfg: &SpliceConfig,
+    fps_stretch_ratio: Option<f64>,
+    keep_pitch: bool,
+    decode_threads: Option<u32>,
+    reporter: &dyn ProgressReporter,
+) -> Result<Vec<SyncedDub>> {
+    if map.segments.len() != 1 {
+        return Err(crate::error::DubsyncError::FfmpegFailed {
+            stderr: format!(
+                "direct pipe fast-path requires exactly 1 segment, got {}",
+                map.segments.len()
+            ),
+        });
+    }
+    if cfg.crossfade_ms != clamp_crossfade_ms(cfg) {
+        tracing::warn!(
+            requested = cfg.crossfade_ms,
+            applied = clamp_crossfade_ms(cfg),
+            "crossfade_ms clamped to allowed range [1, 50]"
+        );
+    }
+
+    let seg = build_segments(map)[0];
+    let xfade_s = crossfade_s(cfg);
+    let dub_pcm = cfg
+        .direct_encode
+        .as_ref()
+        .map(|enc| DubPcmFormat::for_codec(enc.codec))
+        .unwrap_or(DubPcmFormat::S16Le);
+    let total = tracks.len().max(1);
+    let mut synced = Vec::with_capacity(tracks.len());
+
+    for (idx, track) in tracks.iter().enumerate() {
+        let audio_filter = fps_stretch_ratio.map(|ratio| {
+            let method = crate::ffmpeg::select_fps_adjust_method(ratio, keep_pitch);
+            crate::ffmpeg::build_fps_audio_filter(track.sample_rate, ratio, method, None)
+        });
+
+        tracing::info!(
+            track = track.donor_index,
+            source = %track.source_path.display(),
+            stream = track.stream_index,
+            channels = track.channels,
+            rate = track.sample_rate,
+            offset_s = format!("{:+.4}", seg.donor_offset_s),
+            pcm = dub_pcm.ffmpeg_codec(),
+            fps_filter = ?audio_filter,
+            "applying single-segment offset map via local pipe fast-path"
+        );
+
+        let mut pipe = DonorDubPipe::spawn(
+            &track.source_path,
+            track.stream_index,
+            track.sample_rate,
+            track.channels,
+            dub_pcm,
+            audio_filter.as_deref(),
+            decode_threads,
+        )?;
+
+        let (out_path, pre_encoded, master_recap_filled_s) =
+            if let Some(enc) = cfg.direct_encode.as_ref() {
+                let out_path = out_dir.join(format!(
+                    "synced_dub_{}.{}",
+                    track.donor_index,
+                    enc.codec.temp_extension()
+                ));
+                let bitrate = enc
+                    .bitrate_override_kbps
+                    .or_else(|| enc.codec.default_bitrate_kbps(track.channels as u32));
+                let pipe_sink = PipeAudioEncoder::spawn(
+                    track.sample_rate,
+                    track.channels,
+                    enc.codec,
+                    bitrate,
+                    enc.opus_complexity,
+                    enc.audio_filter.as_deref(),
+                    &out_path,
+                )?;
+                let filled_s = render_single_segment_from_donor_pipe(
+                    &mut pipe,
+                    pipe_sink,
+                    seg,
+                    map.master_duration_s as f64,
+                    map.valid_master_start_s as f64,
+                    map.valid_master_end_s as f64,
+                    xfade_s,
+                    cfg,
+                    track.donor_index,
+                )?;
+                (out_path, true, filled_s)
+            } else {
+                let out_path = out_dir.join(format!("synced_dub_{}.wav", track.donor_index));
+                let sr = track.sample_rate as f64;
+                let total_frames = (map.master_duration_s as f64 * sr).round().max(0.0) as u64;
+                let spec = hound::WavSpec {
+                    channels: track.channels,
+                    sample_rate: track.sample_rate,
+                    bits_per_sample: 32,
+                    sample_format: hound::SampleFormat::Float,
+                };
+                let writer = WavStreamWriter::create(&out_path, spec, total_frames)?;
+                let filled_s = render_single_segment_from_donor_pipe(
+                    &mut pipe,
+                    writer,
+                    seg,
+                    map.master_duration_s as f64,
+                    map.valid_master_start_s as f64,
+                    map.valid_master_end_s as f64,
+                    xfade_s,
+                    cfg,
+                    track.donor_index,
+                )?;
+                (out_path, false, filled_s)
+            };
+
+        let allow_early_stop = !pipe.hit_eof();
+        pipe.close(allow_early_stop)?;
+
+        if track.remove_source_after {
+            match std::fs::remove_file(&track.source_path) {
+                Ok(()) => tracing::info!(
+                    track = track.donor_index,
+                    path = %track.source_path.display(),
+                    "removed local .mka cache after encoding"
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(
+                    track = track.donor_index,
+                    path = %track.source_path.display(),
+                    error = %e,
+                    "failed to remove local .mka cache after encoding"
+                ),
+            }
+        }
+
+        let n = idx + 1;
+        reporter.emit(PipelineEvent::PhaseProgress {
+            id: PhaseId::Splice,
+            fraction: n as f32 / total as f32,
+            detail: Some(format!("{n}/{total} tracks (local pipe)")),
+        });
+
+        synced.push(SyncedDub {
+            donor_index: track.donor_index,
+            wav: out_path,
+            pre_encoded,
+            effective_cuts_master_s: Vec::new(),
+            master_recap_filled_s,
+        });
+    }
+
+    Ok(synced)
+}
 
 /// Apply the offset map to every dub **sequentially** (one track at a time) using
 /// blockwise WAV streaming so peak RSS stays bounded to a few MiB regardless of
@@ -1942,12 +2125,23 @@ impl BoundaryFade {
 /// from `reader` using a tiny single-window read (~10–20 ms).
 fn measure_window_db(reader: &mut WavStreamReader, lo_s: f64, hi_s: f64) -> Result<f64> {
     let sr = reader.sample_rate().max(1) as f64;
-    let ch = reader.channels().max(1);
     let lo_f = (lo_s * sr).floor() as i64;
     let hi_f = (hi_s * sr).ceil() as i64;
     let frames = (hi_f - lo_f).max(1) as usize;
+    measure_window_db_frames(reader, lo_f, frames)
+}
+
+/// Measure local maximum per-channel RMS (dBFS) over exact `[start_frame .. start_frame + frames)`
+/// from `reader`. Shared with the `DonorDubPipe` onset check for bit-identical threshold decisions.
+fn measure_window_db_frames(
+    reader: &mut WavStreamReader,
+    start_frame: i64,
+    frames: usize,
+) -> Result<f64> {
+    let ch = reader.channels().max(1);
+    let frames = frames.max(1);
     let mut buf = Vec::new();
-    reader.read_frames_into(lo_f, frames, &mut buf)?;
+    reader.read_frames_into(start_frame, frames, &mut buf)?;
     let mut max_msq = 0.0_f64;
     for c in 0..ch {
         let mut sum_sq = 0.0_f64;
@@ -1961,6 +2155,45 @@ fn measure_window_db(reader: &mut WavStreamReader, lo_s: f64, hi_s: f64) -> Resu
         }
     }
     Ok(mean_sq_to_db(max_msq, POS_SCORE_DB_FLOOR))
+}
+
+/// Measure local maximum per-channel RMS (dBFS) directly from raw interleaved PCM bytes
+/// (`got_frames` present in `raw`, zero-padded conceptually up to `window_frames`), matching
+/// [`measure_window_db_frames`] bit-for-bit.
+fn compute_raw_window_db(
+    raw: &[u8],
+    got_frames: usize,
+    window_frames: usize,
+    channels: usize,
+    pcm_format: DubPcmFormat,
+) -> f64 {
+    let ch = channels.max(1);
+    let denom = window_frames.max(1) as f64;
+    let used_frames = got_frames.min(window_frames);
+    let sample_bytes = pcm_format.bytes_per_sample();
+    let frame_bytes = ch * sample_bytes;
+    let mut max_msq = 0.0_f64;
+
+    for c in 0..ch {
+        let mut sum_sq = 0.0_f64;
+        for f in 0..used_frames {
+            let off = f * frame_bytes + c * sample_bytes;
+            let s = match pcm_format {
+                DubPcmFormat::S16Le => {
+                    (i16::from_le_bytes([raw[off], raw[off + 1]]) as f32 * S16_TO_F32_SCALE) as f64
+                }
+                DubPcmFormat::F32Le => {
+                    f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as f64
+                }
+            };
+            sum_sq += s * s;
+        }
+        let msq = sum_sq / denom;
+        if msq > max_msq {
+            max_msq = msq;
+        }
+    }
+    mean_sq_to_db(max_msq, POS_SCORE_DB_FLOOR)
 }
 
 /// Compute per-boundary adaptive crossfade parameters:
@@ -2126,6 +2359,7 @@ fn apply_segment_geometry_with_fades(
 }
 
 /// Precomputed integer-frame segment span used inside the streaming render loop.
+#[derive(Debug, Clone, Copy)]
 struct SegFrames {
     m_start: i64,
     m_end: i64,
@@ -2368,11 +2602,14 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
                 Some(bf) => ((bf.xfade_s * sr).round() as usize, bf.use_hann),
                 None => (xfade, false),
             }
-        } else if has_negative_lead_in {
-            // Apply a gentle anti-click Hann fade-in at donor t=0 ONLY when the
-            // donor track does not already start in silence; silent openings keep
+        } else if has_negative_lead_in || donor_start > 0 {
+            // Apply a gentle anti-click Hann fade-in at the donor entry point
+            // (`donor_start`: either donor t=0 after a negative lead-in or after
+            // trimming an initial donor-only segment) ONLY when the donor does not
+            // already start in silence (`<= -48 dBFS`); silent openings keep
             // `fade_in_frames = 0` for immediate zero-copy raw passthrough.
-            let onset_db = measure_window_db(reader, 0.0, 0.020)?;
+            let probe_frames = (0.020 * sr).ceil().max(1.0) as usize;
+            let onset_db = measure_window_db_frames(reader, donor_start, probe_frames)?;
             if onset_db > ADAPTIVE_NON_SILENT_SEAM_DB {
                 (xfade, true)
             } else {
@@ -2491,6 +2728,8 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
                 .iter()
                 .any(|d| !d.prepared && d.zone_start_frame <= block_start);
 
+        let mut single_fade_in_rem: Option<usize> = None;
+
         if !has_patch_at_cursor {
             let next_patch_start = active_patches
                 .iter()
@@ -2558,7 +2797,15 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
                 let in_fade_out = first_i >= fade_out_start_i;
                 let src_start = seg.donor_start + first_i as i64;
 
-                if !in_fade_in
+                if in_fade_in && !in_fade_out {
+                    let fade_end = (total_frames as i64)
+                        .min(valid_hi_frame)
+                        .min(seg.m_end)
+                        .min(seg.m_start + seg.fade_in_frames as i64);
+                    if fade_end > block_start {
+                        single_fade_in_rem = Some((fade_end - block_start) as usize);
+                    }
+                } else if !in_fade_in
                     && !in_fade_out
                     && src_start >= 0
                     && (src_start as u64) < donor_total_frames
@@ -2594,6 +2841,9 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
         }
 
         let mut block_len = STREAM_BLOCK_FRAMES.min(total_frames - block_start_u);
+        if let Some(fade_rem) = single_fade_in_rem {
+            block_len = block_len.min(fade_rem);
+        }
         if let Some(z_start) = recap_zone
             .as_ref()
             .filter(|z| !z.handled)
@@ -3041,6 +3291,383 @@ fn try_stream_master_recap_zone<S: PcmBlockSink>(
         filled_s
     );
     Ok(Some(filled_s))
+}
+
+/// Stream an initial exclusive Master recap zone (Case A, `Segments == 1`) directly
+/// from `source` (`MasterRecapPipe`) and crossfade into `donor_pipe` (`DonorDubPipe`)
+/// over `zone.right_cf_frames` with complementary Hann weights.
+///
+/// Pre-flights `MasterRecapPipe` BEFORE writing any bytes to `writer` or consuming
+/// any frames from `donor_pipe`, so failure cleanly falls back to digital silence +
+/// conditional fade-in with zero lost frames.
+#[allow(clippy::too_many_arguments)]
+fn try_stream_master_recap_zone_with_donor_pipe<S: PcmBlockSink>(
+    source: &MasterRecapSource,
+    zone: &MasterRecapZone,
+    donor_pipe: &mut DonorDubPipe,
+    donor_cursor_frame: &mut i64,
+    writer: &mut S,
+    sf: &SegFrames,
+    sr: f64,
+    channels: usize,
+    track_id: u32,
+) -> Result<Option<f64>> {
+    let zone_start = zone.zone_start_frame();
+    let zone_end = zone.zone_end_frame();
+    let total_zone_frames = (zone_end - zone_start).max(0) as usize;
+    let body_frames = (zone.gap_end_frame - zone.gap_start_frame).max(0) as usize;
+    if total_zone_frames == 0 || body_frames == 0 {
+        return Ok(None);
+    }
+
+    let start_s = zone_start as f64 / sr;
+    let duration_s = total_zone_frames as f64 / sr;
+    let mut recap_pipe = match MasterRecapPipe::spawn(
+        &source.master_file,
+        source.master_anchor_track,
+        start_s,
+        duration_s,
+        donor_pipe.sample_rate(),
+        channels as u16,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(
+                track = track_id,
+                error = %e,
+                "failed to spawn master recap pipe — falling back to silence"
+            );
+            return Ok(None);
+        }
+    };
+
+    let recap_frame_bytes = recap_pipe.frame_bytes();
+    let mut io_buf = vec![0u8; MASTER_RECAP_PIPE_BUF_BYTES];
+
+    // Pre-flight read BEFORE committing any frames to `writer` or advancing `donor_pipe`.
+    let preloaded_body_frames = match recap_pipe.read_frames_s16le(&mut io_buf, body_frames) {
+        Ok(0) => {
+            let stderr = recap_pipe.close();
+            tracing::warn!(
+                track = track_id,
+                stderr = %stderr.trim(),
+                "master recap pipe produced 0 frames — falling back to silence"
+            );
+            return Ok(None);
+        }
+        Ok(n) => n,
+        Err(e) => {
+            let _ = recap_pipe.close();
+            tracing::warn!(
+                track = track_id,
+                error = %e,
+                "master recap pipe read error — falling back to silence"
+            );
+            return Ok(None);
+        }
+    };
+
+    // 1. Main recap body: direct 64 KiB `s16le` streaming for exact `body_frames`.
+    let mut written_body = 0usize;
+    if preloaded_body_frames > 0 {
+        writer.write_raw_s16le_bytes(&io_buf[..preloaded_body_frames * recap_frame_bytes])?;
+        written_body += preloaded_body_frames;
+    }
+    while written_body < body_frames {
+        let rem = body_frames - written_body;
+        match recap_pipe.read_frames_s16le(&mut io_buf, rem) {
+            Ok(0) => break,
+            Ok(got) => {
+                writer.write_raw_s16le_bytes(&io_buf[..got * recap_frame_bytes])?;
+                written_body += got;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    track = track_id,
+                    error = %e,
+                    written_body,
+                    body_frames,
+                    "master recap pipe ended early — padding remaining frames with silence"
+                );
+                break;
+            }
+        }
+    }
+    if written_body < body_frames {
+        writer.write_silence_frames(body_frames - written_body)?;
+    }
+
+    // 2. Right crossfade (master recap -> incoming donor dub from `DonorDubPipe`).
+    if zone.right_cf_frames > 0 {
+        let want_samples = zone.right_cf_frames * channels;
+        let mut master_edge_f32: Vec<f32> = Vec::new();
+        let _ = recap_pipe.read_frames_f32(&mut master_edge_f32, zone.right_cf_frames, &mut io_buf);
+        if master_edge_f32.len() < want_samples {
+            master_edge_f32.resize(want_samples, 0.0_f32);
+        }
+
+        let mut dub_edge_f32: Vec<f32> = Vec::new();
+        if zone.right_seg_idx.is_some() {
+            let want_donor_frame = sf.donor_start + (zone.gap_end_frame - sf.m_start);
+            if want_donor_frame > *donor_cursor_frame {
+                let skipped = donor_pipe
+                    .skip_frames((want_donor_frame - *donor_cursor_frame) as u64, &mut io_buf)?;
+                *donor_cursor_frame += skipped as i64;
+            }
+            if *donor_cursor_frame == want_donor_frame {
+                let got =
+                    donor_pipe.read_frames_f32(&mut dub_edge_f32, zone.right_cf_frames, &mut io_buf)?;
+                *donor_cursor_frame += got as i64;
+            }
+        }
+        if dub_edge_f32.len() < want_samples {
+            dub_edge_f32.resize(want_samples, 0.0_f32);
+        }
+
+        for k in 0..zone.right_cf_frames {
+            let t = (k as f32 + 0.5) / zone.right_cf_frames as f32;
+            let g_in = 0.5 * (1.0 - (t * std::f32::consts::PI).cos());
+            let g_out = 1.0 - g_in;
+            let base = k * channels;
+            for c in 0..channels {
+                dub_edge_f32[base + c] =
+                    master_edge_f32[base + c] * g_out + dub_edge_f32[base + c] * g_in;
+            }
+        }
+        writer.write_samples(&dub_edge_f32[..want_samples])?;
+    }
+
+    let _ = recap_pipe.close();
+
+    let start_gap_s = zone.gap_start_frame as f64 / sr;
+    let end_gap_s = zone.gap_end_frame as f64 / sr;
+    let filled_s = written_body as f64 / sr;
+    tracing::info!(
+        track = track_id,
+        "[sync] Initial master recap patched from master audio: {:.3}s..{:.3}s ({:.3}s)",
+        start_gap_s,
+        end_gap_s,
+        filled_s
+    );
+    Ok(Some(filled_s))
+}
+
+/// Render a single-segment (`Segments == 1`) dub timeline sequentially from
+/// [`DonorDubPipe`] directly into any [`PcmBlockSink`] (`PipeAudioEncoder` or
+/// `WavStreamWriter`) with `O(1)` RAM (`64 KiB` chunk buffer) and bit-exact
+/// sample parity against [`render_and_fill_streaming_to_sink_with_fades`].
+#[allow(clippy::too_many_arguments)]
+fn render_single_segment_from_donor_pipe<S: PcmBlockSink>(
+    pipe: &mut DonorDubPipe,
+    mut writer: S,
+    seg: AdjSegment,
+    master_duration_s: f64,
+    valid_start_s: f64,
+    valid_end_s: f64,
+    xfade_s: f64,
+    cfg: &SpliceConfig,
+    track_id: u32,
+) -> Result<f64> {
+    let sr = pipe.sample_rate() as f64;
+    let channels = pipe.channels();
+    let frame_bytes = pipe.frame_bytes();
+    let pcm_format = pipe.pcm_format();
+    let total_frames = (master_duration_s * sr).round().max(0.0) as usize;
+    let total_i64 = total_frames as i64;
+    let xfade = (xfade_s * sr).round() as usize;
+    let valid_lo_frame = (valid_start_s * sr).round() as i64;
+    let valid_hi_frame = if cfg.keep_tail {
+        total_i64
+    } else {
+        (valid_end_s * sr).round() as i64
+    };
+
+    let mut m_start = (seg.master_start_s * sr).round() as i64;
+    let mut m_end = (seg.master_end_s * sr).round() as i64;
+    let mut io_buf = vec![0u8; DONOR_DUB_PIPE_BUF_BYTES];
+    let mut donor_cursor_frame: i64 = 0;
+
+    let mut sf_opt: Option<SegFrames> = None;
+    if m_end > m_start {
+        let mut donor_start = ((seg.master_start_s + seg.donor_offset_s) * sr).round() as i64;
+        let mut has_negative_lead_in = false;
+        if donor_start < 0 {
+            let shift = -donor_start;
+            m_start = m_start.saturating_add(shift);
+            donor_start = 0;
+            has_negative_lead_in = true;
+        }
+        if m_end > m_start {
+            if donor_start > 0 {
+                let skipped = pipe.skip_frames(donor_start as u64, &mut io_buf)?;
+                donor_cursor_frame = skipped as i64;
+            }
+
+            let (fade_in_frames, fade_in_hann) = if has_negative_lead_in || donor_start > 0 {
+                let probe_frames = (0.020 * sr).ceil().max(1.0) as usize;
+                let onset_db = if donor_cursor_frame == donor_start {
+                    let got = pipe.peek_onset_frames(probe_frames)?;
+                    compute_raw_window_db(
+                        pipe.lookahead_bytes(),
+                        got,
+                        probe_frames,
+                        channels,
+                        pcm_format,
+                    )
+                } else {
+                    POS_SCORE_DB_FLOOR
+                };
+                if onset_db > ADAPTIVE_NON_SILENT_SEAM_DB {
+                    (xfade, true)
+                } else {
+                    (0, false)
+                }
+            } else {
+                (0, false)
+            };
+
+            if cfg.keep_tail && m_end < total_i64 {
+                m_end = total_i64;
+            }
+            sf_opt = Some(SegFrames {
+                m_start,
+                m_end,
+                donor_start,
+                seg_len: (m_end - m_start) as usize,
+                fade_in_frames,
+                fade_out_frames: 0,
+                fade_in_hann,
+                fade_out_hann: false,
+            });
+        }
+    }
+
+    let Some(sf) = sf_opt else {
+        if total_frames > 0 {
+            writer.write_silence_frames(total_frames)?;
+        }
+        writer.finalize()?;
+        return Ok(0.0);
+    };
+
+    let segments_slice = [seg];
+    let seg_frames_slice = [sf];
+    let recap_zone = detect_initial_master_recap_zone(
+        &segments_slice,
+        &seg_frames_slice,
+        total_frames,
+        valid_lo_frame,
+        valid_hi_frame,
+        sr,
+        cfg,
+    );
+
+    let mut master_cursor: i64 = 0;
+    let mut master_recap_filled_s = 0.0_f64;
+
+    // 1. Optional Case A initial Master recap streaming (`off <= -5.0 s`).
+    if let (Some(zone), Some(source)) = (recap_zone, cfg.master_recap_source.as_ref()) {
+        if zone.zone_start_frame() == 0 {
+            if let Some(filled_s) = try_stream_master_recap_zone_with_donor_pipe(
+                source,
+                &zone,
+                pipe,
+                &mut donor_cursor_frame,
+                &mut writer,
+                &sf,
+                sr,
+                channels,
+                track_id,
+            )? {
+                master_recap_filled_s = filled_s;
+                master_cursor = zone.zone_end_frame();
+            }
+        }
+    }
+
+    // 2. Active segment span `[eff_lo .. eff_hi)` within master `[0 .. total_frames)`.
+    let eff_lo = sf.m_start.max(valid_lo_frame).max(0).min(total_i64);
+    let eff_hi = sf.m_end.min(valid_hi_frame).min(total_i64);
+
+    if eff_hi > eff_lo {
+        // Lead-in digital silence when recap fill was disabled, short (`> -5.0s`), or fell back.
+        if master_cursor < eff_lo {
+            writer.write_silence_frames((eff_lo - master_cursor) as usize)?;
+            master_cursor = eff_lo;
+        }
+
+        if master_cursor < eff_hi {
+            let want_donor_frame = sf.donor_start + (master_cursor - sf.m_start);
+            if want_donor_frame > donor_cursor_frame {
+                let skipped = pipe
+                    .skip_frames((want_donor_frame - donor_cursor_frame) as u64, &mut io_buf)?;
+                donor_cursor_frame += skipped as i64;
+            }
+
+            // 2a. Conditional fade-in frames (only when donor onset > -48 dBFS).
+            let first_i = (master_cursor - sf.m_start) as usize;
+            if sf.fade_in_frames > 0 && first_i < sf.fade_in_frames {
+                let fade_rem = (sf.fade_in_frames - first_i).min((eff_hi - master_cursor) as usize);
+                let mut fade_f32: Vec<f32> = Vec::new();
+                if donor_cursor_frame == want_donor_frame {
+                    let got = pipe.read_frames_f32(&mut fade_f32, fade_rem, &mut io_buf)?;
+                    donor_cursor_frame += got as i64;
+                }
+                let want_samples = fade_rem * channels;
+                if fade_f32.len() < want_samples {
+                    fade_f32.resize(want_samples, 0.0_f32);
+                }
+                for k in 0..fade_rem {
+                    let i = first_i + k;
+                    let t = (i as f32 + 0.5) / sf.fade_in_frames as f32;
+                    let g = if sf.fade_in_hann {
+                        0.5 * (1.0 - (t * std::f32::consts::PI).cos())
+                    } else {
+                        (t * std::f32::consts::FRAC_PI_2).sin()
+                    };
+                    let base = k * channels;
+                    for c in 0..channels {
+                        fade_f32[base + c] *= g;
+                    }
+                }
+                writer.write_samples(&fade_f32[..want_samples])?;
+                master_cursor += fade_rem as i64;
+            }
+
+            // 2b. Unity-gain direct raw PCM passthrough in fixed 64 KiB chunks.
+            let mut rem_body = (eff_hi - master_cursor).max(0) as usize;
+            let expected_donor_at_body = sf.donor_start + (master_cursor - sf.m_start);
+            if rem_body > 0 && donor_cursor_frame == expected_donor_at_body {
+                while rem_body > 0 {
+                    let got = pipe.read_frames_raw(&mut io_buf, rem_body)?;
+                    if got == 0 {
+                        break;
+                    }
+                    let n_bytes = got * frame_bytes;
+                    match pcm_format {
+                        DubPcmFormat::S16Le => writer.write_raw_s16le_bytes(&io_buf[..n_bytes])?,
+                        DubPcmFormat::F32Le => writer.write_raw_le_f32_bytes(&io_buf[..n_bytes])?,
+                    }
+                    master_cursor += got as i64;
+                    rem_body -= got;
+                }
+            }
+
+            // Pad with silence if donor ended before `eff_hi`.
+            if rem_body > 0 {
+                writer.write_silence_frames(rem_body)?;
+                master_cursor += rem_body as i64;
+            }
+        }
+    }
+
+    // 3. Tail-out digital silence (when `keep_tail == false` or segment ended early).
+    if master_cursor < total_i64 {
+        writer.write_silence_frames((total_i64 - master_cursor) as usize)?;
+    }
+
+    writer.finalize()?;
+    Ok(master_recap_filled_s)
 }
 
 /// Precompute lightweight descriptors for every interior gap eligible for `--smooth-gaps`.
@@ -6631,6 +7258,541 @@ mod tests {
             &out_b[e0 * channels..e1 * channels],
             &donor_pcm[(e0 - d_shift) * channels..(e1 - d_shift) * channels],
             "Case B post-recap dub must align with ZERO sample drift"
+        );
+    }
+
+    fn write_s16le_wav_file(path: &Path, sr: u32, channels: u16, samples: &[i16]) {
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate: sr,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(path, spec).expect("create s16le wav");
+        for &s in samples {
+            w.write_sample(s).expect("write i16 sample");
+        }
+        w.finalize().expect("finalize s16le wav");
+    }
+
+    /// Capturing `PcmBlockSink` mirroring `PipeAudioEncoder` (`S16Le` mode) so tests
+    /// can prove `0`-byte / `max_abs_diff == 0` parity on the exact raw `s16le` stream
+    /// delivered to `libopus`.
+    struct CapturingS16Sink {
+        out: std::sync::Arc<std::sync::Mutex<Vec<i16>>>,
+        channels: usize,
+    }
+
+    impl CapturingS16Sink {
+        fn new(channels: usize) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<i16>>>) {
+            let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    out: std::sync::Arc::clone(&out),
+                    channels,
+                },
+                out,
+            )
+        }
+    }
+
+    impl PcmBlockSink for CapturingS16Sink {
+        fn write_raw_le_f32_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+            let mut guard = self.out.lock().unwrap();
+            for c in bytes.chunks_exact(4) {
+                let s = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                let v = if s.is_finite() {
+                    (s.clamp(-1.0, 1.0) * 32_767.0_f32).round() as i16
+                } else {
+                    0
+                };
+                guard.push(v);
+            }
+            Ok(())
+        }
+
+        fn write_raw_s16le_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+            let mut guard = self.out.lock().unwrap();
+            for c in bytes.chunks_exact(2) {
+                guard.push(i16::from_le_bytes([c[0], c[1]]));
+            }
+            Ok(())
+        }
+
+        fn write_samples(&mut self, samples: &[f32]) -> Result<()> {
+            let mut guard = self.out.lock().unwrap();
+            for &s in samples {
+                let v = if s.is_finite() {
+                    (s.clamp(-1.0, 1.0) * 32_767.0_f32).round() as i16
+                } else {
+                    0
+                };
+                guard.push(v);
+            }
+            Ok(())
+        }
+
+        fn write_silence_frames(&mut self, frame_count: usize) -> Result<()> {
+            let mut guard = self.out.lock().unwrap();
+            let new_len = guard.len() + frame_count * self.channels;
+            guard.resize(new_len, 0i16);
+            Ok(())
+        }
+
+        fn finalize(self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Compare the `.mka -> DonorDubPipe` fast-path (`apply_to_dubs_direct_pipe`)
+    /// against the disk `RawS16Le` path (`apply_to_dubs`) on identical audio,
+    /// asserting:
+    /// 1. `output_pipe.len() == output_disk.len()` (0 samples difference)
+    /// 2. `max_abs_diff == 0.0` AND `a.to_bits() == b.to_bits()` (bit-exact `f32`)
+    /// 3. Identical `master_recap_filled_s`
+    /// 4. Exact 0-LSB parity on raw `s16le` PCM delivered to `PipeAudioEncoder`
+    #[allow(clippy::too_many_arguments)]
+    fn assert_mka_pipe_matches_disk_s16le_bit_exact(
+        label: &str,
+        donor_s16_wav: &Path,
+        donor_mka: &Path,
+        sr: u32,
+        channels: u16,
+        map: &OffsetMap,
+        cfg: &SpliceConfig,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let disk_dir = dir.path().join("disk");
+        let pipe_dir = dir.path().join("pipe");
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        std::fs::create_dir_all(&pipe_dir).unwrap();
+
+        let mut cfg_wav = cfg.clone();
+        cfg_wav.direct_encode = None;
+
+        // 1. Reference disk `RawS16Le` WAV path.
+        let disk_synced = apply_to_dubs(
+            &[ExtractedDub {
+                donor_index: 1,
+                wav: donor_s16_wav.to_path_buf(),
+            }],
+            map,
+            &[],
+            &disk_dir,
+            &cfg_wav,
+            &NullReporter,
+        )
+        .unwrap_or_else(|e| panic!("{label}: disk apply_to_dubs failed: {e}"));
+
+        // 2. `.mka -> DonorDubPipe` fast-path.
+        let pipe_synced = apply_to_dubs_direct_pipe(
+            &[DirectPipeDubTrack {
+                donor_index: 1,
+                source_path: donor_mka.to_path_buf(),
+                stream_index: 0,
+                sample_rate: sr,
+                channels,
+                remove_source_after: false,
+            }],
+            map,
+            &pipe_dir,
+            &cfg_wav,
+            None,
+            false,
+            Some(2),
+            &NullReporter,
+        )
+        .unwrap_or_else(|e| panic!("{label}: .mka DonorDubPipe apply failed: {e}"));
+
+        assert_eq!(disk_synced.len(), 1);
+        assert_eq!(pipe_synced.len(), 1);
+        assert_eq!(
+            pipe_synced[0].master_recap_filled_s.to_bits(),
+            disk_synced[0].master_recap_filled_s.to_bits(),
+            "{label}: master_recap_filled_s mismatch"
+        );
+
+        let disk_pcm = crate::audio::wav::read_interleaved_f32(&disk_synced[0].wav)
+            .expect("read disk output");
+        let pipe_pcm = crate::audio::wav::read_interleaved_f32(&pipe_synced[0].wav)
+            .expect("read pipe output");
+        assert_eq!(
+            pipe_pcm.samples.len(),
+            disk_pcm.samples.len(),
+            "{label}: sample length mismatch (pipe={} vs disk={})",
+            pipe_pcm.samples.len(),
+            disk_pcm.samples.len()
+        );
+        let mut max_abs_diff = 0.0_f32;
+        for (i, (&p, &d)) in pipe_pcm
+            .samples
+            .iter()
+            .zip(disk_pcm.samples.iter())
+            .enumerate()
+        {
+            let diff = (p - d).abs();
+            if diff > max_abs_diff {
+                max_abs_diff = diff;
+            }
+            assert_eq!(
+                p.to_bits(),
+                d.to_bits(),
+                "{label}: f32 bit mismatch at sample {i} (pipe={p} vs disk={d})"
+            );
+        }
+        assert_eq!(max_abs_diff, 0.0, "{label}: max_abs_diff must be 0");
+
+        // 3. Also prove 0-LSB parity on the raw `s16le` stream delivered to `PipeAudioEncoder`.
+        let seg = build_segments(map)[0];
+        let xfade_s = crossfade_s(cfg);
+        let (disk_sink, disk_s16) = CapturingS16Sink::new(channels as usize);
+        let mut reader = WavStreamReader::open(donor_s16_wav).expect("open s16 wav");
+        assert!(reader.is_raw_s16le());
+        render_and_fill_streaming_to_sink_with_fades(
+            &mut reader,
+            disk_sink,
+            &[seg],
+            &[],
+            map.master_duration_s as f64,
+            map.valid_master_start_s as f64,
+            map.valid_master_end_s as f64,
+            xfade_s,
+            &cfg_wav,
+            &disk_dir,
+            1,
+        )
+        .expect("disk s16 sink render");
+
+        let (pipe_sink, pipe_s16) = CapturingS16Sink::new(channels as usize);
+        let mut pipe = DonorDubPipe::spawn(
+            donor_mka,
+            0,
+            sr,
+            channels,
+            DubPcmFormat::S16Le,
+            None,
+            Some(2),
+        )
+        .expect("spawn DonorDubPipe for s16 sink");
+        render_single_segment_from_donor_pipe(
+            &mut pipe,
+            pipe_sink,
+            seg,
+            map.master_duration_s as f64,
+            map.valid_master_start_s as f64,
+            map.valid_master_end_s as f64,
+            xfade_s,
+            &cfg_wav,
+            1,
+        )
+        .expect("pipe s16 sink render");
+        let allow_early = !pipe.hit_eof();
+        pipe.close(allow_early).expect("close pipe");
+
+        let d_s16 = disk_s16.lock().unwrap();
+        let p_s16 = pipe_s16.lock().unwrap();
+        assert_eq!(
+            p_s16.len(),
+            d_s16.len(),
+            "{label}: raw s16le sample count mismatch (pipe={} vs disk={})",
+            p_s16.len(),
+            d_s16.len()
+        );
+        let max_s16_diff = p_s16
+            .iter()
+            .zip(d_s16.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).abs())
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_s16_diff, 0,
+            "{label}: raw s16le max_abs_diff delivered to libopus must be 0"
+        );
+    }
+
+    /// End-to-end bit-exact parity across ALL 5 single-segment scenarios between
+    /// `.mka -> DonorDubPipe` and `RawS16Le` disk WAV:
+    /// 1. `offset == 0.0s`
+    /// 2. `offset > 0.0s` (exact frame trim + conditional Hann fade-in `> -48 dBFS` and silent onset `<= -48 dBFS`)
+    /// 3. Short negative lead-in `-5.0s < off < 0.0s`
+    /// 4. Recap lead-in `off <= -5.0s` with `--fill-recap-from-master` `true` (30 ms Hann crossfade) and `false`
+    /// 5. `--keep-tail` `true` and `false`
+    /// Plus verifying `remove_source_after` deletes the temporary `.mka` cache after encoding.
+    #[test]
+    fn mka_donor_pipe_matches_disk_raw_s16le_bit_exact_across_all_five_scenarios() {
+        let has_ffmpeg = crate::binpath::ffmpeg_command()
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !has_ffmpeg {
+            eprintln!("skipping .mka DonorDubPipe parity test: ffmpeg not in PATH");
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let channels = 6u16; // 5.1 surround
+        let ch = channels as usize;
+
+        // Build a 4.0 s multi-stream MKV containing a 5.1 AC3/PCM dub (loud waveform across
+        // [0.0..1.0s] and [1.5..4.0s], deep silence across [1.0..1.5s] so positive-offset
+        // tests exercise BOTH active `> -48 dBFS` AND silent `<= -48 dBFS` onsets!).
+        let donor_frames = (4.0 * sr as f64) as usize;
+        let mut donor_i16 = Vec::with_capacity(donor_frames * ch);
+        for f in 0..donor_frames {
+            let t = f as f64 / sr as f64;
+            let in_silent_pocket = (1.0..1.5).contains(&t);
+            for c in 0..ch {
+                let v = if in_silent_pocket {
+                    0i16
+                } else {
+                    let freq = 220.0 + 75.0 * c as f64;
+                    ((2.0 * std::f64::consts::PI * freq * t).sin() * 14_000.0).round() as i16
+                };
+                donor_i16.push(v);
+            }
+        }
+        let src_wav = dir.path().join("src_51.wav");
+        write_s16le_wav_file(&src_wav, sr, channels, &donor_i16);
+
+        // Mux into a realistic multi-stream MKV (video + stereo anchor + 5.1 AC3 dub),
+        // then run single-pass `-c:a copy` into `.mka` AND direct `RawS16Le` WAV extraction.
+        let donor_mkv = dir.path().join("donor_multi.mkv");
+        let mux = crate::binpath::ffmpeg_command()
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x64:rate=24:duration=4.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=330:sample_rate=48000:duration=4.0",
+                "-i",
+            ])
+            .arg(&src_wav)
+            .args([
+                "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-preset",
+                "ultrafast", "-c:a:0", "ac3", "-b:a:0", "192k", "-c:a:1", "ac3", "-b:a:1", "384k",
+            ])
+            .arg(&donor_mkv)
+            .output()
+            .expect("mux donor multi-stream mkv");
+        assert!(
+            mux.status.success(),
+            "mux donor mkv failed: {}",
+            String::from_utf8_lossy(&mux.stderr)
+        );
+
+        let donor_mka = dir.path().join("donor_dub_2.mka");
+        crate::ffmpeg::extract_donor_single_pass_pipe_copy_mka(
+            &donor_mkv,
+            1,
+            16_000,
+            &[crate::ffmpeg::DonorDubOutput {
+                stream_index: 2,
+                out_path: &donor_mka,
+            }],
+            Some(2),
+            Some(4.0),
+        )
+        .expect("single-pass .mka copy");
+
+        let donor_disk_wav = dir.path().join("donor_dub_2_disk.wav");
+        crate::ffmpeg::extract_dub_with_options(
+            &donor_mkv,
+            2,
+            &donor_disk_wav,
+            Some(2),
+            DubPcmFormat::S16Le,
+        )
+        .expect("direct disk s16le wav");
+
+        // Build a 10.0 s master WAV (5.1) for Scenario 4 (`--fill-recap-from-master`).
+        let master_frames = (10.0 * sr as f64) as usize;
+        let mut master_i16 = Vec::with_capacity(master_frames * ch);
+        for f in 0..master_frames {
+            let t = f as f64 / sr as f64;
+            for c in 0..ch {
+                let freq = 510.0 + 40.0 * c as f64;
+                let v = ((2.0 * std::f64::consts::PI * freq * t).sin() * 10_000.0).round() as i16;
+                master_i16.push(v);
+            }
+        }
+        let master_wav = dir.path().join("master_51.wav");
+        write_s16le_wav_file(&master_wav, sr, channels, &master_i16);
+
+        let make_map = |master_dur: f32,
+                        seg_end: f32,
+                        offset_s: f32,
+                        valid_start: f32,
+                        valid_end: f32|
+         -> OffsetMap {
+            OffsetMap {
+                segments: vec![crate::correlation::Segment {
+                    master_start_s: 0.0,
+                    master_end_s: seg_end,
+                    donor_offset_s: offset_s,
+                }],
+                master_duration_s: master_dur,
+                anchor_count: 20,
+                rejected_count: 0,
+                suppressed_jumps: 0,
+                valid_master_start_s: valid_start,
+                valid_master_end_s: valid_end,
+                boundary_guards: Vec::new(),
+            }
+        };
+
+        let base_cfg = test_splice_cfg();
+
+        // Scenario 1: offset == 0.0s
+        let map_zero = make_map(3.5, 3.5, 0.0, 0.0, 3.5);
+        assert_mka_pipe_matches_disk_s16le_bit_exact(
+            "scenario1_offset_zero",
+            &donor_disk_wav,
+            &donor_mka,
+            sr,
+            channels,
+            &map_zero,
+            &base_cfg,
+        );
+
+        // Scenario 2a: offset > 0.0s landing in loud audio (> -48 dBFS -> conditional Hann fade-in)
+        let map_pos_loud = make_map(3.0, 3.0, 0.35, 0.0, 3.0);
+        assert_mka_pipe_matches_disk_s16le_bit_exact(
+            "scenario2a_offset_pos_loud_hann",
+            &donor_disk_wav,
+            &donor_mka,
+            sr,
+            channels,
+            &map_pos_loud,
+            &base_cfg,
+        );
+
+        // Scenario 2b: offset > 0.0s landing in deep silence (<= -48 dBFS -> zero fade-in passthrough)
+        let map_pos_silent = make_map(2.5, 2.5, 1.10, 0.0, 2.5);
+        assert_mka_pipe_matches_disk_s16le_bit_exact(
+            "scenario2b_offset_pos_silent_passthrough",
+            &donor_disk_wav,
+            &donor_mka,
+            sr,
+            channels,
+            &map_pos_silent,
+            &base_cfg,
+        );
+
+        // Scenario 3: short negative lead-in (-5.0s < off < 0.0s)
+        let map_short_neg = make_map(4.5, 4.5, -1.25, 1.25, 4.5);
+        assert_mka_pipe_matches_disk_s16le_bit_exact(
+            "scenario3_short_negative_lead_in",
+            &donor_disk_wav,
+            &donor_mka,
+            sr,
+            channels,
+            &map_short_neg,
+            &base_cfg,
+        );
+
+        // Scenario 4a: recap lead-in (off <= -5.0s) with --fill-recap-from-master = true
+        let map_recap = make_map(9.5, 9.5, -5.5, 5.5, 9.5);
+        let mut cfg_recap_on = base_cfg.clone();
+        cfg_recap_on.fill_recap_from_master = true;
+        cfg_recap_on.master_recap_source = Some(MasterRecapSource {
+            master_file: master_wav.clone(),
+            master_anchor_track: 0,
+        });
+        assert_mka_pipe_matches_disk_s16le_bit_exact(
+            "scenario4a_recap_fill_true",
+            &donor_disk_wav,
+            &donor_mka,
+            sr,
+            channels,
+            &map_recap,
+            &cfg_recap_on,
+        );
+
+        // Scenario 4b: recap lead-in (off <= -5.0s) with --fill-recap-from-master = false
+        let mut cfg_recap_off = cfg_recap_on.clone();
+        cfg_recap_off.fill_recap_from_master = false;
+        assert_mka_pipe_matches_disk_s16le_bit_exact(
+            "scenario4b_recap_fill_false",
+            &donor_disk_wav,
+            &donor_mka,
+            sr,
+            channels,
+            &map_recap,
+            &cfg_recap_off,
+        );
+
+        // Scenario 5a & 5b: --keep-tail false vs true (including donor ending before master_duration_s)
+        let map_tail = make_map(4.5, 3.0, 0.0, 0.0, 3.0);
+        let mut cfg_tail_off = base_cfg.clone();
+        cfg_tail_off.keep_tail = false;
+        assert_mka_pipe_matches_disk_s16le_bit_exact(
+            "scenario5a_keep_tail_false",
+            &donor_disk_wav,
+            &donor_mka,
+            sr,
+            channels,
+            &map_tail,
+            &cfg_tail_off,
+        );
+        let mut cfg_tail_on = base_cfg.clone();
+        cfg_tail_on.keep_tail = true;
+        assert_mka_pipe_matches_disk_s16le_bit_exact(
+            "scenario5b_keep_tail_true",
+            &donor_disk_wav,
+            &donor_mka,
+            sr,
+            channels,
+            &map_tail,
+            &cfg_tail_on,
+        );
+
+        // Verify `remove_source_after = true` deletes `.mka` immediately after Opus 5.1 encode.
+        let disposable_mka = dir.path().join("disposable_dub.mka");
+        std::fs::copy(&donor_mka, &disposable_mka).expect("copy disposable mka");
+        assert!(disposable_mka.exists());
+        let mut cfg_opus = base_cfg.clone();
+        cfg_opus.direct_encode = Some(DirectEncodeConfig {
+            codec: DubCodec::Opus,
+            bitrate_override_kbps: None, // auto 256k for 5.1
+            opus_complexity: 0,
+            audio_filter: None,
+        });
+        let out_dir = dir.path().join("opus_out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let synced = apply_to_dubs_direct_pipe(
+            &[DirectPipeDubTrack {
+                donor_index: 2,
+                source_path: disposable_mka.clone(),
+                stream_index: 0,
+                sample_rate: sr,
+                channels,
+                remove_source_after: true,
+            }],
+            &map_zero,
+            &out_dir,
+            &cfg_opus,
+            None,
+            false,
+            Some(2),
+            &NullReporter,
+        )
+        .expect("Opus 5.1 direct pipe encode");
+        assert_eq!(synced.len(), 1);
+        assert!(synced[0].pre_encoded);
+        assert!(synced[0].wav.exists());
+        assert!(
+            !disposable_mka.exists(),
+            "local .mka cache must be deleted immediately after track finishes encoding"
         );
     }
 }

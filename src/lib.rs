@@ -52,6 +52,48 @@ impl AnchorPcm {
     }
 }
 
+/// Compressed local `.mka` cache of one donor dub track stream-copied (`-c:a copy`)
+/// during single-pass `[2/7]` extraction inside `$TMPDIR`.
+#[derive(Debug, Clone)]
+struct CachedMkaDub {
+    donor_index: u32,
+    mka_path: PathBuf,
+    sample_rate: u32,
+    channels: u16,
+}
+
+/// Donor dub track representation carried from `[2/7]`–`[3/7]` into `[6/7]`.
+enum PreparedDubs {
+    /// Compressed `.mka` stream-copy caches in `$TMPDIR` (~85–92% smaller than
+    /// raw PCM WAV, 0% dub decode CPU in `[2/7]`).
+    CachedMka(Vec<CachedMkaDub>),
+    /// Fallback raw PCM WAVs (`RawS16Le`/`F32Le`) when a stream cannot be copied
+    /// into `.mka` via `-c:a copy` or after on-demand multi-segment extraction.
+    ExtractedWav(Vec<ExtractedDub>),
+}
+
+impl PreparedDubs {
+    fn len(&self) -> usize {
+        match self {
+            Self::CachedMka(v) => v.len(),
+            Self::ExtractedWav(v) => v.len(),
+        }
+    }
+
+    fn as_cleanup_dubs(&self) -> Vec<ExtractedDub> {
+        match self {
+            Self::CachedMka(v) => v
+                .iter()
+                .map(|c| ExtractedDub {
+                    donor_index: c.donor_index,
+                    wav: c.mka_path.clone(),
+                })
+                .collect(),
+            Self::ExtractedWav(v) => v.clone(),
+        }
+    }
+}
+
 /// Initialise `tracing-subscriber` with `RUST_LOG`-compatible filtering.
 /// Both binaries call this at startup; idempotent enough that a second call from a
 /// test harness simply errors silently.
@@ -75,8 +117,9 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
 
     // Validate codec × donor channel count before doing any work. Catches
     // "ac3 + 7.1 source" upfront so a config typo fails in <1 s instead of
-    // after a 30-minute pipeline run.
-    validate_codec_against_channels(&cfg).context("output codec validation failed")?;
+    // after a 30-minute pipeline run. Reuse the probed stream list in [2/7].
+    let donor_audio_streams =
+        validate_codec_against_channels(&cfg).context("output codec validation failed")?;
     // Validate explicit donor subtitle picks (existence + non-image-based).
     validate_donor_subs(&cfg).context("donor subtitle validation failed")?;
 
@@ -121,7 +164,9 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         )),
     });
     let (anchors, pre_extracted_dubs) =
-        match extract_anchors_and_maybe_dubs(&cfg, &workspace).context("anchor extraction failed") {
+        match extract_anchors_and_maybe_dubs(&cfg, &workspace, &donor_audio_streams)
+            .context("anchor extraction failed")
+        {
             Ok(pair) => pair,
             Err(e) => {
                 reporter.emit(PipelineEvent::PhaseFailed {
@@ -135,12 +180,17 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         master_samples = anchors.master_samples.len(),
         donor_samples = anchors.donor_samples.len(),
         sample_rate = anchors.sample_rate,
-        single_pass_dubs = pre_extracted_dubs.as_ref().map(Vec::len).unwrap_or(0),
+        single_pass_dubs = pre_extracted_dubs.as_ref().map(PreparedDubs::len).unwrap_or(0),
         "anchors extracted via parallel s16le pipes"
     );
-    let anchor_summary = pre_extracted_dubs
-        .as_ref()
-        .map(|d| format!("single-pass donor demux (+{} dub track(s))", d.len()));
+    let anchor_summary = pre_extracted_dubs.as_ref().map(|d| match d {
+        PreparedDubs::CachedMka(v) => {
+            format!("single-pass donor demux (+{} .mka cache(s))", v.len())
+        }
+        PreparedDubs::ExtractedWav(v) => {
+            format!("single-pass donor demux (+{} dub track(s))", v.len())
+        }
+    });
     reporter.emit(PipelineEvent::PhaseFinished {
         id: PhaseId::ExtractAnchors,
         summary: anchor_summary,
@@ -155,15 +205,19 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
     let mut dubs = match pre_extracted_dubs {
         Some(pre) => {
             let total = pre.len().max(1);
+            let mode = match &pre {
+                PreparedDubs::CachedMka(_) => "single-pass .mka cache",
+                PreparedDubs::ExtractedWav(_) => "single-pass WAV",
+            };
             reporter.emit(PipelineEvent::PhaseProgress {
                 id: PhaseId::ExtractDubs,
                 fraction: 1.0,
-                detail: Some(format!("{}/{total} tracks (single-pass)", pre.len())),
+                detail: Some(format!("{}/{total} tracks ({mode})", pre.len())),
             });
             pre
         }
         None => match extract_dubs(&cfg, &workspace, reporter).context("dub extraction failed") {
-            Ok(d) => d,
+            Ok(d) => PreparedDubs::ExtractedWav(d),
             Err(e) => {
                 reporter.emit(PipelineEvent::PhaseFailed {
                     id: PhaseId::ExtractDubs,
@@ -248,14 +302,16 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
     };
     if let Some(est) = detected_drift {
         fps_info.stretch_ratio = Some(est.ratio);
-        if let Err(e) = run_dubs_fps_adjust(&cfg, &mut dubs, &workspace, reporter, est.ratio)
-            .context("post-correlation dub FPS drift adjustment failed")
-        {
-            reporter.emit(PipelineEvent::PhaseFailed {
-                id: PhaseId::Correlate,
-                error: format!("{e:#}"),
-            });
-            return Err(e);
+        if let PreparedDubs::ExtractedWav(ref mut wavs) = dubs {
+            if let Err(e) = run_dubs_fps_adjust(&cfg, wavs, &workspace, reporter, est.ratio)
+                .context("post-correlation dub FPS drift adjustment failed")
+            {
+                reporter.emit(PipelineEvent::PhaseFailed {
+                    id: PhaseId::Correlate,
+                    error: format!("{e:#}"),
+                });
+                return Err(e);
+            }
         }
     }
     log_offset_map(&offset_map, cfg.keep_tail);
@@ -308,24 +364,142 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             audio_filter: None,
         }),
     };
-    let synced = match sync::apply_to_dubs(
-        &dubs,
-        &offset_map,
-        &master_silences,
-        workspace.path(),
-        &splice_cfg,
-        reporter,
-    )
-    .context("sync application failed")
-    {
-        Ok(s) => s,
-        Err(e) => {
-            reporter.emit(PipelineEvent::PhaseFailed {
-                id: PhaseId::Splice,
-                error: format!("{e:#}"),
-            });
-            return Err(e);
+    let synced = match &dubs {
+        PreparedDubs::CachedMka(cached) if offset_map.segments.len() == 1 => {
+            // Fast-Path (`Segments == 1`): decode local `$TMPDIR/donor_dub_<track>.mka`
+            // from `t = 0` via `DonorDubPipe` in 64 KiB chunks directly into `PipeAudioEncoder`,
+            // running decode and encode in parallel across separate CPU cores with 0 PCM WAV on disk.
+            let pipe_tracks: Vec<sync::DirectPipeDubTrack> = cached
+                .iter()
+                .map(|c| sync::DirectPipeDubTrack {
+                    donor_index: c.donor_index,
+                    source_path: c.mka_path.clone(),
+                    stream_index: 0,
+                    sample_rate: c.sample_rate,
+                    channels: c.channels,
+                    remove_source_after: !cfg.keep_temp,
+                })
+                .collect();
+            let decode_threads = cfg
+                .threads
+                .map(|n| (n as u32).clamp(1, 4))
+                .or(Some(2));
+            match sync::apply_to_dubs_direct_pipe(
+                &pipe_tracks,
+                &offset_map,
+                workspace.path(),
+                &splice_cfg,
+                fps_info.stretch_ratio,
+                cfg.keep_pitch,
+                decode_threads,
+                reporter,
+            )
+            .context("sync application failed (local pipe fast-path)")
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    reporter.emit(PipelineEvent::PhaseFailed {
+                        id: PhaseId::Splice,
+                        error: format!("{e:#}"),
+                    });
+                    return Err(e);
+                }
+            }
         }
+        PreparedDubs::CachedMka(cached) => {
+            // Multi-segment fallback (`Segments > 1`, e.g. Continuum + `--smooth-gaps`):
+            // materialize temporary PCM WAVs on demand from the fast local `.mka` cache
+            // (never re-reading the giant donor MKV over FUSE!), remove each `.mka` right
+            // after extraction, and run the exact multi-segment splicer unchanged.
+            let dub_pcm = ffmpeg::DubPcmFormat::for_codec(cfg.dub_codec);
+            let mut extracted = Vec::with_capacity(cached.len());
+            for c in cached {
+                let wav_path = workspace.child(&format!("donor_dub_{}.wav", c.donor_index));
+                let audio_filter = fps_info.stretch_ratio.map(|ratio| {
+                    let method = ffmpeg::select_fps_adjust_method(ratio, cfg.keep_pitch);
+                    ffmpeg::build_fps_audio_filter(c.sample_rate, ratio, method, None)
+                });
+                tracing::info!(
+                    track = c.donor_index,
+                    src = %c.mka_path.display(),
+                    out = %wav_path.display(),
+                    segments = offset_map.segments.len(),
+                    pcm = dub_pcm.ffmpeg_codec(),
+                    fps_filter = ?audio_filter,
+                    "materializing local PCM WAV from .mka cache for multi-segment splice"
+                );
+                if let Err(e) = ffmpeg::extract_dub_with_filter(
+                    &c.mka_path,
+                    0,
+                    &wav_path,
+                    Some(4),
+                    dub_pcm,
+                    audio_filter.as_deref(),
+                )
+                .with_context(|| {
+                    format!(
+                        "extract local PCM WAV from .mka cache for track {}",
+                        c.donor_index
+                    )
+                }) {
+                    reporter.emit(PipelineEvent::PhaseFailed {
+                        id: PhaseId::Splice,
+                        error: format!("{e:#}"),
+                    });
+                    return Err(e);
+                }
+                if !cfg.keep_temp {
+                    let _ = std::fs::remove_file(&c.mka_path);
+                }
+                extracted.push(ExtractedDub {
+                    donor_index: c.donor_index,
+                    wav: wav_path,
+                });
+            }
+            dubs = PreparedDubs::ExtractedWav(extracted);
+            let wavs = match &dubs {
+                PreparedDubs::ExtractedWav(v) => v.as_slice(),
+                PreparedDubs::CachedMka(_) => unreachable!(),
+            };
+            match sync::apply_to_dubs(
+                wavs,
+                &offset_map,
+                &master_silences,
+                workspace.path(),
+                &splice_cfg,
+                reporter,
+            )
+            .context("sync application failed")
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    reporter.emit(PipelineEvent::PhaseFailed {
+                        id: PhaseId::Splice,
+                        error: format!("{e:#}"),
+                    });
+                    return Err(e);
+                }
+            }
+        }
+        PreparedDubs::ExtractedWav(wavs) => match sync::apply_to_dubs(
+            wavs,
+            &offset_map,
+            &master_silences,
+            workspace.path(),
+            &splice_cfg,
+            reporter,
+        )
+        .context("sync application failed")
+        {
+            Ok(s) => s,
+            Err(e) => {
+                reporter.emit(PipelineEvent::PhaseFailed {
+                    id: PhaseId::Splice,
+                    error: format!("{e:#}"),
+                });
+                return Err(e);
+            }
+        },
     };
     tracing::info!(count = synced.len(), "dubs synced");
     reporter.emit(PipelineEvent::PhaseFinished {
@@ -333,15 +507,15 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         summary: Some(format!("{} track(s)", synced.len())),
     });
 
-    // Free heavy intermediate WAVs extracted in [1/7]–[5/7] before spawning the
-    // [7/7] FFmpeg remux so hundreds of MiB of Android kernel page cache are
-    // immediately available for the final MKV mux. Anchors were streamed via
-    // s16le pipes (no anchor WAVs on disk), so only donor dub WAVs remain.
+    // Free any remaining intermediate WAVs / `.mka` caches before spawning the
+    // [7/7] FFmpeg remux so Android kernel page cache is immediately available
+    // for the final MKV mux.
     let no_anchor_wavs = ExtractedAnchors {
         master_anchor_wav: PathBuf::new(),
         donor_anchor_wav: PathBuf::new(),
     };
-    cleanup_intermediate_wavs_before_remux(&no_anchor_wavs, &dubs, &synced, cfg.keep_temp);
+    let cleanup_dubs = dubs.as_cleanup_dubs();
+    cleanup_intermediate_wavs_before_remux(&no_anchor_wavs, &cleanup_dubs, &synced, cfg.keep_temp);
 
     let total_duration_s = offset_map.master_duration_s as f64;
     reporter.emit(PipelineEvent::PhaseStarted {
@@ -525,7 +699,7 @@ fn build_run_summary(
 /// has more channels than the codec can carry (ffmpeg caps both at 6). The
 /// error message names the offending track and suggests `flac`, which always
 /// preserves the full layout.
-fn validate_codec_against_channels(cfg: &RunConfig) -> Result<()> {
+fn validate_codec_against_channels(cfg: &RunConfig) -> Result<Vec<ffprobe::AudioStream>> {
     let max = cfg.dub_codec.max_channels();
     let donor_streams = ffprobe::list_audio_streams(&cfg.donor_file)?;
     for &idx in &cfg.donor_dub_tracks {
@@ -542,7 +716,7 @@ fn validate_codec_against_channels(cfg: &RunConfig) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(donor_streams)
 }
 
 /// Pre-pipeline guard for `--include-donor-subs <IDX[,IDX...]>` (Phase C of
@@ -1032,10 +1206,34 @@ fn build_offset_map(
     Ok((map, master_silences, detected_drift, master_anchor_windows))
 }
 
+fn resolve_cached_mka_track_meta(
+    donor_index: u32,
+    mka_path: &std::path::Path,
+    donor_streams: &[ffprobe::AudioStream],
+) -> Option<(u32, u16)> {
+    let from_donor = donor_streams.iter().find(|s| s.index == donor_index).and_then(|s| {
+        let sr = s.sample_rate.trim().parse::<u32>().ok().filter(|&v| v > 0)?;
+        let ch = u16::try_from(s.channels).ok().filter(|&v| v > 0)?;
+        Some((sr, ch))
+    });
+    if from_donor.is_some() {
+        return from_donor;
+    }
+    ffprobe::list_audio_streams(mka_path)
+        .ok()
+        .and_then(|streams| streams.into_iter().next())
+        .and_then(|s| {
+            let sr = s.sample_rate.trim().parse::<u32>().ok().filter(|&v| v > 0)?;
+            let ch = u16::try_from(s.channels).ok().filter(|&v| v > 0)?;
+            Some((sr, ch))
+        })
+}
+
 fn extract_anchors_and_maybe_dubs(
     cfg: &RunConfig,
     ws: &Workspace,
-) -> Result<(AnchorPcm, Option<Vec<ExtractedDub>>)> {
+    donor_streams: &[ffprobe::AudioStream],
+) -> Result<(AnchorPcm, Option<PreparedDubs>)> {
     // Lightweight duration probes let each pipe reader pre-allocate Vec<f32> to its
     // final capacity in one shot, eliminating 2x doubling reallocations on 168 MiB buffers.
     let (master_est_dur_s, donor_est_dur_s) = std::thread::scope(|scope| {
@@ -1044,9 +1242,10 @@ fn extract_anchors_and_maybe_dubs(
         (m.join().unwrap_or(None), d.join().unwrap_or(None))
     });
 
-    // Extract master anchor and donor (single-pass s16le anchor pipe + dub WAVs)
-    // concurrently on two distinct input MKVs using `-threads 2` each to share ARM64
-    // cores cleanly with zero temporary anchor WAVs written to disk.
+    // Extract master anchor and donor (single-pass s16le anchor pipe + compressed
+    // `.mka` `-c:a copy` dub caches) concurrently on two distinct input MKVs using
+    // `-threads 2` each to share ARM64 cores cleanly with zero temporary anchor WAVs
+    // and zero giant raw PCM dub WAVs written to disk.
     let (master_res, donor_res) = std::thread::scope(|scope| {
         let master_handle = scope.spawn(move || -> Result<Vec<f32>> {
             tracing::info!(
@@ -1065,8 +1264,80 @@ fn extract_anchors_and_maybe_dubs(
             .context("extract master anchor via s16le pipe")
         });
 
-        let donor_handle = scope.spawn(move || -> Result<(Vec<f32>, Option<Vec<ExtractedDub>>)> {
+        let donor_handle = scope.spawn(move || -> Result<(Vec<f32>, Option<PreparedDubs>)> {
             if !cfg.donor_dub_tracks.is_empty() {
+                let mka_targets: Vec<(u32, PathBuf)> = cfg
+                    .donor_dub_tracks
+                    .iter()
+                    .map(|&idx| (idx, ws.child(&format!("donor_dub_{idx}.mka"))))
+                    .collect();
+                let mka_outputs: Vec<ffmpeg::DonorDubOutput<'_>> = mka_targets
+                    .iter()
+                    .map(|(idx, path)| ffmpeg::DonorDubOutput {
+                        stream_index: *idx,
+                        out_path: path.as_path(),
+                    })
+                    .collect();
+
+                match ffmpeg::extract_donor_single_pass_pipe_copy_mka(
+                    &cfg.donor_file,
+                    cfg.donor_anchor_track,
+                    cfg.anchor_rate,
+                    &mka_outputs,
+                    Some(2),
+                    donor_est_dur_s,
+                ) {
+                    Ok(donor_samples) => {
+                        let mut cached = Vec::with_capacity(mka_targets.len());
+                        let mut total_mka_bytes = 0u64;
+                        let mut meta_ok = true;
+                        for (donor_index, mka_path) in &mka_targets {
+                            if let Some((sample_rate, channels)) = resolve_cached_mka_track_meta(
+                                *donor_index,
+                                mka_path,
+                                donor_streams,
+                            ) {
+                                total_mka_bytes +=
+                                    std::fs::metadata(mka_path).map(|m| m.len()).unwrap_or(0);
+                                cached.push(CachedMkaDub {
+                                    donor_index: *donor_index,
+                                    mka_path: mka_path.clone(),
+                                    sample_rate,
+                                    channels,
+                                });
+                            } else {
+                                meta_ok = false;
+                                break;
+                            }
+                        }
+                        if meta_ok {
+                            tracing::info!(
+                                tracks = cached.len(),
+                                mka_mib = format!("{:.2}", total_mka_bytes as f64 / (1024.0 * 1024.0)),
+                                "cached compressed donor dub stream(s) as local .mka (-c:a copy)"
+                            );
+                            return Ok((donor_samples, Some(PreparedDubs::CachedMka(cached))));
+                        }
+                        tracing::warn!(
+                            "failed to resolve audio metadata for .mka cache — falling back to PCM WAV extraction"
+                        );
+                        for (_, path) in &mka_targets {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        return Ok((donor_samples, None));
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "single-pass .mka stream copy failed — falling back to PCM WAV extraction"
+                        );
+                        for (_, path) in &mka_targets {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
+                }
+
+                // Transparent fallback: single-pass PCM WAV extraction (`RawS16Le`/`F32Le`).
                 let dub_targets: Vec<(u32, PathBuf)> = cfg
                     .donor_dub_tracks
                     .iter()
@@ -1092,17 +1363,17 @@ fn extract_anchors_and_maybe_dubs(
                 ) {
                     Ok(donor_samples) => Ok((
                         donor_samples,
-                        Some(
+                        Some(PreparedDubs::ExtractedWav(
                             dub_targets
                                 .into_iter()
                                 .map(|(donor_index, wav)| ExtractedDub { donor_index, wav })
                                 .collect(),
-                        ),
+                        )),
                     )),
                     Err(e) => {
                         tracing::warn!(
                             error = %e,
-                            "single-pass donor pipe extraction failed — falling back to standalone anchor pipe + sequential dubs"
+                            "single-pass donor WAV fallback failed — falling back to standalone anchor pipe + sequential dubs"
                         );
                         for (_, path) in &dub_targets {
                             let _ = std::fs::remove_file(path);
@@ -1333,7 +1604,7 @@ fn emit_fps_skip(reporter: &dyn ProgressReporter, title: &str, summary: &str) {
 fn fps_normalize_donor(
     cfg: &RunConfig,
     anchors: &mut AnchorPcm,
-    dubs: &mut [ExtractedDub],
+    dubs: &mut PreparedDubs,
     workspace: &Workspace,
     reporter: &dyn ProgressReporter,
 ) -> Result<FpsInfo> {
@@ -1477,17 +1748,12 @@ fn fps_normalize_donor(
 fn run_donor_stretch(
     cfg: &RunConfig,
     anchors: &mut AnchorPcm,
-    dubs: &mut [ExtractedDub],
+    dubs: &mut PreparedDubs,
     workspace: &Workspace,
     reporter: &dyn ProgressReporter,
     ratio: f64,
     title: String,
 ) -> Result<ffmpeg::FpsAdjustMethod> {
-    let stretched_dir = workspace.child("stretched");
-    if !stretched_dir.exists() {
-        std::fs::create_dir_all(&stretched_dir).context("create stretched workspace dir")?;
-    }
-
     struct Job {
         in_path: PathBuf,
         out_path: PathBuf,
@@ -1495,25 +1761,32 @@ fn run_donor_stretch(
     }
 
     let anchor_in_dur_s = anchors.donor_duration_s();
-    let mut jobs: Vec<Job> = Vec::with_capacity(dubs.len());
+    let mut jobs: Vec<Job> = Vec::new();
     let mut total_in_duration_s: f64 = anchor_in_dur_s;
 
-    for dub in dubs.iter() {
-        let info = audio::wav::probe_frames(&dub.wav)
-            .with_context(|| format!("probe WAV {}", dub.wav.display()))?;
-        let in_dur_s = info.frames as f64 / info.sample_rate.max(1) as f64;
-        let stem = dub
-            .wav
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("stretched");
-        let out_path = stretched_dir.join(format!("{stem}_stretched.wav"));
-        jobs.push(Job {
-            in_path: dub.wav.clone(),
-            out_path,
-            in_dur_s,
-        });
-        total_in_duration_s += in_dur_s;
+    if let PreparedDubs::ExtractedWav(ref wavs) = dubs {
+        let stretched_dir = workspace.child("stretched");
+        if !stretched_dir.exists() {
+            std::fs::create_dir_all(&stretched_dir).context("create stretched workspace dir")?;
+        }
+        jobs.reserve(wavs.len());
+        for dub in wavs.iter() {
+            let info = audio::wav::probe_frames(&dub.wav)
+                .with_context(|| format!("probe WAV {}", dub.wav.display()))?;
+            let in_dur_s = info.frames as f64 / info.sample_rate.max(1) as f64;
+            let stem = dub
+                .wav
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("stretched");
+            let out_path = stretched_dir.join(format!("{stem}_stretched.wav"));
+            jobs.push(Job {
+                in_path: dub.wav.clone(),
+                out_path,
+                in_dur_s,
+            });
+            total_in_duration_s += in_dur_s;
+        }
     }
 
     let method = ffmpeg::select_fps_adjust_method(ratio, cfg.keep_pitch);
@@ -1606,8 +1879,10 @@ fn run_donor_stretch(
         }
     }
 
-    for (dub, job) in dubs.iter_mut().zip(jobs.iter()) {
-        dub.wav = job.out_path.clone();
+    if let PreparedDubs::ExtractedWav(ref mut wavs) = dubs {
+        for (dub, job) in wavs.iter_mut().zip(jobs.iter()) {
+            dub.wav = job.out_path.clone();
+        }
     }
 
     if !cfg.keep_temp {
