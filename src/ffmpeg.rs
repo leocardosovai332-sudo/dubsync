@@ -1,4 +1,4 @@
-use crate::audio::wav::PcmBlockSink;
+use crate::audio::wav::{PcmBlockSink, PcmFrameSource};
 use crate::cli::DubCodec;
 use crate::error::{DubsyncError, Result};
 use crate::sync::SyncedDub;
@@ -2741,6 +2741,520 @@ impl Drop for DonorDubPipe {
     }
 }
 
+/// Hard safety ceiling (`16 MiB`) for [`WindowedDonorPipe`]'s sliding PCM ring buffer
+/// per audio track. Tracks are processed sequentially in `[6/7]`, keeping peak RSS
+/// strictly bounded on RAM-constrained ARM64 / Termux devices.
+pub const MAX_DONOR_WINDOW_BYTES: usize = 16 * 1024 * 1024;
+
+/// Minimum ring buffer allocation (`256 KiB`) for [`WindowedDonorPipe`].
+pub const MIN_DONOR_WINDOW_BYTES: usize = 256 * 1024;
+
+/// Frame-aligned sliding-window ring buffer over [`DonorDubPipe`].
+///
+/// Decodes `$TMPDIR/donor_dub_<track>.mka` continuously from `t = 0` (NEVER passing
+/// `-ss` to FFmpeg, guaranteeing sample-exact alignment across AAC/AC3/EAC3/Opus)
+/// with support for `pcm_s16le`, `pcm_f32le`, and optional FPS `-af` filters.
+///
+/// Supports:
+/// - Random-access reads within the retained `[buffered_start_frame .. buffered_end_frame)`
+///   window (`read_frames_into`, `read_raw_frames_into`, `copy_raw_frames_to`),
+/// - Monotonic eviction & fast-forward skipping (`set_min_retain_frame`),
+/// - Bounded lookahead preloading (`ensure_buffered_until`) capped at `<= 16 MiB`.
+pub struct WindowedDonorPipe {
+    pipe: DonorDubPipe,
+    ring: Vec<u8>,
+    cap_frames: usize,
+    head_slot: usize,
+    len_frames: usize,
+    buf_start_frame: u64,
+    pipe_pos_frame: u64,
+    min_retain_frame: u64,
+    scratch: Vec<u8>,
+    eof_total_frames: Option<u64>,
+}
+
+impl WindowedDonorPipe {
+    /// Wrap a newly spawned [`DonorDubPipe`] (positioned at frame `0`) in a
+    /// frame-aligned sliding ring buffer of `window_bytes` (clamped to
+    /// `[MIN_DONOR_WINDOW_BYTES, MAX_DONOR_WINDOW_BYTES]`).
+    pub fn new(pipe: DonorDubPipe, window_bytes: usize) -> Self {
+        let clamped_bytes = window_bytes.clamp(MIN_DONOR_WINDOW_BYTES, MAX_DONOR_WINDOW_BYTES);
+        let frame_bytes = pipe.frame_bytes().max(1);
+        let cap_frames = (clamped_bytes / frame_bytes).max(1);
+        let ring_bytes = cap_frames * frame_bytes;
+        Self {
+            pipe,
+            ring: vec![0u8; ring_bytes],
+            cap_frames,
+            head_slot: 0,
+            len_frames: 0,
+            buf_start_frame: 0,
+            pipe_pos_frame: 0,
+            min_retain_frame: 0,
+            scratch: vec![0u8; DONOR_DUB_PIPE_BUF_BYTES],
+            eof_total_frames: None,
+        }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.pipe.sample_rate()
+    }
+
+    pub fn channels(&self) -> usize {
+        self.pipe.channels()
+    }
+
+    pub fn pcm_format(&self) -> DubPcmFormat {
+        self.pipe.pcm_format()
+    }
+
+    pub fn frame_bytes(&self) -> usize {
+        self.pipe.frame_bytes()
+    }
+
+    pub fn capacity_frames(&self) -> usize {
+        self.cap_frames
+    }
+
+    pub fn capacity_bytes(&self) -> usize {
+        self.cap_frames * self.pipe.frame_bytes()
+    }
+
+    pub fn buffered_start_frame(&self) -> u64 {
+        self.buf_start_frame
+    }
+
+    pub fn buffered_end_frame(&self) -> u64 {
+        self.pipe_pos_frame
+    }
+
+    pub fn min_retain_frame(&self) -> u64 {
+        self.min_retain_frame
+    }
+
+    pub fn eof_total_frames(&self) -> Option<u64> {
+        self.eof_total_frames
+    }
+
+    pub fn hit_eof(&self) -> bool {
+        self.eof_total_frames.is_some() || self.pipe.hit_eof()
+    }
+
+    /// Advance the monotonic retention floor to `frame` and immediately discard
+    /// any buffered frames strictly earlier than `self.min_retain_frame`.
+    pub fn set_min_retain_frame(&mut self, frame: u64) {
+        if frame > self.min_retain_frame {
+            self.min_retain_frame = frame;
+        }
+        self.discard_below_min_retain();
+    }
+
+    /// Alias for [`Self::set_min_retain_frame`].
+    pub fn discard_before(&mut self, frame: u64) {
+        self.set_min_retain_frame(frame);
+    }
+
+    fn discard_below_min_retain(&mut self) {
+        if self.buf_start_frame < self.min_retain_frame {
+            let drop_n = (self.min_retain_frame - self.buf_start_frame)
+                .min(self.len_frames as u64) as usize;
+            if drop_n > 0 {
+                self.head_slot = (self.head_slot + drop_n) % self.cap_frames;
+                self.len_frames -= drop_n;
+                self.buf_start_frame += drop_n as u64;
+            }
+            if self.len_frames == 0 {
+                self.head_slot = 0;
+                self.buf_start_frame = self.pipe_pos_frame;
+            }
+        }
+    }
+
+    /// Ensure all donor frames up to `end_frame` (or until EOF) are loaded in the
+    /// ring buffer without evicting any frame `>= self.min_retain_frame`.
+    ///
+    /// Frames strictly earlier than `self.min_retain_frame` are fast-skipped straight
+    /// from the pipe without touching the ring buffer. Returns
+    /// [`DubsyncError::DonorWindowExceeded`] if retaining `[min_retain_frame .. end_frame)`
+    /// would exceed `self.cap_frames`.
+    pub fn ensure_buffered_until(&mut self, end_frame: u64) -> Result<()> {
+        self.discard_below_min_retain();
+        if self.eof_total_frames.is_some() || end_frame <= self.pipe_pos_frame {
+            return Ok(());
+        }
+
+        // Fast-skip frames strictly before `min_retain_frame` directly from the pipe.
+        if self.min_retain_frame > self.pipe_pos_frame {
+            debug_assert_eq!(self.len_frames, 0);
+            let skip_target = self.min_retain_frame.min(end_frame);
+            let to_skip = skip_target - self.pipe_pos_frame;
+            let skipped = self.pipe.skip_frames(to_skip, &mut self.scratch)?;
+            self.pipe_pos_frame += skipped;
+            self.head_slot = 0;
+            self.buf_start_frame = self.pipe_pos_frame;
+            if skipped < to_skip || self.pipe.hit_eof() {
+                self.eof_total_frames = Some(self.pipe_pos_frame);
+                return Ok(());
+            }
+            if self.pipe_pos_frame >= end_frame {
+                return Ok(());
+            }
+        }
+
+        let need = end_frame - self.pipe_pos_frame;
+        if need > (self.cap_frames - self.len_frames) as u64 {
+            return Err(DubsyncError::DonorWindowExceeded {
+                reason: format!(
+                    "cannot retain donor frames [{}..{}) ({} frames) within {} frame ({:.2} MiB) ring buffer",
+                    self.buf_start_frame,
+                    end_frame,
+                    end_frame.saturating_sub(self.buf_start_frame),
+                    self.cap_frames,
+                    self.capacity_bytes() as f64 / (1024.0 * 1024.0)
+                ),
+            });
+        }
+
+        let frame_bytes = self.pipe.frame_bytes();
+        while self.pipe_pos_frame < end_frame && self.eof_total_frames.is_none() {
+            let rem = (end_frame - self.pipe_pos_frame) as usize;
+            let tail_slot = (self.head_slot + self.len_frames) % self.cap_frames;
+            let contig_free = (self.cap_frames - self.len_frames).min(self.cap_frames - tail_slot);
+            let want = rem.min(contig_free);
+            let byte_lo = tail_slot * frame_bytes;
+            let byte_hi = byte_lo + want * frame_bytes;
+            let got = self
+                .pipe
+                .read_frames_raw(&mut self.ring[byte_lo..byte_hi], want)?;
+            if got == 0 {
+                self.eof_total_frames = Some(self.pipe_pos_frame);
+                break;
+            }
+            self.len_frames += got;
+            self.pipe_pos_frame += got as u64;
+            if got < want && self.pipe.hit_eof() {
+                self.eof_total_frames = Some(self.pipe_pos_frame);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the 1 or 2 contiguous raw byte slices in `self.ring` covering the
+    /// already-buffered frame range `[start_frame .. start_frame + frame_count)`.
+    fn ring_slices(&self, start_frame: u64, frame_count: usize) -> (&[u8], &[u8]) {
+        if frame_count == 0 {
+            return (&[], &[]);
+        }
+        let frame_bytes = self.pipe.frame_bytes();
+        let rel = (start_frame - self.buf_start_frame) as usize;
+        let first_slot = (self.head_slot + rel) % self.cap_frames;
+        let first_frames = frame_count.min(self.cap_frames - first_slot);
+        let second_frames = frame_count - first_frames;
+        let s1 = &self.ring[first_slot * frame_bytes..(first_slot + first_frames) * frame_bytes];
+        let s2 = if second_frames > 0 {
+            &self.ring[..second_frames * frame_bytes]
+        } else {
+            &[]
+        };
+        (s1, s2)
+    }
+
+    /// Convert raw interleaved PCM bytes (`s16le` or `f32le`) into `dst`, using the
+    /// exact bit-identical scaling (`S16_TO_F32_SCALE`) as `WavStreamReader`.
+    #[inline]
+    fn decode_raw_bytes_into_f32(pcm_format: DubPcmFormat, raw: &[u8], dst: &mut [f32]) {
+        match pcm_format {
+            DubPcmFormat::S16Le => {
+                for (slot, b) in dst.iter_mut().zip(raw.chunks_exact(2)) {
+                    *slot = i16::from_le_bytes([b[0], b[1]]) as f32 * S16_TO_F32_SCALE;
+                }
+            }
+            DubPcmFormat::F32Le => {
+                for (slot, b) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+                    *slot = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+        }
+    }
+
+    /// Read `frame_count` interleaved frames starting at `start_frame` into `dst`
+    /// (`dst.len() == frame_count * channels`), zero-filling frames `< 0` or past EOF —
+    /// 100% bit-identical to [`crate::audio::wav::WavStreamReader::read_frames_into`].
+    pub fn read_frames_into(
+        &mut self,
+        start_frame: i64,
+        frame_count: usize,
+        dst: &mut Vec<f32>,
+    ) -> Result<()> {
+        let channels = self.channels();
+        let total_samples = frame_count * channels;
+        if dst.len() != total_samples {
+            dst.resize(total_samples, 0.0_f32);
+        }
+        if frame_count == 0 {
+            return Ok(());
+        }
+
+        let req_start = start_frame;
+        let req_end = start_frame.saturating_add(frame_count as i64);
+        if req_end <= 0 {
+            dst.fill(0.0_f32);
+            return Ok(());
+        }
+
+        let avail_req_start = req_start.max(0) as u64;
+        let avail_req_end = req_end as u64;
+
+        let floor = self.buf_start_frame.max(self.min_retain_frame);
+        if avail_req_start < floor {
+            return Err(DubsyncError::DonorWindowExceeded {
+                reason: format!(
+                    "requested donor frame {} is behind retention floor {} (buffered starts at {})",
+                    avail_req_start, floor, self.buf_start_frame
+                ),
+            });
+        }
+
+        self.ensure_buffered_until(avail_req_end)?;
+
+        let avail_end = avail_req_end.min(self.pipe_pos_frame);
+        if avail_end <= avail_req_start {
+            dst.fill(0.0_f32);
+            return Ok(());
+        }
+
+        let dst_frame_offset = (avail_req_start as i64 - req_start) as usize;
+        let read_frames = (avail_end - avail_req_start) as usize;
+        let lead_samples = dst_frame_offset * channels;
+        let body_end_samples = (dst_frame_offset + read_frames) * channels;
+        if lead_samples > 0 {
+            dst[..lead_samples].fill(0.0_f32);
+        }
+        if body_end_samples < total_samples {
+            dst[body_end_samples..].fill(0.0_f32);
+        }
+
+        let pcm_format = self.pcm_format();
+        let (s1, s2) = self.ring_slices(avail_req_start, read_frames);
+        let first_samples = (s1.len() / self.frame_bytes()) * channels;
+        let target = &mut dst[lead_samples..body_end_samples];
+        Self::decode_raw_bytes_into_f32(pcm_format, s1, &mut target[..first_samples]);
+        if !s2.is_empty() {
+            Self::decode_raw_bytes_into_f32(pcm_format, s2, &mut target[first_samples..]);
+        }
+        Ok(())
+    }
+
+    /// Snapshot up to `frame_count` raw in-bounds PCM bytes starting at `start_frame`
+    /// into `dst` (returning the actual number of frames copied, `< frame_count` only
+    /// on EOF). Used to pin tiny `<= 150 ms` crossfade tails across huge commercial breaks.
+    pub fn read_raw_frames_into(
+        &mut self,
+        start_frame: u64,
+        frame_count: usize,
+        dst: &mut Vec<u8>,
+    ) -> Result<usize> {
+        dst.clear();
+        if frame_count == 0 {
+            return Ok(0);
+        }
+        let floor = self.buf_start_frame.max(self.min_retain_frame);
+        if start_frame < floor {
+            return Err(DubsyncError::DonorWindowExceeded {
+                reason: format!(
+                    "requested raw donor frame {} is behind retention floor {} (buffered starts at {})",
+                    start_frame, floor, self.buf_start_frame
+                ),
+            });
+        }
+        let req_end = start_frame.saturating_add(frame_count as u64);
+        self.ensure_buffered_until(req_end)?;
+        let avail_end = req_end.min(self.pipe_pos_frame);
+        if avail_end <= start_frame {
+            return Ok(0);
+        }
+        let copy_frames = (avail_end - start_frame) as usize;
+        dst.reserve(copy_frames * self.frame_bytes());
+        let (s1, s2) = self.ring_slices(start_frame, copy_frames);
+        dst.extend_from_slice(s1);
+        dst.extend_from_slice(s2);
+        Ok(copy_frames)
+    }
+
+    /// Stream up to `frame_count` raw interleaved PCM frames starting at `start_frame`
+    /// directly into `writer` (`write_raw_s16le_bytes` / `write_raw_le_f32_bytes`),
+    /// advancing `min_retain_frame` up to `retain_from_frame` as frames are emitted.
+    ///
+    /// - Frames already buffered in the ring are written zero-copy straight from `self.ring`.
+    /// - Frames `< retain_from_frame` beyond the ring stream directly in 64 KiB
+    ///   chunks from `DonorDubPipe` into `writer` with zero ring copy overhead.
+    /// - Frames `>= retain_from_frame` are buffered into `self.ring` AND written to
+    ///   `writer` so lookback (e.g. `--smooth-gaps` pre-margin or crossfade) stays warm.
+    ///
+    /// Returns the exact number of donor frames written (`< frame_count` iff donor hit EOF).
+    pub fn copy_raw_frames_to<S: PcmBlockSink>(
+        &mut self,
+        start_frame: u64,
+        frame_count: usize,
+        retain_from_frame: u64,
+        writer: &mut S,
+    ) -> Result<usize> {
+        if frame_count == 0 {
+            return Ok(0);
+        }
+        let floor = self.buf_start_frame.max(self.min_retain_frame);
+        if start_frame < floor {
+            return Err(DubsyncError::DonorWindowExceeded {
+                reason: format!(
+                    "raw passthrough requested donor frame {} behind retention floor {} (buffered starts at {})",
+                    start_frame, floor, self.buf_start_frame
+                ),
+            });
+        }
+
+        let pcm_format = self.pcm_format();
+        let frame_bytes = self.frame_bytes();
+        let write_raw = |writer: &mut S, bytes: &[u8]| -> Result<()> {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            match pcm_format {
+                DubPcmFormat::S16Le => writer.write_raw_s16le_bytes(bytes),
+                DubPcmFormat::F32Le => writer.write_raw_le_f32_bytes(bytes),
+            }
+        };
+
+        let mut written = 0usize;
+        let mut cur = start_frame;
+        let target_end = start_frame.saturating_add(frame_count as u64);
+        let effective_retain = retain_from_frame.max(self.min_retain_frame);
+
+        // 1. Emit any prefix already sitting in `self.ring`.
+        if cur < self.pipe_pos_frame {
+            let from_ring = (target_end.min(self.pipe_pos_frame) - cur) as usize;
+            let (s1, s2) = self.ring_slices(cur, from_ring);
+            write_raw(writer, s1)?;
+            write_raw(writer, s2)?;
+            cur += from_ring as u64;
+            written += from_ring;
+            if cur <= effective_retain {
+                self.set_min_retain_frame(cur);
+            } else if effective_retain > self.min_retain_frame {
+                self.set_min_retain_frame(effective_retain);
+            }
+        }
+
+        if cur >= target_end || self.eof_total_frames.is_some() {
+            return Ok(written);
+        }
+
+        // 2. If `cur > self.pipe_pos_frame`, skip or buffer up to `cur` first.
+        if cur > self.pipe_pos_frame {
+            if effective_retain >= cur {
+                self.set_min_retain_frame(cur);
+                let to_skip = cur - self.pipe_pos_frame;
+                let skipped = self.pipe.skip_frames(to_skip, &mut self.scratch)?;
+                self.pipe_pos_frame += skipped;
+                self.head_slot = 0;
+                self.buf_start_frame = self.pipe_pos_frame;
+                if skipped < to_skip || self.pipe.hit_eof() {
+                    self.eof_total_frames = Some(self.pipe_pos_frame);
+                    return Ok(written);
+                }
+            } else {
+                if effective_retain > self.min_retain_frame {
+                    self.set_min_retain_frame(effective_retain);
+                }
+                self.ensure_buffered_until(cur)?;
+                if self.pipe_pos_frame < cur {
+                    return Ok(written);
+                }
+            }
+        }
+
+        debug_assert_eq!(cur, self.pipe_pos_frame);
+
+        // 3. Direct 64 KiB passthrough for frames strictly before `effective_retain`
+        //    (when ring is empty so nothing earlier needs retaining).
+        self.discard_below_min_retain();
+        if self.len_frames == 0 && cur < effective_retain {
+            let direct_end = target_end.min(effective_retain);
+            while cur < direct_end && self.eof_total_frames.is_none() {
+                let rem = (direct_end - cur) as usize;
+                let got = self.pipe.read_frames_raw(&mut self.scratch, rem)?;
+                if got == 0 {
+                    self.eof_total_frames = Some(self.pipe_pos_frame);
+                    break;
+                }
+                let n_bytes = got * frame_bytes;
+                write_raw(writer, &self.scratch[..n_bytes])?;
+                cur += got as u64;
+                self.pipe_pos_frame = cur;
+                self.buf_start_frame = cur;
+                if cur > self.min_retain_frame {
+                    self.min_retain_frame = cur;
+                }
+                written += got;
+                if got < rem && self.pipe.hit_eof() {
+                    self.eof_total_frames = Some(self.pipe_pos_frame);
+                    break;
+                }
+            }
+        }
+
+        // 4. Retained tail: buffer into `self.ring` in chunks and write directly from
+        //    the ring so lookback frames remain available after this span completes.
+        let chunk_frames = (DONOR_DUB_PIPE_BUF_BYTES / frame_bytes).max(1);
+        while cur < target_end && self.eof_total_frames.is_none() {
+            let step = ((target_end - cur) as usize).min(chunk_frames);
+            let step_end = cur + step as u64;
+            self.ensure_buffered_until(step_end)?;
+            let avail_end = step_end.min(self.pipe_pos_frame);
+            if avail_end <= cur {
+                break;
+            }
+            let got = (avail_end - cur) as usize;
+            let (s1, s2) = self.ring_slices(cur, got);
+            write_raw(writer, s1)?;
+            write_raw(writer, s2)?;
+            cur += got as u64;
+            written += got;
+        }
+
+        Ok(written)
+    }
+
+    /// Close the underlying [`DonorDubPipe`] cleanly and reap FFmpeg.
+    pub fn close(self, allow_early_stop: bool) -> Result<()> {
+        let eof = self.eof_total_frames.is_some() || self.pipe.hit_eof();
+        self.pipe.close(allow_early_stop && !eof)
+    }
+}
+
+impl PcmFrameSource for WindowedDonorPipe {
+    fn sample_rate(&self) -> u32 {
+        WindowedDonorPipe::sample_rate(self)
+    }
+
+    fn channels(&self) -> usize {
+        WindowedDonorPipe::channels(self)
+    }
+
+    fn known_total_frames(&self) -> Option<u64> {
+        self.eof_total_frames
+    }
+
+    fn read_frames_into(
+        &mut self,
+        start_frame: i64,
+        frame_count: usize,
+        dst: &mut Vec<f32>,
+    ) -> Result<()> {
+        WindowedDonorPipe::read_frames_into(self, start_frame, frame_count, dst)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3918,5 +4432,93 @@ mod tests {
             }
             assert_eq!(max_abs_diff, 0.0, "{label}: max_abs_diff must be 0");
         }
+    }
+
+    #[test]
+    fn windowed_donor_pipe_ring_wraparound_skip_and_budget_guard() {
+        if !has_ffmpeg() {
+            eprintln!("skipping WindowedDonorPipe test: ffmpeg not in PATH");
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let channels = 2u16;
+        let wav_path = dir.path().join("src.wav");
+        write_sine_wav(&wav_path, sr, channels, 3.0);
+
+        // Reference via WavStreamReader (F32Le).
+        let mut ref_reader =
+            crate::audio::wav::WavStreamReader::open(&wav_path).expect("open ref wav");
+        let total_frames = ref_reader.frames();
+
+        // Spawn WindowedDonorPipe with minimum 256 KiB ring (~0.68 s of stereo f32le)
+        // so reading across 3.0 s forces multiple ring wrap-arounds.
+        let raw_pipe = DonorDubPipe::spawn(
+            &wav_path,
+            0,
+            sr,
+            channels,
+            DubPcmFormat::F32Le,
+            None,
+            Some(2),
+        )
+        .expect("spawn DonorDubPipe");
+        let mut win = WindowedDonorPipe::new(raw_pipe, MIN_DONOR_WINDOW_BYTES);
+        let cap = win.capacity_frames();
+        assert!(cap < total_frames, "ring must be smaller than file to test wraparound");
+
+        // 1. Negative start frame zero-padding + in-bounds frames match bit-exact.
+        let mut got = Vec::new();
+        let mut exp = Vec::new();
+        win.read_frames_into(-100, 500, &mut got).expect("neg start read");
+        ref_reader
+            .read_frames_into(-100, 500, &mut exp)
+            .expect("ref neg start read");
+        assert_eq!(got.len(), exp.len());
+        for (i, (&a, &b)) in got.iter().zip(exp.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "neg read mismatch at {i}");
+        }
+
+        // 2. Exceeding window capacity without advancing min_retain_frame returns DonorWindowExceeded.
+        let err = win
+            .ensure_buffered_until((cap + 100) as u64)
+            .expect_err("must reject retaining beyond capacity");
+        assert!(
+            matches!(err, DubsyncError::DonorWindowExceeded { .. }),
+            "expected DonorWindowExceeded, got {err:?}"
+        );
+
+        // 3. Advance min_retain_frame across multiple wrap-arounds + fast-skip + EOF padding.
+        let mut cursor = 0usize;
+        let step = cap / 3;
+        while cursor < total_frames {
+            let count = (step).min(total_frames - cursor + 64);
+            win.set_min_retain_frame(cursor as u64);
+            win.read_frames_into(cursor as i64, count, &mut got)
+                .expect("window read");
+            ref_reader
+                .read_frames_into(cursor as i64, count, &mut exp)
+                .expect("ref read");
+            assert_eq!(got.len(), exp.len());
+            for (i, (&a, &b)) in got.iter().zip(exp.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "wrap read mismatch at cursor={cursor} sample={i}"
+                );
+            }
+            // Jump forward occasionally to exercise fast-skip path.
+            cursor += step + 1234;
+        }
+        assert!(win.hit_eof());
+        assert_eq!(win.eof_total_frames(), Some(total_frames as u64));
+
+        // 4. Attempting to read an already-evicted frame returns DonorWindowExceeded.
+        let underflow = win
+            .read_frames_into(0, 10, &mut got)
+            .expect_err("must reject reading evicted frame");
+        assert!(matches!(underflow, DubsyncError::DonorWindowExceeded { .. }));
+
+        win.close(false).expect("close windowed pipe");
     }
 }

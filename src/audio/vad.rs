@@ -1,4 +1,4 @@
-use crate::audio::wav::{Pcm, WavStreamReader};
+use crate::audio::wav::{Pcm, PcmFrameSource, WavStreamReader};
 use crate::error::Result;
 use serde::Serialize;
 
@@ -185,15 +185,30 @@ pub fn detect_silence_in_ranges(
     silence_db: f32,
     min_duration_s: f32,
 ) -> Result<Vec<SilenceInterval>> {
-    let channels = reader.channels().max(1);
-    let sample_rate = reader.sample_rate();
-    let total_frames = reader.frames_u64() as usize;
+    detect_silence_in_ranges_from_source(reader, ranges_s, silence_db, min_duration_s)
+}
+
+/// Generic streaming RMS-based silence detection over source-time windows on any
+/// [`PcmFrameSource`] (`WavStreamReader` or `WindowedDonorPipe`).
+///
+/// Produces bit-identical `SilenceInterval`s whether total length is known up front
+/// (disk WAV) or discovered upon reaching EOF on a streaming pipe.
+pub fn detect_silence_in_ranges_from_source<S: PcmFrameSource>(
+    source: &mut S,
+    ranges_s: &[(f64, f64)],
+    silence_db: f32,
+    min_duration_s: f32,
+) -> Result<Vec<SilenceInterval>> {
+    let channels = source.channels().max(1);
+    let sample_rate = source.sample_rate();
 
     let sr = sample_rate as f32;
     let hop_s = 0.020_f32; // 20 ms — matches `detect_silence_inner`
     let hop_frames = (hop_s * sr).round().max(1.0) as usize;
-    let total_hops = total_frames.div_ceil(hop_frames);
-    if total_hops == 0 || ranges_s.is_empty() {
+    let known_total_hops = source
+        .known_total_frames()
+        .map(|tf| (tf as usize).div_ceil(hop_frames));
+    if known_total_hops == Some(0) || ranges_s.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -204,12 +219,14 @@ pub fn detect_silence_in_ranges(
         }
         let lo = (start_s / hop_s as f64).floor().max(0.0) as usize;
         let hi = if end_s.is_infinite() {
-            total_hops
+            known_total_hops.unwrap_or(usize::MAX / hop_frames.max(1))
         } else {
             (end_s / hop_s as f64).ceil().max(0.0) as usize
         };
-        let lo = lo.min(total_hops);
-        let hi = hi.min(total_hops);
+        let (lo, hi) = match known_total_hops {
+            Some(th) => (lo.min(th), hi.min(th)),
+            None => (lo, hi),
+        };
         if hi > lo {
             hop_ranges.push((lo, hi));
         }
@@ -238,17 +255,47 @@ pub fn detect_silence_in_ranges(
     let mut buf: Vec<f32> = Vec::with_capacity(HOPS_PER_BLOCK * hop_frames * channels);
     let mut intervals = Vec::new();
 
-    for (range_lo, range_hi) in merged {
+    for (range_lo, mut range_hi) in merged {
+        if let Some(tf) = source.known_total_frames() {
+            let th = (tf as usize).div_ceil(hop_frames);
+            if range_lo >= th {
+                break;
+            }
+            range_hi = range_hi.min(th);
+        }
         let mut run_start: Option<usize> = None;
         let mut cur_hop = range_lo;
         while cur_hop < range_hi {
             let batch_end_hop = (cur_hop + HOPS_PER_BLOCK).min(range_hi);
             let start_frame = cur_hop * hop_frames;
-            let end_frame = (batch_end_hop * hop_frames).min(total_frames);
-            let frame_count = end_frame.saturating_sub(start_frame);
-            reader.read_frames_into(start_frame as i64, frame_count, &mut buf)?;
+            let raw_end_frame = batch_end_hop * hop_frames;
+            let req_end_frame = match source.known_total_frames() {
+                Some(tf) => raw_end_frame.min(tf as usize),
+                None => raw_end_frame,
+            };
+            let req_frame_count = req_end_frame.saturating_sub(start_frame);
+            source.hint_sequential_consume_before(start_frame as u64);
+            source.read_frames_into(start_frame as i64, req_frame_count, &mut buf)?;
 
-            for h in cur_hop..batch_end_hop {
+            let (eff_batch_end_hop, frame_count) = match source.known_total_frames() {
+                Some(tf) => {
+                    let tf_u = tf as usize;
+                    let th = tf_u.div_ceil(hop_frames);
+                    let eff_end = batch_end_hop.min(th);
+                    let end_f = (eff_end * hop_frames).min(tf_u);
+                    if eff_end < batch_end_hop {
+                        range_hi = eff_end;
+                    }
+                    (eff_end, end_f.saturating_sub(start_frame))
+                }
+                None => (batch_end_hop, req_frame_count),
+            };
+
+            if eff_batch_end_hop <= cur_hop {
+                break;
+            }
+
+            for h in cur_hop..eff_batch_end_hop {
                 let local_start = (h - cur_hop) * hop_frames;
                 let local_end = (local_start + hop_frames).min(frame_count);
                 let mut sum_sq = 0.0_f64;
@@ -271,7 +318,7 @@ pub fn detect_silence_in_ranges(
                     _ => {}
                 }
             }
-            cur_hop = batch_end_hop;
+            cur_hop = eff_batch_end_hop;
         }
         if let Some(start) = run_start {
             push_if_long_enough(&mut intervals, start, range_hi, hop_s, min_duration_s);

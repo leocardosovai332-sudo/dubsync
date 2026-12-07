@@ -35,6 +35,9 @@ pub enum DubsyncError {
 
     #[error("subtitle parse error: {0}")]
     SubtitleParse(String),
+
+    #[error("donor streaming window budget exceeded: {reason}")]
+    DonorWindowExceeded { reason: String },
 }
 
 pub type Result<T, E = DubsyncError> = std::result::Result<T, E>;

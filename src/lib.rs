@@ -407,13 +407,95 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             }
         }
         PreparedDubs::CachedMka(cached) => {
-            // Multi-segment fallback (`Segments > 1`, e.g. Continuum + `--smooth-gaps`):
-            // materialize temporary PCM WAVs on demand from the fast local `.mka` cache
-            // (never re-reading the giant donor MKV over FUSE!), remove each `.mka` right
-            // after extraction, and run the exact multi-segment splicer unchanged.
+            // Multi-segment 100% streaming path (`Segments > 1`):
+            // Stream each local `$TMPDIR/donor_dub_<track>.mka` from `t = 0` via
+            // `WindowedDonorPipe` (`<= 16 MiB` sliding RAM window) directly into
+            // `PipeAudioEncoder` with JIT `per-dub fallback` resolution and 0 bytes
+            // of temporary `.wav`/`.raw` on disk.
+            //
+            // Safe fallback: ONLY if an episode has genuine backward scene reordering
+            // exceeding the 16 MiB lookback ceiling (e.g. Director's Cut), materialize
+            // a local PCM WAV from `.mka` for that track and run `apply_to_dubs`.
             let dub_pcm = ffmpeg::DubPcmFormat::for_codec(cfg.dub_codec);
-            let mut extracted = Vec::with_capacity(cached.len());
-            for c in cached {
+            let decode_threads = cfg
+                .threads
+                .map(|n| (n as u32).clamp(1, 4))
+                .or(Some(2));
+            let total_tracks = cached.len().max(1);
+            let mut synced_all = Vec::with_capacity(cached.len());
+            let mut fallback_wavs: Vec<ExtractedDub> = Vec::new();
+            let null_reporter = progress::NullReporter;
+
+            for (idx, c) in cached.iter().enumerate() {
+                let plan = sync::assess_multi_segment_streaming(
+                    &offset_map,
+                    &master_silences,
+                    c.sample_rate,
+                    c.channels,
+                    dub_pcm,
+                    &splice_cfg,
+                );
+
+                let mut streamed_ok: Option<SyncedDub> = None;
+                let mut fallback_reason = plan.fallback_reason.clone();
+
+                if plan.can_stream {
+                    let pipe_track = sync::DirectPipeDubTrack {
+                        donor_index: c.donor_index,
+                        source_path: c.mka_path.clone(),
+                        stream_index: 0,
+                        sample_rate: c.sample_rate,
+                        channels: c.channels,
+                        remove_source_after: !cfg.keep_temp,
+                    };
+                    match sync::apply_to_dubs_multi_segment_pipe(
+                        &[pipe_track],
+                        &offset_map,
+                        &master_silences,
+                        workspace.path(),
+                        &splice_cfg,
+                        fps_info.stretch_ratio,
+                        cfg.keep_pitch,
+                        decode_threads,
+                        &null_reporter,
+                    ) {
+                        Ok(mut one) => {
+                            if let Some(s) = one.pop() {
+                                streamed_ok = Some(s);
+                            }
+                        }
+                        Err(error::DubsyncError::DonorWindowExceeded { reason }) => {
+                            tracing::warn!(
+                                track = c.donor_index,
+                                reason = %reason,
+                                "multi-segment streaming hit 16 MiB window ceiling — falling back to local PCM WAV from .mka"
+                            );
+                            fallback_reason = Some(reason);
+                        }
+                        Err(e) => {
+                            let err = anyhow::Error::from(e)
+                                .context("sync application failed (multi-segment windowed pipe)");
+                            reporter.emit(PipelineEvent::PhaseFailed {
+                                id: PhaseId::Splice,
+                                error: format!("{err:#}"),
+                            });
+                            return Err(err);
+                        }
+                    }
+                }
+
+                if let Some(s) = streamed_ok {
+                    let n = idx + 1;
+                    reporter.emit(PipelineEvent::PhaseProgress {
+                        id: PhaseId::Splice,
+                        fraction: n as f32 / total_tracks as f32,
+                        detail: Some(format!("{n}/{total_tracks} tracks (windowed pipe)")),
+                    });
+                    synced_all.push(s);
+                    continue;
+                }
+
+                // Safe disk fallback for this track only (materializing from fast local `.mka`).
                 let wav_path = workspace.child(&format!("donor_dub_{}.wav", c.donor_index));
                 let audio_filter = fps_info.stretch_ratio.map(|ratio| {
                     let method = ffmpeg::select_fps_adjust_method(ratio, cfg.keep_pitch);
@@ -425,8 +507,9 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
                     out = %wav_path.display(),
                     segments = offset_map.segments.len(),
                     pcm = dub_pcm.ffmpeg_codec(),
+                    reason = ?fallback_reason,
                     fps_filter = ?audio_filter,
-                    "materializing local PCM WAV from .mka cache for multi-segment splice"
+                    "materializing local PCM WAV from .mka cache (safe multi-segment fallback)"
                 );
                 if let Err(e) = ffmpeg::extract_dub_with_filter(
                     &c.mka_path,
@@ -451,35 +534,50 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
                 if !cfg.keep_temp {
                     let _ = std::fs::remove_file(&c.mka_path);
                 }
-                extracted.push(ExtractedDub {
+                let ext = ExtractedDub {
                     donor_index: c.donor_index,
-                    wav: wav_path,
-                });
-            }
-            dubs = PreparedDubs::ExtractedWav(extracted);
-            let wavs = match &dubs {
-                PreparedDubs::ExtractedWav(v) => v.as_slice(),
-                PreparedDubs::CachedMka(_) => unreachable!(),
-            };
-            match sync::apply_to_dubs(
-                wavs,
-                &offset_map,
-                &master_silences,
-                workspace.path(),
-                &splice_cfg,
-                reporter,
-            )
-            .context("sync application failed")
-            {
-                Ok(s) => s,
-                Err(e) => {
-                    reporter.emit(PipelineEvent::PhaseFailed {
-                        id: PhaseId::Splice,
-                        error: format!("{e:#}"),
-                    });
-                    return Err(e);
+                    wav: wav_path.clone(),
+                };
+                match sync::apply_to_dubs(
+                    &[ext.clone()],
+                    &offset_map,
+                    &master_silences,
+                    workspace.path(),
+                    &splice_cfg,
+                    &null_reporter,
+                )
+                .context("sync application failed (safe multi-segment fallback)")
+                {
+                    Ok(mut one) => {
+                        if !cfg.keep_temp {
+                            let _ = std::fs::remove_file(&wav_path);
+                        } else {
+                            fallback_wavs.push(ext);
+                        }
+                        if let Some(s) = one.pop() {
+                            synced_all.push(s);
+                        }
+                        let n = idx + 1;
+                        reporter.emit(PipelineEvent::PhaseProgress {
+                            id: PhaseId::Splice,
+                            fraction: n as f32 / total_tracks as f32,
+                            detail: Some(format!("{n}/{total_tracks} tracks (disk fallback)")),
+                        });
+                    }
+                    Err(e) => {
+                        reporter.emit(PipelineEvent::PhaseFailed {
+                            id: PhaseId::Splice,
+                            error: format!("{e:#}"),
+                        });
+                        return Err(e);
+                    }
                 }
             }
+
+            if !fallback_wavs.is_empty() {
+                dubs = PreparedDubs::ExtractedWav(fallback_wavs);
+            }
+            synced_all
         }
         PreparedDubs::ExtractedWav(wavs) => match sync::apply_to_dubs(
             wavs,

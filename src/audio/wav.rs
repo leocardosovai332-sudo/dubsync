@@ -458,6 +458,27 @@ pub fn probe_frames(path: &Path) -> Result<WavInfo> {
     })
 }
 
+/// Streaming source providing frame-addressed interleaved `f32` PCM blocks.
+/// Implemented by both [`WavStreamReader`] (disk WAV) and
+/// [`crate::ffmpeg::WindowedDonorPipe`] (sliding-window pipe decoder), guaranteeing
+/// identical arithmetic across disk and streaming paths.
+pub trait PcmFrameSource {
+    fn sample_rate(&self) -> u32;
+    fn channels(&self) -> usize;
+    /// Exact total donor frames when known up front (disk WAV) or once EOF has
+    /// been reached (streaming pipe). `None` while streaming prior to EOF.
+    fn known_total_frames(&self) -> Option<u64>;
+    fn read_frames_into(
+        &mut self,
+        start_frame: i64,
+        frame_count: usize,
+        dst: &mut Vec<f32>,
+    ) -> Result<()>;
+    /// Optional hint allowing sequential-only scout readers to discard frames
+    /// strictly earlier than `frame` as a scan progresses.
+    fn hint_sequential_consume_before(&mut self, _frame: u64) {}
+}
+
 /// Streaming sink accepting interleaved PCM blocks (raw `f32le` bytes, raw
 /// `s16le` bytes / `i16` slices, decoded `f32` sample slices, or silent frame
 /// spans). Implemented by both [`WavStreamWriter`] (canonical RIFF / RF64 WAV
@@ -631,6 +652,32 @@ impl WavStreamReader {
     pub fn duration_s(&self) -> f64 {
         self.total_frames as f64 / self.spec.sample_rate as f64
     }
+}
+
+impl PcmFrameSource for WavStreamReader {
+    fn sample_rate(&self) -> u32 {
+        WavStreamReader::sample_rate(self)
+    }
+
+    fn channels(&self) -> usize {
+        WavStreamReader::channels(self)
+    }
+
+    fn known_total_frames(&self) -> Option<u64> {
+        Some(self.total_frames)
+    }
+
+    fn read_frames_into(
+        &mut self,
+        start_frame: i64,
+        frame_count: usize,
+        dst: &mut Vec<f32>,
+    ) -> Result<()> {
+        WavStreamReader::read_frames_into(self, start_frame, frame_count, dst)
+    }
+}
+
+impl WavStreamReader {
 
     /// Read `frame_count` interleaved frames starting at `start_frame` into `dst`
     /// (which is resized to `frame_count * channels`). Any frames before 0 or at/after
