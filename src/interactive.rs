@@ -138,6 +138,7 @@ pub fn run_interactive(defaults: &Cli) -> Result<RunConfig> {
         snap_radius_s: defaults.snap_radius_s,
         crossfade_ms: defaults.crossfade_ms,
         smooth_gaps: defaults.smooth_gaps,
+        fill_recap_from_master: defaults.fill_recap_from_master,
         gap_fill_margin_s: defaults.gap_fill_margin_s,
         speech_db: defaults.speech_db,
         gap_fill_max_ratio: defaults.gap_fill_max_ratio,

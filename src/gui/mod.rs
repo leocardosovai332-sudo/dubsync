@@ -555,6 +555,7 @@ impl App {
             snap_radius_s: opts.snap_radius_s,
             crossfade_ms: opts.crossfade_ms,
             smooth_gaps: opts.smooth_gaps,
+            fill_recap_from_master: true,
             gap_fill_margin_s: opts.gap_fill_margin_s,
             speech_db: opts.speech_db,
             gap_fill_max_ratio: opts.gap_fill_max_ratio,

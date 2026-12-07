@@ -52,6 +52,8 @@ pub struct RunSummary {
     pub fallback_required_count: usize,
     pub total_silence_inserted_s: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_recap_filled_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub donor_file: Option<String>,
@@ -147,6 +149,11 @@ impl RunSummary {
                 "Total silence inserted: {:.3}s",
                 self.total_silence_inserted_s
             ));
+        }
+        if let Some(filled_s) = self.master_recap_filled_s {
+            if filled_s > 0.0 {
+                out.push(format!("Master recap filled: {:.3}s", filled_s));
+            }
         }
         if self.anchor_only_validation {
             out.push("Mode: anchor-only validation (no dubs synced)".to_string());
@@ -473,6 +480,7 @@ mod tests {
             master_snap_count: 2,
             fallback_required_count: 1,
             total_silence_inserted_s: 3.250,
+            master_recap_filled_s: None,
             master_file: Some("/tmp/master.mkv".to_string()),
             donor_file: Some("/tmp/donor.mkv".to_string()),
             master_anchor_track: Some(1),
@@ -616,6 +624,7 @@ mod tests {
 
         let raw = std::fs::read_to_string(&path).unwrap();
         for key in [
+            "master_recap_filled_s",
             "master_file",
             "donor_file",
             "master_anchor_track",
@@ -629,6 +638,7 @@ mod tests {
         }
 
         let deserialized: OffsetMapReport = serde_json::from_str(&raw).unwrap();
+        assert_eq!(deserialized.summary.master_recap_filled_s, None);
         assert_eq!(deserialized.summary.master_file, None);
         assert_eq!(deserialized.summary.donor_file, None);
         assert_eq!(deserialized.summary.master_anchor_track, None);
@@ -645,5 +655,56 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("FPS:")));
         assert!(lines.iter().any(|l| l.contains("Anchors:")));
         assert!(lines.iter().any(|l| l.contains("Largest jump:")));
+    }
+
+    #[test]
+    fn master_recap_filled_json_and_human_lines() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case 1: Recap filled from Master (70.188s) -> no silence line, Master recap filled line present.
+        let mut s_filled = fake_summary(PathBuf::from("/tmp/out.mkv"));
+        s_filled.total_silence_inserted_s = 0.0;
+        s_filled.master_recap_filled_s = Some(70.188);
+        let lines_filled = s_filled.human_lines();
+        assert!(
+            !lines_filled
+                .iter()
+                .any(|l| l.starts_with("Total silence inserted:")),
+            "silence line must be omitted when total_silence_inserted_s == 0.0"
+        );
+        assert!(
+            lines_filled.iter().any(|l| l == "Master recap filled: 70.188s"),
+            "expected 'Master recap filled: 70.188s', got {lines_filled:?}"
+        );
+        let path_filled = dir.path().join("filled.json");
+        let report_filled = OffsetMapReport::build(s_filled, &fake_map(), &[], 30.0);
+        write_report(&path_filled, &report_filled).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(&path_filled).unwrap()).unwrap();
+        assert_eq!(parsed["summary"]["total_silence_inserted_s"], 0.0);
+        assert!((parsed["summary"]["master_recap_filled_s"].as_f64().unwrap() - 70.188).abs() < 1e-6);
+
+        // Case 2: Recap NOT filled (--fill-recap-from-master false / fallback) -> silence reported, field omitted.
+        let mut s_silent = fake_summary(PathBuf::from("/tmp/out.mkv"));
+        s_silent.total_silence_inserted_s = 70.188;
+        s_silent.master_recap_filled_s = None;
+        let lines_silent = s_silent.human_lines();
+        assert!(
+            lines_silent
+                .iter()
+                .any(|l| l == "Total silence inserted: 70.188s"),
+            "expected 'Total silence inserted: 70.188s', got {lines_silent:?}"
+        );
+        assert!(
+            !lines_silent
+                .iter()
+                .any(|l| l.starts_with("Master recap filled:")),
+            "Master recap filled line must be omitted when None"
+        );
+        let path_silent = dir.path().join("silent.json");
+        let report_silent = OffsetMapReport::build(s_silent, &fake_map(), &[], 30.0);
+        write_report(&path_silent, &report_silent).unwrap();
+        let raw_silent = std::fs::read_to_string(&path_silent).unwrap();
+        assert!(!raw_silent.contains("master_recap_filled_s"));
     }
 }

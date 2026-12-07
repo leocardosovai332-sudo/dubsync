@@ -10,6 +10,24 @@ use std::sync::Mutex;
 /// Minimum GCC-PHAT confidence to trust an anchor as a seed / predictor.
 const MIN_CONF_FOR_SEED: f32 = 6.0;
 
+/// Minimum peak-to-second ratio required to advance `seed_offset_samps` from a
+/// single wide-search anchor. Pure uncorrelated noise across `±60s` at 16 kHz
+/// routinely reaches `confidence ≈ 7..9.5` while staying at `p2s ≈ 1.0..1.25`,
+/// whereas genuine matches exceed `1.4` (typically `3..50+`).
+const SEED_MIN_PEAK_TO_SECOND: f32 = 1.40;
+
+/// Opening / lead-in expanded drift discovery thresholds. When the normal
+/// `±max_drift_s` search finds only noise during the opening minutes (e.g. an
+/// exclusive Blu-ray/WEB-DL recap exceeding `--max-drift-s 60`), Tier 3 probes
+/// up to `LEADIN_MAX_EXTRA_BANDS` adjacent donor bands reusing the exact same
+/// `PhatEngine` and `PhatWorkspace` (zero extra RAM) and accepts an expanded
+/// match only when it passes both gates.
+const LEADIN_LOCK_CONF: f32 = 12.0;
+const LEADIN_LOCK_P2S: f32 = 1.8;
+const LEADIN_EXPAND_MIN_HORIZON_S: f32 = 240.0;
+const LEADIN_MAX_BACK_BANDS: usize = 2;
+const LEADIN_MAX_FWD_BANDS: usize = 1;
+
 /// Maximum offset disagreement (seconds) between two consecutive valid anchors
 /// required to activate predictive narrow-window correlation (~50 ms).
 const PREDICT_AGREE_TOL_S: f32 = 0.050;
@@ -493,6 +511,12 @@ pub(crate) fn correlate_sliding_with_stats(
     let open_hop_s = hop_s.min(OPENING_MAX_HOP_S);
     let open_hop_samps = (open_hop_s * sr).round().max(1.0) as usize;
     let open_limit_samps = (OPENING_DENSE_LIMIT_S * sr).round() as usize;
+    let leadin_horizon_samps = ((max_drift_s * 3.0).max(LEADIN_EXPAND_MIN_HORIZON_S) * sr)
+        .round()
+        .max(0.0) as usize;
+    let leadin_fwd_horizon_samps = ((max_drift_s * 1.5).max(OPENING_DENSE_LIMIT_S) * sr)
+        .round()
+        .max(0.0) as usize;
 
     let steady_chunk_size = rayon::current_num_threads().max(1) * 2;
     let bootstrap_chunk_size = rayon::current_num_threads().clamp(2, 4);
@@ -586,6 +610,7 @@ pub(crate) fn correlate_sliding_with_stats(
 
         let mut idx = 0usize;
         while idx < group.len() {
+            let has_locked_pred = predict_offset_samps(&anchors, sr).is_some();
             let predicted_offset = if narrow_engine.is_some() {
                 predict_offset_samps(&anchors, sr)
             } else {
@@ -618,7 +643,7 @@ pub(crate) fn correlate_sliding_with_stats(
             let chunk_end = (idx + chunk_len).min(group.len());
             let slice = &group[idx..chunk_end];
 
-            let chunk: Vec<AnchorPoint> = slice
+            let chunk: Vec<(AnchorPoint, bool)> = slice
                 .par_iter()
                 .map_init(
                     || pool.checkout(),
@@ -631,12 +656,16 @@ pub(crate) fn correlate_sliding_with_stats(
                         if slice_mean_sq(master_slice) < SILENCE_GATE_MEAN_SQ {
                             silence_skipped.fetch_add(1, Ordering::Relaxed);
                             report(&done);
-                            return AnchorPoint {
-                                master_time_s: (spec.master_start as f64 / f64::from(sr)) as f32,
-                                offset_s: (seed_offset_samps as f64 / f64::from(sr)) as f32,
-                                confidence: 0.0,
-                                window_s: spec.window_s,
-                            };
+                            return (
+                                AnchorPoint {
+                                    master_time_s: (spec.master_start as f64 / f64::from(sr))
+                                        as f32,
+                                    offset_s: (seed_offset_samps as f64 / f64::from(sr)) as f32,
+                                    confidence: 0.0,
+                                    window_s: spec.window_s,
+                                },
+                                false,
+                            );
                         }
 
                         let ws = guard.ws.as_mut().expect("FFT workspace lives until Drop");
@@ -689,14 +718,17 @@ pub(crate) fn correlate_sliding_with_stats(
                                         if (off1 - off2).abs() <= SPOT_AGREE_TOL_S {
                                             spot_hits.fetch_add(1, Ordering::Relaxed);
                                             report(&done);
-                                            return AnchorPoint {
-                                                master_time_s: (spec.master_start as f64
-                                                    / f64::from(sr))
-                                                    as f32,
-                                                offset_s: 0.5 * (off1 + off2),
-                                                confidence: conf1.min(conf2),
-                                                window_s: spec.window_s,
-                                            };
+                                            return (
+                                                AnchorPoint {
+                                                    master_time_s: (spec.master_start as f64
+                                                        / f64::from(sr))
+                                                        as f32,
+                                                    offset_s: 0.5 * (off1 + off2),
+                                                    confidence: conf1.min(conf2),
+                                                    window_s: spec.window_s,
+                                                },
+                                                true,
+                                            );
                                         }
                                     }
                                 }
@@ -757,14 +789,17 @@ pub(crate) fn correlate_sliding_with_stats(
                                         {
                                             fast_probe_hits.fetch_add(1, Ordering::Relaxed);
                                             report(&done);
-                                            return AnchorPoint {
-                                                master_time_s: (spec.master_start as f64
-                                                    / f64::from(sr))
-                                                    as f32,
-                                                offset_s,
-                                                confidence: res.confidence,
-                                                window_s: spec.window_s,
-                                            };
+                                            return (
+                                                AnchorPoint {
+                                                    master_time_s: (spec.master_start as f64
+                                                        / f64::from(sr))
+                                                        as f32,
+                                                    offset_s,
+                                                    confidence: res.confidence,
+                                                    window_s: spec.window_s,
+                                                },
+                                                true,
+                                            );
                                         }
                                         fast_probe_fallbacks.fetch_add(1, Ordering::Relaxed);
                                     }
@@ -811,7 +846,7 @@ pub(crate) fn correlate_sliding_with_stats(
                                 {
                                     narrow_hits.fetch_add(1, Ordering::Relaxed);
                                     report(&done);
-                                    return candidate;
+                                    return (candidate, true);
                                 }
                             }
                         }
@@ -828,39 +863,122 @@ pub(crate) fn correlate_sliding_with_stats(
                         let donor_start = target_start.max(0) as usize;
                         let donor_end = (donor_start + wide_donor_samps).min(donor.len());
 
-                        if donor_end <= donor_start + spec.window_samps {
-                            report(&done);
-                            return AnchorPoint {
-                                master_time_s: (spec.master_start as f64 / f64::from(sr)) as f32,
-                                offset_s: (seed_offset_samps as f64 / f64::from(sr)) as f32,
-                                confidence: 0.0,
-                                window_s: spec.window_s,
-                            };
+                        let mut best_res: Option<(PhatResult, usize)> = None;
+                        if donor_end > donor_start + spec.window_samps {
+                            let donor_slice = &donor[donor_start..donor_end];
+                            let res = wide_engine.locate(master_slice, donor_slice, ws);
+                            best_res = Some((res, donor_start));
                         }
-                        let donor_slice = &donor[donor_start..donor_end];
-                        let res = wide_engine.locate(master_slice, donor_slice, ws);
+
+                        // Opening / lead-in expanded drift fallback: if the opening minutes
+                        // have not yet locked (or normal `±max_drift_s` found only noise),
+                        // probe adjacent unsearched donor bands reusing the exact same
+                        // `wide_engine` and `ws` (zero extra RAM). Checking the unsearched
+                        // backward band `donor[0..donor_start]` whenever `donor_start > 0`
+                        // and `!has_locked_pred` also prevents repeating theme-song riffs
+                        // inside `[donor_start..]` from masking a far stronger true onset
+                        // near `donor = 0` (e.g. a 70 s Blu-ray recap with `--max-drift-s 60`).
+                        let is_strong_lock = |r: &PhatResult| {
+                            r.confidence >= LEADIN_LOCK_CONF
+                                && r.peak_to_second_ratio >= LEADIN_LOCK_P2S
+                        };
+                        let normal_is_strong =
+                            best_res.as_ref().is_some_and(|(r, _)| is_strong_lock(r));
+                        if spec.master_start <= leadin_horizon_samps
+                            && (!normal_is_strong || (!has_locked_pred && donor_start > 0))
+                        {
+                            let band_step =
+                                wide_donor_samps.saturating_sub(spec.window_samps).max(1);
+                            // Backward bands: catch Master exclusive recap > max_drift_s (offset < -max_drift_s).
+                            let mut cur_lo = donor_start.min(donor.len());
+                            for _ in 0..LEADIN_MAX_BACK_BANDS {
+                                if cur_lo == 0 {
+                                    break;
+                                }
+                                let band_hi = (cur_lo + spec.window_samps).min(donor.len());
+                                let band_lo = cur_lo.saturating_sub(band_step);
+                                if band_hi > band_lo + spec.window_samps {
+                                    let cand_slice = &donor[band_lo..band_hi];
+                                    let cand = wide_engine.locate(master_slice, cand_slice, ws);
+                                    if is_strong_lock(&cand)
+                                        && best_res
+                                            .as_ref()
+                                            .map_or(true, |(b, _)| cand.confidence > b.confidence)
+                                    {
+                                        best_res = Some((cand, band_lo));
+                                        break;
+                                    }
+                                }
+                                cur_lo = band_lo;
+                            }
+                            // Forward band: catch Donor exclusive recap > max_drift_s (offset > +max_drift_s).
+                            if !best_res.as_ref().is_some_and(|(r, _)| is_strong_lock(r))
+                                && spec.master_start <= leadin_fwd_horizon_samps
+                            {
+                                let mut cur_hi = donor_end;
+                                for _ in 0..LEADIN_MAX_FWD_BANDS {
+                                    if cur_hi >= donor.len() {
+                                        break;
+                                    }
+                                    let band_lo = cur_hi.saturating_sub(spec.window_samps);
+                                    let band_hi = (band_lo + wide_donor_samps).min(donor.len());
+                                    if band_hi > band_lo + spec.window_samps {
+                                        let cand_slice = &donor[band_lo..band_hi];
+                                        let cand = wide_engine.locate(master_slice, cand_slice, ws);
+                                        if is_strong_lock(&cand)
+                                            && best_res
+                                                .as_ref()
+                                                .map_or(true, |(b, _)| cand.confidence > b.confidence)
+                                        {
+                                            best_res = Some((cand, band_lo));
+                                            break;
+                                        }
+                                    }
+                                    cur_hi = band_hi;
+                                }
+                            }
+                        }
+
+                        let Some((res, chosen_start)) = best_res else {
+                            report(&done);
+                            return (
+                                AnchorPoint {
+                                    master_time_s: (spec.master_start as f64 / f64::from(sr))
+                                        as f32,
+                                    offset_s: (seed_offset_samps as f64 / f64::from(sr)) as f32,
+                                    confidence: 0.0,
+                                    window_s: spec.window_s,
+                                },
+                                false,
+                            );
+                        };
+                        let reliable_seed = res.confidence >= MIN_CONF_FOR_SEED
+                            && res.peak_to_second_ratio >= SEED_MIN_PEAK_TO_SECOND;
                         let anchor = anchor_from_phat(
                             &res,
                             spec.master_start,
-                            donor_start,
+                            chosen_start,
                             sr,
                             spec.window_s,
                         );
                         report(&done);
-                        anchor
+                        (anchor, reliable_seed)
                     },
                 )
                 .collect();
 
-            if let Some(last_good) = chunk
-                .iter()
-                .rev()
-                .find(|a| a.confidence >= MIN_CONF_FOR_SEED)
-            {
+            if let Some((last_good, _)) = chunk.iter().rev().find(|(_, reliable)| *reliable) {
                 seed_offset_samps = (f64::from(last_good.offset_s) * f64::from(sr)).round() as i64;
+            } else if let Some(pair) = chunk.windows(2).rev().find(|w| {
+                w[0].0.confidence >= MIN_CONF_FOR_SEED
+                    && w[1].0.confidence >= MIN_CONF_FOR_SEED
+                    && (w[0].0.offset_s - w[1].0.offset_s).abs() <= PREDICT_AGREE_TOL_S
+            }) {
+                seed_offset_samps =
+                    (f64::from(pair[1].0.offset_s) * f64::from(sr)).round() as i64;
             }
 
-            anchors.extend(chunk);
+            anchors.extend(chunk.into_iter().map(|(a, _)| a));
             idx = chunk_end;
 
             if is_opening_group {

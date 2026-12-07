@@ -289,6 +289,11 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         snap_radius_s: cfg.snap_radius_s,
         crossfade_ms: cfg.crossfade_ms,
         smooth_gaps: cfg.smooth_gaps,
+        fill_recap_from_master: cfg.fill_recap_from_master,
+        master_recap_source: Some(sync::applier::MasterRecapSource {
+            master_file: cfg.master_file.clone(),
+            master_anchor_track: cfg.master_anchor_track,
+        }),
         gap_fill_margin_s: cfg.gap_fill_margin_s,
         speech_db: cfg.speech_db,
         gap_fill_max_ratio: cfg.gap_fill_max_ratio,
@@ -371,7 +376,18 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         summary: Some(format!("wrote {}", cfg.output_file.display())),
     });
 
-    let summary = build_run_summary(&cfg, &fps_info, &offset_map, &master_silences, started);
+    let master_recap_filled_s = synced
+        .first()
+        .map(|d| d.master_recap_filled_s)
+        .unwrap_or(0.0);
+    let summary = build_run_summary(
+        &cfg,
+        &fps_info,
+        &offset_map,
+        &master_silences,
+        master_recap_filled_s,
+        started,
+    );
 
     // Optional detailed report file.
     if let Some(report_path) = cfg.report_path.as_ref() {
@@ -403,6 +419,7 @@ fn build_run_summary(
     fps: &FpsInfo,
     map: &OffsetMap,
     master_silences: &[SilenceInterval],
+    master_recap_filled_s: f64,
     started: std::time::Instant,
 ) -> RunSummary {
     let total_anchors = map.anchor_count + map.rejected_count;
@@ -426,10 +443,17 @@ fn build_run_summary(
         }
     }
 
-    // Per-boundary master-silence availability + total silence inserted.
+    // Per-boundary master-silence availability + total silence inserted
+    // (including any negative lead-in silence when segments[0].donor_offset_s < 0).
     let mut master_snap_count = 0usize;
     let mut fallback_required_count = 0usize;
     let mut total_silence_inserted_s = 0.0_f32;
+    if let Some(first) = map.segments.first() {
+        let lead_in_silence = (-first.donor_offset_s).max(0.0);
+        if lead_in_silence > 0.0 {
+            total_silence_inserted_s += lead_in_silence.min(map.master_duration_s);
+        }
+    }
     if map.segments.len() >= 2 {
         let radius = f64::from(cfg.snap_radius_s);
         for i in 0..map.segments.len() - 1 {
@@ -451,6 +475,15 @@ fn build_run_summary(
         }
     }
 
+    if master_recap_filled_s > 0.0 {
+        total_silence_inserted_s =
+            (total_silence_inserted_s - master_recap_filled_s as f32).max(0.0);
+        if total_silence_inserted_s < 0.0005 {
+            total_silence_inserted_s = 0.0;
+        }
+    }
+    let master_recap_filled_s = (master_recap_filled_s > 0.0).then_some(master_recap_filled_s);
+
     RunSummary {
         master_duration_s: map.master_duration_s,
         master_fps: fps.master_fps,
@@ -470,6 +503,7 @@ fn build_run_summary(
         master_snap_count,
         fallback_required_count,
         total_silence_inserted_s,
+        master_recap_filled_s,
         master_file: Some(cfg.master_file.to_string_lossy().into_owned()),
         donor_file: Some(cfg.donor_file.to_string_lossy().into_owned()),
         master_anchor_track: Some(cfg.master_anchor_track),
@@ -918,6 +952,18 @@ fn build_offset_map(
         cfg.max_segment_jump_s,
     )
     .context("offset-map construction failed")?;
+
+    let donor_scale_ratio = detected_drift.map(|d| d.ratio).unwrap_or(1.0);
+    map.collapse_spurious_lead_in_staircase(
+        &master_samples,
+        &donor_samples,
+        master_sr,
+        &raw,
+        master_fps as f32,
+        cfg.correlation_window_s,
+        6.0,
+        donor_scale_ratio,
+    );
 
     let half_hop_s = cfg.correlation_window_s * 0.25;
     let traces = match detected_drift {
@@ -1782,12 +1828,14 @@ mod tests {
                 wav: synced_2.clone(),
                 pre_encoded: true,
                 effective_cuts_master_s: Vec::new(),
+                master_recap_filled_s: 0.0,
             },
             super::SyncedDub {
                 donor_index: 3,
                 wav: synced_3.clone(),
                 pre_encoded: true,
                 effective_cuts_master_s: Vec::new(),
+                master_recap_filled_s: 0.0,
             },
         ];
 
@@ -1812,5 +1860,133 @@ mod tests {
         assert!(!donor_dub_3.exists());
         assert!(synced_2.exists());
         assert!(synced_3.exists());
+    }
+
+    #[test]
+    fn build_run_summary_subtracts_master_recap_filled_from_silence_inserted() {
+        let cfg = crate::cli::RunConfig {
+            master_file: std::path::PathBuf::from("/tmp/master.mkv"),
+            donor_file: std::path::PathBuf::from("/tmp/donor.mkv"),
+            master_anchor_track: 1,
+            donor_anchor_track: 1,
+            donor_dub_tracks: vec![2],
+            output_file: std::path::PathBuf::from("/tmp/out.mkv"),
+            keep_temp: false,
+            keep_tail: false,
+            include_donor_anchor: false,
+            solo_dub: false,
+            temp_dir: None,
+            threads: None,
+            silence_db: -45.0,
+            silence_min_ms: 250,
+            anchor_rate: 8000,
+            correlation_window_s: 30.0,
+            max_drift_s: 120.0,
+            max_segment_jump_s: 0.25,
+            snap_radius_s: 30.0,
+            crossfade_ms: 10,
+            smooth_gaps: true,
+            fill_recap_from_master: true,
+            gap_fill_margin_s: 1.0,
+            speech_db: -35.0,
+            gap_fill_max_ratio: 1.2,
+            gap_fill_silence_fade_ms: 100,
+            pal_pitch_correction: true,
+            keep_pitch: false,
+            anchor_only_validation: false,
+            report_path: None,
+            dub_codec: crate::cli::DubCodec::Opus,
+            dub_bitrate_kbps: None,
+            opus_complexity: 5,
+            fps_mode: crate::cli::FpsMode::Auto,
+            keep_master_subs: true,
+            include_donor_forced_subs: true,
+            donor_subs_explicit: Vec::new(),
+        };
+        let fps = super::FpsInfo {
+            master_fps: 23.976,
+            donor_fps: Some(23.976),
+            stretch_ratio: None,
+            pal_pitch_applied: false,
+        };
+        let recap_s = 70.188_f64;
+        let map = crate::correlation::OffsetMap {
+            segments: vec![crate::correlation::Segment {
+                master_start_s: 0.0,
+                master_end_s: 3420.0,
+                donor_offset_s: -(recap_s as f32),
+            }],
+            master_duration_s: 3420.0,
+            anchor_count: 100,
+            rejected_count: 2,
+            suppressed_jumps: 0,
+            valid_master_start_s: recap_s as f32,
+            valid_master_end_s: 3420.0,
+            boundary_guards: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+
+        // 1. Recap filled from Master (70.188s): total_silence_inserted_s == 0.0,
+        //    silence line omitted, master_recap_filled_s == Some(70.188) + summary line emitted.
+        let summary_filled = super::build_run_summary(&cfg, &fps, &map, &[], recap_s, started);
+        assert_eq!(summary_filled.total_silence_inserted_s, 0.0);
+        assert_eq!(summary_filled.master_recap_filled_s, Some(recap_s));
+        let lines_filled = summary_filled.human_lines();
+        assert!(
+            !lines_filled
+                .iter()
+                .any(|l| l.starts_with("Total silence inserted:")),
+            "silence line must be omitted when entire lead-in was filled from master: {lines_filled:?}"
+        );
+        assert!(
+            lines_filled
+                .iter()
+                .any(|l| l == "Master recap filled: 70.188s"),
+            "expected 'Master recap filled: 70.188s' in {lines_filled:?}"
+        );
+
+        // 2. --fill-recap-from-master false (or silence fallback): master_recap_filled_s == 0.0,
+        //    total_silence_inserted_s stays 70.188s and master_recap_filled_s is None.
+        let mut cfg_disabled = cfg.clone();
+        cfg_disabled.fill_recap_from_master = false;
+        let summary_silent =
+            super::build_run_summary(&cfg_disabled, &fps, &map, &[], 0.0, started);
+        assert!((summary_silent.total_silence_inserted_s - 70.188).abs() < 1e-3);
+        assert_eq!(summary_silent.master_recap_filled_s, None);
+        let lines_silent = summary_silent.human_lines();
+        assert!(
+            lines_silent
+                .iter()
+                .any(|l| l == "Total silence inserted: 70.188s"),
+            "expected 'Total silence inserted: 70.188s' in {lines_silent:?}"
+        );
+        assert!(
+            !lines_silent
+                .iter()
+                .any(|l| l.starts_with("Master recap filled:")),
+            "Master recap filled line must be omitted on fallback/disabled: {lines_silent:?}"
+        );
+
+        // 3. Recap filled (70.188s) + real mid-episode negative gap (3.250s):
+        //    only the remaining 3.250s is reported as silence inserted.
+        let map_with_gap = crate::correlation::OffsetMap {
+            segments: vec![
+                crate::correlation::Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 1200.0,
+                    donor_offset_s: -(recap_s as f32),
+                },
+                crate::correlation::Segment {
+                    master_start_s: 1200.0,
+                    master_end_s: 3420.0,
+                    donor_offset_s: -(recap_s as f32) - 3.250,
+                },
+            ],
+            ..map
+        };
+        let summary_both =
+            super::build_run_summary(&cfg, &fps, &map_with_gap, &[], recap_s, started);
+        assert!((summary_both.total_silence_inserted_s - 3.250).abs() < 1e-3);
+        assert_eq!(summary_both.master_recap_filled_s, Some(recap_s));
     }
 }

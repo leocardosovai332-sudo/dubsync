@@ -5,7 +5,7 @@ use crate::sync::SyncedDub;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::OnceLock;
 
 /// Where the extracted PCM WAVs live.
@@ -1991,6 +1991,210 @@ impl Drop for PipeAudioEncoder {
     }
 }
 
+/// Chunk size (64 KiB) used when streaming initial Master recap `s16le` audio
+/// directly from FFmpeg `pipe:1` into the output `PcmBlockSink`.
+pub const MASTER_RECAP_PIPE_BUF_BYTES: usize = 64 * 1024;
+
+/// Build the FFmpeg argument vector to stream an exact `[start_s, start_s + duration_s]`
+/// window of `master_anchor_track` as interleaved `s16le` matching the target dub's
+/// sample rate and channel count, with clipping-safe channel rematrixing (`rematrix_maxval=1.0`).
+pub(crate) fn build_master_recap_pipe_args(
+    master_file: &Path,
+    master_anchor_track: u32,
+    start_s: f64,
+    duration_s: f64,
+    sample_rate: u32,
+    channels: u16,
+    threads: Option<u32>,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::with_capacity(28);
+    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    for a in ["-nostdin", "-hide_banner", "-loglevel", "error"] {
+        push(&mut args, a);
+    }
+    if let Some(n) = threads {
+        push(&mut args, "-threads");
+        push(&mut args, &n.to_string());
+    }
+    push(&mut args, "-i");
+    args.push(master_file.as_os_str().to_os_string());
+    push(&mut args, "-map");
+    push(&mut args, &format!("0:{master_anchor_track}"));
+    for a in ["-vn", "-sn", "-dn"] {
+        push(&mut args, a);
+    }
+    if start_s > 1e-6 {
+        // Output-side accurate seek for short opening cold-opens (<= 35 s):
+        // guarantees sample-accurate alignment without MKV keyframe snapping.
+        push(&mut args, "-ss");
+        push(&mut args, &format!("{start_s:.6}"));
+    }
+    // Slight +50 ms pad ensures codec packet boundaries never truncate the last
+    // few frames; the Rust streaming consumer caps output to the exact frame count.
+    let padded_dur_s = (duration_s + 0.05).max(0.05);
+    push(&mut args, "-t");
+    push(&mut args, &format!("{padded_dur_s:.6}"));
+    push(&mut args, "-af");
+    push(&mut args, "aresample=rematrix_maxval=1.0");
+    push(&mut args, "-ac");
+    push(&mut args, &channels.to_string());
+    push(&mut args, "-ar");
+    push(&mut args, &sample_rate.to_string());
+    push(&mut args, "-f");
+    push(&mut args, "s16le");
+    push(&mut args, "pipe:1");
+    args
+}
+
+/// On-demand streaming `s16le` pipe reader for patching an exclusive initial Master
+/// recap directly into the dub output sink with `O(1)` RAM (`64 KiB` chunk buffer).
+pub struct MasterRecapPipe {
+    child: Option<Child>,
+    stdout: Option<BufReader<ChildStdout>>,
+    stderr_thread: Option<std::thread::JoinHandle<String>>,
+    channels: usize,
+    frame_bytes: usize,
+}
+
+impl MasterRecapPipe {
+    pub fn spawn(
+        master_file: &Path,
+        master_anchor_track: u32,
+        start_s: f64,
+        duration_s: f64,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<Self> {
+        let ch = channels as usize;
+        let frame_bytes = ch.saturating_mul(2);
+        if frame_bytes == 0 || sample_rate == 0 {
+            return Err(DubsyncError::FfmpegFailed {
+                stderr: "invalid audio format for master recap pipe".into(),
+            });
+        }
+        let args = build_master_recap_pipe_args(
+            master_file,
+            master_anchor_track,
+            start_s,
+            duration_s,
+            sample_rate,
+            channels,
+            Some(2),
+        );
+        let mut child = crate::binpath::ffmpeg_command()
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| DubsyncError::FfmpegFailed {
+                stderr: "failed to capture ffmpeg stdout for master recap pipe".into(),
+            })?;
+        let stderr = child.stderr.take();
+        let stderr_thread = std::thread::spawn(move || -> String {
+            let mut buf = String::new();
+            if let Some(mut err) = stderr {
+                let _ = err.read_to_string(&mut buf);
+            }
+            buf
+        });
+
+        Ok(Self {
+            child: Some(child),
+            stdout: Some(BufReader::with_capacity(MASTER_RECAP_PIPE_BUF_BYTES, stdout)),
+            stderr_thread: Some(stderr_thread),
+            channels: ch,
+            frame_bytes,
+        })
+    }
+
+    pub fn frame_bytes(&self) -> usize {
+        self.frame_bytes
+    }
+
+    /// Read up to `max_frames` complete interleaved `s16le` frames into `buf`.
+    /// Returns the number of complete frames read (`0` on EOF).
+    pub fn read_frames_s16le(&mut self, buf: &mut [u8], max_frames: usize) -> std::io::Result<usize> {
+        let Some(stdout) = self.stdout.as_mut() else {
+            return Ok(0);
+        };
+        let cap_frames = buf.len() / self.frame_bytes;
+        let want_frames = max_frames.min(cap_frames);
+        if want_frames == 0 {
+            return Ok(0);
+        }
+        let want_bytes = want_frames * self.frame_bytes;
+        let mut filled = 0usize;
+        while filled < want_bytes {
+            match stdout.read(&mut buf[filled..want_bytes]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(filled / self.frame_bytes)
+    }
+
+    /// Read up to `frames` complete interleaved frames converted to `f32` in `[-1, 1]`.
+    /// Used for the short `~30 ms` complementary Hann crossfade junctions.
+    pub fn read_frames_f32(
+        &mut self,
+        out: &mut Vec<f32>,
+        frames: usize,
+        scratch: &mut [u8],
+    ) -> std::io::Result<usize> {
+        const INV_I16: f32 = 1.0 / 32_768.0;
+        out.clear();
+        out.reserve(frames * self.channels);
+        let mut total_frames = 0usize;
+        while total_frames < frames {
+            let need = frames - total_frames;
+            let got = self.read_frames_s16le(scratch, need)?;
+            if got == 0 {
+                break;
+            }
+            let n_bytes = got * self.frame_bytes;
+            for c in scratch[..n_bytes].chunks_exact(2) {
+                let s = i16::from_le_bytes([c[0], c[1]]) as f32 * INV_I16;
+                out.push(s);
+            }
+            total_frames += got;
+        }
+        Ok(total_frames)
+    }
+
+    /// Close the pipe cleanly and reap the FFmpeg child process.
+    pub fn close(mut self) -> String {
+        drop(self.stdout.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for MasterRecapPipe {
+    fn drop(&mut self) {
+        drop(self.stdout.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2390,6 +2594,7 @@ mod tests {
             wav: PathBuf::from("/tmp/dubsync-xyz/synced_dub_2.mka"),
             pre_encoded: true,
             effective_cuts_master_s: Vec::new(),
+            master_recap_filled_s: 0.0,
         };
         let dubs = [DubForRemux {
             synced: &synced_dub,
@@ -2606,6 +2811,7 @@ mod tests {
             wav: dub_mka,
             pre_encoded: true,
             effective_cuts_master_s: Vec::new(),
+            master_recap_filled_s: 0.0,
         };
         let for_remux = [DubForRemux {
             synced: &synced_dub,
@@ -2645,6 +2851,7 @@ mod tests {
             wav: dir.path().join("does_not_exist.mka"),
             pre_encoded: true,
             effective_cuts_master_s: Vec::new(),
+            master_recap_filled_s: 0.0,
         };
         let bad_remux = [DubForRemux {
             synced: &bad_dub,

@@ -128,12 +128,27 @@ impl OffsetMap {
         let smoothed = median_filter_offsets(&kept, 5);
 
         let frame_threshold = 1.0 / frame_rate;
+        let plateau_tol = frame_threshold.max(0.05);
         let mut segments: Vec<Segment> = Vec::new();
         let mut run_ranges: Vec<(usize, usize)> = Vec::new();
         let mut run_start_idx = 0usize;
         let mut seg_start_s = 0.0_f32;
         let mut current_offset = smoothed[0].offset_s;
         let mut suppressed_jumps = 0usize;
+
+        // Track the strongest confirmed plateau seen so far using RAW `kept` anchor
+        // agreement (immune to 5-wide median-filter copying a single noise outlier
+        // onto adjacent indices).
+        let mut cur_agree_count = usize::from((kept[0].offset_s - current_offset).abs() <= plateau_tol);
+        let mut cur_agree_first_t = kept[0].master_time_s;
+        let mut cur_agree_last_end_t =
+            kept[0].master_time_s + kept[0].effective_window_s(correlation_window_s);
+        let mut max_prev_plateau_count = cur_agree_count;
+        let mut max_prev_plateau_span_s = if cur_agree_count > 0 {
+            cur_agree_last_end_t - cur_agree_first_t
+        } else {
+            0.0
+        };
 
         // A window of length W starting at master time t reports the *dominant* offset
         // across [t, t+W], so a 50/50 split (where the reported offset flips between
@@ -147,26 +162,91 @@ impl OffsetMap {
             let jump = curr.offset_s - current_offset;
             let jump_abs = jump.abs();
             if jump_abs <= frame_threshold {
+                if (kept[idx].offset_s - current_offset).abs() <= plateau_tol {
+                    if cur_agree_count == 0 {
+                        cur_agree_first_t = kept[idx].master_time_s;
+                    }
+                    cur_agree_count += 1;
+                    let curr_end =
+                        kept[idx].master_time_s + kept[idx].effective_window_s(correlation_window_s);
+                    if curr_end > cur_agree_last_end_t {
+                        cur_agree_last_end_t = curr_end;
+                    }
+                    let span = cur_agree_last_end_t - cur_agree_first_t;
+                    if cur_agree_count > max_prev_plateau_count {
+                        max_prev_plateau_count = cur_agree_count;
+                    }
+                    if span > max_prev_plateau_span_s {
+                        max_prev_plateau_span_s = span;
+                    }
+                }
                 continue;
             }
             if jump_abs > max_jump_s {
-                // GCC-PHAT picked a different correlation peak in a low-information
-                // region (e.g. credits music). Real master/donor pairs rarely have
-                // jumps this large — credits can shift by tens of seconds in theory,
-                // but anything past `max_jump_s` is overwhelmingly more likely a
-                // false positive than a real edit. Suppress and keep extrapolating
-                // the current offset; the user can raise `--max-segment-jump-s` if
-                // they're working with content that has genuinely large jumps.
-                tracing::warn!(
+                // Opening/recap dominant-plateau exception: if the opening minutes had
+                // an exclusive recap (or short cold-open + exclusive recap > max_jump_s)
+                // and `curr` starts a strictly larger contiguous RAW-anchor plateau
+                // (>= 4 anchors) than any plateau seen so far, accept the transition
+                // instead of locking the entire episode onto a short opening/noise
+                // offset. Back-half / credits jumps after a larger main plateau remain
+                // strictly suppressed.
+                let mut new_run_count = 0usize;
+                let mut new_run_first_t: Option<f32> = None;
+                let mut new_run_last_end_t = curr.master_time_s;
+                for k in idx..smoothed.len() {
+                    if (smoothed[k].offset_s - curr.offset_s).abs() <= plateau_tol {
+                        if (kept[k].offset_s - curr.offset_s).abs() <= plateau_tol {
+                            new_run_count += 1;
+                            if new_run_first_t.is_none() {
+                                new_run_first_t = Some(kept[k].master_time_s);
+                            }
+                            let end_t = kept[k].master_time_s
+                                + kept[k].effective_window_s(correlation_window_s);
+                            if end_t > new_run_last_end_t {
+                                new_run_last_end_t = end_t;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let new_run_span_s = new_run_first_t
+                    .map(|t0| (new_run_last_end_t - t0).max(0.0))
+                    .unwrap_or(0.0);
+                let is_dominant_opening_plateau = (curr.master_time_s <= 240.0
+                    || max_prev_plateau_count < 4)
+                    && new_run_count >= 4
+                    && new_run_count > max_prev_plateau_count
+                    && new_run_span_s > max_prev_plateau_span_s;
+
+                if !is_dominant_opening_plateau {
+                    // GCC-PHAT picked a different correlation peak in a low-information
+                    // region (e.g. credits music). Real master/donor pairs rarely have
+                    // jumps this large — credits can shift by tens of seconds in theory,
+                    // but anything past `max_jump_s` is overwhelmingly more likely a
+                    // false positive than a real edit. Suppress and keep extrapolating
+                    // the current offset; the user can raise `--max-segment-jump-s` if
+                    // they're working with content that has genuinely large jumps.
+                    tracing::warn!(
+                        master_time_s = curr.master_time_s,
+                        proposed_offset_s = curr.offset_s,
+                        current_offset_s = current_offset,
+                        jump_s = jump,
+                        max_allowed_s = max_jump_s,
+                        "suppressing offset jump as likely false detection — raise --max-segment-jump-s if this is a real edit"
+                    );
+                    suppressed_jumps += 1;
+                    continue;
+                }
+                tracing::info!(
                     master_time_s = curr.master_time_s,
                     proposed_offset_s = curr.offset_s,
                     current_offset_s = current_offset,
                     jump_s = jump,
-                    max_allowed_s = max_jump_s,
-                    "suppressing offset jump as likely false detection — raise --max-segment-jump-s if this is a real edit"
+                    new_run_count,
+                    max_prev_plateau_count,
+                    "accepting large opening jump into dominant episode plateau (recap/lead-in)"
                 );
-                suppressed_jumps += 1;
-                continue;
             }
             let prev_center =
                 prev.master_time_s + prev.effective_window_s(correlation_window_s) * 0.5;
@@ -182,6 +262,11 @@ impl OffsetMap {
             run_start_idx = idx;
             seg_start_s = boundary;
             current_offset = curr.offset_s;
+            cur_agree_count =
+                usize::from((kept[idx].offset_s - current_offset).abs() <= plateau_tol);
+            cur_agree_first_t = kept[idx].master_time_s;
+            cur_agree_last_end_t =
+                kept[idx].master_time_s + kept[idx].effective_window_s(correlation_window_s);
         }
         segments.push(Segment {
             master_start_s: seg_start_s,
@@ -660,6 +745,215 @@ impl OffsetMap {
             });
         }
         traces
+    }
+
+    /// Audit and collapse spurious opening "staircase" micro-segments before the
+    /// dominant stable episode segment `S_main`, directly against the in-RAM 16 kHz
+    /// anchor PCM (`O(1)` extra RAM, `< 2 ms` CPU).
+    ///
+    /// Handles both exclusive-recap topologies without breaking shared cold opens:
+    /// - **Case 1 (100% exclusive recap at start of Master or Donor):** Every
+    ///   preceding micro-segment fails PCM waveform/envelope/PHAT verification ->
+    ///   collapse the entire opening staircase into `S_main` starting at `0.0 s`
+    ///   (1 segment, 0 false splices) and align `valid_master_start_s` to the
+    ///   exact donor onset `(-off_main).max(0.0)`.
+    /// - **Case 2 (Real shared cold-open/vinheta followed by an exclusive recap):**
+    ///   The real cold-open `S_0` passes PCM verification while intermediate noise
+    ///   steps inside the recap fail -> keep `S_0` intact, drop only the spurious
+    ///   intermediate steps, and place 1 clean transition boundary between `S_0`
+    ///   and `S_main`.
+    ///
+    /// Returns the number of collapsed spurious segments (`0` when unchanged).
+    #[allow(clippy::too_many_arguments)]
+    pub fn collapse_spurious_lead_in_staircase(
+        &mut self,
+        master: &[f32],
+        donor: &[f32],
+        sample_rate: u32,
+        anchors: &[AnchorPoint],
+        frame_rate: f32,
+        default_window_s: f32,
+        min_confidence: f32,
+        donor_scale_ratio: f64,
+    ) -> usize {
+        if self.segments.is_empty() || master.is_empty() || donor.len() < 2 || sample_rate == 0 {
+            return 0;
+        }
+
+        // Single-segment negative lead-in alignment: if the first kept anchor
+        // started slightly after `t_onset = -off_0` (e.g. a 10 s window couldn't
+        // start before `t_onset` because donor < 0), align `valid_master_start_s`
+        // to `t_onset` so the start of `donor[0..]` is never muted.
+        if self.segments.len() == 1 {
+            let off0 = self.segments[0].donor_offset_s;
+            if off0 < -0.5 {
+                let t_onset = (-off0).min(self.master_duration_s);
+                if self.valid_master_start_s > t_onset
+                    && self.valid_master_start_s - t_onset <= default_window_s + 2.0
+                {
+                    self.valid_master_start_s = t_onset;
+                }
+            }
+            return 0;
+        }
+
+        // Fast-exit guard (< 0.2 ms): if segment 0 is already substantial (>= 25 s)
+        // and genuinely confirmed on the PCM, normal episodes (no opening staircase)
+        // return immediately with zero work.
+        let seg0 = self.segments[0];
+        let seg0_dur = seg0.master_end_s - seg0.master_start_s;
+        if seg0_dur >= LEADIN_FAST_EXIT_SEG0_DUR_S {
+            let audit0 = audit_segment_pcm(master, donor, sample_rate, seg0, donor_scale_ratio);
+            if audit0.passes_fast_pcm() {
+                return 0;
+            }
+        }
+
+        // Locate the first substantial PCM-verified dominant segment `S_main` (`idx >= 1`).
+        let longest_idx = self
+            .segments
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                (a.master_end_s - a.master_start_s)
+                    .total_cmp(&(b.master_end_s - b.master_start_s))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+
+        let mut main_choice: Option<(usize, SegmentPcmAudit)> = None;
+        for (i, &seg) in self.segments.iter().enumerate().skip(1) {
+            let dur = seg.master_end_s - seg.master_start_s;
+            if dur < LEADIN_MAIN_MIN_DUR_S && i != longest_idx {
+                continue;
+            }
+            let audit = audit_segment_pcm(master, donor, sample_rate, seg, donor_scale_ratio);
+            if audit.passes_fast_pcm()
+                || audit.passes_envelope_pcm()
+                || local_phat_confirm_segment(master, donor, sample_rate, seg, donor_scale_ratio)
+                    .0
+                    >= LEADIN_PHAT_MIN_CONF
+            {
+                main_choice = Some((i, audit));
+                break;
+            }
+        }
+
+        let Some((main_idx, main_audit)) = main_choice else {
+            return 0;
+        };
+        let seg_main = self.segments[main_idx];
+        let tol = (1.0 / frame_rate).max(0.05);
+
+        // Audit every candidate segment strictly before `S_main`.
+        let mut kept_pre: Vec<Segment> = Vec::new();
+        for &cand in &self.segments[..main_idx] {
+            let audit = audit_segment_pcm(master, donor, sample_rate, cand, donor_scale_ratio);
+            let confirmed = is_leadin_candidate_confirmed(
+                cand,
+                &audit,
+                seg_main,
+                &main_audit,
+                master,
+                donor,
+                sample_rate,
+                anchors,
+                default_window_s,
+                min_confidence,
+                tol,
+                donor_scale_ratio,
+            );
+            if confirmed {
+                kept_pre.push(cand);
+            }
+        }
+
+        let collapsed = main_idx - kept_pre.len();
+        if collapsed == 0 {
+            return 0;
+        }
+
+        if kept_pre.is_empty() {
+            // Case 1: Pure exclusive lead-in / recap before `S_main`.
+            // Collapse entire opening staircase into `S_main` starting at master 0.0 s.
+            let mut new_segs = Vec::with_capacity(self.segments.len() - main_idx);
+            new_segs.push(Segment {
+                master_start_s: 0.0,
+                master_end_s: seg_main.master_end_s,
+                donor_offset_s: seg_main.donor_offset_s,
+            });
+            new_segs.extend_from_slice(&self.segments[main_idx + 1..]);
+            self.segments = new_segs;
+            self.valid_master_start_s = (-seg_main.donor_offset_s)
+                .max(0.0)
+                .min(self.master_duration_s);
+            tracing::info!(
+                collapsed_segments = collapsed,
+                main_offset_s = format!("{:+.3}", seg_main.donor_offset_s),
+                valid_start_s = format!("{:.3}", self.valid_master_start_s),
+                remaining_segments = self.segments.len(),
+                "collapsed spurious lead-in staircase into dominant segment"
+            );
+        } else {
+            // Case 2: Confirmed cold-open/vinheta before exclusive recap.
+            // Merge any adjacent kept pre-segments with matching offsets, drop only
+            // the spurious staircase steps, and place clean PCM boundaries.
+            let mut merged_pre: Vec<Segment> = Vec::with_capacity(kept_pre.len());
+            for seg in kept_pre {
+                if let Some(last) = merged_pre.last_mut() {
+                    if (last.donor_offset_s - seg.donor_offset_s).abs() <= tol {
+                        last.master_end_s = seg.master_end_s;
+                        continue;
+                    }
+                }
+                merged_pre.push(seg);
+            }
+            merged_pre[0].master_start_s = 0.0;
+
+            let mut chain: Vec<Segment> = Vec::with_capacity(merged_pre.len() + 1);
+            chain.extend(merged_pre);
+            chain.push(seg_main);
+
+            for i in 0..chain.len() - 1 {
+                let prev = chain[i];
+                let next = chain[i + 1];
+                let boundary = find_clean_gap_boundary(
+                    master,
+                    donor,
+                    sample_rate,
+                    prev,
+                    next,
+                    donor_scale_ratio,
+                );
+                chain[i].master_end_s = boundary;
+                chain[i + 1].master_start_s = boundary;
+            }
+
+            let mut new_segs =
+                Vec::with_capacity(chain.len() + self.segments.len().saturating_sub(main_idx + 1));
+            new_segs.extend(chain);
+            new_segs.extend_from_slice(&self.segments[main_idx + 1..]);
+            self.segments = new_segs;
+
+            let first_onset = (-self.segments[0].donor_offset_s)
+                .max(0.0)
+                .min(self.master_duration_s);
+            if self.valid_master_start_s < first_onset {
+                self.valid_master_start_s = first_onset;
+            }
+            tracing::info!(
+                collapsed_segments = collapsed,
+                preserved_cold_open_s = format!("{:.2}", self.segments[0].master_end_s),
+                cold_open_offset_s = format!("{:+.3}", self.segments[0].donor_offset_s),
+                main_offset_s = format!("{:+.3}", seg_main.donor_offset_s),
+                remaining_segments = self.segments.len(),
+                "collapsed spurious intermediate recap steps while preserving shared cold-open"
+            );
+        }
+
+        self.boundary_guards.clear();
+        self.update_boundary_guards(anchors, frame_rate, default_window_s, min_confidence);
+        collapsed
     }
 
     pub fn dump_json(&self, path: &Path) -> Result<()> {
@@ -1664,7 +1958,12 @@ fn regime_change_sweep(
         ),
         None => (original - half_hop_s, original + half_hop_s),
     };
-    let margin_s = window_s * REGIME_ZONE_WINDOW_FRAC;
+    let large_jump = (off_b - off_a).abs() > 5.0;
+    let margin_s = if large_jump && guard.is_none() {
+        (window_s * REGIME_ZONE_WINDOW_FRAC).max((off_b - off_a).abs() * 0.6 + 8.0)
+    } else {
+        window_s * REGIME_ZONE_WINDOW_FRAC
+    };
     let zone_lo = (prev_ref - margin_s).max(seg_lo_bound).max(0.0);
     let zone_hi = (next_ref + margin_s).min(seg_hi_bound).min(master_dur_s);
     if zone_hi <= zone_lo + REGIME_BLOCK_S * 4.0 {
@@ -1744,16 +2043,20 @@ fn regime_change_sweep(
     let mut sim_a = Vec::with_capacity(nb);
     let mut sim_b = Vec::with_capacity(nb);
     for k in 0..nb {
-        if m_db[k] <= REGIME_SILENCE_FLOOR_DB {
+        if m_db[k] <= REGIME_SILENCE_FLOOR_DB
+            || (large_jump && ca[k] < 0.20 && cb[k] < 0.20)
+        {
             sim_a.push(0.0);
             sim_b.push(0.0);
         } else {
-            let lvl_a = if da_ok[k] && da_db[k] > -70.0 {
+            let allow_lvl_a = da_ok[k] && da_db[k] > -70.0 && (db_ok[k] || ca[k] >= 0.20);
+            let allow_lvl_b = db_ok[k] && db_db[k] > -70.0 && (da_ok[k] || cb[k] >= 0.20);
+            let lvl_a = if allow_lvl_a {
                 (-((m_db[k] - da_db[k]) - g_db).abs() / 5.0).exp()
             } else {
                 0.0
             };
-            let lvl_b = if db_ok[k] && db_db[k] > -70.0 {
+            let lvl_b = if allow_lvl_b {
                 (-((m_db[k] - db_db[k]) - g_db).abs() / 5.0).exp()
             } else {
                 0.0
@@ -1802,6 +2105,426 @@ fn regime_change_sweep(
     let split_mid = (k_lo + k_hi) as f32 * 0.5;
     let refined_s = ((lo_samp as f32 + split_mid * win as f32) / sr).clamp(seg_lo_bound, seg_hi_bound);
     Some(RegimeChangeResult { refined_s })
+}
+
+// Lead-in staircase PCM audit constants (O(1) RAM, < 2 ms CPU).
+const LEADIN_AUDIT_BLOCK_S: f32 = 0.25;
+const LEADIN_AUDIT_MAX_BLOCKS: usize = 48;
+const LEADIN_AUDIT_MAX_SPAN_S: f32 = 60.0;
+const LEADIN_AUDIT_ACTIVE_MASTER_MSQ: f64 = 3.162_277_660_168_379_5e-6; // -55 dBFS
+const LEADIN_AUDIT_ACTIVE_DONOR_MSQ: f64 = 1.0e-6; // -60 dBFS
+const LEADIN_FAST_EXIT_SEG0_DUR_S: f32 = 25.0;
+const LEADIN_MAIN_MIN_DUR_S: f32 = 20.0;
+const LEADIN_WAVE_MED_PASS: f64 = 0.22;
+const LEADIN_WAVE_P75_PASS: f64 = 0.30;
+const LEADIN_WAVE_HI_FRAC_PASS: f64 = 0.25;
+const LEADIN_ENV_R_PASS: f64 = 0.65;
+const LEADIN_ENV_P75_MIN: f64 = 0.12;
+const LEADIN_PHAT_MIN_CONF: f32 = 12.0;
+const LEADIN_PHAT_MIN_P2S: f32 = 2.0;
+const LEADIN_PHAT_REUSE_CONF: f32 = 15.0;
+const LEADIN_PHAT_REUSE_P2S: f32 = 2.5;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SegmentPcmAudit {
+    valid_blocks: usize,
+    active_blocks: usize,
+    med_abs_r: f64,
+    p75_abs_r: f64,
+    frac_hi: f64,
+    env_r: f64,
+}
+
+impl SegmentPcmAudit {
+    fn passes_fast_pcm(&self) -> bool {
+        self.active_blocks >= 4
+            && (self.med_abs_r >= LEADIN_WAVE_MED_PASS
+                || (self.p75_abs_r >= LEADIN_WAVE_P75_PASS
+                    && self.frac_hi >= LEADIN_WAVE_HI_FRAC_PASS))
+    }
+
+    fn passes_envelope_pcm(&self) -> bool {
+        self.active_blocks >= 8
+            && self.env_r >= LEADIN_ENV_R_PASS
+            && self.p75_abs_r >= LEADIN_ENV_P75_MIN
+    }
+}
+
+/// Fast O(1)-RAM decimated 0.25 s block PCM audit of a single segment's claimed
+/// `donor_offset_s` against the in-RAM 16 kHz anchor buffers.
+fn audit_segment_pcm(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    seg: Segment,
+    donor_scale_ratio: f64,
+) -> SegmentPcmAudit {
+    let sr = sample_rate as f32;
+    let master_dur_s = master.len() as f32 / sr;
+    let start_s = seg.master_start_s.max(0.0).min(master_dur_s);
+    let end_s = seg
+        .master_end_s
+        .min(start_s + LEADIN_AUDIT_MAX_SPAN_S)
+        .min(master_dur_s);
+    let dur_s = (end_s - start_s).max(0.0);
+    let win = (LEADIN_AUDIT_BLOCK_S * sr).round() as usize;
+    if win < 32 || dur_s < LEADIN_AUDIT_BLOCK_S {
+        return SegmentPcmAudit::default();
+    }
+
+    let n_blocks = ((dur_s / LEADIN_AUDIT_BLOCK_S).floor() as usize)
+        .clamp(1, LEADIN_AUDIT_MAX_BLOCKS);
+    let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
+    let step = (sample_rate / 8_000).max(1) as usize;
+
+    let mut corrs = Vec::with_capacity(n_blocks);
+    let mut m_env = Vec::with_capacity(n_blocks);
+    let mut d_env = Vec::with_capacity(n_blocks);
+    let mut valid_blocks = 0usize;
+
+    let max_start_s = (end_s - LEADIN_AUDIT_BLOCK_S).max(start_s);
+    for k in 0..n_blocks {
+        let ts = if n_blocks > 1 {
+            start_s + (k as f32 / (n_blocks - 1) as f32) * (max_start_s - start_s)
+        } else {
+            start_s
+        };
+        let s0 = (ts * sr).round() as usize;
+        if s0 + win > master.len() {
+            continue;
+        }
+        let (c, m_msq, d_msq, ok) = block_abs_corr_and_energy(
+            master,
+            donor,
+            s0,
+            seg.donor_offset_s,
+            sample_rate,
+            is_scaled,
+            donor_scale_ratio,
+            win,
+            step,
+        );
+        if !ok {
+            continue;
+        }
+        valid_blocks += 1;
+        if m_msq >= LEADIN_AUDIT_ACTIVE_MASTER_MSQ && d_msq >= LEADIN_AUDIT_ACTIVE_DONOR_MSQ {
+            corrs.push(c);
+            m_env.push(regime_msq_to_db(m_msq));
+            d_env.push(regime_msq_to_db(d_msq));
+        }
+    }
+
+    let active_blocks = corrs.len();
+    if active_blocks == 0 {
+        return SegmentPcmAudit {
+            valid_blocks,
+            ..SegmentPcmAudit::default()
+        };
+    }
+
+    let hi_count = corrs.iter().filter(|&&c| c >= 0.25).count();
+    let frac_hi = hi_count as f64 / active_blocks as f64;
+    corrs.sort_by(|a, b| a.total_cmp(b));
+    let med_abs_r = if active_blocks % 2 == 1 {
+        corrs[active_blocks / 2]
+    } else {
+        0.5 * (corrs[active_blocks / 2 - 1] + corrs[active_blocks / 2])
+    };
+    let p75_idx = ((active_blocks - 1) * 3) / 4;
+    let p75_abs_r = corrs[p75_idx];
+
+    let env_r = if active_blocks >= 6 {
+        let mean_m = m_env.iter().sum::<f64>() / active_blocks as f64;
+        let mean_d = d_env.iter().sum::<f64>() / active_blocks as f64;
+        let mut num = 0.0_f64;
+        let mut dm2 = 0.0_f64;
+        let mut dd2 = 0.0_f64;
+        for i in 0..active_blocks {
+            let am = m_env[i] - mean_m;
+            let ad = d_env[i] - mean_d;
+            num += am * ad;
+            dm2 += am * am;
+            dd2 += ad * ad;
+        }
+        let denom = (dm2 * dd2).sqrt();
+        if denom > 1e-9 {
+            num / denom
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    SegmentPcmAudit {
+        valid_blocks,
+        active_blocks,
+        med_abs_r,
+        p75_abs_r,
+        frac_hi,
+        env_r,
+    }
+}
+
+/// Phase-invariant local GCC-PHAT confirmation on a single `<= 4 s` sub-window
+/// centered inside `seg` with `±0.08 s` search margin. Used only as a tie-breaker
+/// when waveform/envelope correlation is borderline (e.g. heavy phase dispersion).
+fn local_phat_confirm_segment(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    seg: Segment,
+    donor_scale_ratio: f64,
+) -> (f32, f32) {
+    let sr = sample_rate as f32;
+    let master_dur_s = master.len() as f32 / sr;
+    let start_s = seg.master_start_s.max(0.0).min(master_dur_s);
+    let end_s = seg.master_end_s.min(master_dur_s);
+    let dur_s = (end_s - start_s).max(0.0);
+    if dur_s < 1.5 {
+        return (0.0, 0.0);
+    }
+
+    let sub_win_s = dur_s.min(4.0).max(1.5);
+    let win_samps = (sub_win_s * sr).round() as usize;
+    if win_samps < 64 || master.len() < win_samps || donor.len() < win_samps {
+        return (0.0, 0.0);
+    }
+    let center_start_s = (start_s + (dur_s - sub_win_s) * 0.5)
+        .max(0.0)
+        .min((master.len() - win_samps) as f32 / sr);
+    let master_start = (center_start_s * sr).round() as usize;
+    if master_start + win_samps > master.len() {
+        return (0.0, 0.0);
+    }
+
+    let probe_margin_samps = (LOCAL_PHAT_PROBE_MARGIN_S * sr).round() as usize;
+    let donor_probe_len = win_samps + 2 * probe_margin_samps;
+    let off_samps = (f64::from(seg.donor_offset_s) * f64::from(sr)).round() as i64;
+    let target_start = master_start as i64 + off_samps - probe_margin_samps as i64;
+    let donor_start = target_start.max(0) as usize;
+    let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
+
+    let mut scaled_buf: Vec<f32> = Vec::new();
+    let donor_slice: &[f32] = if is_scaled {
+        let inv_ratio = 1.0 / donor_scale_ratio;
+        let max_scaled_len = ((donor.len().saturating_sub(1) as f64) * donor_scale_ratio).floor();
+        if max_scaled_len <= donor_start as f64 + win_samps as f64 {
+            return (0.0, 0.0);
+        }
+        let avail_end = (donor_start + donor_probe_len).min(max_scaled_len as usize);
+        if avail_end <= donor_start + win_samps {
+            return (0.0, 0.0);
+        }
+        let len = avail_end - donor_start;
+        scaled_buf.resize(len, 0.0_f32);
+        for (i, dst) in scaled_buf.iter_mut().enumerate() {
+            let d = (donor_start + i) as f64 * inv_ratio;
+            let idx = d.floor() as usize;
+            let frac = (d - idx as f64) as f32;
+            *dst = donor[idx] * (1.0 - frac) + donor[idx + 1] * frac;
+        }
+        scaled_buf.as_slice()
+    } else {
+        let donor_end = (donor_start + donor_probe_len).min(donor.len());
+        if donor_end <= donor_start + win_samps {
+            return (0.0, 0.0);
+        }
+        &donor[donor_start..donor_end]
+    };
+
+    let engine = PhatEngine::new(win_samps, donor_probe_len, sample_rate);
+    let mut time_buf = vec![0.0_f32; engine.fft_len()];
+    let mut master_spec = vec![Complex::new(0.0_f32, 0.0); engine.spectrum_len()];
+    let mut donor_spec = vec![Complex::new(0.0_f32, 0.0); engine.spectrum_len()];
+    let mut scratch = vec![Complex::new(0.0_f32, 0.0); engine.scratch_len()];
+
+    engine.prepare_master_spectrum(
+        &master[master_start..master_start + win_samps],
+        &mut time_buf,
+        &mut master_spec,
+        &mut scratch,
+    );
+    let res = engine.locate_with_master_spectrum(
+        win_samps,
+        &master_spec,
+        donor_slice,
+        &mut time_buf,
+        &mut donor_spec,
+        &mut scratch,
+    );
+    let measured_offset_s =
+        ((donor_start as f64 + f64::from(res.donor_offset_exact) - master_start as f64)
+            / f64::from(sr)) as f32;
+    if (measured_offset_s - seg.donor_offset_s).abs() <= 0.05 {
+        (res.confidence, res.peak_to_second_ratio)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_leadin_candidate_confirmed(
+    cand: Segment,
+    audit: &SegmentPcmAudit,
+    seg_main: Segment,
+    main_audit: &SegmentPcmAudit,
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    anchors: &[AnchorPoint],
+    default_window_s: f32,
+    min_confidence: f32,
+    tol: f32,
+    donor_scale_ratio: f64,
+) -> bool {
+    let reuses_main_donor = if seg_main.donor_offset_s < -2.0 {
+        let t_onset = -seg_main.donor_offset_s;
+        let cand_d_lo = cand.master_start_s + cand.donor_offset_s;
+        let cand_d_hi = cand.master_end_s + cand.donor_offset_s;
+        let main_d_hi = (seg_main.master_end_s + seg_main.donor_offset_s).max(0.0);
+        cand.master_start_s < t_onset + 2.0
+            && cand_d_hi > 0.0
+            && cand_d_lo < main_d_hi
+            && main_audit.med_abs_r > 0.35
+            && audit.med_abs_r < main_audit.med_abs_r * 0.30
+    } else {
+        false
+    };
+
+    let has_strong_anchor = || {
+        anchors.iter().any(|a| {
+            let w = a.effective_window_s(default_window_s);
+            let center = a.master_time_s + w * 0.5;
+            a.confidence >= min_confidence.max(15.0)
+                && center >= cand.master_start_s
+                && center <= cand.master_end_s
+                && (a.offset_s - cand.donor_offset_s).abs() <= tol
+        })
+    };
+
+    if audit.active_blocks >= 4 {
+        if audit.passes_fast_pcm() {
+            return true;
+        }
+        if !reuses_main_donor && audit.passes_envelope_pcm() {
+            return true;
+        }
+        // Fast reject blatantly uncorrelated noise steps (< 0.2 ms, zero FFT work)
+        // when waveform, envelope, and sliding anchors all lack evidence.
+        if audit.p75_abs_r < 0.15 && audit.env_r < 0.40 && !has_strong_anchor() {
+            return false;
+        }
+        let (phat_conf, phat_p2s) =
+            local_phat_confirm_segment(master, donor, sample_rate, cand, donor_scale_ratio);
+        if reuses_main_donor {
+            phat_conf >= LEADIN_PHAT_REUSE_CONF && phat_p2s >= LEADIN_PHAT_REUSE_P2S
+        } else {
+            phat_conf >= LEADIN_PHAT_MIN_CONF && phat_p2s >= LEADIN_PHAT_MIN_P2S
+        }
+    } else {
+        if audit.valid_blocks == 0 {
+            return false;
+        }
+        if audit.active_blocks >= 1 && audit.med_abs_r >= 0.35 {
+            return true;
+        }
+        // Mostly silent lead-in segment: preserve only if backed by a genuinely
+        // high-confidence anchor agreeing with its offset.
+        has_strong_anchor()
+    }
+}
+
+/// Locate a clean transition boundary between a confirmed cold-open segment `prev`
+/// and the following confirmed segment `next` (typically separated by an exclusive
+/// recap whose spurious intermediate steps were dropped).
+///
+/// For both master-exclusive recaps (`off_b < off_a`, where `applier.rs` centers
+/// `|off_b - off_a|` of silence around `B`) and donor-exclusive recaps (`off_b > off_a`),
+/// placing `B = (t_end_prev + t_start_next) * 0.5` maps `prev` to `[0 .. t_end_prev]`
+/// and `next` to `[t_start_next .. end]`.
+fn find_clean_gap_boundary(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    prev: Segment,
+    next: Segment,
+    donor_scale_ratio: f64,
+) -> f32 {
+    let sr = sample_rate as f32;
+    let master_dur_s = master.len() as f32 / sr;
+    let scan_lo = prev.master_start_s.max(0.0).min(master_dur_s);
+    let scan_hi = (next.master_start_s + 20.0)
+        .min(next.master_end_s)
+        .min(master_dur_s);
+    let fallback = ((prev.master_end_s + next.master_start_s) * 0.5)
+        .clamp(prev.master_start_s + 0.25, next.master_end_s - 0.25);
+
+    let win = (LEADIN_AUDIT_BLOCK_S * sr).round() as usize;
+    if win < 32 || scan_hi <= scan_lo + LEADIN_AUDIT_BLOCK_S * 2.0 {
+        return fallback;
+    }
+
+    let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
+    let step = (sample_rate / 8_000).max(1) as usize;
+    let lo_samp = (scan_lo * sr).round() as usize;
+    let hi_samp = ((scan_hi * sr).round() as usize).min(master.len());
+    let nb = hi_samp.saturating_sub(lo_samp) / win;
+    if nb < 2 {
+        return fallback;
+    }
+
+    let mut last_a_end: Option<f32> = None;
+    let mut first_b_start: Option<f32> = None;
+
+    for k in 0..nb {
+        let s0 = lo_samp + k * win;
+        let (ca, m_msq, da_msq, ok_a) = block_abs_corr_and_energy(
+            master,
+            donor,
+            s0,
+            prev.donor_offset_s,
+            sample_rate,
+            is_scaled,
+            donor_scale_ratio,
+            win,
+            step,
+        );
+        let (cb, _, db_msq, ok_b) = block_abs_corr_and_energy(
+            master,
+            donor,
+            s0,
+            next.donor_offset_s,
+            sample_rate,
+            is_scaled,
+            donor_scale_ratio,
+            win,
+            step,
+        );
+        if m_msq < LEADIN_AUDIT_ACTIVE_MASTER_MSQ {
+            continue;
+        }
+        let block_start_s = s0 as f32 / sr;
+        let block_end_s = (s0 + win) as f32 / sr;
+        if ok_a && da_msq >= LEADIN_AUDIT_ACTIVE_DONOR_MSQ && ca >= 0.22 && ca > cb + 0.05 {
+            last_a_end = Some(block_end_s);
+        } else if ok_b
+            && db_msq >= LEADIN_AUDIT_ACTIVE_DONOR_MSQ
+            && cb >= 0.22
+            && cb > ca + 0.05
+            && first_b_start.is_none()
+        {
+            first_b_start = Some(block_start_s);
+        }
+    }
+
+    match (last_a_end, first_b_start) {
+        (Some(a_end), Some(b_start)) if b_start >= a_end - 0.5 => {
+            ((a_end + b_start) * 0.5).clamp(prev.master_start_s + 0.25, next.master_end_s - 0.25)
+        }
+        _ => fallback,
+    }
 }
 
 #[cfg(test)]
@@ -2556,5 +3279,201 @@ mod tests {
             (refined - true_cut_s).abs() <= 0.5,
             "expected regime-change refinement to recover true cut ~{true_cut_s}s from lagged {lagged_boundary_s}s, got {refined:.3}s"
         );
+    }
+
+    /// Reproduces Peaky Blinders S01E03: Master (Blu-ray) has an exclusive 67 s
+    /// recap at `[0..67s]` that does not exist in Donor (WEB-DL), exceeding
+    /// `max_drift_s = 60` and `max_segment_jump_s = 15`. Must lock onto `-67.0 s`
+    /// and collapse any opening staircase into 1 single clean segment (0 splices).
+    #[test]
+    fn master_exclusive_67s_recap_collapses_staircase_to_single_segment() {
+        use crate::correlation::correlate_sliding;
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let sr = 2_000u32;
+        let recap_s = 67.0_f32;
+        let ep_s = 80.0_f32;
+        let total_s = recap_s + ep_s;
+        let recap_n = (recap_s * sr as f32) as usize;
+        let ep_n = (ep_s * sr as f32) as usize;
+
+        let mut rng = StdRng::seed_from_u64(0xB11D_E203);
+        let mut master = Vec::with_capacity(recap_n + ep_n);
+        // Exclusive Blu-ray recap [0..67s]: completely uncorrelated with donor.
+        for _ in 0..recap_n {
+            master.push(rng.gen_range(-0.35_f32..0.35));
+        }
+        // Main episode [67..147s]: shared between master and donor.
+        let ep_audio: Vec<f32> = (0..ep_n).map(|_| rng.gen_range(-0.40_f32..0.40)).collect();
+        master.extend_from_slice(&ep_audio);
+
+        // Donor starts directly at the main episode with slight additive noise.
+        let donor: Vec<f32> = ep_audio
+            .iter()
+            .map(|&s| s + rng.gen_range(-0.02_f32..0.02))
+            .collect();
+
+        let anchors = correlate_sliding(&master, &donor, sr, 30.0, 15.0, 60.0, &|_| {});
+        let mut map =
+            OffsetMap::build(&anchors, 25.0, total_s, 30.0, 6.0, 15.0).expect("build map");
+        map.collapse_spurious_lead_in_staircase(
+            &master, &donor, sr, &anchors, 25.0, 30.0, 6.0, 1.0,
+        );
+        let _traces = map.refine_transitions(&master, &donor, sr, 7.5);
+
+        assert_eq!(
+            map.segments.len(),
+            1,
+            "exclusive 67s master recap must collapse to 1 clean segment, got {:?}",
+            map.segments
+        );
+        assert!(
+            (map.segments[0].donor_offset_s - (-recap_s)).abs() < 0.05,
+            "expected offset -{recap_s}s, got {}",
+            map.segments[0].donor_offset_s
+        );
+        assert!(
+            (map.valid_master_start_s - recap_s).abs() < 0.05,
+            "expected valid_master_start_s ≈ {recap_s}s, got {}",
+            map.valid_master_start_s
+        );
+    }
+
+    /// Case 2: Shared cold-open (`[0..12s]`, offset `0.0s`) followed by a 65 s
+    /// exclusive recap in Master (`[12..77s]`) and main episode (`[77..180s]`,
+    /// offset `-65.0s`), with `max_drift_s = 60` and `max_segment_jump_s = 15`.
+    /// Must preserve the real cold-open intact, eliminate any spurious staircase
+    /// steps inside the recap, and emit exactly 1 clean transition between them.
+    #[test]
+    fn shared_cold_open_before_65s_exclusive_recap_preserves_cold_open_with_single_transition() {
+        use crate::correlation::correlate_sliding;
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let sr = 2_000u32;
+        let cold_s = 12.0_f32;
+        let recap_s = 65.0_f32;
+        let ep_s = 103.0_f32;
+        let total_s = cold_s + recap_s + ep_s;
+
+        let cold_n = (cold_s * sr as f32) as usize;
+        let recap_n = (recap_s * sr as f32) as usize;
+        let ep_n = (ep_s * sr as f32) as usize;
+
+        let mut rng = StdRng::seed_from_u64(0xC01D_09E4);
+        let cold_audio: Vec<f32> = (0..cold_n)
+            .map(|_| rng.gen_range(-0.40_f32..0.40))
+            .collect();
+        let recap_audio: Vec<f32> = (0..recap_n)
+            .map(|_| rng.gen_range(-0.35_f32..0.35))
+            .collect();
+        let ep_audio: Vec<f32> = (0..ep_n).map(|_| rng.gen_range(-0.40_f32..0.40)).collect();
+
+        // Master = cold_open (0..12s) ++ exclusive_recap (12..77s) ++ episode (77..180s)
+        let mut master = Vec::with_capacity(cold_n + recap_n + ep_n);
+        master.extend_from_slice(&cold_audio);
+        master.extend_from_slice(&recap_audio);
+        master.extend_from_slice(&ep_audio);
+
+        // Donor = cold_open (0..12s) ++ episode (12..115s)
+        let mut donor = Vec::with_capacity(cold_n + ep_n);
+        for &s in cold_audio.iter().chain(ep_audio.iter()) {
+            donor.push(s + rng.gen_range(-0.02_f32..0.02));
+        }
+
+        let anchors = correlate_sliding(&master, &donor, sr, 30.0, 15.0, 60.0, &|_| {});
+        let mut map =
+            OffsetMap::build(&anchors, 25.0, total_s, 30.0, 6.0, 15.0).expect("build map");
+        map.collapse_spurious_lead_in_staircase(
+            &master, &donor, sr, &anchors, 25.0, 30.0, 6.0, 1.0,
+        );
+        let _traces = map.refine_transitions(&master, &donor, sr, 7.5);
+        map.update_boundary_guards(&anchors, 25.0, 30.0, 6.0);
+
+        assert_eq!(
+            map.segments.len(),
+            2,
+            "shared cold-open + 65s exclusive recap must yield exactly 2 segments (1 clean transition), got {:?}",
+            map.segments
+        );
+        assert!(
+            map.segments[0].donor_offset_s.abs() < 0.05,
+            "cold-open offset should stay ~0.0s, got {}",
+            map.segments[0].donor_offset_s
+        );
+        assert!(
+            (map.segments[1].donor_offset_s - (-recap_s)).abs() < 0.05,
+            "main episode offset should be -{recap_s}s, got {}",
+            map.segments[1].donor_offset_s
+        );
+        // Applier centers the 65 s silence gap around `boundary`, so the exact
+        // boundary placing silence on [12.0..77.0s] is `(12.0 + 77.0) / 2 = 44.5s`.
+        let expected_mid = cold_s + recap_s * 0.5;
+        assert!(
+            (map.segments[0].master_end_s - expected_mid).abs() < 1.0,
+            "expected centered recap boundary ~{expected_mid}s, got {:.3}s",
+            map.segments[0].master_end_s
+        );
+    }
+
+    /// Symmetric case: Donor has an exclusive 70 s opening recap (`offset = +70.0s`,
+    /// exceeding `max_drift_s = 60`), and spurious staircase segments precede `S_main`.
+    /// Must collapse to 1 single segment at `+70.0s`.
+    #[test]
+    fn donor_exclusive_70s_recap_collapses_spurious_opening_to_single_segment() {
+        use crate::correlation::correlate_sliding;
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let sr = 2_000u32;
+        let donor_recap_s = 70.0_f32;
+        let ep_s = 80.0_f32;
+        let recap_n = (donor_recap_s * sr as f32) as usize;
+        let ep_n = (ep_s * sr as f32) as usize;
+
+        let mut rng = StdRng::seed_from_u64(0xD040_2070);
+        let master: Vec<f32> = (0..ep_n).map(|_| rng.gen_range(-0.40_f32..0.40)).collect();
+        let mut donor = Vec::with_capacity(recap_n + ep_n);
+        for _ in 0..recap_n {
+            donor.push(rng.gen_range(-0.35_f32..0.35));
+        }
+        for &s in &master {
+            donor.push(s + rng.gen_range(-0.02_f32..0.02));
+        }
+
+        // First verify sliding correlation finds +70.0s directly despite max_drift_s = 60.0.
+        let anchors = correlate_sliding(&master, &donor, sr, 30.0, 15.0, 60.0, &|_| {});
+        let mut map = OffsetMap::build(&anchors, 25.0, ep_s, 30.0, 6.0, 15.0).expect("build");
+        // Also simulate a spurious opening staircase before S_main and verify PCM collapse.
+        let main_off = map.segments.last().unwrap().donor_offset_s;
+        assert!(
+            (main_off - donor_recap_s).abs() < 0.05,
+            "sliding correlation should discover +{donor_recap_s}s donor recap, got {main_off}"
+        );
+        map.segments = vec![
+            Segment {
+                master_start_s: 0.0,
+                master_end_s: 6.0,
+                donor_offset_s: 12.0,
+            },
+            Segment {
+                master_start_s: 6.0,
+                master_end_s: 14.0,
+                donor_offset_s: 34.0,
+            },
+            Segment {
+                master_start_s: 14.0,
+                master_end_s: ep_s,
+                donor_offset_s: main_off,
+            },
+        ];
+        let collapsed = map.collapse_spurious_lead_in_staircase(
+            &master, &donor, sr, &anchors, 25.0, 30.0, 6.0, 1.0,
+        );
+        assert_eq!(collapsed, 2);
+        assert_eq!(map.segments.len(), 1);
+        assert!((map.segments[0].donor_offset_s - donor_recap_s).abs() < 0.05);
+        assert_eq!(map.valid_master_start_s, 0.0);
     }
 }

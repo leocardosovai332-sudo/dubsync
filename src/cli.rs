@@ -277,6 +277,13 @@ pub struct Cli {
     #[arg(long, default_value_t = 10, value_name = "MS")]
     pub crossfade_ms: u32,
 
+    /// Automatically fill an exclusive initial Master recap (lead-in >= 5.0 s at t = 0
+    /// or negative-delta recap gap >= 5.0 s right after a short shared opening <= 35 s)
+    /// using the Master's own anchor audio track instead of digital silence.
+    /// Never activates on short black-screen pauses (< 5.0 s) or mid-episode gaps.
+    #[arg(long, action = clap::ArgAction::Set, default_value_t = true, value_name = "BOOL")]
+    pub fill_recap_from_master: bool,
+
     /// Replace literal silence at segment splices with time-stretched ambient copied
     /// from the neighbouring dub audio (via the bundled `rubberband` CLI). On by
     /// default. Speech is never stretched — the splicer falls back to silence if
@@ -435,6 +442,7 @@ pub struct RunConfig {
     pub snap_radius_s: f32,
     pub crossfade_ms: u32,
     pub smooth_gaps: bool,
+    pub fill_recap_from_master: bool,
     pub gap_fill_margin_s: f32,
     pub speech_db: f32,
     pub gap_fill_max_ratio: f32,
@@ -627,5 +635,17 @@ mod tests {
             Cli::try_parse_from(["dubsync", "--opus-complexity", "11"]).is_err(),
             "opus complexity > 10 must be rejected"
         );
+    }
+
+    #[test]
+    fn fill_recap_from_master_flag_defaults_true_and_parses_false() {
+        let default_cli = Cli::parse_from(["dubsync"]);
+        assert!(default_cli.fill_recap_from_master);
+
+        let disabled_cli = Cli::parse_from(["dubsync", "--fill-recap-from-master", "false"]);
+        assert!(!disabled_cli.fill_recap_from_master);
+
+        let enabled_cli = Cli::parse_from(["dubsync", "--fill-recap-from-master", "true"]);
+        assert!(enabled_cli.fill_recap_from_master);
     }
 }

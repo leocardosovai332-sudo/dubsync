@@ -20,7 +20,9 @@ use crate::audio::wav::{PcmBlockSink, WavStreamReader, WavStreamWriter};
 use crate::cli::DubCodec;
 use crate::correlation::OffsetMap;
 use crate::error::Result;
-use crate::ffmpeg::{ExtractedDub, PipeAudioEncoder};
+use crate::ffmpeg::{
+    ExtractedDub, MasterRecapPipe, PipeAudioEncoder, MASTER_RECAP_PIPE_BUF_BYTES,
+};
 use crate::progress::{PhaseId, PipelineEvent, ProgressReporter};
 use std::path::{Path, PathBuf};
 
@@ -36,6 +38,10 @@ pub struct SyncedDub {
     /// (`snap_master_s` for `InMasterSilence`/`InDubSilence`, or the segment boundary
     /// for `AtBoundary`). Empty for single-segment episodes.
     pub effective_cuts_master_s: Vec<f64>,
+    /// Exact duration (seconds) of an initial exclusive Master recap that was
+    /// effectively filled from Master audio (`--fill-recap-from-master`).
+    /// `0.0` when disabled, not triggered, or when it fell back to silence.
+    pub master_recap_filled_s: f64,
 }
 
 /// Optional direct-to-FFmpeg pipe encoding settings. When set on [`SpliceConfig`],
@@ -118,6 +124,14 @@ pub fn extract_master_boundary_windows(
     windows
 }
 
+/// Optional master source descriptor used on demand to stream an exclusive
+/// initial Master recap (`--fill-recap-from-master`) directly into the output sink.
+#[derive(Debug, Clone)]
+pub struct MasterRecapSource {
+    pub master_file: PathBuf,
+    pub master_anchor_track: u32,
+}
+
 /// All splice-related configuration. Kept in one struct so adding future tunables
 /// stays cheap.
 #[derive(Debug, Clone)]
@@ -139,6 +153,15 @@ pub struct SpliceConfig {
     /// is never stretched: if the neighbour buffer is dominated by speech the gap
     /// stays as silence. Default ON.
     pub smooth_gaps: bool,
+    /// Automatically patch an exclusive initial Master recap (lead-in `>= 5.0 s`
+    /// at `t = 0` or negative-delta recap gap `>= 5.0 s` right after a short shared
+    /// opening `<= 35 s`) using audio streamed from `master_recap_source`.
+    /// Never activates on short black-screen pauses (`< 5.0 s`) or mid-episode gaps.
+    pub fill_recap_from_master: bool,
+    /// Optional `(master_file, master_anchor_track)` descriptor used when
+    /// `fill_recap_from_master` is active. When `None` (e.g. unit tests without a
+    /// master file), falls back cleanly to digital silence.
+    pub master_recap_source: Option<MasterRecapSource>,
     /// Length of dub audio sampled before AND after each gap as the stretch source.
     /// Wider = more material to stretch (less artefact), but more risk of catching
     /// dialog (which forces fallback to silence). Default 1.0 s.
@@ -269,6 +292,19 @@ const ADAPTIVE_MIN_CROSSFADE_MS: u32 = 35;
 /// Half-width (`±20 ms`) for splice-edge smoothness RMS in negative-delta search.
 const EDGE_SMOOTH_HALF_S: f64 = 0.020;
 
+/// Minimum initial exclusive Master recap duration (`5.0 s`) required to patch from
+/// the Master anchor track instead of inserting digital silence.
+const MASTER_RECAP_MIN_GAP_S: f64 = 5.0;
+/// Maximum master timestamp (`35.0 s`) of the first interior boundary eligible for
+/// Case B (short shared vinheta/opening followed by an exclusive Master recap).
+const MASTER_RECAP_MAX_BOUNDARY_S: f64 = 35.0;
+/// Maximum end timestamp (`30.0 s`) of a short shared cold-open (`seg[0]`) for
+/// Case B when a very long recap pushes the centered boundary midpoint past 35 s.
+const MASTER_RECAP_MAX_OPENING_END_S: f64 = 30.0;
+/// Complementary Hann crossfade duration (`30 ms`) applied at the junction(s)
+/// between Master recap audio and donor dub audio.
+const MASTER_RECAP_XFADE_S: f64 = 0.030;
+
 fn clamp_crossfade_ms(cfg: &SpliceConfig) -> u32 {
     cfg.crossfade_ms.clamp(MIN_CROSSFADE_MS, MAX_CROSSFADE_MS)
 }
@@ -398,55 +434,56 @@ pub fn apply_to_dubs(
             compute_boundary_fades(&segments, &strategies, &mut reader, xfade_s, cfg)?;
         apply_segment_geometry_with_fades(&mut segments, &strategies, &boundary_fades, xfade_s);
 
-        let (out_path, pre_encoded) = if let Some(enc) = cfg.direct_encode.as_ref() {
-            let out_path = out_dir.join(format!(
-                "synced_dub_{}.{}",
-                dub.donor_index,
-                enc.codec.temp_extension()
-            ));
-            let bitrate = enc
-                .bitrate_override_kbps
-                .or_else(|| enc.codec.default_bitrate_kbps(reader.channels() as u32));
-            let pipe_sink = PipeAudioEncoder::spawn(
-                reader.sample_rate(),
-                reader.channels() as u16,
-                enc.codec,
-                bitrate,
-                enc.opus_complexity,
-                enc.audio_filter.as_deref(),
-                &out_path,
-            )?;
-            render_and_fill_streaming_to_sink_with_fades(
-                &mut reader,
-                pipe_sink,
-                &segments,
-                &boundary_fades,
-                map.master_duration_s as f64,
-                map.valid_master_start_s as f64,
-                map.valid_master_end_s as f64,
-                xfade_s,
-                cfg,
-                out_dir,
-                dub.donor_index,
-            )?;
-            (out_path, true)
-        } else {
-            let out_path = out_dir.join(format!("synced_dub_{}.wav", dub.donor_index));
-            render_and_fill_streaming_with_fades(
-                &mut reader,
-                &out_path,
-                &segments,
-                &boundary_fades,
-                map.master_duration_s as f64,
-                map.valid_master_start_s as f64,
-                map.valid_master_end_s as f64,
-                xfade_s,
-                cfg,
-                out_dir,
-                dub.donor_index,
-            )?;
-            (out_path, false)
-        };
+        let (out_path, pre_encoded, master_recap_filled_s) =
+            if let Some(enc) = cfg.direct_encode.as_ref() {
+                let out_path = out_dir.join(format!(
+                    "synced_dub_{}.{}",
+                    dub.donor_index,
+                    enc.codec.temp_extension()
+                ));
+                let bitrate = enc
+                    .bitrate_override_kbps
+                    .or_else(|| enc.codec.default_bitrate_kbps(reader.channels() as u32));
+                let pipe_sink = PipeAudioEncoder::spawn(
+                    reader.sample_rate(),
+                    reader.channels() as u16,
+                    enc.codec,
+                    bitrate,
+                    enc.opus_complexity,
+                    enc.audio_filter.as_deref(),
+                    &out_path,
+                )?;
+                let filled_s = render_and_fill_streaming_to_sink_with_fades(
+                    &mut reader,
+                    pipe_sink,
+                    &segments,
+                    &boundary_fades,
+                    map.master_duration_s as f64,
+                    map.valid_master_start_s as f64,
+                    map.valid_master_end_s as f64,
+                    xfade_s,
+                    cfg,
+                    out_dir,
+                    dub.donor_index,
+                )?;
+                (out_path, true, filled_s)
+            } else {
+                let out_path = out_dir.join(format!("synced_dub_{}.wav", dub.donor_index));
+                let filled_s = render_and_fill_streaming_with_fades(
+                    &mut reader,
+                    &out_path,
+                    &segments,
+                    &boundary_fades,
+                    map.master_duration_s as f64,
+                    map.valid_master_start_s as f64,
+                    map.valid_master_end_s as f64,
+                    xfade_s,
+                    cfg,
+                    out_dir,
+                    dub.donor_index,
+                )?;
+                (out_path, false, filled_s)
+            };
         // Drop the reader explicitly before moving on to the next track.
         drop(reader);
 
@@ -462,6 +499,7 @@ pub fn apply_to_dubs(
             wav: out_path,
             pre_encoded,
             effective_cuts_master_s,
+            master_recap_filled_s,
         });
     }
 
@@ -2202,7 +2240,7 @@ fn render_and_fill_streaming(
     cfg: &SpliceConfig,
     workspace: &Path,
     track_id: u32,
-) -> Result<()> {
+) -> Result<f64> {
     render_and_fill_streaming_with_fades(
         reader,
         out_path,
@@ -2231,7 +2269,7 @@ fn render_and_fill_streaming_with_fades(
     cfg: &SpliceConfig,
     workspace: &Path,
     track_id: u32,
-) -> Result<()> {
+) -> Result<f64> {
     let sr = reader.sample_rate() as f64;
     let total_frames = (master_duration_s * sr).round().max(0.0) as u64;
     let writer = WavStreamWriter::create(out_path, reader.spec(), total_frames)?;
@@ -2263,7 +2301,7 @@ fn render_and_fill_streaming_to_sink<S: PcmBlockSink>(
     cfg: &SpliceConfig,
     workspace: &Path,
     track_id: u32,
-) -> Result<()> {
+) -> Result<f64> {
     render_and_fill_streaming_to_sink_with_fades(
         reader,
         writer,
@@ -2292,7 +2330,7 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
     cfg: &SpliceConfig,
     workspace: &Path,
     track_id: u32,
-) -> Result<()> {
+) -> Result<f64> {
     let sr = reader.sample_rate() as f64;
     let channels = reader.channels();
     let total_frames = (master_duration_s * sr).round().max(0.0) as usize;
@@ -2306,16 +2344,39 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
 
     let mut seg_frames: Vec<SegFrames> = Vec::with_capacity(segments.len());
     for (idx, seg) in segments.iter().enumerate() {
-        let m_start = (seg.master_start_s * sr).round() as i64;
+        let mut m_start = (seg.master_start_s * sr).round() as i64;
         let m_end = (seg.master_end_s * sr).round() as i64;
         if m_end <= m_start {
             continue;
         }
-        let donor_start = ((seg.master_start_s + seg.donor_offset_s) * sr).round() as i64;
+        let mut donor_start = ((seg.master_start_s + seg.donor_offset_s) * sr).round() as i64;
+        let mut has_negative_lead_in = false;
+        if donor_start < 0 {
+            // Negative lead-in (e.g. exclusive Master recap before donor t=0):
+            // advance `m_start` to the exact master frame where donor frame 0 enters
+            // so `[0 .. m_onset)` takes the zero-copy fast silence path cleanly.
+            let shift = -donor_start;
+            m_start = m_start.saturating_add(shift);
+            donor_start = 0;
+            has_negative_lead_in = true;
+            if m_end <= m_start {
+                continue;
+            }
+        }
         let (fade_in_frames, fade_in_hann) = if idx > 0 {
             match boundary_fades.get(idx - 1) {
                 Some(bf) => ((bf.xfade_s * sr).round() as usize, bf.use_hann),
                 None => (xfade, false),
+            }
+        } else if has_negative_lead_in {
+            // Apply a gentle anti-click Hann fade-in at donor t=0 ONLY when the
+            // donor track does not already start in silence; silent openings keep
+            // `fade_in_frames = 0` for immediate zero-copy raw passthrough.
+            let onset_db = measure_window_db(reader, 0.0, 0.020)?;
+            if onset_db > ADAPTIVE_NON_SILENT_SEAM_DB {
+                (xfade, true)
+            } else {
+                (0, false)
             }
         } else {
             (0, false)
@@ -2351,6 +2412,17 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
         }
     }
 
+    let mut recap_zone = detect_initial_master_recap_zone(
+        segments,
+        &seg_frames,
+        total_frames,
+        valid_lo_frame,
+        valid_hi_frame,
+        sr,
+        cfg,
+    );
+    let skip_smooth_boundary = recap_zone.as_ref().and_then(|z| z.boundary_idx);
+
     let mut gap_descs = if cfg.smooth_gaps {
         build_gap_descriptors(
             segments,
@@ -2359,6 +2431,7 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
             xfade_s,
             cfg,
             track_id,
+            skip_smooth_boundary,
         )
     } else {
         Vec::new()
@@ -2370,8 +2443,37 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
     let donor_total_frames = reader.frames_u64();
 
     let mut block_start_u = 0usize;
+    let mut master_recap_filled_s = 0.0_f64;
     while block_start_u < total_frames {
         let block_start = block_start_u as i64;
+
+        // On-demand streaming Master recap patch (Case A: lead-in >= 5.0 s at t=0,
+        // or Case B: negative-delta recap >= 5.0 s right after a short shared opening).
+        // Streams `s16le` directly in 64 KiB chunks into `writer` with exact frame count
+        // and complementary 30 ms Hann crossfade(s), falling back cleanly to silence on error.
+        if let Some(ref mut zone) = recap_zone {
+            if !zone.handled && block_start == zone.zone_start_frame() {
+                zone.handled = true;
+                if let Some(ref source) = cfg.master_recap_source {
+                    if let Some(filled_s) = try_stream_master_recap_zone(
+                        source,
+                        zone,
+                        reader,
+                        &mut writer,
+                        &seg_frames,
+                        sr,
+                        channels,
+                        track_id,
+                    )? {
+                        master_recap_filled_s += filled_s;
+                        let end_f = zone.zone_end_frame();
+                        active_patches.retain(|p| p.zone_end_frame() > end_f);
+                        block_start_u = end_f as usize;
+                        continue;
+                    }
+                }
+            }
+        }
 
         // Fast contiguous span paths when no `--smooth-gaps` patch is active or
         // starting at `block_start`:
@@ -2398,6 +2500,12 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
                         .iter()
                         .filter(|d| !d.prepared)
                         .map(|d| d.zone_start_frame),
+                )
+                .chain(
+                    recap_zone
+                        .as_ref()
+                        .filter(|z| !z.handled)
+                        .map(|z| z.zone_start_frame()),
                 )
                 .filter(|&z| z > block_start)
                 .min();
@@ -2485,7 +2593,16 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
             }
         }
 
-        let block_len = STREAM_BLOCK_FRAMES.min(total_frames - block_start_u);
+        let mut block_len = STREAM_BLOCK_FRAMES.min(total_frames - block_start_u);
+        if let Some(z_start) = recap_zone
+            .as_ref()
+            .filter(|z| !z.handled)
+            .map(|z| z.zone_start_frame())
+        {
+            if z_start > block_start {
+                block_len = block_len.min((z_start - block_start) as usize);
+            }
+        }
         let block_end = block_start + block_len as i64;
 
         // 1. Lazily materialise any gap-fill patch whose zone starts before `block_end`.
@@ -2588,7 +2705,342 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
     }
 
     writer.finalize()?;
-    Ok(())
+    Ok(master_recap_filled_s)
+}
+
+/// Describes an exclusive initial Master recap zone eligible to be streamed from
+/// `master_anchor_track` directly into the output sink.
+#[derive(Debug, Clone, Copy)]
+struct MasterRecapZone {
+    gap_start_frame: i64,
+    gap_end_frame: i64,
+    boundary_idx: Option<usize>,
+    left_cf_frames: usize,
+    right_cf_frames: usize,
+    left_seg_idx: Option<usize>,
+    right_seg_idx: Option<usize>,
+    handled: bool,
+}
+
+impl MasterRecapZone {
+    fn zone_start_frame(&self) -> i64 {
+        self.gap_start_frame - self.left_cf_frames as i64
+    }
+
+    fn zone_end_frame(&self) -> i64 {
+        self.gap_end_frame + self.right_cf_frames as i64
+    }
+}
+
+/// Strictly detect whether the timeline opens with an exclusive initial Master recap
+/// eligible for streaming Master-audio replacement:
+/// - **Case A (direct lead-in at `t = 0`):** `segments[0].donor_offset_s <= -5.0 s`.
+/// - **Case B (short shared opening + exclusive recap):** boundary #0 has
+///   `delta_s <= -5.0 s` within the opening (`boundary <= 35.0 s` or `seg[0]` ends `<= 30.0 s`).
+///
+/// Short black-screen pauses (`< 5.0 s`) and any mid-episode negative gap ALWAYS
+/// return `None` (keeping pure silence / `--smooth-gaps`).
+fn detect_initial_master_recap_zone(
+    segments: &[AdjSegment],
+    seg_frames: &[SegFrames],
+    total_frames: usize,
+    valid_lo_frame: i64,
+    valid_hi_frame: i64,
+    sr: f64,
+    cfg: &SpliceConfig,
+) -> Option<MasterRecapZone> {
+    if !cfg.fill_recap_from_master
+        || cfg.master_recap_source.is_none()
+        || segments.is_empty()
+        || seg_frames.is_empty()
+        || total_frames == 0
+        || sr <= 0.0
+    {
+        return None;
+    }
+
+    let total_i64 = total_frames as i64;
+    let base_cf = (MASTER_RECAP_XFADE_S * sr).round().max(1.0) as usize;
+
+    // Case A: direct negative lead-in >= 5.0 s at t = 0.
+    if segments[0].master_start_s <= 0.05 && segments[0].donor_offset_s <= -MASTER_RECAP_MIN_GAP_S {
+        let m_onset = ((-segments[0].donor_offset_s) * sr).round() as i64;
+        let gap_end = m_onset.max(valid_lo_frame).min(total_i64);
+        let gap_s = gap_end as f64 / sr;
+        if gap_s >= MASTER_RECAP_MIN_GAP_S && gap_end > 0 {
+            let right_avail = (seg_frames[0].m_end.min(valid_hi_frame) - gap_end).max(0) as usize;
+            let right_cf = if right_avail > 0 && seg_frames[0].m_start <= gap_end {
+                base_cf
+                    .max(seg_frames[0].fade_in_frames)
+                    .min(right_avail / 4)
+                    .min((gap_end as usize) / 4)
+            } else {
+                0
+            };
+            return Some(MasterRecapZone {
+                gap_start_frame: 0,
+                gap_end_frame: gap_end,
+                boundary_idx: None,
+                left_cf_frames: 0,
+                right_cf_frames: right_cf,
+                left_seg_idx: None,
+                right_seg_idx: if right_cf > 0 { Some(0) } else { None },
+                handled: false,
+            });
+        }
+    }
+
+    // Case B: short shared opening/vinheta (`seg[0]`) followed by an exclusive
+    // Master recap (`delta_s <= -5.0 s`) at the first interior boundary (#0).
+    if segments.len() >= 2 && seg_frames.len() >= 2 {
+        let delta_s = segments[1].donor_offset_s - segments[0].donor_offset_s;
+        let gap_start_s = segments[0].master_end_s;
+        let gap_end_s = segments[1].master_start_s;
+        let gap_s = gap_end_s - gap_start_s;
+        let boundary_mid_s = 0.5 * (gap_start_s + gap_end_s);
+
+        if delta_s <= -MASTER_RECAP_MIN_GAP_S
+            && gap_s >= MASTER_RECAP_MIN_GAP_S
+            && (boundary_mid_s <= MASTER_RECAP_MAX_BOUNDARY_S
+                || gap_start_s <= MASTER_RECAP_MAX_OPENING_END_S)
+        {
+            let gap_start_frame = seg_frames[0].m_end.max(valid_lo_frame).min(total_i64);
+            let gap_end_frame = seg_frames[1].m_start.max(gap_start_frame).min(total_i64);
+            if (gap_end_frame - gap_start_frame) as f64 / sr >= MASTER_RECAP_MIN_GAP_S {
+                let left_avail =
+                    (gap_start_frame - seg_frames[0].m_start.max(valid_lo_frame)).max(0) as usize;
+                let right_avail =
+                    (seg_frames[1].m_end.min(valid_hi_frame) - gap_end_frame).max(0) as usize;
+                let left_cf = if left_avail > 0 {
+                    base_cf
+                        .max(seg_frames[0].fade_out_frames)
+                        .min(left_avail / 4)
+                } else {
+                    0
+                };
+                let right_cf = if right_avail > 0 {
+                    base_cf
+                        .max(seg_frames[1].fade_in_frames)
+                        .min(right_avail / 4)
+                } else {
+                    0
+                };
+                return Some(MasterRecapZone {
+                    gap_start_frame,
+                    gap_end_frame,
+                    boundary_idx: Some(0),
+                    left_cf_frames: left_cf,
+                    right_cf_frames: right_cf,
+                    left_seg_idx: if left_cf > 0 { Some(0) } else { None },
+                    right_seg_idx: if right_cf > 0 { Some(1) } else { None },
+                    handled: false,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Stream an initial exclusive Master recap zone directly from `source` (`s16le` pipe,
+/// 64 KiB chunks) into `writer` with exact frame count and complementary Hann crossfade(s).
+///
+/// Returns `Ok(Some(filled_s))` when the full `[zone_start .. zone_end)` span has been
+/// written, where `filled_s` is the exact duration (seconds) of recap body filled from
+/// Master audio. Returns `Ok(None)` (without writing a single byte to `writer`) if spawning
+/// or pre-reading from FFmpeg fails, allowing an automatic fallback to digital silence.
+#[allow(clippy::too_many_arguments)]
+fn try_stream_master_recap_zone<S: PcmBlockSink>(
+    source: &MasterRecapSource,
+    zone: &MasterRecapZone,
+    reader: &mut WavStreamReader,
+    writer: &mut S,
+    seg_frames: &[SegFrames],
+    sr: f64,
+    channels: usize,
+    track_id: u32,
+) -> Result<Option<f64>> {
+    let zone_start = zone.zone_start_frame();
+    let zone_end = zone.zone_end_frame();
+    let total_zone_frames = (zone_end - zone_start).max(0) as usize;
+    let body_frames = (zone.gap_end_frame - zone.gap_start_frame).max(0) as usize;
+    if total_zone_frames == 0 || body_frames == 0 {
+        return Ok(None);
+    }
+
+    let start_s = zone_start as f64 / sr;
+    let duration_s = total_zone_frames as f64 / sr;
+    let mut pipe = match MasterRecapPipe::spawn(
+        &source.master_file,
+        source.master_anchor_track,
+        start_s,
+        duration_s,
+        reader.sample_rate(),
+        channels as u16,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(
+                track = track_id,
+                error = %e,
+                "failed to spawn master recap pipe — falling back to silence"
+            );
+            return Ok(None);
+        }
+    };
+
+    let frame_bytes = pipe.frame_bytes();
+    let mut io_buf = vec![0u8; MASTER_RECAP_PIPE_BUF_BYTES];
+    let mut master_edge_f32: Vec<f32> = Vec::new();
+    let mut dub_edge_f32: Vec<f32> = Vec::new();
+    let mut preloaded_body_frames = 0usize;
+
+    // Pre-flight read BEFORE committing any frames to `writer` so a broken master
+    // stream or missing track cleanly falls back to digital silence with 0 bytes written.
+    if zone.left_cf_frames > 0 {
+        match pipe.read_frames_f32(&mut master_edge_f32, zone.left_cf_frames, &mut io_buf) {
+            Ok(0) => {
+                let stderr = pipe.close();
+                tracing::warn!(
+                    track = track_id,
+                    stderr = %stderr.trim(),
+                    "master recap pipe produced 0 frames — falling back to silence"
+                );
+                return Ok(None);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = pipe.close();
+                tracing::warn!(
+                    track = track_id,
+                    error = %e,
+                    "master recap pipe read error — falling back to silence"
+                );
+                return Ok(None);
+            }
+        }
+    } else {
+        match pipe.read_frames_s16le(&mut io_buf, body_frames) {
+            Ok(0) => {
+                let stderr = pipe.close();
+                tracing::warn!(
+                    track = track_id,
+                    stderr = %stderr.trim(),
+                    "master recap pipe produced 0 frames — falling back to silence"
+                );
+                return Ok(None);
+            }
+            Ok(n) => preloaded_body_frames = n,
+            Err(e) => {
+                let _ = pipe.close();
+                tracing::warn!(
+                    track = track_id,
+                    error = %e,
+                    "master recap pipe read error — falling back to silence"
+                );
+                return Ok(None);
+            }
+        }
+    }
+
+    // 1. Optional left crossfade (Case B: outgoing dub seg[0] -> incoming master recap).
+    if zone.left_cf_frames > 0 {
+        let want_samples = zone.left_cf_frames * channels;
+        if master_edge_f32.len() < want_samples {
+            master_edge_f32.resize(want_samples, 0.0_f32);
+        }
+        if let Some(left_idx) = zone.left_seg_idx {
+            let left_seg = &seg_frames[left_idx];
+            let src_start = left_seg.donor_start + (zone_start - left_seg.m_start);
+            reader.read_frames_into(src_start, zone.left_cf_frames, &mut dub_edge_f32)?;
+        } else {
+            dub_edge_f32.resize(want_samples, 0.0_f32);
+            dub_edge_f32.fill(0.0_f32);
+        }
+        for k in 0..zone.left_cf_frames {
+            let t = (k as f32 + 0.5) / zone.left_cf_frames as f32;
+            let g_in = 0.5 * (1.0 - (t * std::f32::consts::PI).cos());
+            let g_out = 1.0 - g_in;
+            let base = k * channels;
+            for c in 0..channels {
+                dub_edge_f32[base + c] =
+                    dub_edge_f32[base + c] * g_out + master_edge_f32[base + c] * g_in;
+            }
+        }
+        writer.write_samples(&dub_edge_f32[..want_samples])?;
+    }
+
+    // 2. Main recap body: direct 64 KiB `s16le` streaming for exact `body_frames`.
+    let mut written_body = 0usize;
+    if preloaded_body_frames > 0 {
+        writer.write_raw_s16le_bytes(&io_buf[..preloaded_body_frames * frame_bytes])?;
+        written_body += preloaded_body_frames;
+    }
+    while written_body < body_frames {
+        let rem = body_frames - written_body;
+        match pipe.read_frames_s16le(&mut io_buf, rem) {
+            Ok(0) => break,
+            Ok(got) => {
+                writer.write_raw_s16le_bytes(&io_buf[..got * frame_bytes])?;
+                written_body += got;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    track = track_id,
+                    error = %e,
+                    written_body,
+                    body_frames,
+                    "master recap pipe ended early — padding remaining frames with silence"
+                );
+                break;
+            }
+        }
+    }
+    if written_body < body_frames {
+        writer.write_silence_frames(body_frames - written_body)?;
+    }
+
+    // 3. Optional right crossfade (master recap -> incoming donor dub).
+    if zone.right_cf_frames > 0 {
+        let want_samples = zone.right_cf_frames * channels;
+        let _ = pipe.read_frames_f32(&mut master_edge_f32, zone.right_cf_frames, &mut io_buf);
+        if master_edge_f32.len() < want_samples {
+            master_edge_f32.resize(want_samples, 0.0_f32);
+        }
+        if let Some(right_idx) = zone.right_seg_idx {
+            let right_seg = &seg_frames[right_idx];
+            let src_start = right_seg.donor_start + (zone.gap_end_frame - right_seg.m_start);
+            reader.read_frames_into(src_start, zone.right_cf_frames, &mut dub_edge_f32)?;
+        } else {
+            dub_edge_f32.resize(want_samples, 0.0_f32);
+            dub_edge_f32.fill(0.0_f32);
+        }
+        for k in 0..zone.right_cf_frames {
+            let t = (k as f32 + 0.5) / zone.right_cf_frames as f32;
+            let g_in = 0.5 * (1.0 - (t * std::f32::consts::PI).cos());
+            let g_out = 1.0 - g_in;
+            let base = k * channels;
+            for c in 0..channels {
+                dub_edge_f32[base + c] =
+                    master_edge_f32[base + c] * g_out + dub_edge_f32[base + c] * g_in;
+            }
+        }
+        writer.write_samples(&dub_edge_f32[..want_samples])?;
+    }
+
+    let _ = pipe.close();
+
+    let start_gap_s = zone.gap_start_frame as f64 / sr;
+    let end_gap_s = zone.gap_end_frame as f64 / sr;
+    let filled_s = written_body as f64 / sr;
+    tracing::info!(
+        track = track_id,
+        "[sync] Initial master recap patched from master audio: {:.3}s..{:.3}s ({:.3}s)",
+        start_gap_s,
+        end_gap_s,
+        filled_s
+    );
+    Ok(Some(filled_s))
 }
 
 /// Precompute lightweight descriptors for every interior gap eligible for `--smooth-gaps`.
@@ -2600,6 +3052,7 @@ fn build_gap_descriptors(
     xfade_s: f64,
     cfg: &SpliceConfig,
     track_id: u32,
+    skip_boundary_idx: Option<usize>,
 ) -> Vec<GapDescriptor> {
     if segments.len() < 2 {
         return Vec::new();
@@ -2611,6 +3064,9 @@ fn build_gap_descriptors(
 
     let mut out = Vec::new();
     for i in 0..segments.len() - 1 {
+        if skip_boundary_idx == Some(i) {
+            continue;
+        }
         let gap_start_s = segments[i].master_end_s;
         let gap_end_s = segments[i + 1].master_start_s;
         let gap_s = gap_end_s - gap_start_s;
@@ -2885,6 +3341,45 @@ mod tests {
     use crate::progress::NullReporter;
 
     /// Helper that writes `samples` to a temp WAV, runs the production streaming
+    /// renderer (`render_and_fill_streaming`), and returns `(samples, master_recap_filled_s)`.
+    #[allow(clippy::too_many_arguments)]
+    fn render_via_stream_with_recap_filled(
+        samples: &[f32],
+        channels: u16,
+        sr: u32,
+        segments: &[AdjSegment],
+        master_duration_s: f64,
+        valid_start_s: f64,
+        valid_end_s: f64,
+        xfade_s: f64,
+        cfg: &SpliceConfig,
+    ) -> (Vec<f32>, f64) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let in_path = dir.path().join("donor.wav");
+        let out_path = dir.path().join("synced.wav");
+        let spec = float_spec(channels, sr);
+        wav::write_interleaved_f32(&in_path, samples, &spec).expect("write donor wav");
+        let mut reader = WavStreamReader::open(&in_path).expect("open stream reader");
+        let filled_s = render_and_fill_streaming(
+            &mut reader,
+            &out_path,
+            segments,
+            master_duration_s,
+            valid_start_s,
+            valid_end_s,
+            xfade_s,
+            cfg,
+            dir.path(),
+            0,
+        )
+        .expect("streaming render");
+        let out = wav::read_interleaved_f32(&out_path)
+            .expect("read synced wav")
+            .samples;
+        (out, filled_s)
+    }
+
+    /// Helper that writes `samples` to a temp WAV, runs the production streaming
     /// renderer (`render_and_fill_streaming`), and reads back the output samples.
     #[allow(clippy::too_many_arguments)]
     fn render_via_stream(
@@ -2898,28 +3393,18 @@ mod tests {
         xfade_s: f64,
         cfg: &SpliceConfig,
     ) -> Vec<f32> {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let in_path = dir.path().join("donor.wav");
-        let out_path = dir.path().join("synced.wav");
-        let spec = float_spec(channels, sr);
-        wav::write_interleaved_f32(&in_path, samples, &spec).expect("write donor wav");
-        let mut reader = WavStreamReader::open(&in_path).expect("open stream reader");
-        render_and_fill_streaming(
-            &mut reader,
-            &out_path,
+        render_via_stream_with_recap_filled(
+            samples,
+            channels,
+            sr,
             segments,
             master_duration_s,
             valid_start_s,
             valid_end_s,
             xfade_s,
             cfg,
-            dir.path(),
-            0,
         )
-        .expect("streaming render");
-        wav::read_interleaved_f32(&out_path)
-            .expect("read synced wav")
-            .samples
+        .0
     }
 
     /// Reference in-memory renderer used only by tests to assert bit-for-bit
@@ -3230,6 +3715,8 @@ mod tests {
             snap_radius_s: 30.0,
             crossfade_ms: 10,
             smooth_gaps: true,
+            fill_recap_from_master: true,
+            master_recap_source: None,
             gap_fill_margin_s: 1.0,
             speech_db: -25.0,
             gap_fill_max_ratio: 1.2,
@@ -5727,5 +6214,423 @@ mod tests {
         {
             assert_eq!(a.to_bits(), b.to_bits(), "bin_max_msq[{i}] mismatch: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn negative_lead_in_single_segment_renders_clean_silence_and_conditional_fade_in() {
+        let sr = 16_000u32;
+        let channels = 2usize;
+        let master_dur_s = 5.0_f64;
+        let lead_in_s = 2.25_f64; // donor_offset_s = -2.25s -> donor t=0 enters at master 2.25s
+        let onset_frame = (lead_in_s * sr as f64).round() as usize;
+        let donor_frames = 4 * sr as usize;
+
+        let segs = vec![AdjSegment {
+            master_start_s: 0.0,
+            master_end_s: master_dur_s,
+            donor_offset_s: -lead_in_s,
+        }];
+        let mut cfg = test_splice_cfg();
+        cfg.smooth_gaps = true; // must NOT trigger any stretch for single segment
+        let xfade_s = 0.010;
+
+        // Case A: Donor starts with 0.2 s of silence -> pure digital silence in [0..2.25s],
+        // zero fade-in applied (bit-exact raw passthrough from onset onward).
+        let mut silent_donor = vec![0.0_f32; donor_frames * channels];
+        let silent_head = (0.2 * sr as f64) as usize;
+        for f in silent_head..donor_frames {
+            let t = f as f32 / sr as f32;
+            silent_donor[f * channels] = (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.4;
+            silent_donor[f * channels + 1] = (2.0 * std::f32::consts::PI * 330.0 * t).cos() * 0.3;
+        }
+        let out_a = render_via_stream(
+            &silent_donor,
+            channels as u16,
+            sr,
+            &segs,
+            master_dur_s,
+            lead_in_s,
+            master_dur_s,
+            xfade_s,
+            &cfg,
+        );
+        assert!(
+            out_a[..onset_frame * channels].iter().all(|&s| s == 0.0),
+            "lead-in [0..{lead_in_s}s] must be bit-zero digital silence"
+        );
+        let check_len = (2.0 * sr as f64) as usize;
+        assert_eq!(
+            &out_a[onset_frame * channels..(onset_frame + check_len) * channels],
+            &silent_donor[..check_len * channels],
+            "silent-start donor must pass through bit-exact from onset"
+        );
+
+        // Case B: Donor starts abruptly mid-tone (non-silent at donor[0]) ->
+        // pure silence in [0..2.25s], gentle Hann fade-in over xfade_s at onset,
+        // then bit-exact steady-state donor afterward.
+        let mut abrupt_donor = Vec::with_capacity(donor_frames * channels);
+        for f in 0..donor_frames {
+            let t = f as f32 / sr as f32;
+            abrupt_donor.push(0.5 + 0.1 * (2.0 * std::f32::consts::PI * 440.0 * t).sin());
+            abrupt_donor.push(-0.5 + 0.1 * (2.0 * std::f32::consts::PI * 440.0 * t).cos());
+        }
+        let out_b = render_via_stream(
+            &abrupt_donor,
+            channels as u16,
+            sr,
+            &segs,
+            master_dur_s,
+            0.0, // even if valid_start_s == 0.0, negative lead-in must still silence [0..onset)
+            master_dur_s,
+            xfade_s,
+            &cfg,
+        );
+        assert!(
+            out_b[..onset_frame * channels].iter().all(|&s| s == 0.0),
+            "lead-in [0..{lead_in_s}s] must be bit-zero digital silence even when valid_start_s == 0"
+        );
+        // First sample at onset must be softly ramped near zero (no click/step).
+        assert!(
+            out_b[onset_frame * channels].abs() < 0.01,
+            "abrupt donor onset must fade in softly, got {}",
+            out_b[onset_frame * channels]
+        );
+        // After the 10 ms fade-in, audio must match donor bit-exact.
+        let xfade_frames = (xfade_s * sr as f64).round() as usize;
+        let post_start = onset_frame + xfade_frames + 16;
+        let post_len = sr as usize;
+        assert_eq!(
+            &out_b[post_start * channels..(post_start + post_len) * channels],
+            &abrupt_donor[(post_start - onset_frame) * channels
+                ..(post_start - onset_frame + post_len) * channels],
+            "post-fade-in audio must match donor bit-exact"
+        );
+    }
+
+    #[test]
+    fn master_recap_fill_case_a_lead_in_exact_frames_smooth_junction_zero_drift() {
+        if !std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 16_000u32;
+        let channels = 2usize;
+        let lead_in_s = 6.0_f64; // >= 5.0 s -> Case A active!
+        let master_dur_s = 10.0_f64;
+        let master_frames = (master_dur_s * sr as f64).round() as usize;
+        let onset_frame = (lead_in_s * sr as f64).round() as usize;
+
+        // Distinct master audio (440/550 Hz) written to a real WAV used as master_file.
+        let mut master_pcm = Vec::with_capacity(master_frames * channels);
+        for f in 0..master_frames {
+            let t = f as f32 / sr as f32;
+            master_pcm.push((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.45);
+            master_pcm.push((2.0 * std::f32::consts::PI * 550.0 * t).cos() * 0.35);
+        }
+        let master_path = dir.path().join("master_anchor_recap.wav");
+        wav::write_interleaved_f32(&master_path, &master_pcm, &float_spec(channels as u16, sr))
+            .expect("write master wav");
+
+        // Distinct donor dub audio (220/330 Hz) starting abruptly at t = 0.
+        let donor_frames = 6 * sr as usize;
+        let mut donor_pcm = Vec::with_capacity(donor_frames * channels);
+        for f in 0..donor_frames {
+            let t = f as f32 / sr as f32;
+            donor_pcm.push((2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.40);
+            donor_pcm.push((2.0 * std::f32::consts::PI * 330.0 * t).cos() * 0.30);
+        }
+
+        let segs = vec![AdjSegment {
+            master_start_s: 0.0,
+            master_end_s: master_dur_s,
+            donor_offset_s: -lead_in_s,
+        }];
+        let mut cfg = test_splice_cfg();
+        cfg.smooth_gaps = true;
+        cfg.fill_recap_from_master = true;
+        cfg.master_recap_source = Some(MasterRecapSource {
+            master_file: master_path.clone(),
+            master_anchor_track: 0,
+        });
+
+        let (out, filled_s) = render_via_stream_with_recap_filled(
+            &donor_pcm,
+            channels as u16,
+            sr,
+            &segs,
+            master_dur_s,
+            lead_in_s,
+            master_dur_s,
+            0.010,
+            &cfg,
+        );
+        // 1. Exact frame count preserved (zero sample drift) + exact filled duration reported.
+        assert_eq!(out.len(), master_frames * channels);
+        assert!(
+            (filled_s - lead_in_s).abs() < 1e-6,
+            "expected master_recap_filled_s == {lead_in_s}, got {filled_s}"
+        );
+
+        // 2. Recap region [0.5s .. 5.5s] contains the Master audio (s16le quantization tol).
+        let r0 = (0.5 * sr as f64) as usize;
+        let r1 = (5.5 * sr as f64) as usize;
+        let mut max_recap_err = 0.0_f32;
+        for i in r0 * channels..r1 * channels {
+            max_recap_err = max_recap_err.max((out[i] - master_pcm[i]).abs());
+        }
+        assert!(
+            max_recap_err < 0.002,
+            "recap [0.5..5.5s] must match master audio, max_err={max_recap_err}"
+        );
+
+        // 3. Smooth complementary Hann transition across [6.000s .. 6.030s] (no step click).
+        let j0 = onset_frame - 8;
+        let j1 = onset_frame + (MASTER_RECAP_XFADE_S * sr as f64).round() as usize + 8;
+        let mut max_step = 0.0_f32;
+        for f in j0..j1 {
+            let step = (out[(f + 1) * channels] - out[f * channels]).abs();
+            max_step = max_step.max(step);
+        }
+        assert!(
+            max_step < 0.15,
+            "expected smooth Hann junction without step/click, got max_step={max_step}"
+        );
+
+        // 4. Post-recap donor audio [6.1s .. 9.9s] matches donor[0.1s .. 3.9s] BIT-EXACT
+        //    (0 samples of drift!).
+        let p0 = (6.1 * sr as f64) as usize;
+        let p1 = (9.9 * sr as f64) as usize;
+        assert_eq!(
+            &out[p0 * channels..p1 * channels],
+            &donor_pcm[(p0 - onset_frame) * channels..(p1 - onset_frame) * channels],
+            "post-recap dub must align with ZERO sample drift"
+        );
+
+        // 5. Disabling `--fill-recap-from-master false` restores bit-zero silence
+        //    and reports 0.0 s filled.
+        cfg.fill_recap_from_master = false;
+        let (out_silent, filled_disabled_s) = render_via_stream_with_recap_filled(
+            &donor_pcm,
+            channels as u16,
+            sr,
+            &segs,
+            master_dur_s,
+            lead_in_s,
+            master_dur_s,
+            0.010,
+            &cfg,
+        );
+        assert_eq!(filled_disabled_s, 0.0);
+        assert!(
+            out_silent[..onset_frame * channels].iter().all(|&s| s == 0.0),
+            "--fill-recap-from-master false must keep pure digital silence in lead-in"
+        );
+
+        // 6. Fallback to silence when master source cannot be opened reports 0.0 s filled.
+        cfg.fill_recap_from_master = true;
+        cfg.master_recap_source = Some(MasterRecapSource {
+            master_file: dir.path().join("nonexistent_master.wav"),
+            master_anchor_track: 0,
+        });
+        let (out_fallback, filled_fallback_s) = render_via_stream_with_recap_filled(
+            &donor_pcm,
+            channels as u16,
+            sr,
+            &segs,
+            master_dur_s,
+            lead_in_s,
+            master_dur_s,
+            0.010,
+            &cfg,
+        );
+        assert_eq!(filled_fallback_s, 0.0);
+        assert!(
+            out_fallback[..onset_frame * channels]
+                .iter()
+                .all(|&s| s == 0.0),
+            "master recap fallback must keep pure digital silence in lead-in"
+        );
+    }
+
+    #[test]
+    fn master_recap_fill_rejects_short_lead_in_and_mid_episode_gap_while_handling_case_b() {
+        if !std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 16_000u32;
+        let channels = 2usize;
+
+        // Build a 16 s master WAV with loud distinct 500 Hz tone.
+        let master_dur_s = 16.0_f64;
+        let master_frames = (master_dur_s * sr as f64).round() as usize;
+        let mut master_pcm = Vec::with_capacity(master_frames * channels);
+        for f in 0..master_frames {
+            let t = f as f32 / sr as f32;
+            master_pcm.push((2.0 * std::f32::consts::PI * 500.0 * t).sin() * 0.5);
+            master_pcm.push((2.0 * std::f32::consts::PI * 600.0 * t).cos() * 0.4);
+        }
+        let master_path = dir.path().join("master_short_and_case_b.wav");
+        wav::write_interleaved_f32(&master_path, &master_pcm, &float_spec(channels as u16, sr))
+            .expect("write master wav");
+
+        let mut cfg = test_splice_cfg();
+        cfg.smooth_gaps = false;
+        cfg.fill_recap_from_master = true;
+        cfg.master_recap_source = Some(MasterRecapSource {
+            master_file: master_path,
+            master_anchor_track: 0,
+        });
+
+        // 1. Short lead-in (-1.2 s, < 5.0 s): MUST NOT inject master audio -> stays pure silence!
+        let short_lead_s = 1.2_f64;
+        let donor_frames = 12 * sr as usize;
+        let mut donor_pcm = Vec::with_capacity(donor_frames * channels);
+        for f in 0..donor_frames {
+            let t = f as f32 / sr as f32;
+            donor_pcm.push((2.0 * std::f32::consts::PI * 200.0 * t).sin() * 0.35);
+            donor_pcm.push((2.0 * std::f32::consts::PI * 250.0 * t).cos() * 0.30);
+        }
+        let segs_short = vec![AdjSegment {
+            master_start_s: 0.0,
+            master_end_s: 5.0,
+            donor_offset_s: -short_lead_s,
+        }];
+        let (out_short, filled_short_s) = render_via_stream_with_recap_filled(
+            &donor_pcm,
+            channels as u16,
+            sr,
+            &segs_short,
+            5.0,
+            short_lead_s,
+            5.0,
+            0.010,
+            &cfg,
+        );
+        assert_eq!(filled_short_s, 0.0);
+        let short_onset = (short_lead_s * sr as f64).round() as usize;
+        assert!(
+            out_short[..short_onset * channels].iter().all(|&s| s == 0.0),
+            "short lead-in (-1.2s < 5.0s) must stay pure digital silence (never inject master audio)"
+        );
+
+        // 2. Mid-episode negative gap (t = 600 s, delta_s = -8.0 s):
+        //    `detect_initial_master_recap_zone` MUST return None!
+        let mid_segs = vec![
+            AdjSegment {
+                master_start_s: 0.0,
+                master_end_s: 596.0,
+                donor_offset_s: 0.0,
+            },
+            AdjSegment {
+                master_start_s: 604.0,
+                master_end_s: 1200.0,
+                donor_offset_s: -8.0,
+            },
+        ];
+        let mid_seg_frames = vec![
+            SegFrames {
+                m_start: 0,
+                m_end: (596.0 * sr as f64) as i64,
+                donor_start: 0,
+                seg_len: (596.0 * sr as f64) as usize,
+                fade_in_frames: 0,
+                fade_out_frames: 160,
+                fade_in_hann: false,
+                fade_out_hann: false,
+            },
+            SegFrames {
+                m_start: (604.0 * sr as f64) as i64,
+                m_end: (1200.0 * sr as f64) as i64,
+                donor_start: (596.0 * sr as f64) as i64,
+                seg_len: (596.0 * sr as f64) as usize,
+                fade_in_frames: 160,
+                fade_out_frames: 0,
+                fade_in_hann: false,
+                fade_out_hann: false,
+            },
+        ];
+        let mid_zone = detect_initial_master_recap_zone(
+            &mid_segs,
+            &mid_seg_frames,
+            (1200.0 * sr as f64) as usize,
+            0,
+            (1200.0 * sr as f64) as i64,
+            sr as f64,
+            &cfg,
+        );
+        assert!(
+            mid_zone.is_none(),
+            "mid-episode negative gap at t=600s (delta=-8s) must NEVER trigger master recap fill"
+        );
+
+        // 3. Case B: short 4.0 s shared opening + 6.0 s exclusive recap [4.0..10.0s]
+        //    (boundary = 7.0 s <= 35.0 s, delta_s = -6.0 s <= -5.0 s) -> MUST patch [4.0..10.0s]
+        //    with master audio while keeping seg[0] and seg[1] dubs sample-accurate!
+        let segs_case_b = vec![
+            AdjSegment {
+                master_start_s: 0.0,
+                master_end_s: 4.0,
+                donor_offset_s: 0.0,
+            },
+            AdjSegment {
+                master_start_s: 10.0,
+                master_end_s: 16.0,
+                donor_offset_s: -6.0,
+            },
+        ];
+        let (out_b, filled_b_s) = render_via_stream_with_recap_filled(
+            &donor_pcm,
+            channels as u16,
+            sr,
+            &segs_case_b,
+            16.0,
+            0.0,
+            16.0,
+            0.010,
+            &cfg,
+        );
+        assert_eq!(out_b.len(), master_frames * channels);
+        assert!(
+            (filled_b_s - 6.0).abs() < 1e-6,
+            "Case B must report 6.0s filled from master, got {filled_b_s}"
+        );
+
+        // Opening [0.2..3.8s] matches donor dub bit-exact.
+        let o0 = (0.2 * sr as f64) as usize;
+        let o1 = (3.8 * sr as f64) as usize;
+        assert_eq!(&out_b[o0 * channels..o1 * channels], &donor_pcm[o0 * channels..o1 * channels]);
+
+        // Recap gap [4.2..9.8s] matches master audio!
+        let g0 = (4.2 * sr as f64) as usize;
+        let g1 = (9.8 * sr as f64) as usize;
+        let mut max_gap_err = 0.0_f32;
+        for i in g0 * channels..g1 * channels {
+            max_gap_err = max_gap_err.max((out_b[i] - master_pcm[i]).abs());
+        }
+        assert!(
+            max_gap_err < 0.002,
+            "Case B recap gap [4.2..9.8s] must match master audio, max_err={max_gap_err}"
+        );
+
+        // Post-recap episode [10.2..15.8s] matches donor[4.2..9.8s] bit-exact (0-sample drift!).
+        let e0 = (10.2 * sr as f64) as usize;
+        let e1 = (15.8 * sr as f64) as usize;
+        let d_shift = (6.0 * sr as f64) as usize;
+        assert_eq!(
+            &out_b[e0 * channels..e1 * channels],
+            &donor_pcm[(e0 - d_shift) * channels..(e1 - d_shift) * channels],
+            "Case B post-recap dub must align with ZERO sample drift"
+        );
     }
 }
