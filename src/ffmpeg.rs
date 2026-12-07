@@ -71,20 +71,6 @@ impl DubPcmFormat {
             Self::S16Le => "pcm_s16le",
         }
     }
-
-    pub fn raw_pipe_format(self) -> &'static str {
-        match self {
-            Self::F32Le => "f32le",
-            Self::S16Le => "s16le",
-        }
-    }
-
-    pub fn bytes_per_sample(self) -> usize {
-        match self {
-            Self::F32Le => 4,
-            Self::S16Le => 2,
-        }
-    }
 }
 
 /// Exact `i16 -> f32` PCM normalization factor matching `audio::wav::read_mono_f32`
@@ -525,27 +511,12 @@ pub(crate) fn build_extract_donor_single_pass_args(
 
 /// Build the FFmpeg argument vector for extracting one standalone dub track.
 /// Places `-threads <N>` strictly before `-i` when set.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_extract_dub_args(
     src: &Path,
     stream_index: u32,
     out: &Path,
     threads: Option<u32>,
     dub_pcm: DubPcmFormat,
-) -> Vec<OsString> {
-    build_extract_dub_args_with_filter(src, stream_index, out, threads, dub_pcm, None)
-}
-
-/// Build the FFmpeg argument vector for extracting one standalone dub track,
-/// optionally applying an audio filter (e.g. FPS normalization) in the same pass.
-/// Places `-threads <N>` strictly before `-i` when set.
-pub(crate) fn build_extract_dub_args_with_filter(
-    src: &Path,
-    stream_index: u32,
-    out: &Path,
-    threads: Option<u32>,
-    dub_pcm: DubPcmFormat,
-    audio_filter: Option<&str>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
@@ -560,16 +531,17 @@ pub(crate) fn build_extract_dub_args_with_filter(
         push(&mut args, a);
     }
     args.push(src.as_os_str().to_os_string());
-    for a in ["-map", &format!("0:{stream_index}"), "-vn", "-sn", "-dn"] {
-        push(&mut args, a);
-    }
-    if let Some(af) = audio_filter {
-        if !af.is_empty() {
-            push(&mut args, "-af");
-            push(&mut args, af);
-        }
-    }
-    for a in ["-c:a", dub_pcm.ffmpeg_codec(), "-f", "wav"] {
+    for a in [
+        "-map",
+        &format!("0:{stream_index}"),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-c:a",
+        dub_pcm.ffmpeg_codec(),
+        "-f",
+        "wav",
+    ] {
         push(&mut args, a);
     }
     args.push(out.as_os_str().to_os_string());
@@ -1267,21 +1239,7 @@ pub fn extract_dub_with_options(
     threads: Option<u32>,
     dub_pcm: DubPcmFormat,
 ) -> Result<()> {
-    extract_dub_with_filter(src, stream_index, out, threads, dub_pcm, None)
-}
-
-/// Extract one dub track with explicit `-threads` (before `-i`), target PCM format,
-/// and optional `-af` filter (used by the on-demand `Segments > 1` fallback in `[6/7]`).
-pub fn extract_dub_with_filter(
-    src: &Path,
-    stream_index: u32,
-    out: &Path,
-    threads: Option<u32>,
-    dub_pcm: DubPcmFormat,
-    audio_filter: Option<&str>,
-) -> Result<()> {
-    let args =
-        build_extract_dub_args_with_filter(src, stream_index, out, threads, dub_pcm, audio_filter);
+    let args = build_extract_dub_args(src, stream_index, out, threads, dub_pcm);
     let status = crate::binpath::ffmpeg_command().args(&args).output()?;
 
     if !status.status.success() {
@@ -2237,368 +2195,6 @@ impl Drop for MasterRecapPipe {
     }
 }
 
-/// Fixed chunk size (`64 KiB`) used by [`DonorDubPipe`] when streaming raw donor
-/// dub PCM directly from FFmpeg `pipe:1` into `[6/7]` with `O(1)` RAM.
-pub const DONOR_DUB_PIPE_BUF_BYTES: usize = 64 * 1024;
-
-/// Build the FFmpeg argument vector for sequential direct-pipe decoding of one
-/// donor dub track starting strictly from `t = 0` (NEVER passes container `-ss`,
-/// guaranteeing sample-exact frame counting in Rust) with optional FPS filter
-/// matching the disk `RawS16Le`/`RawF32Le` extraction path bit-for-bit.
-pub(crate) fn build_donor_dub_pipe_args(
-    donor_file: &Path,
-    stream_index: u32,
-    dub_pcm: DubPcmFormat,
-    audio_filter: Option<&str>,
-    threads: Option<u32>,
-) -> Vec<OsString> {
-    let mut args: Vec<OsString> = Vec::with_capacity(24);
-    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
-    for a in ["-nostdin", "-hide_banner", "-loglevel", "error"] {
-        push(&mut args, a);
-    }
-    if let Some(n) = threads {
-        push(&mut args, "-threads");
-        push(&mut args, &n.to_string());
-    }
-    for a in ["-vn", "-sn", "-dn", "-i"] {
-        push(&mut args, a);
-    }
-    args.push(donor_file.as_os_str().to_os_string());
-    for a in ["-map", &format!("0:{stream_index}"), "-vn", "-sn", "-dn"] {
-        push(&mut args, a);
-    }
-    if let Some(af) = audio_filter {
-        if !af.is_empty() {
-            push(&mut args, "-af");
-            push(&mut args, af);
-        }
-    }
-    for a in [
-        "-acodec",
-        dub_pcm.ffmpeg_codec(),
-        "-f",
-        dub_pcm.raw_pipe_format(),
-        "pipe:1",
-    ] {
-        push(&mut args, a);
-    }
-    args
-}
-
-/// Sequential zero-temp-file PCM pipe reader for `[6/7]` Direct Pipe Fast-Path
-/// (`Segments == 1`). Streams raw interleaved PCM (`pcm_s16le` for Opus,
-/// `pcm_f32le` for other codecs) from `t = 0` in fixed `64 KiB` chunks with `O(1)`
-/// RAM (`<= 128 KiB` total pipe buffers) and a tiny release-after-read onset
-/// lookahead buffer (~4–12 KiB) for conditional `-48 dBFS` fade-in detection.
-pub struct DonorDubPipe {
-    child: Option<Child>,
-    stdout: Option<BufReader<ChildStdout>>,
-    stderr_thread: Option<std::thread::JoinHandle<String>>,
-    sample_rate: u32,
-    channels: usize,
-    pcm_format: DubPcmFormat,
-    frame_bytes: usize,
-    lookahead: Vec<u8>,
-    lookahead_pos: usize,
-    reached_eof: bool,
-}
-
-impl DonorDubPipe {
-    pub fn spawn(
-        donor_file: &Path,
-        stream_index: u32,
-        sample_rate: u32,
-        channels: u16,
-        pcm_format: DubPcmFormat,
-        audio_filter: Option<&str>,
-        threads: Option<u32>,
-    ) -> Result<Self> {
-        let ch = channels as usize;
-        let frame_bytes = ch.saturating_mul(pcm_format.bytes_per_sample());
-        if frame_bytes == 0 || sample_rate == 0 {
-            return Err(DubsyncError::FfmpegFailed {
-                stderr: "invalid audio format for donor dub pipe".into(),
-            });
-        }
-        let args =
-            build_donor_dub_pipe_args(donor_file, stream_index, pcm_format, audio_filter, threads);
-        tracing::info!(
-            track = stream_index,
-            sample_rate,
-            channels,
-            pcm = pcm_format.ffmpeg_codec(),
-            filter = ?audio_filter,
-            threads = ?threads,
-            "spawning direct donor dub pipe (zero temp WAV)"
-        );
-        let mut child = crate::binpath::ffmpeg_command()
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| DubsyncError::FfmpegFailed {
-                stderr: "failed to capture ffmpeg stdout for donor dub pipe".into(),
-            })?;
-        let stderr = child.stderr.take();
-        let stderr_thread = std::thread::Builder::new()
-            .name("dubsync-donor-pipe-stderr".into())
-            .spawn(move || -> String {
-                let mut buf = String::new();
-                if let Some(mut err) = stderr {
-                    let _ = err.read_to_string(&mut buf);
-                }
-                buf
-            })
-            .ok();
-
-        Ok(Self {
-            child: Some(child),
-            stdout: Some(BufReader::with_capacity(DONOR_DUB_PIPE_BUF_BYTES, stdout)),
-            stderr_thread,
-            sample_rate,
-            channels: ch,
-            pcm_format,
-            frame_bytes,
-            lookahead: Vec::new(),
-            lookahead_pos: 0,
-            reached_eof: false,
-        })
-    }
-
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    pub fn channels(&self) -> usize {
-        self.channels
-    }
-
-    pub fn pcm_format(&self) -> DubPcmFormat {
-        self.pcm_format
-    }
-
-    pub fn frame_bytes(&self) -> usize {
-        self.frame_bytes
-    }
-
-    pub fn hit_eof(&self) -> bool {
-        self.reached_eof
-    }
-
-    /// Raw bytes currently buffered in the onset lookahead window (exact multiple of `frame_bytes`).
-    pub fn lookahead_bytes(&self) -> &[u8] {
-        &self.lookahead[self.lookahead_pos..]
-    }
-
-    fn read_exact_or_eof_from_stdout(
-        stdout: &mut Option<BufReader<ChildStdout>>,
-        reached_eof: &mut bool,
-        dst: &mut [u8],
-    ) -> std::io::Result<usize> {
-        let Some(stdout) = stdout.as_mut() else {
-            *reached_eof = true;
-            return Ok(0);
-        };
-        let mut filled = 0usize;
-        while filled < dst.len() {
-            match stdout.read(&mut dst[filled..]) {
-                Ok(0) => {
-                    *reached_eof = true;
-                    break;
-                }
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(filled)
-    }
-
-    /// Preload up to `probe_frames` complete frames into the internal lookahead buffer
-    /// without advancing the logical read cursor. Subsequent calls to `read_frames_raw`,
-    /// `read_frames_f32`, or `skip_frames` consume these bytes first and then free
-    /// the small lookahead allocation.
-    pub fn peek_onset_frames(&mut self, probe_frames: usize) -> std::io::Result<usize> {
-        let want_bytes = probe_frames.saturating_mul(self.frame_bytes);
-        if want_bytes == 0 {
-            return Ok(0);
-        }
-        let avail_bytes = self.lookahead.len().saturating_sub(self.lookahead_pos);
-        if avail_bytes >= want_bytes {
-            return Ok(probe_frames);
-        }
-        // Compact any unread prefix before appending.
-        if self.lookahead_pos > 0 {
-            self.lookahead.drain(..self.lookahead_pos);
-            self.lookahead_pos = 0;
-        }
-        let old_len = self.lookahead.len();
-        self.lookahead.resize(want_bytes, 0);
-        let filled = Self::read_exact_or_eof_from_stdout(
-            &mut self.stdout,
-            &mut self.reached_eof,
-            &mut self.lookahead[old_len..],
-        )?;
-        let total_bytes = old_len + filled;
-        let complete_frames = total_bytes / self.frame_bytes;
-        self.lookahead.truncate(complete_frames * self.frame_bytes);
-        Ok(complete_frames)
-    }
-
-    /// Read up to `max_frames` complete interleaved raw PCM frames into `buf`.
-    /// Always returns complete frames (`bytes = frames * frame_bytes`), or `0` on EOF.
-    pub fn read_frames_raw(&mut self, buf: &mut [u8], max_frames: usize) -> std::io::Result<usize> {
-        let cap_frames = buf.len() / self.frame_bytes;
-        let want_frames = max_frames.min(cap_frames);
-        if want_frames == 0 {
-            return Ok(0);
-        }
-        let want_bytes = want_frames * self.frame_bytes;
-        let mut filled = 0usize;
-
-        // 1. Drain any buffered onset lookahead bytes first.
-        let avail = self.lookahead.len().saturating_sub(self.lookahead_pos);
-        if avail > 0 {
-            let take = avail.min(want_bytes);
-            buf[..take].copy_from_slice(&self.lookahead[self.lookahead_pos..self.lookahead_pos + take]);
-            self.lookahead_pos += take;
-            filled += take;
-            if self.lookahead_pos >= self.lookahead.len() {
-                self.lookahead = Vec::new();
-                self.lookahead_pos = 0;
-            }
-        }
-
-        // 2. Top up the remaining bytes directly from the FFmpeg stdout pipe.
-        if filled < want_bytes && !self.reached_eof {
-            filled += Self::read_exact_or_eof_from_stdout(
-                &mut self.stdout,
-                &mut self.reached_eof,
-                &mut buf[filled..want_bytes],
-            )?;
-        }
-
-        Ok(filled / self.frame_bytes)
-    }
-
-    /// Discard up to `frames_to_skip` complete frames sequentially from the pipe
-    /// using `scratch` (`64 KiB`). Returns the exact number of frames skipped.
-    pub fn skip_frames(
-        &mut self,
-        frames_to_skip: u64,
-        scratch: &mut [u8],
-    ) -> std::io::Result<u64> {
-        let mut skipped = 0u64;
-        while skipped < frames_to_skip {
-            let rem = (frames_to_skip - skipped).min(usize::MAX as u64) as usize;
-            let got = self.read_frames_raw(scratch, rem)?;
-            if got == 0 {
-                break;
-            }
-            skipped += got as u64;
-        }
-        Ok(skipped)
-    }
-
-    /// Read up to `frames` complete interleaved frames decoded into `f32` (`[-1, 1]`),
-    /// using the exact same `S16_TO_F32_SCALE` / `f32::from_le_bytes` conversion as
-    /// [`crate::audio::wav::WavStreamReader`].
-    pub fn read_frames_f32(
-        &mut self,
-        out: &mut Vec<f32>,
-        frames: usize,
-        scratch: &mut [u8],
-    ) -> std::io::Result<usize> {
-        out.clear();
-        out.reserve(frames.saturating_mul(self.channels));
-        let mut total_frames = 0usize;
-        while total_frames < frames {
-            let need = frames - total_frames;
-            let got = self.read_frames_raw(scratch, need)?;
-            if got == 0 {
-                break;
-            }
-            let n_bytes = got * self.frame_bytes;
-            match self.pcm_format {
-                DubPcmFormat::S16Le => {
-                    for c in scratch[..n_bytes].chunks_exact(2) {
-                        let s = i16::from_le_bytes([c[0], c[1]]) as f32 * S16_TO_F32_SCALE;
-                        out.push(s);
-                    }
-                }
-                DubPcmFormat::F32Le => {
-                    for c in scratch[..n_bytes].chunks_exact(4) {
-                        out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
-                    }
-                }
-            }
-            total_frames += got;
-        }
-        Ok(total_frames)
-    }
-
-    /// Close the pipe cleanly and reap the FFmpeg child process.
-    ///
-    /// When `allow_early_stop` is `true` (e.g., master ended before the end of the
-    /// donor track), terminates FFmpeg gracefully without treating `SIGPIPE` as an
-    /// error. When `allow_early_stop` is `false` (pipe hit EOF), verifies exit code 0.
-    pub fn close(mut self, allow_early_stop: bool) -> Result<()> {
-        drop(self.stdout.take());
-        self.lookahead = Vec::new();
-        self.lookahead_pos = 0;
-
-        if allow_early_stop {
-            if let Some(mut child) = self.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            if let Some(handle) = self.stderr_thread.take() {
-                let _ = handle.join();
-            }
-            return Ok(());
-        }
-
-        let status = match self.child.take() {
-            Some(mut child) => child.wait()?,
-            None => return Ok(()),
-        };
-        let stderr_text = self
-            .stderr_thread
-            .take()
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        if !status.success() {
-            return Err(DubsyncError::FfmpegFailed {
-                stderr: if stderr_text.trim().is_empty() {
-                    format!("ffmpeg donor dub pipe exited with status {status}")
-                } else {
-                    stderr_text
-                },
-            });
-        }
-        Ok(())
-    }
-}
-
-impl Drop for DonorDubPipe {
-    fn drop(&mut self) {
-        drop(self.stdout.take());
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if let Some(handle) = self.stderr_thread.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3520,51 +3116,5 @@ mod tests {
             let err = extract_anchor_s16le_pipe_with_threads(&missing, 0, sample_rate, Some(2), None);
             assert!(err.is_err(), "missing input must return Err cleanly");
         }
-    }
-
-    #[test]
-    fn donor_dub_pipe_args_decode_from_t0_never_pass_ss_and_apply_optional_fps_filter() {
-        let src = Path::new("/tmp/donor.mkv");
-        let to_strings = |v: Vec<OsString>| -> Vec<String> {
-            v.into_iter()
-                .map(|s| s.to_string_lossy().into_owned())
-                .collect()
-        };
-
-        // 1. Opus (`S16Le`) without FPS filter: no `-ss`, no `-af`, `-threads 4` before `-i`, `pcm_s16le` + `s16le` + `pipe:1`.
-        let args_plain = to_strings(build_donor_dub_pipe_args(
-            src,
-            2,
-            DubPcmFormat::S16Le,
-            None,
-            Some(4),
-        ));
-        assert!(!args_plain.iter().any(|a| a == "-ss"), "DonorDubPipe must NEVER use container -ss");
-        assert!(!args_plain.iter().any(|a| a == "-af"));
-        let i_pos = args_plain.iter().position(|a| a == "-i").expect("-i present");
-        let t_pos = args_plain
-            .windows(2)
-            .position(|w| w == ["-threads", "4"])
-            .expect("-threads 4 present");
-        assert!(t_pos + 1 < i_pos, "-threads must precede -i");
-        assert!(args_plain.windows(2).any(|w| w == ["-map", "0:2"]));
-        assert!(args_plain.windows(2).any(|w| w == ["-acodec", "pcm_s16le"]));
-        assert!(args_plain.windows(2).any(|w| w == ["-f", "s16le"]));
-        assert_eq!(args_plain.last().map(String::as_str), Some("pipe:1"));
-
-        // 2. With active FPS filter and `F32Le`: injects `-af`, still never `-ss`.
-        let af = build_fps_audio_filter(48_000, 25.0 / 24.0, FpsAdjustMethod::PureResample, None);
-        let args_fps = to_strings(build_donor_dub_pipe_args(
-            src,
-            1,
-            DubPcmFormat::F32Le,
-            Some(&af),
-            Some(4),
-        ));
-        assert!(!args_fps.iter().any(|a| a == "-ss"));
-        assert!(args_fps.windows(2).any(|w| w == ["-af", af.as_str()]));
-        assert!(args_fps.windows(2).any(|w| w == ["-acodec", "pcm_f32le"]));
-        assert!(args_fps.windows(2).any(|w| w == ["-f", "f32le"]));
-        assert_eq!(args_fps.last().map(String::as_str), Some("pipe:1"));
     }
 }
