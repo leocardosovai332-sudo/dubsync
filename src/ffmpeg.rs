@@ -998,6 +998,69 @@ impl Drop for StagingFileGuard {
     }
 }
 
+/// Determine the explicit FFmpeg `-f` muxer name for the final remux target.
+///
+/// Returns `Some("matroska")` for `.mkv` outputs (including `.part.mkv` staging
+/// files) and extensionless paths (dubsync's default container). Explicit
+/// non-Matroska extensions (e.g. `.mp4`, `.mov`, `.ts`) return `None` so FFmpeg
+/// infers the container from the extension and never receives Matroska-only
+/// muxer options.
+pub(crate) fn final_mux_container_format(output_target: &Path) -> Option<&'static str> {
+    match output_target.extension().and_then(|ext| ext.to_str()) {
+        None => Some("matroska"),
+        Some(ext) if ext.eq_ignore_ascii_case("mkv") => Some("matroska"),
+        Some(_) => None,
+    }
+}
+
+/// Append final remux output options (`-avoid_negative_ts make_zero`, Matroska
+/// fast-seek/streaming muxer flags when targeting Matroska, optional `-f <fmt>`,
+/// and `output_target`) to `args`.
+///
+/// Used exclusively by the final remux builders (`build_remux_args` and
+/// `build_fused_mux_args`) so intermediate PCM pipes and temporary `.mka` caches
+/// remain untouched.
+pub(crate) fn push_final_mux_output_args(
+    args: &mut Vec<OsString>,
+    output_target: &Path,
+    explicit_format: Option<&str>,
+) {
+    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+
+    // Shift negative starting timestamps to zero for clean seek/playback.
+    push(args, "-avoid_negative_ts");
+    push(args, "make_zero");
+
+    let is_matroska = explicit_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("matroska"))
+        || (explicit_format.is_none()
+            && output_target
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv")));
+
+    // Matroska fast-seek and streaming optimizations (Cues at front + bounded clusters).
+    if is_matroska {
+        for a in [
+            "-cues_to_front",
+            "1",
+            "-reserve_index_space",
+            "200k",
+            "-cluster_size_limit",
+            "2M",
+            "-cluster_time_limit",
+            "5000",
+        ] {
+            push(args, a);
+        }
+    }
+
+    if let Some(fmt) = explicit_format {
+        push(args, "-f");
+        push(args, fmt);
+    }
+    args.push(output_target.as_os_str().to_os_string());
+}
+
 /// Build the full FFmpeg argument vector for the `[7/7]` final MKV remux.
 /// Extracted so unit tests can inspect exact I/O queue, probe, stream-copy,
 /// metadata/chapter/attachment, and output arguments without spawning FFmpeg.
@@ -1219,9 +1282,8 @@ pub(crate) fn build_remux_args(
         push(&mut args, "4096");
     }
 
-    push(&mut args, "-f");
-    push(&mut args, "matroska");
-    args.push(output_target.as_os_str().to_os_string());
+    let output_format = final_mux_container_format(output_target);
+    push_final_mux_output_args(&mut args, output_target, output_format);
     args
 }
 
@@ -2402,9 +2464,8 @@ pub(crate) fn build_fused_mux_args(
         push(&mut args, &tq_str);
     }
 
-    push(&mut args, "-f");
-    push(&mut args, "matroska");
-    args.push(output_target.as_os_str().to_os_string());
+    let output_format = final_mux_container_format(output_target);
+    push_final_mux_output_args(&mut args, output_target, output_format);
     args
 }
 
@@ -4640,8 +4701,8 @@ mod tests {
         assert!(args_both.windows(2).any(|w| w == ["-c:s:0", "copy"]));
         assert!(args_both.windows(2).any(|w| w == ["-c:t", "copy"]));
 
-        // Output queue + matroska muxer directly before staging output path.
-        let tail = &args_both[args_both.len() - 7..];
+        // Output queue + timestamp/Matroska fast-seek flags + matroska muxer directly before staging output path.
+        let tail = &args_both[args_both.len() - 17..];
         assert_eq!(
             tail,
             [
@@ -4649,6 +4710,16 @@ mod tests {
                 "0",
                 "-thread_queue_size",
                 "4096",
+                "-avoid_negative_ts",
+                "make_zero",
+                "-cues_to_front",
+                "1",
+                "-reserve_index_space",
+                "200k",
+                "-cluster_size_limit",
+                "2M",
+                "-cluster_time_limit",
+                "5000",
                 "-f",
                 "matroska",
                 out_part.to_str().unwrap()
@@ -4691,10 +4762,20 @@ mod tests {
             .windows(2)
             .any(|w| w == ["-analyzeduration", "500000"]));
         assert_eq!(
-            &args_out_only[args_out_only.len() - 5..],
+            &args_out_only[args_out_only.len() - 15..],
             [
                 "-thread_queue_size",
                 "4096",
+                "-avoid_negative_ts",
+                "make_zero",
+                "-cues_to_front",
+                "1",
+                "-reserve_index_space",
+                "200k",
+                "-cluster_size_limit",
+                "2M",
+                "-cluster_time_limit",
+                "5000",
                 "-f",
                 "matroska",
                 out_part.to_str().unwrap()
@@ -5623,6 +5704,28 @@ mod tests {
             !args_48k.iter().any(|a| a == "-ar:a:1"),
             "48 kHz native Opus must NOT emit redundant output -ar:a:1"
         );
+        assert_eq!(
+            &args_48k[args_48k.len() - 17..],
+            [
+                "-max_interleave_delta",
+                "2000000",
+                "-thread_queue_size",
+                "64",
+                "-avoid_negative_ts",
+                "make_zero",
+                "-cues_to_front",
+                "1",
+                "-reserve_index_space",
+                "200k",
+                "-cluster_size_limit",
+                "2M",
+                "-cluster_time_limit",
+                "5000",
+                "-f",
+                "matroska",
+                "/tmp/.out.part.mkv",
+            ]
+        );
 
         let args_44k: Vec<String> = build_fused_mux_args(
             &cfg_51,
@@ -5666,6 +5769,210 @@ mod tests {
             assert!(res.is_err(), "missing master must return error on finalize");
             assert!(!out_mkv.exists(), "failed fused mux must not create final MKV");
             assert!(!part_mkv.exists(), "failed fused mux must delete partial .part.mkv");
+        }
+    }
+
+    #[test]
+    fn final_mux_matroska_fast_seek_flags_and_non_mkv_isolation() {
+        let mkv_flags = [
+            "-cues_to_front",
+            "-reserve_index_space",
+            "-cluster_size_limit",
+            "-cluster_time_limit",
+        ];
+        let expected_mkv_tail_flags = [
+            "-avoid_negative_ts",
+            "make_zero",
+            "-cues_to_front",
+            "1",
+            "-reserve_index_space",
+            "200k",
+            "-cluster_size_limit",
+            "2M",
+            "-cluster_time_limit",
+            "5000",
+            "-f",
+            "matroska",
+        ];
+
+        let master = Path::new("/tmp/master.mkv");
+        let synced_dub = SyncedDub {
+            donor_index: 1,
+            wav: PathBuf::from("/tmp/synced_dub_1.mka"),
+            pre_encoded: true,
+            effective_cuts_master_s: Vec::new(),
+            master_recap_filled_s: 0.0,
+            master_filled_intervals: Vec::new(),
+        };
+        let dubs = [DubForRemux {
+            synced: &synced_dub,
+            language: Some("por".to_string()),
+            title: Some("Portuguese".to_string()),
+        }];
+        let tq = ThreadQueueSupport {
+            input: true,
+            output: false,
+        };
+
+        // 1. Classic [7/7] remux targeting .mkv gets all Matroska fast-seek flags right before -f matroska <out>.
+        let classic_mkv: Vec<String> = build_remux_args(
+            master,
+            Some(1),
+            Some("eng"),
+            &dubs,
+            Path::new("/tmp/final.mkv"),
+            None,
+            DubCodec::Opus,
+            &[Some(192)],
+            0,
+            false,
+            0,
+            &[],
+            tq,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let classic_tail = &classic_mkv[classic_mkv.len() - 13..];
+        assert_eq!(&classic_tail[..12], expected_mkv_tail_flags);
+        assert_eq!(classic_tail[12], "/tmp/final.mkv");
+
+        // 2. Classic [7/7] remux targeting non-MKV (.mp4) keeps -avoid_negative_ts make_zero
+        //    and omits Matroska-only muxer flags.
+        let classic_mp4: Vec<String> = build_remux_args(
+            master,
+            Some(1),
+            Some("eng"),
+            &dubs,
+            Path::new("/tmp/final.mp4"),
+            None,
+            DubCodec::Aac,
+            &[Some(192)],
+            0,
+            false,
+            0,
+            &[],
+            tq,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(
+            &classic_mp4[classic_mp4.len() - 3..],
+            ["-avoid_negative_ts", "make_zero", "/tmp/final.mp4"]
+        );
+        for flag in mkv_flags {
+            assert!(
+                !classic_mp4.iter().any(|a| a == flag),
+                "non-MKV classic remux must NOT emit Matroska-only flag {flag}"
+            );
+        }
+        assert!(
+            !classic_mp4.windows(2).any(|w| w == ["-f", "matroska"]),
+            "non-MKV classic remux must NOT force -f matroska"
+        );
+
+        // 3. Fused [6-7/7] mux targeting .mkv vs non-MKV (.mp4).
+        let cfg = FusedMuxConfig {
+            master_file: master.to_path_buf(),
+            master_anchor_track: Some(1),
+            master_anchor_lang: Some("eng".into()),
+            donor_index: 1,
+            dub_language: Some("por".into()),
+            dub_title: Some("Portuguese".into()),
+            output_file: PathBuf::from("/tmp/final.mkv"),
+            dub_codec: DubCodec::Opus,
+            bitrate_kbps: Some(192),
+            opus_complexity: 0,
+            audio_filter: None,
+            keep_master_subs: false,
+            donor_synced_subs: Vec::new(),
+        };
+
+        let fused_mkv: Vec<String> = build_fused_mux_args(
+            &cfg,
+            48_000,
+            2,
+            0,
+            Path::new("/tmp/final.mkv"),
+            tq,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let fused_tail = &fused_mkv[fused_mkv.len() - 13..];
+        assert_eq!(&fused_tail[..12], expected_mkv_tail_flags);
+        assert_eq!(fused_tail[12], "/tmp/final.mkv");
+
+        let fused_mp4: Vec<String> = build_fused_mux_args(
+            &cfg,
+            48_000,
+            2,
+            0,
+            Path::new("/tmp/final.mp4"),
+            tq,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(
+            &fused_mp4[fused_mp4.len() - 3..],
+            ["-avoid_negative_ts", "make_zero", "/tmp/final.mp4"]
+        );
+        for flag in mkv_flags {
+            assert!(
+                !fused_mp4.iter().any(|a| a == flag),
+                "non-MKV fused mux must NOT emit Matroska-only flag {flag}"
+            );
+        }
+        assert!(
+            !fused_mp4.windows(2).any(|w| w == ["-f", "matroska"]),
+            "non-MKV fused mux must NOT force -f matroska"
+        );
+
+        // 4. Intermediate audio pipes and temporary `.mka` extractions must remain untouched.
+        let pipe_enc_args = build_pipe_encoder_args(48_000, 2, DubCodec::Opus, Some(192), 0, None);
+        let mka_copy_args: Vec<String> = build_extract_donor_single_pass_pipe_copy_mka_args(
+            Path::new("/tmp/donor.mkv"),
+            1,
+            16_000,
+            &[DonorDubOutput {
+                stream_index: 2,
+                out_path: Path::new("/tmp/donor_dub_2.mka"),
+            }],
+            Some(2),
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let anchor_pipe_args: Vec<String> = build_extract_anchor_s16le_pipe_args(
+            master,
+            1,
+            16_000,
+            Some(2),
+            None,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+        for (label, args) in [
+            ("pipe_encoder", &pipe_enc_args),
+            ("mka_copy", &mka_copy_args),
+            ("anchor_pipe", &anchor_pipe_args),
+        ] {
+            for flag in [
+                "-avoid_negative_ts",
+                "-cues_to_front",
+                "-reserve_index_space",
+                "-cluster_size_limit",
+                "-cluster_time_limit",
+            ] {
+                assert!(
+                    !args.iter().any(|a| a == flag),
+                    "intermediate pipeline `{label}` must NOT emit final muxer flag {flag}"
+                );
+            }
         }
     }
 }
