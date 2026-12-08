@@ -135,11 +135,14 @@ impl OffsetMap {
         let mut seg_start_s = 0.0_f32;
         let mut current_offset = smoothed[0].offset_s;
         let mut suppressed_jumps = 0usize;
+        let mut suppressed_log: Vec<SuppressedJump> = Vec::new();
+        let mut alias_suppress_until = 0usize;
 
         // Track the strongest confirmed plateau seen so far using RAW `kept` anchor
         // agreement (immune to 5-wide median-filter copying a single noise outlier
         // onto adjacent indices).
-        let mut cur_agree_count = usize::from((kept[0].offset_s - current_offset).abs() <= plateau_tol);
+        let mut cur_agree_count =
+            usize::from((kept[0].offset_s - current_offset).abs() <= plateau_tol);
         let mut cur_agree_first_t = kept[0].master_time_s;
         let mut cur_agree_last_end_t =
             kept[0].master_time_s + kept[0].effective_window_s(correlation_window_s);
@@ -157,6 +160,10 @@ impl OffsetMap {
         // When both anchors use the global window W this reduces identically to
         // (t_a + t_b) / 2 + W / 2, while staying accurate for denser opening windows.
         for idx in 1..smoothed.len() {
+            if idx < alias_suppress_until {
+                suppressed_jumps += 1;
+                continue;
+            }
             let prev = smoothed[idx - 1];
             let curr = smoothed[idx];
             let jump = curr.offset_s - current_offset;
@@ -190,34 +197,16 @@ impl OffsetMap {
                 // instead of locking the entire episode onto a short opening/noise
                 // offset. Back-half / credits jumps after a larger main plateau remain
                 // strictly suppressed.
-                let mut new_run_count = 0usize;
-                let mut new_run_first_t: Option<f32> = None;
-                let mut new_run_last_end_t = curr.master_time_s;
-                for k in idx..smoothed.len() {
-                    if (smoothed[k].offset_s - curr.offset_s).abs() <= plateau_tol {
-                        if (kept[k].offset_s - curr.offset_s).abs() <= plateau_tol {
-                            new_run_count += 1;
-                            if new_run_first_t.is_none() {
-                                new_run_first_t = Some(kept[k].master_time_s);
-                            }
-                            let end_t = kept[k].master_time_s
-                                + kept[k].effective_window_s(correlation_window_s);
-                            if end_t > new_run_last_end_t {
-                                new_run_last_end_t = end_t;
-                            }
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                let new_run_span_s = new_run_first_t
-                    .map(|t0| (new_run_last_end_t - t0).max(0.0))
-                    .unwrap_or(0.0);
-                let is_dominant_opening_plateau = (curr.master_time_s <= 240.0
-                    || max_prev_plateau_count < 4)
-                    && new_run_count >= 4
-                    && new_run_count > max_prev_plateau_count
-                    && new_run_span_s > max_prev_plateau_span_s;
+                let (is_dominant_opening_plateau, new_run_count) =
+                    check_dominant_opening_plateau(
+                        &smoothed,
+                        &kept,
+                        idx,
+                        plateau_tol,
+                        correlation_window_s,
+                        max_prev_plateau_count,
+                        max_prev_plateau_span_s,
+                    );
 
                 if !is_dominant_opening_plateau {
                     // GCC-PHAT picked a different correlation peak in a low-information
@@ -235,6 +224,12 @@ impl OffsetMap {
                         max_allowed_s = max_jump_s,
                         "suppressing offset jump as likely false detection — raise --max-segment-jump-s if this is a real edit"
                     );
+                    suppressed_log.push(SuppressedJump {
+                        idx,
+                        master_time_s: curr.master_time_s,
+                        proposed_offset_s: curr.offset_s,
+                        jump_s: jump,
+                    });
                     suppressed_jumps += 1;
                     continue;
                 }
@@ -247,6 +242,43 @@ impl OffsetMap {
                     max_prev_plateau_count,
                     "accepting large opening jump into dominant episode plateau (recap/lead-in)"
                 );
+            } else if cur_agree_count >= 2 {
+                // Defense 1: block short runs (<= 2 RAW anchors) adjacent to suppressed
+                // (`> max_jump_s`) windows when they exhibit window-boundary aliasing
+                // (e.g. `|suppressed_jump - jump| ≈ k * 0.5 * W`) or jump briefly at the
+                // edge/middle of an unstable suppressed block and return to the prior plateau.
+                if let Some((run_end, raw_run_count, sup, reason)) =
+                    detect_suppressed_neighbor_aliasing(
+                        &smoothed,
+                        &kept,
+                        idx,
+                        current_offset,
+                        jump,
+                        plateau_tol,
+                        correlation_window_s,
+                        max_jump_s,
+                        max_prev_plateau_count,
+                        max_prev_plateau_span_s,
+                        &suppressed_log,
+                    )
+                {
+                    tracing::warn!(
+                        master_time_s = curr.master_time_s,
+                        proposed_offset_s = curr.offset_s,
+                        current_offset_s = current_offset,
+                        jump_s = jump,
+                        run_raw_anchors = raw_run_count,
+                        run_smoothed_anchors = run_end - idx,
+                        neighbor_suppressed_time_s = sup.master_time_s,
+                        neighbor_suppressed_offset_s = sup.proposed_offset_s,
+                        neighbor_suppressed_jump_s = sup.jump_s,
+                        reason,
+                        "suppressing aliased/unstable offset jump adjacent to suppressed region"
+                    );
+                    alias_suppress_until = run_end;
+                    suppressed_jumps += 1;
+                    continue;
+                }
             }
             let prev_center =
                 prev.master_time_s + prev.effective_window_s(correlation_window_s) * 0.5;
@@ -274,6 +306,19 @@ impl OffsetMap {
             donor_offset_s: current_offset,
         });
         run_ranges.push((run_start_idx, smoothed.len()));
+
+        // Defense 2: post-segmentation filter for spurious symmetric offset islands
+        // (`A -> B -> C` where `A` and `C` share the same plateau within `<= 0.25 s`
+        // and `B` is too short / weakly supported to be a real sustained edit).
+        suppressed_jumps += filter_spurious_symmetric_islands(
+            &mut segments,
+            &mut run_ranges,
+            &kept,
+            &suppressed_log,
+            plateau_tol,
+            correlation_window_s,
+            max_jump_s,
+        );
 
         // Record the confirmed high-confidence anchor flanking each interior boundary.
         let anchor_tol = frame_threshold.max(0.05);
@@ -1165,6 +1210,456 @@ pub fn correct_anchors_for_drift(anchors: &mut [AnchorPoint], ratio: f64) {
         let t_d_new = t_d_old * ratio;
         a.offset_s = (t_d_new - t_m) as f32;
     }
+}
+
+/// Record of a window whose offset jump was rejected for exceeding `max_jump_s`.
+/// Tracked so adjacent short runs that suffer window-length aliasing or unstable
+/// edge contamination from the same bad region can be suppressed.
+#[derive(Debug, Clone, Copy)]
+struct SuppressedJump {
+    idx: usize,
+    master_time_s: f32,
+    proposed_offset_s: f32,
+    jump_s: f32,
+}
+
+/// Maximum index distance (in kept anchors) to consider a suppressed jump a
+/// direct neighbor of a candidate short run or symmetric island.
+const SUPPRESSED_NEIGHBOR_MAX_IDX_DIST: usize = 3;
+
+/// Maximum time distance (in multiples of `correlation_window_s`) to consider
+/// a suppressed jump a neighbor of a candidate short run or symmetric island.
+const SUPPRESSED_NEIGHBOR_MAX_WIN_MULT: f32 = 2.5;
+
+/// Tolerance (seconds) for matching `|suppressed_jump_s - jump_s|` to an integer
+/// multiple of `0.5 * correlation_window_s` (including `1.0 * correlation_window_s`)
+/// with the same sub-second phase.
+const ALIAS_WINDOW_MATCH_TOL_S: f32 = 0.20;
+
+/// Maximum consecutive suppressed-magnitude smoothed anchors skipped during
+/// Defense 1 lookahead when checking whether a short unstable jump returns to
+/// the prior plateau.
+const ALIAS_RETURN_LOOKAHEAD_MAX_SKIP: usize = 12;
+
+/// Maximum offset difference `|offset_C - offset_A|` (seconds) for segments `A`
+/// and `C` in a triad `A -> B -> C` to belong to the same alignment plateau.
+const SYMMETRIC_ISLAND_PLATEAU_TOL_S: f32 = 0.25;
+
+/// Duration threshold (in multiples of effective `correlation_window_s`, e.g.
+/// `36.25 s` for a `25 s` window) below which a symmetric island `B` is too
+/// short to represent a reliable real edit.
+const SYMMETRIC_ISLAND_MIN_DUR_WIN_MULT: f32 = 1.45;
+
+/// Jump magnitude threshold (seconds) above which a `<= 3`-anchor symmetric
+/// island is treated as spurious even if its span slightly exceeds `1.45 * W`.
+const SYMMETRIC_ISLAND_LARGE_JUMP_S: f32 = 5.0;
+
+#[allow(clippy::too_many_arguments)]
+fn check_dominant_opening_plateau(
+    smoothed: &[AnchorPoint],
+    kept: &[AnchorPoint],
+    idx: usize,
+    plateau_tol: f32,
+    correlation_window_s: f32,
+    max_prev_plateau_count: usize,
+    max_prev_plateau_span_s: f32,
+) -> (bool, usize) {
+    let curr = smoothed[idx];
+    let mut new_run_count = 0usize;
+    let mut new_run_first_t: Option<f32> = None;
+    let mut new_run_last_end_t = curr.master_time_s;
+    for k in idx..smoothed.len() {
+        if (smoothed[k].offset_s - curr.offset_s).abs() <= plateau_tol {
+            if (kept[k].offset_s - curr.offset_s).abs() <= plateau_tol {
+                new_run_count += 1;
+                if new_run_first_t.is_none() {
+                    new_run_first_t = Some(kept[k].master_time_s);
+                }
+                let end_t =
+                    kept[k].master_time_s + kept[k].effective_window_s(correlation_window_s);
+                if end_t > new_run_last_end_t {
+                    new_run_last_end_t = end_t;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    let new_run_span_s = new_run_first_t
+        .map(|t0| (new_run_last_end_t - t0).max(0.0))
+        .unwrap_or(0.0);
+    let is_dominant = (curr.master_time_s <= 240.0 || max_prev_plateau_count < 4)
+        && new_run_count >= 4
+        && new_run_count > max_prev_plateau_count
+        && new_run_span_s > max_prev_plateau_span_s;
+    (is_dominant, new_run_count)
+}
+
+/// Returns `true` when `|suppressed_jump_s - proposed_jump_s|` is an integer
+/// multiple `k >= 1` of `0.5 * window_s` (including `1.0 * window_s`) within
+/// `ALIAS_WINDOW_MATCH_TOL_S`, indicating window-boundary aliasing from the
+/// same unstable correlation peak (preserving the sub-second phase).
+fn is_window_alias_jump(suppressed_jump_s: f32, proposed_jump_s: f32, window_s: f32) -> bool {
+    if !suppressed_jump_s.is_finite() || !proposed_jump_s.is_finite() || window_s <= 1.0 {
+        return false;
+    }
+    let half_w = 0.5 * window_s;
+    let diff = (suppressed_jump_s - proposed_jump_s).abs();
+    if diff < half_w - ALIAS_WINDOW_MATCH_TOL_S {
+        return false;
+    }
+    let mult = (diff / half_w).round();
+    mult >= 1.0 && (diff - mult * half_w).abs() <= ALIAS_WINDOW_MATCH_TOL_S
+}
+
+fn count_agreeing_raw_anchors(slice: &[AnchorPoint], target_offset_s: f32, tol: f32) -> usize {
+    slice
+        .iter()
+        .filter(|a| (a.offset_s - target_offset_s).abs() <= tol)
+        .count()
+}
+
+/// Defense 1: detect short runs (`<= 2` RAW anchors) adjacent to suppressed
+/// (`> max_jump_s`) jumps that are window-boundary aliases of a neighboring
+/// suppressed jump or isolated unstable edge/sandwiched jumps returning to the
+/// prior plateau.
+#[allow(clippy::too_many_arguments)]
+fn detect_suppressed_neighbor_aliasing(
+    smoothed: &[AnchorPoint],
+    kept: &[AnchorPoint],
+    idx: usize,
+    current_offset: f32,
+    jump: f32,
+    plateau_tol: f32,
+    correlation_window_s: f32,
+    max_jump_s: f32,
+    max_prev_plateau_count: usize,
+    max_prev_plateau_span_s: f32,
+    suppressed_log: &[SuppressedJump],
+) -> Option<(usize, usize, SuppressedJump, &'static str)> {
+    let curr = smoothed[idx];
+    let mut run_end = idx + 1;
+    while run_end < smoothed.len()
+        && (smoothed[run_end].offset_s - curr.offset_s).abs() <= plateau_tol
+    {
+        run_end += 1;
+    }
+    let raw_run_count = count_agreeing_raw_anchors(&kept[idx..run_end], curr.offset_s, plateau_tol);
+    if raw_run_count > 2 {
+        return None;
+    }
+
+    let eff_win_s = curr.effective_window_s(correlation_window_s);
+    let max_neighbor_dt = SUPPRESSED_NEIGHBOR_MAX_WIN_MULT * eff_win_s.max(correlation_window_s);
+    let run_start_t = smoothed[idx].master_time_s;
+    let run_end_t = smoothed[run_end - 1].master_time_s;
+
+    let mut neighbors: Vec<SuppressedJump> = Vec::new();
+
+    // 1. Prior suppressed jumps already rejected in this scan.
+    for &sup in suppressed_log.iter().rev() {
+        if idx.saturating_sub(sup.idx) > SUPPRESSED_NEIGHBOR_MAX_IDX_DIST {
+            break;
+        }
+        if (run_start_t - sup.master_time_s).abs() <= max_neighbor_dt {
+            neighbors.push(sup);
+        }
+    }
+
+    // 2. Upcoming smoothed jumps exceeding `max_jump_s` immediately after this run.
+    let look_hi = (run_end + SUPPRESSED_NEIGHBOR_MAX_IDX_DIST).min(smoothed.len());
+    for k in run_end..look_hi {
+        let dt = (smoothed[k].master_time_s - run_end_t).abs();
+        if dt > max_neighbor_dt {
+            break;
+        }
+        let next_jump = smoothed[k].offset_s - current_offset;
+        if next_jump.abs() > max_jump_s
+            && !check_dominant_opening_plateau(
+                smoothed,
+                kept,
+                k,
+                plateau_tol,
+                correlation_window_s,
+                max_prev_plateau_count,
+                max_prev_plateau_span_s,
+            )
+            .0
+        {
+            neighbors.push(SuppressedJump {
+                idx: k,
+                master_time_s: smoothed[k].master_time_s,
+                proposed_offset_s: smoothed[k].offset_s,
+                jump_s: next_jump,
+            });
+        }
+    }
+
+    // 3. Raw `kept` outliers exceeding `max_jump_s` inside or directly flanking this
+    //    run (catches cases where the 5-wide median filter blended `> max_jump_s`
+    //    anchors with an intermediate aliased anchor).
+    let raw_lo = idx.saturating_sub(SUPPRESSED_NEIGHBOR_MAX_IDX_DIST);
+    let raw_hi = (run_end + SUPPRESSED_NEIGHBOR_MAX_IDX_DIST).min(kept.len());
+    for k in raw_lo..raw_hi {
+        let raw_jump = kept[k].offset_s - current_offset;
+        if raw_jump.abs() <= max_jump_s {
+            continue;
+        }
+        let t = kept[k].master_time_s;
+        let dist_t = if t < run_start_t {
+            run_start_t - t
+        } else if t > run_end_t {
+            t - run_end_t
+        } else {
+            0.0
+        };
+        if dist_t > max_neighbor_dt {
+            continue;
+        }
+        if check_dominant_opening_plateau(
+            smoothed,
+            kept,
+            k,
+            plateau_tol,
+            correlation_window_s,
+            max_prev_plateau_count,
+            max_prev_plateau_span_s,
+        )
+        .0
+        {
+            continue;
+        }
+        neighbors.push(SuppressedJump {
+            idx: k,
+            master_time_s: t,
+            proposed_offset_s: kept[k].offset_s,
+            jump_s: raw_jump,
+        });
+    }
+
+    if neighbors.is_empty() {
+        return None;
+    }
+
+    // Criterion 1A: window-boundary aliasing (`|suppressed_jump - jump| ≈ k * 0.5 * W`).
+    if let Some(&sup) = neighbors.iter().find(|sup| {
+        is_window_alias_jump(sup.jump_s, jump, eff_win_s)
+            || is_window_alias_jump(sup.jump_s, jump, correlation_window_s)
+    }) {
+        return Some((
+            run_end,
+            raw_run_count,
+            sup,
+            "window-aliased jump adjacent to suppressed jump",
+        ));
+    }
+
+    // Criterion 1B: 1-2 isolated anchors jumping on the edge/middle of a suppressed
+    // block and immediately returning to the prior plateau once the block clears.
+    let mut k = run_end;
+    let mut skipped = 0usize;
+    while k < smoothed.len()
+        && skipped < ALIAS_RETURN_LOOKAHEAD_MAX_SKIP
+        && (smoothed[k].offset_s - current_offset).abs() > max_jump_s
+    {
+        k += 1;
+        skipped += 1;
+    }
+    if k < smoothed.len()
+        && (smoothed[k].offset_s - current_offset).abs() <= SYMMETRIC_ISLAND_PLATEAU_TOL_S
+    {
+        return Some((
+            run_end,
+            raw_run_count,
+            neighbors[0],
+            "short unstable jump adjacent to suppressed region returning to prior plateau",
+        ));
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_range_adjacent_to_suppressed(
+    b_lo: usize,
+    b_hi: usize,
+    b_start_s: f32,
+    b_end_s: f32,
+    plateau_offset_s: f32,
+    eff_window_s: f32,
+    max_jump_s: f32,
+    kept: &[AnchorPoint],
+    suppressed_log: &[SuppressedJump],
+) -> bool {
+    let max_dt = SUPPRESSED_NEIGHBOR_MAX_WIN_MULT * eff_window_s;
+    let idx_lo = b_lo.saturating_sub(SUPPRESSED_NEIGHBOR_MAX_IDX_DIST);
+    let idx_hi = b_hi.saturating_add(SUPPRESSED_NEIGHBOR_MAX_IDX_DIST);
+
+    if suppressed_log.iter().any(|sup| {
+        sup.idx >= idx_lo
+            && sup.idx < idx_hi
+            && sup.master_time_s >= b_start_s - max_dt
+            && sup.master_time_s <= b_end_s + max_dt
+    }) {
+        return true;
+    }
+
+    let raw_hi = idx_hi.min(kept.len());
+    kept[idx_lo..raw_hi].iter().any(|a| {
+        (a.offset_s - plateau_offset_s).abs() > max_jump_s
+            && a.master_time_s >= b_start_s - max_dt
+            && a.master_time_s <= b_end_s + max_dt
+    })
+}
+
+fn merged_plateau_offset(
+    kept_a: &[AnchorPoint],
+    off_a: f32,
+    kept_c: &[AnchorPoint],
+    off_c: f32,
+    plateau_tol: f32,
+    a_raw_anchors: usize,
+    c_raw_anchors: usize,
+) -> f32 {
+    let mut agreeing: Vec<f64> = Vec::with_capacity(a_raw_anchors + c_raw_anchors);
+    for a in kept_a {
+        if (a.offset_s - off_a).abs() <= plateau_tol {
+            agreeing.push(f64::from(a.offset_s));
+        }
+    }
+    for c in kept_c {
+        if (c.offset_s - off_c).abs() <= plateau_tol {
+            agreeing.push(f64::from(c.offset_s));
+        }
+    }
+    if let Some(med) = median_f64(&mut agreeing) {
+        med as f32
+    } else {
+        let total = (a_raw_anchors + c_raw_anchors).max(1) as f64;
+        ((f64::from(off_a) * a_raw_anchors as f64 + f64::from(off_c) * c_raw_anchors as f64)
+            / total) as f32
+    }
+}
+
+/// Defense 2: post-segmentation filter for spurious symmetric offset islands
+/// (`A -> B -> C`) where `A` and `C` belong to the same established alignment
+/// plateau (`|offset_C - offset_A| <= 0.25 s`) and `B` is too short / weakly
+/// supported to be a real sustained edit:
+/// - `<= 2` raw agreeing anchors, OR
+/// - duration `< 1.45 * effective_window_s` (e.g. `< 36.25 s` for a `25 s` window), OR
+/// - `<= 3` raw agreeing anchors when `|delta_AB| >= 5.0 s` or adjacent to suppressed jumps.
+///
+/// Fuses `A + B + C` into one continuous segment without cut boundaries or silence
+/// insertion, while preserving sustained real compensated micro-edits (`>= 4–5`
+/// consistent anchors) and permanent commercial cuts (`A -> B`).
+#[allow(clippy::too_many_arguments)]
+fn filter_spurious_symmetric_islands(
+    segments: &mut Vec<Segment>,
+    run_ranges: &mut Vec<(usize, usize)>,
+    kept: &[AnchorPoint],
+    suppressed_log: &[SuppressedJump],
+    plateau_tol: f32,
+    correlation_window_s: f32,
+    max_jump_s: f32,
+) -> usize {
+    let mut suppressed_boundaries = 0usize;
+    let mut i = 0usize;
+    while i + 2 < segments.len() {
+        let seg_a = segments[i];
+        let seg_b = segments[i + 1];
+        let seg_c = segments[i + 2];
+
+        let (a_lo, a_hi) = run_ranges[i];
+        let (b_lo, b_hi) = run_ranges[i + 1];
+        let (c_lo, c_hi) = run_ranges[i + 2];
+
+        if (seg_c.donor_offset_s - seg_a.donor_offset_s).abs() > SYMMETRIC_ISLAND_PLATEAU_TOL_S {
+            i += 1;
+            continue;
+        }
+
+        let a_raw_anchors =
+            count_agreeing_raw_anchors(&kept[a_lo..a_hi], seg_a.donor_offset_s, plateau_tol);
+        let c_raw_anchors =
+            count_agreeing_raw_anchors(&kept[c_lo..c_hi], seg_c.donor_offset_s, plateau_tol);
+        if a_raw_anchors < 2 || c_raw_anchors < 2 {
+            i += 1;
+            continue;
+        }
+
+        let b_raw_anchors =
+            count_agreeing_raw_anchors(&kept[b_lo..b_hi], seg_b.donor_offset_s, plateau_tol);
+        let b_duration_s = (seg_b.master_end_s - seg_b.master_start_s).max(0.0);
+        let b_eff_window_s = kept[b_lo..b_hi]
+            .iter()
+            .map(|a| a.effective_window_s(correlation_window_s))
+            .fold(0.0_f32, f32::max);
+        let b_eff_window_s = if b_eff_window_s > 0.0 {
+            b_eff_window_s
+        } else {
+            correlation_window_s
+        };
+        let delta_ab = seg_b.donor_offset_s - seg_a.donor_offset_s;
+        let delta_bc = seg_c.donor_offset_s - seg_b.donor_offset_s;
+        let b_adjacent_suppressed = is_range_adjacent_to_suppressed(
+            b_lo,
+            b_hi,
+            seg_b.master_start_s,
+            seg_b.master_end_s,
+            seg_a.donor_offset_s,
+            b_eff_window_s,
+            max_jump_s,
+            kept,
+            suppressed_log,
+        );
+
+        let min_reliable_dur_s = SYMMETRIC_ISLAND_MIN_DUR_WIN_MULT * b_eff_window_s;
+        let is_spurious_island = b_raw_anchors <= 2
+            || b_duration_s < min_reliable_dur_s
+            || (b_raw_anchors <= 3
+                && (delta_ab.abs() >= SYMMETRIC_ISLAND_LARGE_JUMP_S || b_adjacent_suppressed));
+
+        if !is_spurious_island {
+            i += 1;
+            continue;
+        }
+
+        let merged_offset = merged_plateau_offset(
+            &kept[a_lo..a_hi],
+            seg_a.donor_offset_s,
+            &kept[c_lo..c_hi],
+            seg_c.donor_offset_s,
+            plateau_tol,
+            a_raw_anchors,
+            c_raw_anchors,
+        );
+
+        tracing::info!(
+            island_start_s = format!("{:.3}", seg_b.master_start_s),
+            island_end_s = format!("{:.3}", seg_b.master_end_s),
+            island_duration_s = format!("{:.2}", b_duration_s),
+            island_raw_anchors = b_raw_anchors,
+            island_offset_s = format!("{:+.4}", seg_b.donor_offset_s),
+            delta_ab_s = format!("{:+.4}", delta_ab),
+            delta_bc_s = format!("{:+.4}", delta_bc),
+            plateau_a_offset_s = format!("{:+.4}", seg_a.donor_offset_s),
+            plateau_c_offset_s = format!("{:+.4}", seg_c.donor_offset_s),
+            merged_offset_s = format!("{:+.4}", merged_offset),
+            adjacent_suppressed = b_adjacent_suppressed,
+            "suppressing spurious symmetric offset island — merging A + B + C into continuous segment"
+        );
+
+        segments[i] = Segment {
+            master_start_s: seg_a.master_start_s,
+            master_end_s: seg_c.master_end_s,
+            donor_offset_s: merged_offset,
+        };
+        run_ranges[i] = (a_lo, c_hi);
+        segments.drain((i + 1)..=(i + 2));
+        run_ranges.drain((i + 1)..=(i + 2));
+        suppressed_boundaries += 2;
+    }
+    suppressed_boundaries
 }
 
 fn median_filter_offsets(anchors: &[AnchorPoint], k: usize) -> Vec<AnchorPoint> {
@@ -3475,5 +3970,402 @@ mod tests {
         assert_eq!(map.segments.len(), 1);
         assert!((map.segments[0].donor_offset_s - donor_recap_s).abs() < 0.05);
         assert_eq!(map.valid_master_start_s, 0.0);
+    }
+
+    /// Reproduces the real-world 18.11 s window-aliasing false positive (`window=25s`,
+    /// `step=12.5s`, `max_jump=15s`): dominant plateau `-12.9635s`, suppressed jumps at
+    /// `+25.1993s` (`jump = +38.162834s > 15s`), and adjacent 1–2 windows aliased by
+    /// `1 * 25.0s` (`jump = +13.162834s < 15s`) returning to `-12.9641s` (`-13.163441s`).
+    /// Must collapse into 1 continuous segment with zero cuts or silence insertion.
+    #[test]
+    fn suppresses_window_aliased_18s_island_adjacent_to_suppressed_jumps() {
+        let plateau_a = -12.9635_f32;
+        let plateau_c = -12.964107_f32;
+        let sup_off = plateau_a + 38.162834_f32; // +25.199334s (> max_jump_s = 15)
+        let alias_off = plateau_a + 13.162834_f32; // +0.199334s (38.162834 - 25.0)
+        let window_s = 25.0_f32;
+        let step_s = 12.5_f32;
+        let base_t = 3390.0_f32;
+
+        // Test trailing 1-anchor alias, trailing 2-anchor alias, leading alias,
+        // and median-blended 2+2 alias permutations.
+        let patterns: [(&str, Vec<f32>); 4] = [
+            (
+                "trailing_1_alias",
+                vec![sup_off, sup_off, sup_off, alias_off],
+            ),
+            (
+                "trailing_2_alias",
+                vec![sup_off, sup_off, sup_off, alias_off, alias_off],
+            ),
+            (
+                "leading_1_alias",
+                vec![alias_off, sup_off, sup_off, sup_off],
+            ),
+            (
+                "median_blended_2_sup_2_alias",
+                vec![sup_off, sup_off, alias_off, alias_off],
+            ),
+        ];
+
+        for (label, mid) in patterns {
+            let mut anchors = Vec::new();
+            let mut t = base_t;
+            for _ in 0..10 {
+                anchors.push(AnchorPoint {
+                    master_time_s: t,
+                    offset_s: plateau_a,
+                    confidence: 45.0,
+                    window_s,
+                });
+                t += step_s;
+            }
+            for &off in &mid {
+                anchors.push(AnchorPoint {
+                    master_time_s: t,
+                    offset_s: off,
+                    confidence: 18.0,
+                    window_s,
+                });
+                t += step_s;
+            }
+            for _ in 0..10 {
+                anchors.push(AnchorPoint {
+                    master_time_s: t,
+                    offset_s: plateau_c,
+                    confidence: 45.0,
+                    window_s,
+                });
+                t += step_s;
+            }
+            let total_s = t + window_s;
+            let map = OffsetMap::build(&anchors, 23.976, total_s, window_s, 6.0, 15.0)
+                .expect("build must succeed");
+            assert_eq!(
+                map.segments.len(),
+                1,
+                "[{label}] aliased island adjacent to suppressed jumps must collapse to 1 segment, got {:?}",
+                map.segments
+            );
+            assert!(
+                (map.segments[0].donor_offset_s - plateau_a).abs() < 0.01,
+                "[{label}] expected plateau offset ~{plateau_a}, got {}",
+                map.segments[0].donor_offset_s
+            );
+            assert!(
+                map.boundary_guards.is_empty(),
+                "[{label}] single segment must have 0 boundary guards"
+            );
+            assert!(
+                map.suppressed_jumps >= 1,
+                "[{label}] expected suppressed_jumps >= 1, got {}",
+                map.suppressed_jumps
+            );
+        }
+
+        // Also directly exercise Defense 2 on the exact 18.11 s geometry
+        // (`3527.1375..3545.2500`, `delta_AB = +13.162834`, `delta_BC = -13.163441`).
+        let mut kept = Vec::new();
+        for i in 0..6 {
+            kept.push(AnchorPoint {
+                master_time_s: 3440.0 + i as f32 * step_s,
+                offset_s: plateau_a,
+                confidence: 40.0,
+                window_s,
+            });
+        }
+        kept.push(AnchorPoint {
+            master_time_s: 3527.5,
+            offset_s: alias_off,
+            confidence: 15.0,
+            window_s,
+        });
+        for i in 0..6 {
+            kept.push(AnchorPoint {
+                master_time_s: 3552.5 + i as f32 * step_s,
+                offset_s: plateau_c,
+                confidence: 40.0,
+                window_s,
+            });
+        }
+        let mut segments = vec![
+            Segment {
+                master_start_s: 0.0,
+                master_end_s: 3527.1375,
+                donor_offset_s: plateau_a,
+            },
+            Segment {
+                master_start_s: 3527.1375,
+                master_end_s: 3545.2500,
+                donor_offset_s: alias_off,
+            },
+            Segment {
+                master_start_s: 3545.2500,
+                master_end_s: 5400.0,
+                donor_offset_s: plateau_c,
+            },
+        ];
+        let mut run_ranges = vec![(0, 6), (6, 7), (7, 13)];
+        let sup_log = vec![SuppressedJump {
+            idx: 5,
+            master_time_s: 3515.0,
+            proposed_offset_s: sup_off,
+            jump_s: 38.162834,
+        }];
+        let fused = filter_spurious_symmetric_islands(
+            &mut segments,
+            &mut run_ranges,
+            &kept,
+            &sup_log,
+            0.05,
+            window_s,
+            15.0,
+        );
+        assert_eq!(fused, 2);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].master_start_s, 0.0);
+        assert_eq!(segments[0].master_end_s, 5400.0);
+        assert!((segments[0].donor_offset_s - plateau_a).abs() < 0.002);
+    }
+
+    /// Generic short symmetric island (1–2 raw anchors or `< 1.45 * W` duration)
+    /// with NO `> max_segment_jump_s` neighbors must collapse cleanly into 1 segment.
+    #[test]
+    fn suppresses_generic_short_symmetric_island_without_suppressed_neighbors() {
+        let plateau = -12.9635_f32;
+        let window_s = 25.0_f32;
+        let step_s = 12.5_f32;
+
+        // Case A: 2 raw anchors at `+4.0s` + 1 stray anchor at `+6.5s` (all <= max_jump_s = 15s,
+        // zero `> max_jump_s` neighbors). The 5-wide median passes `+4.0s` through, leaving
+        // B with only 2 raw agreeing anchors -> Defense 2 collapses A+B+C to 1 segment.
+        let mut anchors_a = Vec::new();
+        let mut t = 0.0_f32;
+        for _ in 0..8 {
+            anchors_a.push(AnchorPoint {
+                master_time_s: t,
+                offset_s: plateau,
+                confidence: 45.0,
+                window_s,
+            });
+            t += step_s;
+        }
+        for &delta in &[4.0_f32, 4.0, 6.5] {
+            anchors_a.push(AnchorPoint {
+                master_time_s: t,
+                offset_s: plateau + delta,
+                confidence: 20.0,
+                window_s,
+            });
+            t += step_s;
+        }
+        for _ in 0..8 {
+            anchors_a.push(AnchorPoint {
+                master_time_s: t,
+                offset_s: plateau,
+                confidence: 45.0,
+                window_s,
+            });
+            t += step_s;
+        }
+        let map_a = OffsetMap::build(&anchors_a, 23.976, t + window_s, window_s, 6.0, 15.0)
+            .expect("build case A");
+        assert_eq!(
+            map_a.segments.len(),
+            1,
+            "2-raw-anchor symmetric island without suppressed neighbors must collapse to 1 segment, got {:?}",
+            map_a.segments
+        );
+        assert!((map_a.segments[0].donor_offset_s - plateau).abs() < 0.005);
+        assert!(map_a.boundary_guards.is_empty());
+
+        // Case B: 3 anchors with `hop = 10s, window = 25s` -> duration 30s < 1.45 * 25s (36.25s),
+        // zero `> max_jump_s` neighbors -> Defense 2 collapses to 1 segment.
+        let mut anchors_b = Vec::new();
+        for i in 0..19 {
+            let off = if (8..11).contains(&i) {
+                plateau + 2.5
+            } else {
+                plateau
+            };
+            anchors_b.push(AnchorPoint {
+                master_time_s: i as f32 * 10.0,
+                offset_s: off,
+                confidence: 40.0,
+                window_s,
+            });
+        }
+        let map_b = OffsetMap::build(&anchors_b, 23.976, 220.0, window_s, 6.0, 15.0)
+            .expect("build case B");
+        assert_eq!(
+            map_b.segments.len(),
+            1,
+            "30s (< 1.45*25s) symmetric island must collapse to 1 segment, got {:?}",
+            map_b.segments
+        );
+
+        // Case C: 3 anchors at `hop = 12.5s` (37.5s) with large `|delta_AB| = 7.5s >= 5.0s`,
+        // zero `> max_jump_s` neighbors -> Defense 2 collapses to 1 segment.
+        let mut anchors_c = Vec::new();
+        for i in 0..19 {
+            let off = if (8..11).contains(&i) {
+                plateau + 7.5
+            } else {
+                plateau
+            };
+            anchors_c.push(AnchorPoint {
+                master_time_s: i as f32 * step_s,
+                offset_s: off,
+                confidence: 40.0,
+                window_s,
+            });
+        }
+        let map_c = OffsetMap::build(&anchors_c, 23.976, 280.0, window_s, 6.0, 15.0)
+            .expect("build case C");
+        assert_eq!(
+            map_c.segments.len(),
+            1,
+            "3-anchor symmetric island with |delta| >= 5.0s must collapse to 1 segment, got {:?}",
+            map_c.segments
+        );
+    }
+
+    /// Real compensated micro-edit sustained for ~70.375 s (`+2.1394546s` / `-2.1344922s`,
+    /// 5–6 consistent anchors at `window=25s`, `step=12.5s`) MUST remain intact with 3 segments.
+    #[test]
+    fn preserves_real_70s_compensated_micro_edit_with_three_segments() {
+        let plateau_a = -5.0_f32;
+        let delta_ab = 2.1394546_f32;
+        let delta_bc = -2.1344922_f32;
+        let offset_b = plateau_a + delta_ab;
+        let plateau_c = offset_b + delta_bc;
+        let window_s = 25.0_f32;
+        let step_s = 12.5_f32;
+
+        for b_anchor_count in [5usize, 6usize] {
+            let mut anchors = Vec::new();
+            let mut t = 3300.0_f32;
+            for _ in 0..15 {
+                anchors.push(AnchorPoint {
+                    master_time_s: t,
+                    offset_s: plateau_a,
+                    confidence: 45.0,
+                    window_s,
+                });
+                t += step_s;
+            }
+            for _ in 0..b_anchor_count {
+                anchors.push(AnchorPoint {
+                    master_time_s: t,
+                    offset_s: offset_b,
+                    confidence: 45.0,
+                    window_s,
+                });
+                t += step_s;
+            }
+            for _ in 0..15 {
+                anchors.push(AnchorPoint {
+                    master_time_s: t,
+                    offset_s: plateau_c,
+                    confidence: 45.0,
+                    window_s,
+                });
+                t += step_s;
+            }
+            let total_s = t + window_s;
+            let map = OffsetMap::build(&anchors, 23.976, total_s, window_s, 6.0, 15.0)
+                .expect("build micro-edit map");
+
+            assert_eq!(
+                map.segments.len(),
+                3,
+                "real compensated micro-edit with {b_anchor_count} anchors must stay 3 segments, got {:?}",
+                map.segments
+            );
+            assert_eq!(map.boundary_guards.len(), 2);
+            assert_eq!(map.suppressed_jumps, 0);
+            assert!((map.segments[0].donor_offset_s - plateau_a).abs() < 1e-3);
+            assert!((map.segments[1].donor_offset_s - offset_b).abs() < 1e-3);
+            assert!((map.segments[2].donor_offset_s - plateau_c).abs() < 1e-3);
+            let seg_b_dur = map.segments[1].master_end_s - map.segments[1].master_start_s;
+            assert!(
+                seg_b_dur >= 60.0,
+                "expected sustained segment B duration >= 60s, got {seg_b_dur:.2}s"
+            );
+        }
+    }
+
+    /// Normal permanent commercial cut (`A -> B`) and opening recap (`offset <= -5s`
+    /// at start of file, both single-segment lead-in and cold-open -> dominant recap
+    /// plateau) must remain 100% intact.
+    #[test]
+    fn preserves_permanent_commercial_cut_and_opening_recap() {
+        let window_s = 25.0_f32;
+        let step_s = 12.5_f32;
+
+        // 1. Normal permanent commercial cut A -> B (does not return to A).
+        let mut comm_anchors = Vec::new();
+        for i in 0..30 {
+            comm_anchors.push(AnchorPoint {
+                master_time_s: i as f32 * step_s,
+                offset_s: if i < 15 { -12.9635 } else { -9.4635 },
+                confidence: 45.0,
+                window_s,
+            });
+        }
+        let comm_map = OffsetMap::build(&comm_anchors, 23.976, 420.0, window_s, 6.0, 15.0)
+            .expect("commercial cut map");
+        assert_eq!(comm_map.segments.len(), 2);
+        assert_eq!(comm_map.suppressed_jumps, 0);
+        assert!((comm_map.segments[0].donor_offset_s - (-12.9635)).abs() < 1e-3);
+        assert!((comm_map.segments[1].donor_offset_s - (-9.4635)).abs() < 1e-3);
+
+        // 2. Opening recap single-segment (`offset = -18.5s <= -5s`).
+        let mut recap_single = Vec::new();
+        for i in 0..20 {
+            recap_single.push(AnchorPoint {
+                master_time_s: 20.0 + i as f32 * step_s,
+                offset_s: -18.5,
+                confidence: 45.0,
+                window_s,
+            });
+        }
+        let recap_single_map =
+            OffsetMap::build(&recap_single, 23.976, 300.0, window_s, 6.0, 15.0)
+                .expect("single-segment recap map");
+        assert_eq!(recap_single_map.segments.len(), 1);
+        assert!((recap_single_map.segments[0].donor_offset_s - (-18.5)).abs() < 1e-3);
+        assert_eq!(recap_single_map.suppressed_jumps, 0);
+
+        // 3. Shared cold-open (`0.0s`) followed by exclusive Master recap (`offset = -22.0s`,
+        // exceeding `max_jump_s = 15.0s`) transitioning into dominant episode plateau.
+        let mut recap_cold = Vec::new();
+        for i in 0..4 {
+            recap_cold.push(AnchorPoint {
+                master_time_s: i as f32 * 4.0,
+                offset_s: 0.0,
+                confidence: 45.0,
+                window_s: 10.0,
+            });
+        }
+        for i in 0..16 {
+            recap_cold.push(AnchorPoint {
+                master_time_s: 40.0 + i as f32 * step_s,
+                offset_s: -22.0,
+                confidence: 45.0,
+                window_s,
+            });
+        }
+        let recap_cold_map = OffsetMap::build(&recap_cold, 23.976, 280.0, window_s, 6.0, 15.0)
+            .expect("cold-open + recap map");
+        assert_eq!(
+            recap_cold_map.segments.len(),
+            2,
+            "cold-open + dominant opening recap must preserve 2 segments, got {:?}",
+            recap_cold_map.segments
+        );
+        assert!(recap_cold_map.segments[0].donor_offset_s.abs() < 1e-3);
+        assert!((recap_cold_map.segments[1].donor_offset_s - (-22.0)).abs() < 1e-3);
+        assert_eq!(recap_cold_map.suppressed_jumps, 0);
     }
 }
