@@ -305,12 +305,25 @@ const EDGE_SMOOTH_HALF_S: f64 = 0.020;
 const MASTER_FILL_MIN_GAP_S: f64 = 2.0;
 #[cfg(test)]
 const MASTER_RECAP_XFADE_S: f64 = 0.030;
+/// Dedicated equal-power crossfade duration (`200 ms` floor) used exclusively at
+/// `Master <-> Dub` transitions to blend differing room-tone / ambience smoothly
+/// while keeping normal `Dub <-> Dub` splices at `--crossfade-ms` (default `10 ms`).
+const MASTER_DUB_XFADE_MIN_MS: u32 = 200;
+/// High-resolution RMS valley-snapping step (`15 ms`) and analysis window (`30 ms`).
+const VALLEY_STEP_S: f64 = 0.015;
+const VALLEY_WIN_S: f64 = 0.030;
+/// Search window around a candidate `Master <-> Dub` transition (`-0.5 s .. +2.5 s`).
+const VALLEY_BACK_S: f64 = 0.50;
+const VALLEY_FWD_S: f64 = 2.50;
+/// Safety guard (`15 ms`) keeping the end of a `Master -> Dub` crossfade strictly
+/// before the onset of active speech (`>= --speech-db`) in the incoming track.
+const VALLEY_ONSET_GUARD_S: f64 = 0.015;
+/// Mono analysis sample rate (`16 kHz`) used when probing a short (`<= 3 s`) master
+/// slice (`~96 KiB`) for RMS valley snapping.
+const VALLEY_MASTER_PROBE_SR: u32 = 16_000;
 
 fn master_fill_xfade_s(cfg: &SpliceConfig) -> f64 {
-    let ms = cfg
-        .crossfade_ms
-        .max(cfg.gap_fill_silence_fade_ms.min(30))
-        .clamp(10, 30);
+    let ms = cfg.crossfade_ms.max(MASTER_DUB_XFADE_MIN_MS);
     ms as f64 * 0.001
 }
 
@@ -3149,6 +3162,25 @@ fn render_and_fill_streaming_to_sink_with_fades_and_intro<S: PcmBlockSink>(
         sr,
         cfg,
     );
+    if let Some(ref source) = cfg.master_recap_source {
+        let mut prev_zone_end = 0i64;
+        for z in &mut recap_zones {
+            let _ = refine_master_fill_zone_with_source(
+                z,
+                source,
+                reader,
+                &seg_frames,
+                total_frames,
+                valid_lo_frame,
+                valid_hi_frame,
+                prev_zone_end,
+                sr,
+                cfg,
+                track_id,
+            );
+            prev_zone_end = prev_zone_end.max(z.zone_end_frame());
+        }
+    }
     let skip_smooth_boundaries: Vec<usize> = recap_zones
         .iter()
         .filter_map(|z| z.boundary_idx)
@@ -3780,8 +3812,675 @@ fn detect_initial_master_recap_zone(
     .next()
 }
 
+/// Result of high-resolution RMS valley snapping around a `Master <-> Dub` boundary.
+#[derive(Debug, Clone, Copy)]
+struct ValleySnapResult {
+    /// Refined master timestamp (seconds) where the switch boundary lands.
+    snapped_s: f64,
+    /// Effective equal-power crossfade duration (seconds), targeting `>= 200 ms`
+    /// and clamped strictly to available margin before incoming active speech.
+    effective_xfade_s: f64,
+    /// Detected onset timestamp (seconds) of incoming active speech (`>= speech_db`).
+    incoming_onset_s: f64,
+    /// Local outgoing RMS (dBFS) at the selected valley.
+    valley_outgoing_db: f32,
+}
+
+/// Compute an RMS envelope (dBFS) on a mono signal at `step_s` cadence over `win_s` windows.
+fn compute_mono_rms_envelope_db(
+    samples: &[f32],
+    sr: f64,
+    step_s: f64,
+    win_s: f64,
+) -> Vec<f32> {
+    let step_n = (step_s * sr).round().max(1.0) as usize;
+    let win_n = (win_s * sr).round().max(1.0) as usize;
+    if samples.len() < win_n {
+        return Vec::new();
+    }
+    let n_steps = (samples.len() - win_n) / step_n + 1;
+    let mut out = Vec::with_capacity(n_steps);
+    for i in 0..n_steps {
+        let start = i * step_n;
+        let slice = &samples[start..start + win_n];
+        let mean_sq = slice.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / win_n as f64;
+        let db = 20.0 * mean_sq.sqrt().max(1e-6).log10();
+        out.push(db as f32);
+    }
+    out
+}
+
+/// Compute a per-window **max-channel** RMS envelope (dBFS) on interleaved `f32` PCM.
+/// Using the loudest individual channel avoids `-15 dB` Center-channel dialogue dilution
+/// on 5.1/7.1 surround tracks while matching mono/stereo exactly.
+#[cfg(test)]
+fn compute_interleaved_max_ch_rms_db(
+    samples: &[f32],
+    channels: usize,
+    sr: f64,
+    step_s: f64,
+    win_s: f64,
+) -> Vec<f32> {
+    if channels == 0 {
+        return Vec::new();
+    }
+    let total_frames = samples.len() / channels;
+    let step_n = (step_s * sr).round().max(1.0) as usize;
+    let win_n = (win_s * sr).round().max(1.0) as usize;
+    if total_frames < win_n {
+        return Vec::new();
+    }
+    let n_steps = (total_frames - win_n) / step_n + 1;
+    let mut out = Vec::with_capacity(n_steps);
+    let mut ch_sq = vec![0.0_f64; channels];
+    for i in 0..n_steps {
+        let f0 = i * step_n;
+        ch_sq.fill(0.0);
+        for f in f0..f0 + win_n {
+            let base = f * channels;
+            for c in 0..channels {
+                let v = samples[base + c] as f64;
+                ch_sq[c] += v * v;
+            }
+        }
+        let max_sq = ch_sq.iter().copied().fold(0.0_f64, f64::max) / win_n as f64;
+        let db = 20.0 * max_sq.sqrt().max(1e-6).log10();
+        out.push(db as f32);
+    }
+    out
+}
+
+/// Compute the same per-window max-channel RMS envelope directly on raw `s16le`/`f32le`
+/// bytes buffered in [`DonorDubPipe::lookahead_bytes`], avoiding extra `f32` allocations.
+fn compute_raw_pcm_max_ch_rms_db(
+    bytes: &[u8],
+    channels: usize,
+    pcm_format: DubPcmFormat,
+    sr: f64,
+    step_s: f64,
+    win_s: f64,
+) -> Vec<f32> {
+    let bps = match pcm_format {
+        DubPcmFormat::S16Le => 2usize,
+        DubPcmFormat::F32Le => 4usize,
+    };
+    let frame_bytes = channels.saturating_mul(bps);
+    if frame_bytes == 0 {
+        return Vec::new();
+    }
+    let total_frames = bytes.len() / frame_bytes;
+    let step_n = (step_s * sr).round().max(1.0) as usize;
+    let win_n = (win_s * sr).round().max(1.0) as usize;
+    if total_frames < win_n {
+        return Vec::new();
+    }
+    let n_steps = (total_frames - win_n) / step_n + 1;
+    let mut out = Vec::with_capacity(n_steps);
+    let mut ch_sq = vec![0.0_f64; channels];
+    for i in 0..n_steps {
+        let f0 = i * step_n;
+        ch_sq.fill(0.0);
+        for f in f0..f0 + win_n {
+            let f_off = f * frame_bytes;
+            match pcm_format {
+                DubPcmFormat::S16Le => {
+                    for c in 0..channels {
+                        let o = f_off + c * 2;
+                        let s = i16::from_le_bytes([bytes[o], bytes[o + 1]]) as f64
+                            * f64::from(S16_TO_F32_SCALE);
+                        ch_sq[c] += s * s;
+                    }
+                }
+                DubPcmFormat::F32Le => {
+                    for c in 0..channels {
+                        let o = f_off + c * 4;
+                        let s = f32::from_le_bytes([
+                            bytes[o],
+                            bytes[o + 1],
+                            bytes[o + 2],
+                            bytes[o + 3],
+                        ]) as f64;
+                        ch_sq[c] += s * s;
+                    }
+                }
+            }
+        }
+        let max_sq = ch_sq.iter().copied().fold(0.0_f64, f64::max) / win_n as f64;
+        let db = 20.0 * max_sq.sqrt().max(1e-6).log10();
+        out.push(db as f32);
+    }
+    out
+}
+
+/// Core high-resolution RMS valley snapper for both `Master -> Dub` (`xfade_extends_forward = true`)
+/// and `Dub -> Master` (`xfade_extends_forward = false`) transitions.
+///
+/// Finds the first natural RMS energy valley in `outgoing_db` within `[search_lo_s .. search_hi_s]`
+/// strictly BEFORE active speech onset (`>= speech_db`) in `incoming_db`, sizing the dedicated
+/// equal-power crossfade (`desired_xfade_s`, e.g. `200 ms`) to fit cleanly in the free margin
+/// before incoming speech without clipping outgoing syllables or encroaching on dubbed speech.
+#[allow(clippy::too_many_arguments)]
+fn find_transition_valley(
+    win_start_s: f64,
+    step_s: f64,
+    outgoing_db: &[f32],
+    incoming_db: &[f32],
+    t_cand: f64,
+    search_lo_s: f64,
+    search_hi_s: f64,
+    speech_db: f32,
+    desired_xfade_s: f64,
+    min_xfade_s: f64,
+    xfade_extends_forward: bool,
+) -> ValleySnapResult {
+    let n = outgoing_db.len().min(incoming_db.len());
+    let clamped_cand = t_cand.clamp(search_lo_s, search_hi_s);
+    if n == 0 || search_hi_s <= search_lo_s {
+        return ValleySnapResult {
+            snapped_s: clamped_cand,
+            effective_xfade_s: min_xfade_s.min((search_hi_s - search_lo_s).max(0.0)),
+            incoming_onset_s: search_hi_s,
+            valley_outgoing_db: -60.0,
+        };
+    }
+
+    // 1. Locate first active onset (>= speech_db) in the incoming track starting near `t_cand`.
+    let onset_scan_from = (t_cand - 0.15).max(search_lo_s);
+    let mut incoming_onset_s = search_hi_s;
+    for (i, &in_db) in incoming_db.iter().take(n).enumerate() {
+        let t = win_start_s + i as f64 * step_s;
+        if t < onset_scan_from {
+            continue;
+        }
+        if t > search_hi_s {
+            break;
+        }
+        if in_db >= speech_db {
+            incoming_onset_s = t;
+            break;
+        }
+    }
+
+    // Hard upper bound keeps the switch + crossfade strictly before incoming active speech.
+    let safe_ceiling = (incoming_onset_s - VALLEY_ONSET_GUARD_S)
+        .min(search_hi_s)
+        .max(search_lo_s);
+
+    // If incoming audio is already active right at `t_cand` and we cannot move earlier
+    // (e.g. `donor_t == 0` with immediate speech), keep `t_cand` and clamp crossfade to
+    // `min_xfade_s` so we never eat into dubbed dialogue.
+    if incoming_onset_s <= clamped_cand + VALLEY_ONSET_GUARD_S
+        && clamped_cand <= search_lo_s + VALLEY_ONSET_GUARD_S
+    {
+        let idx = ((clamped_cand - win_start_s) / step_s)
+            .round()
+            .clamp(0.0, (n - 1) as f64) as usize;
+        let max_avail = if xfade_extends_forward {
+            (search_hi_s - clamped_cand).max(0.0)
+        } else {
+            (clamped_cand - search_lo_s).max(0.0)
+        };
+        return ValleySnapResult {
+            snapped_s: clamped_cand,
+            effective_xfade_s: min_xfade_s.min(max_avail),
+            incoming_onset_s,
+            valley_outgoing_db: outgoing_db[idx],
+        };
+    }
+
+    let mut best: Option<(f64, ValleySnapResult)> = None;
+    for i in 0..n {
+        let t = win_start_s + i as f64 * step_s;
+        if t < search_lo_s - 1e-6 || t > safe_ceiling + 1e-6 {
+            continue;
+        }
+        // Never snap backward into a loud incoming intro/bumper before `t_cand`.
+        if t < clamped_cand && incoming_db[i] >= speech_db {
+            continue;
+        }
+
+        // Smooth outgoing RMS over a 60 ms lookahead (4 × 15 ms steps) so a single-frame
+        // consonant dip never masquerades as a phrase-ending valley.
+        let j_end = (i + 4).min(n);
+        let local_out =
+            outgoing_db[i..j_end].iter().copied().sum::<f32>() / (j_end - i).max(1) as f32;
+        let local_in = incoming_db[i..j_end]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+
+        let avail_cf = if xfade_extends_forward {
+            ((incoming_onset_s - VALLEY_ONSET_GUARD_S) - t)
+                .max(0.0)
+                .min((search_hi_s - t).max(0.0))
+        } else {
+            (t - search_lo_s).max(0.0)
+        };
+        let eff_cf = if avail_cf >= desired_xfade_s {
+            desired_xfade_s
+        } else {
+            avail_cf.max(min_xfade_s).min(if xfade_extends_forward {
+                (search_hi_s - t).max(0.0)
+            } else {
+                (t - search_lo_s).max(0.0)
+            })
+        };
+
+        // Prefer positions where the full `desired_xfade_s` (200 ms) fits cleanly before
+        // incoming speech onset, while softly preferring the FIRST deep valley near `t_cand`.
+        let cf_shortfall_pen = if desired_xfade_s > 0.0 && eff_cf < desired_xfade_s {
+            ((desired_xfade_s - eff_cf) / desired_xfade_s) * 18.0
+        } else {
+            0.0
+        };
+        let dist_pen = if t >= clamped_cand {
+            (t - clamped_cand) * 2.5
+        } else {
+            (clamped_cand - t) * 4.0
+        };
+        let score = f64::from(local_out.max(-60.0))
+            + 0.35 * f64::from(local_in.max(-60.0))
+            + cf_shortfall_pen
+            + dist_pen;
+
+        if best.as_ref().map(|(s, _)| score < *s).unwrap_or(true) {
+            best = Some((
+                score,
+                ValleySnapResult {
+                    snapped_s: t.clamp(search_lo_s, safe_ceiling),
+                    effective_xfade_s: eff_cf,
+                    incoming_onset_s,
+                    valley_outgoing_db: local_out,
+                },
+            ));
+        }
+    }
+
+    best.map(|(_, res)| res).unwrap_or(ValleySnapResult {
+        snapped_s: clamped_cand.min(safe_ceiling),
+        effective_xfade_s: min_xfade_s,
+        incoming_onset_s,
+        valley_outgoing_db: -60.0,
+    })
+}
+
+/// Probe a short (`<= 3 s`) mono `16 kHz` window of the original Master anchor track
+/// (`~96 KiB`) and return its `15 ms`-step RMS envelope in dBFS.
+fn read_master_rms_envelope_db(
+    source: &MasterRecapSource,
+    win_start_s: f64,
+    win_dur_s: f64,
+) -> Option<Vec<f32>> {
+    if win_dur_s < VALLEY_WIN_S + VALLEY_STEP_S {
+        return None;
+    }
+    let mut pipe = MasterRecapPipe::spawn(
+        &source.master_file,
+        source.master_anchor_track,
+        win_start_s.max(0.0),
+        win_dur_s,
+        VALLEY_MASTER_PROBE_SR,
+        1,
+    )
+    .ok()?;
+    let want_frames = (win_dur_s * f64::from(VALLEY_MASTER_PROBE_SR)).round() as usize;
+    let mut mono = Vec::with_capacity(want_frames);
+    let mut io_buf = vec![0u8; 16 * 1024];
+    let _ = pipe.read_frames_f32(&mut mono, want_frames, &mut io_buf);
+    let _ = pipe.close();
+    if mono.is_empty() {
+        return None;
+    }
+    Some(compute_mono_rms_envelope_db(
+        &mono,
+        f64::from(VALLEY_MASTER_PROBE_SR),
+        VALLEY_STEP_S,
+        VALLEY_WIN_S,
+    ))
+}
+
+/// Compute a `15 ms`-step max-channel RMS envelope from any [`PcmFrameSource`] over
+/// `[donor_start_frame .. donor_start_frame + win_frames)` in bounded `0.25 s` chunks
+/// (`< 200 KiB` temporary buffer, ring-safe for `WindowedDonorPipe`).
+fn read_pcm_source_rms_envelope_db<R: PcmFrameSource>(
+    reader: &mut R,
+    donor_start_frame: i64,
+    win_frames: usize,
+    sr: f64,
+) -> Result<Vec<f32>> {
+    let channels = reader.channels();
+    let step_n = (VALLEY_STEP_S * sr).round().max(1.0) as usize;
+    let win_n = (VALLEY_WIN_S * sr).round().max(1.0) as usize;
+    if channels == 0 || win_frames < win_n {
+        return Ok(Vec::new());
+    }
+    let n_steps = (win_frames - win_n) / step_n + 1;
+    let mut out = Vec::with_capacity(n_steps);
+    let chunk_frames = ((0.25 * sr).round() as usize).max(win_n + step_n);
+    let mut buf: Vec<f32> = Vec::new();
+    let mut ch_sq = vec![0.0_f64; channels];
+
+    let mut step_idx = 0usize;
+    while step_idx < n_steps {
+        let first_f = step_idx * step_n;
+        let read_len = chunk_frames.min(win_frames - first_f);
+        if read_len < win_n {
+            break;
+        }
+        reader.read_frames_into(donor_start_frame + first_f as i64, read_len, &mut buf)?;
+        let avail_frames = buf.len() / channels;
+        if avail_frames < win_n {
+            break;
+        }
+        let mut local_off = 0usize;
+        while step_idx < n_steps && local_off + win_n <= avail_frames {
+            ch_sq.fill(0.0);
+            for f in local_off..local_off + win_n {
+                let base = f * channels;
+                for c in 0..channels {
+                    let v = buf[base + c] as f64;
+                    ch_sq[c] += v * v;
+                }
+            }
+            let max_sq = ch_sq.iter().copied().fold(0.0_f64, f64::max) / win_n as f64;
+            out.push((20.0 * max_sq.sqrt().max(1e-6).log10()) as f32);
+            step_idx += 1;
+            local_off += step_n;
+        }
+        if local_off == 0 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Refine a single-segment opening `Master -> Dub` boundary (`DonorDubPipe`) via
+/// high-resolution RMS valley snapping + dedicated `>= 200 ms` equal-power crossfade.
+/// Uses `donor_pipe.peek_onset_frames` so zero donor frames are lost or re-decoded.
+#[allow(clippy::too_many_arguments)]
+fn refine_opening_zone_with_donor_pipe(
+    zone: &mut MasterRecapZone,
+    source: &MasterRecapSource,
+    donor_pipe: &mut DonorDubPipe,
+    donor_cursor_frame: &mut i64,
+    sf: &SegFrames,
+    total_frames: usize,
+    valid_hi_frame: i64,
+    sr: f64,
+    cfg: &SpliceConfig,
+    track_id: u32,
+) -> Result<()> {
+    if zone.right_seg_idx.is_none() || sr <= 0.0 {
+        return Ok(());
+    }
+    let t_cand = zone.gap_end_frame as f64 / sr;
+    let t_donor0 = ((sf.m_start - sf.donor_start) as f64 / sr).max(0.0);
+    let min_gap_end_s = (zone.gap_start_frame as f64 / sr + MASTER_FILL_MIN_GAP_S).max(t_donor0);
+    let seg_end_s = sf.m_end.min(valid_hi_frame).min(total_frames as i64) as f64 / sr;
+
+    let win_start_s = (t_cand - VALLEY_BACK_S).max(t_donor0).max(0.0);
+    let win_end_s = (t_cand + VALLEY_FWD_S).min(seg_end_s);
+    let win_dur_s = win_end_s - win_start_s;
+    if win_dur_s < VALLEY_WIN_S + 2.0 * VALLEY_STEP_S {
+        return Ok(());
+    }
+
+    let Some(master_db) = read_master_rms_envelope_db(source, win_start_s, win_dur_s) else {
+        return Ok(());
+    };
+    let win_start_m_frame = (win_start_s * sr).round() as i64;
+    let donor_win_start = (sf.donor_start + (win_start_m_frame - sf.m_start)).max(0);
+    if donor_win_start < *donor_cursor_frame {
+        return Ok(());
+    }
+    if donor_win_start > *donor_cursor_frame {
+        let mut skip_buf = vec![0u8; DONOR_DUB_PIPE_BUF_BYTES];
+        let skipped = donor_pipe
+            .skip_frames((donor_win_start - *donor_cursor_frame) as u64, &mut skip_buf)?;
+        *donor_cursor_frame += skipped as i64;
+    }
+    if *donor_cursor_frame != donor_win_start {
+        return Ok(());
+    }
+    let want_donor_frames = (win_dur_s * sr).round() as usize;
+    let peeked = donor_pipe.peek_onset_frames(want_donor_frames)?;
+    if peeked == 0 {
+        return Ok(());
+    }
+    let dub_db = compute_raw_pcm_max_ch_rms_db(
+        donor_pipe.lookahead_bytes(),
+        donor_pipe.channels(),
+        donor_pipe.pcm_format(),
+        sr,
+        VALLEY_STEP_S,
+        VALLEY_WIN_S,
+    );
+    if dub_db.is_empty() {
+        return Ok(());
+    }
+
+    let search_lo_s = win_start_s.max(min_gap_end_s.min(t_cand));
+    let search_hi_s = win_end_s;
+    let snap = find_transition_valley(
+        win_start_s,
+        VALLEY_STEP_S,
+        &master_db,
+        &dub_db,
+        t_cand,
+        search_lo_s,
+        search_hi_s,
+        cfg.speech_db,
+        master_fill_xfade_s(cfg),
+        crossfade_s(cfg),
+        true,
+    );
+
+    let new_gap_end = (snap.snapped_s * sr)
+        .round()
+        .clamp(zone.gap_start_frame as f64 + 1.0, (sf.m_end.min(valid_hi_frame)) as f64)
+        as i64;
+    let right_avail = (sf.m_end.min(valid_hi_frame) - new_gap_end).max(0) as usize;
+    let body_frames = (new_gap_end - zone.gap_start_frame).max(0) as usize;
+    let new_cf_frames = ((snap.effective_xfade_s * sr).round() as usize)
+        .min(right_avail)
+        .min(body_frames / 4);
+
+    zone.gap_end_frame = new_gap_end;
+    zone.right_cf_frames = new_cf_frames;
+    if new_cf_frames == 0 {
+        zone.right_seg_idx = None;
+    }
+
+    tracing::info!(
+        track = track_id,
+        direction = "master_to_dub",
+        candidate_s = format!("{:.3}", t_cand),
+        snapped_s = format!("{:.3}", new_gap_end as f64 / sr),
+        shift_s = format!("{:+.3}", new_gap_end as f64 / sr - t_cand),
+        dub_onset_s = format!("{:.3}", snap.incoming_onset_s),
+        xfade_ms = format!("{:.1}", new_cf_frames as f64 / sr * 1000.0),
+        master_valley_db = format!("{:.1}", snap.valley_outgoing_db),
+        "refined Master -> Dub boundary via RMS valley snapping"
+    );
+    Ok(())
+}
+
+/// Refine a [`MasterRecapZone`]'s `Dub -> Master` (left) and/or `Master -> Dub` (right)
+/// boundaries via high-resolution RMS valley snapping + dedicated `>= 200 ms` equal-power
+/// crossfade on any [`PcmFrameSource`] (`WavStreamReader` or `WindowedDonorPipe` / scout).
+#[allow(clippy::too_many_arguments)]
+fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
+    zone: &mut MasterRecapZone,
+    source: &MasterRecapSource,
+    reader: &mut R,
+    seg_frames: &[SegFrames],
+    total_frames: usize,
+    valid_lo_frame: i64,
+    valid_hi_frame: i64,
+    min_zone_start_frame: i64,
+    sr: f64,
+    cfg: &SpliceConfig,
+    track_id: u32,
+) -> Result<()> {
+    if sr <= 0.0 {
+        return Ok(());
+    }
+
+    // 1. Optional left edge (`Dub -> Master`, e.g. entering an extended mid-episode scene).
+    if let Some(left_idx) = zone.left_seg_idx {
+        if let Some(left_seg) = seg_frames.get(left_idx) {
+            let t_cand = zone.gap_start_frame as f64 / sr;
+            let seg_lo_s = left_seg
+                .m_start
+                .max(valid_lo_frame)
+                .max(min_zone_start_frame) as f64
+                / sr;
+            let max_start_s =
+                ((zone.gap_end_frame as f64 / sr) - MASTER_FILL_MIN_GAP_S).max(t_cand);
+            let win_start_s = (t_cand - VALLEY_BACK_S).max(seg_lo_s);
+            let win_end_s = (t_cand + VALLEY_FWD_S).min(max_start_s);
+            let win_dur_s = win_end_s - win_start_s;
+            if win_dur_s >= VALLEY_WIN_S + 2.0 * VALLEY_STEP_S {
+                if let Some(master_db) = read_master_rms_envelope_db(source, win_start_s, win_dur_s)
+                {
+                    let win_start_m_frame = (win_start_s * sr).round() as i64;
+                    let donor_win_start = left_seg.donor_start + (win_start_m_frame - left_seg.m_start);
+                    let win_frames = (win_dur_s * sr).round() as usize;
+                    let dub_db = read_pcm_source_rms_envelope_db(
+                        reader,
+                        donor_win_start,
+                        win_frames,
+                        sr,
+                    )?;
+                    if !dub_db.is_empty() {
+                        let snap = find_transition_valley(
+                            win_start_s,
+                            VALLEY_STEP_S,
+                            &dub_db,
+                            &master_db,
+                            t_cand,
+                            win_start_s,
+                            win_end_s,
+                            cfg.speech_db,
+                            master_fill_xfade_s(cfg),
+                            crossfade_s(cfg),
+                            false,
+                        );
+                        let new_gap_start = (snap.snapped_s * sr)
+                            .round()
+                            .clamp(
+                                (seg_lo_s * sr).round(),
+                                (zone.gap_end_frame - 1).max(0) as f64,
+                            ) as i64;
+                        let left_avail = (new_gap_start
+                            - left_seg
+                                .m_start
+                                .max(valid_lo_frame)
+                                .max(min_zone_start_frame))
+                        .max(0) as usize;
+                        let body_frames = (zone.gap_end_frame - new_gap_start).max(0) as usize;
+                        let new_cf_frames = ((snap.effective_xfade_s * sr).round() as usize)
+                            .min(left_avail)
+                            .min(body_frames / 4);
+                        zone.gap_start_frame = new_gap_start;
+                        zone.left_cf_frames = new_cf_frames;
+                        if new_cf_frames == 0 {
+                            zone.left_seg_idx = None;
+                        }
+                        tracing::info!(
+                            track = track_id,
+                            direction = "dub_to_master",
+                            candidate_s = format!("{:.3}", t_cand),
+                            snapped_s = format!("{:.3}", new_gap_start as f64 / sr),
+                            shift_s = format!("{:+.3}", new_gap_start as f64 / sr - t_cand),
+                            master_onset_s = format!("{:.3}", snap.incoming_onset_s),
+                            xfade_ms = format!("{:.1}", new_cf_frames as f64 / sr * 1000.0),
+                            dub_valley_db = format!("{:.1}", snap.valley_outgoing_db),
+                            "refined Dub -> Master boundary via RMS valley snapping"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Optional right edge (`Master -> Dub`, e.g. end of opening recap or extended scene).
+    if let Some(right_idx) = zone.right_seg_idx {
+        if let Some(right_seg) = seg_frames.get(right_idx) {
+            let t_cand = zone.gap_end_frame as f64 / sr;
+            let t_donor0 = ((right_seg.m_start - right_seg.donor_start) as f64 / sr).max(0.0);
+            let min_gap_end_s =
+                (zone.gap_start_frame as f64 / sr + MASTER_FILL_MIN_GAP_S).max(t_donor0);
+            let seg_end_s = right_seg.m_end.min(valid_hi_frame).min(total_frames as i64) as f64 / sr;
+            let win_start_s = (t_cand - VALLEY_BACK_S).max(t_donor0).max(0.0);
+            let win_end_s = (t_cand + VALLEY_FWD_S).min(seg_end_s);
+            let win_dur_s = win_end_s - win_start_s;
+            if win_dur_s >= VALLEY_WIN_S + 2.0 * VALLEY_STEP_S {
+                if let Some(master_db) = read_master_rms_envelope_db(source, win_start_s, win_dur_s)
+                {
+                    let win_start_m_frame = (win_start_s * sr).round() as i64;
+                    let donor_win_start =
+                        right_seg.donor_start + (win_start_m_frame - right_seg.m_start);
+                    let win_frames = (win_dur_s * sr).round() as usize;
+                    let dub_db = read_pcm_source_rms_envelope_db(
+                        reader,
+                        donor_win_start,
+                        win_frames,
+                        sr,
+                    )?;
+                    if !dub_db.is_empty() {
+                        let search_lo_s = win_start_s.max(min_gap_end_s.min(t_cand));
+                        let snap = find_transition_valley(
+                            win_start_s,
+                            VALLEY_STEP_S,
+                            &master_db,
+                            &dub_db,
+                            t_cand,
+                            search_lo_s,
+                            win_end_s,
+                            cfg.speech_db,
+                            master_fill_xfade_s(cfg),
+                            crossfade_s(cfg),
+                            true,
+                        );
+                        let new_gap_end = (snap.snapped_s * sr)
+                            .round()
+                            .clamp(
+                                zone.gap_start_frame as f64 + 1.0,
+                                (right_seg.m_end.min(valid_hi_frame)) as f64,
+                            ) as i64;
+                        let right_avail =
+                            (right_seg.m_end.min(valid_hi_frame) - new_gap_end).max(0) as usize;
+                        let body_frames = (new_gap_end - zone.gap_start_frame).max(0) as usize;
+                        let new_cf_frames = ((snap.effective_xfade_s * sr).round() as usize)
+                            .min(right_avail)
+                            .min(body_frames / 4);
+                        zone.gap_end_frame = new_gap_end;
+                        zone.right_cf_frames = new_cf_frames;
+                        if new_cf_frames == 0 {
+                            zone.right_seg_idx = None;
+                        }
+                        tracing::info!(
+                            track = track_id,
+                            direction = "master_to_dub",
+                            candidate_s = format!("{:.3}", t_cand),
+                            snapped_s = format!("{:.3}", new_gap_end as f64 / sr),
+                            shift_s = format!("{:+.3}", new_gap_end as f64 / sr - t_cand),
+                            dub_onset_s = format!("{:.3}", snap.incoming_onset_s),
+                            xfade_ms = format!("{:.1}", new_cf_frames as f64 / sr * 1000.0),
+                            master_valley_db = format!("{:.1}", snap.valley_outgoing_db),
+                            "refined Master -> Dub boundary via RMS valley snapping"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Stream an initial exclusive Master recap zone directly from `source` (`s16le` pipe,
-/// 64 KiB chunks) into `writer` with exact frame count and complementary Hann crossfade(s).
+/// 64 KiB chunks) into `writer` with exact frame count and equal-power (`cos`/`sin`) crossfade(s).
 ///
 /// Returns `Ok(Some(filled_s))` when the full `[zone_start .. zone_end)` span has been
 /// written, where `filled_s` is the exact duration (seconds) of recap body filled from
@@ -3895,10 +4594,12 @@ fn try_stream_master_recap_zone<R: PcmFrameSource, S: PcmBlockSink>(
             dub_edge_f32.resize(want_samples, 0.0_f32);
             dub_edge_f32.fill(0.0_f32);
         }
+        // Equal-power (`cos`/`sin`) crossfade: outgoing dub -> incoming master.
         for k in 0..zone.left_cf_frames {
             let t = (k as f32 + 0.5) / zone.left_cf_frames as f32;
-            let g_in = 0.5 * (1.0 - (t * std::f32::consts::PI).cos());
-            let g_out = 1.0 - g_in;
+            let angle = t * std::f32::consts::FRAC_PI_2;
+            let g_out = angle.cos();
+            let g_in = angle.sin();
             let base = k * channels;
             for c in 0..channels {
                 dub_edge_f32[base + c] =
@@ -3953,10 +4654,12 @@ fn try_stream_master_recap_zone<R: PcmFrameSource, S: PcmBlockSink>(
             dub_edge_f32.resize(want_samples, 0.0_f32);
             dub_edge_f32.fill(0.0_f32);
         }
+        // Equal-power (`cos`/`sin`) crossfade: outgoing master tail -> incoming donor dub.
         for k in 0..zone.right_cf_frames {
             let t = (k as f32 + 0.5) / zone.right_cf_frames as f32;
-            let g_in = 0.5 * (1.0 - (t * std::f32::consts::PI).cos());
-            let g_out = 1.0 - g_in;
+            let angle = t * std::f32::consts::FRAC_PI_2;
+            let g_out = angle.cos();
+            let g_in = angle.sin();
             let base = k * channels;
             for c in 0..channels {
                 dub_edge_f32[base + c] =
@@ -3976,6 +4679,8 @@ fn try_stream_master_recap_zone<R: PcmFrameSource, S: PcmBlockSink>(
         start_s = format!("{:.3}", start_gap_s),
         end_s = format!("{:.3}", end_gap_s),
         duration_s = format!("{:.3}", filled_s),
+        left_xfade_ms = format!("{:.1}", zone.left_cf_frames as f64 / sr * 1000.0),
+        right_xfade_ms = format!("{:.1}", zone.right_cf_frames as f64 / sr * 1000.0),
         reason = zone.reason,
         "filling unmapped master footage with original master audio"
     );
@@ -4074,9 +4779,10 @@ fn try_stream_post_eof_master_tail<S: PcmBlockSink>(
         if fade_f32.len() < want_samples {
             fade_f32.resize(want_samples, 0.0_f32);
         }
+        // Equal-power quarter-sine fade-in (`sin(t * pi/2)`) entering post-EOF master tail.
         for k in 0..fade_frames {
             let t = (k as f32 + 0.5) / fade_frames as f32;
-            let g_in = 0.5 * (1.0 - (t * std::f32::consts::PI).cos());
+            let g_in = (t * std::f32::consts::FRAC_PI_2).sin();
             let base = k * channels;
             for c in 0..channels {
                 fade_f32[base + c] *= g_in;
@@ -4248,10 +4954,12 @@ fn try_stream_master_recap_zone_with_donor_pipe<S: PcmBlockSink>(
             dub_edge_f32.resize(want_samples, 0.0_f32);
         }
 
+        // Equal-power (`cos`/`sin`) crossfade: outgoing master tail -> incoming donor dub.
         for k in 0..zone.right_cf_frames {
             let t = (k as f32 + 0.5) / zone.right_cf_frames as f32;
-            let g_in = 0.5 * (1.0 - (t * std::f32::consts::PI).cos());
-            let g_out = 1.0 - g_in;
+            let angle = t * std::f32::consts::FRAC_PI_2;
+            let g_out = angle.cos();
+            let g_in = angle.sin();
             let base = k * channels;
             for c in 0..channels {
                 dub_edge_f32[base + c] =
@@ -4271,6 +4979,7 @@ fn try_stream_master_recap_zone_with_donor_pipe<S: PcmBlockSink>(
         start_s = format!("{:.3}", start_gap_s),
         end_s = format!("{:.3}", end_gap_s),
         duration_s = format!("{:.3}", filled_s),
+        xfade_ms = format!("{:.1}", zone.right_cf_frames as f64 / sr * 1000.0),
         reason = zone.reason,
         "filling unmapped master footage with original master audio"
     );
@@ -4392,9 +5101,22 @@ fn render_single_segment_from_donor_pipe<S: PcmBlockSink>(
     let mut master_recap_filled_s = 0.0_f64;
     let mut master_filled_intervals: Vec<MasterFilledInterval> = Vec::new();
 
-    // 1. Optional Case A initial Master recap streaming (`off <= -5.0 s`).
-    if let (Some(zone), Some(source)) = (recap_zone, cfg.master_recap_source.as_ref()) {
+    // 1. Optional Case A initial Master recap streaming (`off <= -2.0 s` or incompatible intro),
+    //    refined by high-resolution RMS valley snapping + equal-power `>= 200 ms` crossfade.
+    if let (Some(mut zone), Some(source)) = (recap_zone, cfg.master_recap_source.as_ref()) {
         if zone.zone_start_frame() == 0 {
+            let _ = refine_opening_zone_with_donor_pipe(
+                &mut zone,
+                source,
+                pipe,
+                &mut donor_cursor_frame,
+                &sf,
+                total_frames,
+                valid_hi_frame,
+                sr,
+                cfg,
+                track_id,
+            );
             if let Some(filled_s) = try_stream_master_recap_zone_with_donor_pipe(
                 source,
                 &zone,
@@ -5219,7 +5941,7 @@ impl<'a> MultiSegStreamState<'a> {
             self.finalize_boundary_jit(0, 0)?;
         }
         let compact = self.compact_seg_frames();
-        if let Some(z) = detect_opening_master_fill_zone(
+        if let Some(mut z) = detect_opening_master_fill_zone(
             &self.segments,
             &compact,
             self.total_frames,
@@ -5228,6 +5950,32 @@ impl<'a> MultiSegStreamState<'a> {
             self.sr,
             self.cfg,
         ) {
+            if let Some(ref source) = self.cfg.master_recap_source {
+                if let Some(sf0) = compact.first() {
+                    let t_cand = z.gap_end_frame as f64 / self.sr;
+                    let t_donor0 = ((sf0.m_start - sf0.donor_start) as f64 / self.sr).max(0.0);
+                    let win_start_s = (t_cand - VALLEY_BACK_S).max(t_donor0).max(0.0);
+                    let donor_win_start =
+                        (sf0.donor_start + ((win_start_s * self.sr).round() as i64 - sf0.m_start))
+                            .max(0) as u64;
+                    if let Ok(scout) = self.scout_pipe.acquire_at(donor_win_start) {
+                        let mut seq = SequentialScoutSource(scout);
+                        let _ = refine_master_fill_zone_with_source(
+                            &mut z,
+                            source,
+                            &mut seq,
+                            &compact,
+                            self.total_frames,
+                            self.valid_lo_frame,
+                            self.valid_hi_frame,
+                            0,
+                            self.sr,
+                            self.cfg,
+                            self.track_id,
+                        );
+                    }
+                }
+            }
             self.recap_zones.push(z);
         }
         Ok(())
@@ -5281,7 +6029,7 @@ impl<'a> MultiSegStreamState<'a> {
             return Ok(());
         };
 
-        if let Some(z) = detect_boundary_master_fill_zone(
+        if let Some(mut z) = detect_boundary_master_fill_zone(
             i,
             self.segments[i],
             self.segments[i + 1],
@@ -5295,10 +6043,41 @@ impl<'a> MultiSegStreamState<'a> {
             self.sr,
             self.cfg,
         ) {
-            let overlaps_prev = self
+            let prev_end = self
                 .recap_zones
                 .iter()
-                .any(|prev| z.zone_start_frame() < prev.zone_end_frame() && z.zone_end_frame() > prev.zone_start_frame());
+                .map(|p| p.zone_end_frame())
+                .max()
+                .unwrap_or(0)
+                .max(cur_block_start);
+            if let Some(ref source) = self.cfg.master_recap_source {
+                let compact = self.compact_seg_frames();
+                let left_win_start_s = ((z.gap_start_frame as f64 / self.sr) - VALLEY_BACK_S)
+                    .max(sf_a.m_start.max(self.valid_lo_frame).max(prev_end) as f64 / self.sr);
+                let donor_hint = (sf_a.donor_start
+                    + ((left_win_start_s * self.sr).round() as i64 - sf_a.m_start))
+                    .max(0) as u64;
+                if let Ok(scout) = self.scout_pipe.acquire_at(donor_hint) {
+                    let mut seq = SequentialScoutSource(scout);
+                    let _ = refine_master_fill_zone_with_source(
+                        &mut z,
+                        source,
+                        &mut seq,
+                        &compact,
+                        self.total_frames,
+                        self.valid_lo_frame,
+                        self.valid_hi_frame,
+                        prev_end,
+                        self.sr,
+                        self.cfg,
+                        self.track_id,
+                    );
+                }
+            }
+            let overlaps_prev = self.recap_zones.iter().any(|prev| {
+                z.zone_start_frame() < prev.zone_end_frame()
+                    && z.zone_end_frame() > prev.zone_start_frame()
+            });
             if !overlaps_prev {
                 self.skip_smooth_boundaries.push(i);
                 self.recap_zones.push(z);
@@ -12549,6 +13328,366 @@ mod tests {
         assert!(
             (z_no_intro.gap_end_frame as f64 / sr as f64 - 3.0).abs() < 0.02,
             "without Rule 2 evidence, fill must stop at donor_time=0 (3.0s) to preserve dubbing"
+        );
+    }
+
+    /// Valley snapping unit test:
+    /// 1. `Master -> Dub`: moves boundary past decaying recap tail into natural RMS
+    ///    valley while keeping the full 200 ms equal-power crossfade strictly BEFORE
+    ///    donor dub active speech onset (`>= speech_db`).
+    /// 2. Immediate dub speech protection: never pushes past dubbed speech onset and
+    ///    clamps crossfade to available margin before speech.
+    /// 3. `Dub -> Master`: moves boundary past decaying outgoing dub into local valley
+    ///    strictly before incoming master extra-scene speech onset.
+    #[test]
+    fn valley_snapping_respects_dub_speech_onset_and_finds_natural_valley() {
+        let win_start = 210.875_f64;
+        let step_s = VALLEY_STEP_S;
+        let n = 200usize; // 3.0 s window
+        let t_cand = 211.375_f64;
+        let speech_db = -34.0_f32;
+
+        // 1. Peaky-like decay: master decays from -26 dB at 211.0s to -56 dB at 212.0s;
+        //    donor dub is silent (-100 dB) until active onset (-22 dB) at 212.22s.
+        let mut master_db = vec![-56.0_f32; n];
+        let mut dub_db = vec![-100.0_f32; n];
+        for i in 0..n {
+            let t = win_start + i as f64 * step_s;
+            if t < 211.98 {
+                let frac = ((t - 210.875) / (211.98 - 210.875)).clamp(0.0, 1.0) as f32;
+                master_db[i] = -26.0 - 30.0 * frac;
+            } else {
+                master_db[i] = -56.0;
+            }
+            if t >= 212.22 {
+                dub_db[i] = -22.0;
+            }
+        }
+        let res = find_transition_valley(
+            win_start,
+            step_s,
+            &master_db,
+            &dub_db,
+            t_cand,
+            win_start,
+            win_start + (n - 1) as f64 * step_s,
+            speech_db,
+            0.200,
+            0.010,
+            true,
+        );
+        assert!(
+            res.snapped_s > t_cand + 0.45 && res.snapped_s <= 212.02,
+            "expected valley snap into ~211.95..212.01s, got {:.3}s",
+            res.snapped_s
+        );
+        assert!(
+            res.effective_xfade_s >= 0.195,
+            "expected ~200ms equal-power xfade before dub onset, got {:.1}ms",
+            res.effective_xfade_s * 1000.0
+        );
+        assert!(
+            res.snapped_s + res.effective_xfade_s <= res.incoming_onset_s - VALLEY_ONSET_GUARD_S + 1e-6,
+            "crossfade end ({:.3}s) must finish strictly before dub speech onset ({:.3}s)",
+            res.snapped_s + res.effective_xfade_s,
+            res.incoming_onset_s
+        );
+        assert!(
+            res.valley_outgoing_db <= -50.0,
+            "valley master energy should be <= -50 dB, got {:.1} dB",
+            res.valley_outgoing_db
+        );
+
+        // 2. Immediate dubbed speech at `t_cand + 0.060s`: must NOT push into speech and
+        //    must clamp crossfade strictly below the onset guard.
+        let mut dub_early = vec![-100.0_f32; n];
+        for i in 0..n {
+            let t = win_start + i as f64 * step_s;
+            if t >= t_cand + 0.060 {
+                dub_early[i] = -20.0;
+            }
+        }
+        let res_early = find_transition_valley(
+            win_start,
+            step_s,
+            &master_db,
+            &dub_early,
+            t_cand,
+            t_cand, // e.g. donor_t == 0 floor
+            win_start + (n - 1) as f64 * step_s,
+            speech_db,
+            0.200,
+            0.010,
+            true,
+        );
+        assert!(
+            res_early.snapped_s <= t_cand + 0.050,
+            "must not cross into early dubbed speech, got {:.3}s",
+            res_early.snapped_s
+        );
+        assert!(
+            res_early.snapped_s + res_early.effective_xfade_s
+                <= res_early.incoming_onset_s - VALLEY_ONSET_GUARD_S + 0.011,
+            "early speech crossfade must stay within free margin before dub onset"
+        );
+
+        // 3. `Dub -> Master` direction (`xfade_extends_forward = false`):
+        //    outgoing dub decays to -56 dB by `t_cand + 0.45s`, incoming master speech
+        //    starts at `t_cand + 0.70s` -> snaps into valley before master speech with 200ms xfade.
+        let t_exit = 500.0_f64;
+        let exit_win = t_exit - 0.5;
+        let mut out_dub_db = vec![-56.0_f32; n];
+        let mut in_master_db = vec![-100.0_f32; n];
+        for i in 0..n {
+            let t = exit_win + i as f64 * step_s;
+            if t < t_exit + 0.45 {
+                let frac = ((t - exit_win) / (t_exit + 0.45 - exit_win)).clamp(0.0, 1.0) as f32;
+                out_dub_db[i] = -24.0 - 32.0 * frac;
+            }
+            if t >= t_exit + 0.70 {
+                in_master_db[i] = -22.0;
+            }
+        }
+        let res_exit = find_transition_valley(
+            exit_win,
+            step_s,
+            &out_dub_db,
+            &in_master_db,
+            t_exit,
+            exit_win,
+            exit_win + (n - 1) as f64 * step_s,
+            speech_db,
+            0.200,
+            0.010,
+            false,
+        );
+        assert!(
+            res_exit.snapped_s >= t_exit + 0.40 && res_exit.snapped_s < t_exit + 0.69,
+            "Dub -> Master must snap into post-decay valley before master speech, got {:.3}s",
+            res_exit.snapped_s
+        );
+        assert!((res_exit.effective_xfade_s - 0.200).abs() < 1e-6);
+    }
+
+    /// Real audio test verifying:
+    /// - Valley snapping on a decaying master recap tail + silent donor pre-ambience
+    ///   shifts the boundary smoothly before dubbed speech onset on BOTH WAV and `DonorDubPipe`
+    ///   paths and updates `MasterFilledInterval` accordingly.
+    /// - Dedicated 200 ms **equal-power** (`cos`/`sin`) crossfade maintains constant RMS
+    ///   energy at its center (no -3 dB Hann dip) while keeping `--crossfade-ms` (`10 ms`)
+    ///   untouched for normal `Dub <-> Dub` splices.
+    #[test]
+    fn master_dub_200ms_equal_power_crossfade_and_valley_snap_end_to_end() {
+        if !std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 16_000u32;
+        let channels = 2usize;
+
+        // 1. Constant-energy equal-power check on two orthogonal/uncorrelated signals
+        //    (400 Hz master vs 630 Hz dub, both amp 0.40) across a 200 ms Master -> Dub transition
+        //    when donor has ambient noise (-45 dB, below speech_db = -34 dB) for 1.0 s.
+        let master_dur_s = 10.0_f64;
+        let master_frames = (master_dur_s * sr as f64) as usize;
+        let mut master_pcm = Vec::with_capacity(master_frames * channels);
+        for f in 0..master_frames {
+            let t = f as f64 / sr as f64;
+            // Master recap [0..5.0s] at -14 dB, decays smoothly 5.0..5.55s down to -55 dB
+            // ambience, then stays low until 6.1s.
+            let amp = if t < 5.0 {
+                0.35
+            } else if t < 5.55 {
+                let u = (t - 5.0) / 0.55;
+                0.35 * (1.0 - u) + 0.002 * u
+            } else {
+                0.002
+            } as f32;
+            master_pcm.push((2.0 * std::f64::consts::PI * 400.0 * t).sin() as f32 * amp);
+            master_pcm.push((2.0 * std::f64::consts::PI * 450.0 * t).cos() as f32 * amp);
+        }
+        let master_path = dir.path().join("master_valley.wav");
+        wav::write_interleaved_f32(&master_path, &master_pcm, &float_spec(channels as u16, sr))
+            .expect("write master wav");
+
+        // Donor (offset = -5.0 s): donor [0..0.90 s] (= master [5.0..5.90 s]) is quiet
+        // room tone (-50 dB), then dubbed speech starts at donor 0.90 s (= master 5.90 s, -12 dB).
+        let donor_frames = 5 * sr as usize;
+        let mut donor_pcm = Vec::with_capacity(donor_frames * channels);
+        for f in 0..donor_frames {
+            let t = f as f64 / sr as f64;
+            let amp = if t < 0.90 { 0.003 } else { 0.35 } as f32;
+            donor_pcm.push((2.0 * std::f64::consts::PI * 630.0 * t).sin() as f32 * amp);
+            donor_pcm.push((2.0 * std::f64::consts::PI * 710.0 * t).cos() as f32 * amp);
+        }
+        let donor_path = dir.path().join("donor_valley.wav");
+        wav::write_interleaved_f32(&donor_path, &donor_pcm, &float_spec(channels as u16, sr))
+            .expect("write donor wav");
+
+        // Verify `compute_interleaved_max_ch_rms_db` matches expected levels on stereo.
+        let env = compute_interleaved_max_ch_rms_db(&donor_pcm, channels, sr as f64, 0.015, 0.030);
+        assert!(env[10] < -45.0 && *env.last().unwrap() > -20.0);
+
+        let mut cfg = test_splice_cfg();
+        cfg.crossfade_ms = 10; // Normal Dub <-> Dub stays 10 ms!
+        cfg.speech_db = -34.0;
+        cfg.fill_recap_from_master = true;
+        cfg.smooth_gaps = false;
+        cfg.master_recap_source = Some(MasterRecapSource {
+            master_file: master_path.clone(),
+            master_anchor_track: 0,
+        });
+        assert!((crossfade_s(&cfg) - 0.010).abs() < 1e-9);
+        assert!((master_fill_xfade_s(&cfg) - 0.200).abs() < 1e-9);
+
+        let seg = AdjSegment {
+            master_start_s: 0.0,
+            master_end_s: master_dur_s,
+            donor_offset_s: -5.0,
+        };
+        let mut reader = WavStreamReader::open(&donor_path).expect("open donor");
+        let out_wav = dir.path().join("out_wav.wav");
+        let writer = WavStreamWriter::create(
+            &out_wav,
+            float_spec(channels as u16, sr),
+            master_frames as u64,
+        )
+        .expect("create out");
+        let (filled_wav, intervals_wav) = render_and_fill_streaming_to_sink_with_fades_and_intro(
+            &mut reader,
+            writer,
+            &[seg],
+            &[],
+            master_dur_s,
+            5.0,
+            master_dur_s,
+            None,
+            0.010,
+            &cfg,
+            dir.path(),
+            1,
+        )
+        .expect("wav render");
+        assert_eq!(intervals_wav.len(), 1);
+        assert_eq!(intervals_wav[0].kind, "recap");
+        // Must have snapped forward past the 5.0..5.55s master decay tail and strictly before
+        // the 5.90s dubbed speech onset (leaving room for the 200ms equal-power crossfade)!
+        assert!(
+            filled_wav >= 5.40 && filled_wav <= 5.72,
+            "expected valley-snapped recap end in [5.40..5.72s], got {filled_wav:.3}s"
+        );
+        assert!((intervals_wav[0].end_s - filled_wav).abs() < 1e-3);
+
+        // Run the exact same case through `DonorDubPipe` and verify identical valley snap!
+        let mut pipe = DonorDubPipe::spawn(
+            &donor_path,
+            0,
+            sr,
+            channels as u16,
+            DubPcmFormat::S16Le,
+            None,
+            Some(2),
+        )
+        .expect("spawn pipe");
+        let out_pipe = dir.path().join("out_pipe.wav");
+        let writer_p = WavStreamWriter::create(
+            &out_pipe,
+            float_spec(channels as u16, sr),
+            master_frames as u64,
+        )
+        .expect("create out pipe");
+        let (filled_pipe, intervals_pipe) = render_single_segment_from_donor_pipe(
+            &mut pipe,
+            writer_p,
+            seg,
+            master_dur_s,
+            5.0,
+            master_dur_s,
+            None,
+            0.010,
+            &cfg,
+            1,
+        )
+        .expect("pipe render");
+        pipe.close(true).expect("close pipe");
+        assert_eq!(intervals_pipe.len(), 1);
+        assert!(
+            (filled_pipe - filled_wav).abs() < 0.03,
+            "DonorDubPipe ({filled_pipe:.3}s) and WAV ({filled_wav:.3}s) must snap to the same valley"
+        );
+
+        // 2. Verify equal-power (`cos`/`sin`) midpoint energy conservation directly:
+        //    two equal-RMS uncorrelated tones (-40 dB, below speech_db so full 200 ms xfade runs)
+        //    must retain ~100% power at the center of the 200 ms crossfade (0 dB dip, NOT -3 dB!).
+        let amp_amb = 0.01_f32; // -40 dBFS (< -34 dBFS speech_db -> full 200 ms xfade!)
+        let mut m_amb = Vec::with_capacity(master_frames * channels);
+        let mut d_amb = Vec::with_capacity(donor_frames * channels);
+        for f in 0..master_frames {
+            let t = f as f64 / sr as f64;
+            let v = (2.0 * std::f64::consts::PI * 310.0 * t).sin() as f32 * amp_amb;
+            m_amb.push(v);
+            m_amb.push(v);
+        }
+        for f in 0..donor_frames {
+            let t = f as f64 / sr as f64;
+            let v = (2.0 * std::f64::consts::PI * 527.0 * t).sin() as f32 * amp_amb;
+            d_amb.push(v);
+            d_amb.push(v);
+        }
+        let m_amb_path = dir.path().join("m_amb.wav");
+        let d_amb_path = dir.path().join("d_amb.wav");
+        wav::write_interleaved_f32(&m_amb_path, &m_amb, &float_spec(channels as u16, sr)).unwrap();
+        wav::write_interleaved_f32(&d_amb_path, &d_amb, &float_spec(channels as u16, sr)).unwrap();
+        cfg.master_recap_source = Some(MasterRecapSource {
+            master_file: m_amb_path,
+            master_anchor_track: 0,
+        });
+        let mut r_amb = WavStreamReader::open(&d_amb_path).unwrap();
+        let out_amb = dir.path().join("out_amb.wav");
+        let w_amb = WavStreamWriter::create(
+            &out_amb,
+            float_spec(channels as u16, sr),
+            master_frames as u64,
+        )
+        .unwrap();
+        let (filled_amb, _) = render_and_fill_streaming_to_sink_with_fades_and_intro(
+            &mut r_amb,
+            w_amb,
+            &[seg],
+            &[],
+            master_dur_s,
+            5.0,
+            master_dur_s,
+            None,
+            0.010,
+            &cfg,
+            dir.path(),
+            1,
+        )
+        .unwrap();
+        let rendered = wav::read_interleaved_f32(&out_amb).unwrap().samples;
+        let cf_start = (filled_amb * sr as f64).round() as usize;
+        let cf_len = (0.200 * sr as f64).round() as usize;
+        // Center 40 ms slice of the 200 ms equal-power crossfade:
+        let mid_lo = (cf_start + cf_len / 2 - 320) * channels;
+        let mid_hi = (cf_start + cf_len / 2 + 320) * channels;
+        let mid_rms = (rendered[mid_lo..mid_hi]
+            .iter()
+            .map(|&x| (x as f64) * (x as f64))
+            .sum::<f64>()
+            / (mid_hi - mid_lo) as f64)
+            .sqrt();
+        let expected_rms = (amp_amb as f64) / std::f64::consts::SQRT_2; // sine RMS = amp / sqrt(2)
+        // Equal-power ratio = ~1.00 (within ±12%); Hann/linear would drop to 0.707 (-3 dB)!
+        assert!(
+            mid_rms > expected_rms * 0.88 && mid_rms < expected_rms * 1.12,
+            "equal-power 200ms crossfade must preserve center RMS (got {mid_rms:.5}, expected {expected_rms:.5}, ratio {:.3})",
+            mid_rms / expected_rms
         );
     }
 }

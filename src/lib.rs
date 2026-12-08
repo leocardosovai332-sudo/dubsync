@@ -655,14 +655,15 @@ fn build_run_summary(
     // (including any negative lead-in silence when segments[0].donor_offset_s < 0).
     let mut master_snap_count = 0usize;
     let mut fallback_required_count = 0usize;
-    let mut total_silence_inserted_s = 0.0_f32;
+    let mut lead_in_silence_s = 0.0_f32;
+    let mut interior_silence_s = 0.0_f32;
     if let Some(first) = map.segments.first() {
         let mut lead_in_silence = (-first.donor_offset_s).max(0.0);
         if let Some(intro_end) = map.donor_intro_end_master_s {
             lead_in_silence = lead_in_silence.max(intro_end);
         }
         if lead_in_silence > 0.0 {
-            total_silence_inserted_s += lead_in_silence.min(map.master_duration_s);
+            lead_in_silence_s = lead_in_silence.min(map.master_duration_s);
         }
     }
     if map.segments.len() >= 2 {
@@ -674,7 +675,7 @@ fn build_run_summary(
             // Silence inserted only when donor falls behind master (Δ < 0); for Δ ≥ 0
             // the splicer hard-cuts and the donor jumps forward, no gap.
             if delta < 0.0 {
-                total_silence_inserted_s += needed as f32;
+                interior_silence_s += needed as f32;
             }
             if sync::applier::best_master_silence_for_boundary(map, i, master_silences, radius)
                 .is_some()
@@ -686,12 +687,24 @@ fn build_run_summary(
         }
     }
 
-    if master_recap_filled_s > 0.0 {
-        total_silence_inserted_s =
-            (total_silence_inserted_s - master_recap_filled_s as f32).max(0.0);
-        if total_silence_inserted_s < 0.0005 {
-            total_silence_inserted_s = 0.0;
-        }
+    let mut total_silence_inserted_s = if !master_filled_intervals.is_empty() {
+        let recap_filled: f32 = master_filled_intervals
+            .iter()
+            .filter(|iv| iv.kind == "recap")
+            .map(|iv| iv.duration_s as f32)
+            .sum();
+        let extra_filled: f32 = master_filled_intervals
+            .iter()
+            .filter(|iv| iv.kind == "extra")
+            .map(|iv| iv.duration_s as f32)
+            .sum();
+        (lead_in_silence_s - recap_filled).max(0.0)
+            + (interior_silence_s - extra_filled).max(0.0)
+    } else {
+        (lead_in_silence_s + interior_silence_s - master_recap_filled_s as f32).max(0.0)
+    };
+    if total_silence_inserted_s < 0.0005 {
+        total_silence_inserted_s = 0.0;
     }
     let master_recap_filled_s = (master_recap_filled_s > 0.0).then_some(master_recap_filled_s);
 
