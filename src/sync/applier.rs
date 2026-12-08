@@ -22,10 +22,11 @@ use crate::correlation::OffsetMap;
 use crate::error::{DubsyncError, Result};
 use crate::ffmpeg::{
     DonorDubPipe, DubPcmFormat, ExtractedDub, MasterRecapPipe, PipeAudioEncoder, WindowedDonorPipe,
-    DONOR_DUB_PIPE_BUF_BYTES, MASTER_RECAP_PIPE_BUF_BYTES, MAX_DONOR_WINDOW_BYTES,
-    MIN_DONOR_WINDOW_BYTES, S16_TO_F32_SCALE,
+    DONOR_DUB_PIPE_BUF_BYTES, MASTER_RECAP_PIPE_BUF_BYTES, MIN_DONOR_WINDOW_BYTES,
+    RESEEK_DONOR_WINDOW_BYTES, S16_TO_F32_SCALE,
 };
 use crate::progress::{PhaseId, PipelineEvent, ProgressReporter};
+use crate::report::MasterFilledInterval;
 use std::path::{Path, PathBuf};
 
 /// Result of applying the OffsetMap to one dub. The output file lives in the
@@ -40,10 +41,13 @@ pub struct SyncedDub {
     /// (`snap_master_s` for `InMasterSilence`/`InDubSilence`, or the segment boundary
     /// for `AtBoundary`). Empty for single-segment episodes.
     pub effective_cuts_master_s: Vec<f64>,
-    /// Exact duration (seconds) of an initial exclusive Master recap that was
-    /// effectively filled from Master audio (`--fill-recap-from-master`).
+    /// Exact duration (seconds) of unmapped master footage effectively filled
+    /// from Master audio (`--fill-recap-from-master`).
     /// `0.0` when disabled, not triggered, or when it fell back to silence.
     pub master_recap_filled_s: f64,
+    /// Detailed breakdown of every interval filled from original Master audio
+    /// (`recap`, `extra`, `tail`) in ascending timeline order.
+    pub master_filled_intervals: Vec<MasterFilledInterval>,
 }
 
 /// Optional direct-to-FFmpeg pipe encoding settings. When set on [`SpliceConfig`],
@@ -294,18 +298,32 @@ const ADAPTIVE_MIN_CROSSFADE_MS: u32 = 35;
 /// Half-width (`±20 ms`) for splice-edge smoothness RMS in negative-delta search.
 const EDGE_SMOOTH_HALF_S: f64 = 0.020;
 
-/// Minimum initial exclusive Master recap duration (`5.0 s`) required to patch from
-/// the Master anchor track instead of inserting digital silence.
-const MASTER_RECAP_MIN_GAP_S: f64 = 5.0;
-/// Maximum master timestamp (`35.0 s`) of the first interior boundary eligible for
-/// Case B (short shared vinheta/opening followed by an exclusive Master recap).
-const MASTER_RECAP_MAX_BOUNDARY_S: f64 = 35.0;
-/// Maximum end timestamp (`30.0 s`) of a short shared cold-open (`seg[0]`) for
-/// Case B when a very long recap pushes the centered boundary midpoint past 35 s.
-const MASTER_RECAP_MAX_OPENING_END_S: f64 = 30.0;
-/// Complementary Hann crossfade duration (`30 ms`) applied at the junction(s)
-/// between Master recap audio and donor dub audio.
+/// Minimum unmapped master footage duration (`2.0 s`) required to fill from
+/// the original Master anchor track under the 3 strict objective proofs
+/// (donor pre-start, incompatible donor opening intro, or mid-episode extra scene /
+/// post-EOF tail). Shorter gaps (`< 2.0 s`) always stay digital silence / `--smooth-gaps`.
+const MASTER_FILL_MIN_GAP_S: f64 = 2.0;
+#[cfg(test)]
 const MASTER_RECAP_XFADE_S: f64 = 0.030;
+
+fn master_fill_xfade_s(cfg: &SpliceConfig) -> f64 {
+    let ms = cfg
+        .crossfade_ms
+        .max(cfg.gap_fill_silence_fade_ms.min(30))
+        .clamp(10, 30);
+    ms as f64 * 0.001
+}
+
+/// Maximum total gap duration (seconds) that `--smooth-gaps` can cover across both
+/// sides under `--gap-fill-margin-s` and `--gap-fill-max-ratio`.
+fn max_smooth_gap_coverage_s(cfg: &SpliceConfig) -> f64 {
+    if !cfg.smooth_gaps {
+        return 0.0;
+    }
+    let margin_s = f64::from(cfg.gap_fill_margin_s.max(0.0));
+    let extra_ratio = f64::from((cfg.gap_fill_max_ratio - 1.0).max(0.0));
+    2.0 * margin_s * extra_ratio
+}
 
 fn clamp_crossfade_ms(cfg: &SpliceConfig) -> u32 {
     cfg.crossfade_ms.clamp(MIN_CROSSFADE_MS, MAX_CROSSFADE_MS)
@@ -406,7 +424,7 @@ pub fn apply_to_dubs_direct_pipe(
             decode_threads,
         )?;
 
-        let (out_path, pre_encoded, master_recap_filled_s) =
+        let (out_path, pre_encoded, master_recap_filled_s, master_filled_intervals) =
             if let Some(enc) = cfg.direct_encode.as_ref() {
                 let out_path = out_dir.join(format!(
                     "synced_dub_{}.{}",
@@ -425,18 +443,19 @@ pub fn apply_to_dubs_direct_pipe(
                     enc.audio_filter.as_deref(),
                     &out_path,
                 )?;
-                let filled_s = render_single_segment_from_donor_pipe(
+                let (filled_s, intervals) = render_single_segment_from_donor_pipe(
                     &mut pipe,
                     pipe_sink,
                     seg,
                     map.master_duration_s as f64,
                     map.valid_master_start_s as f64,
                     map.valid_master_end_s as f64,
+                    map.donor_intro_end_master_s,
                     xfade_s,
                     cfg,
                     track.donor_index,
                 )?;
-                (out_path, true, filled_s)
+                (out_path, true, filled_s, intervals)
             } else {
                 let out_path = out_dir.join(format!("synced_dub_{}.wav", track.donor_index));
                 let sr = track.sample_rate as f64;
@@ -448,18 +467,19 @@ pub fn apply_to_dubs_direct_pipe(
                     sample_format: hound::SampleFormat::Float,
                 };
                 let writer = WavStreamWriter::create(&out_path, spec, total_frames)?;
-                let filled_s = render_single_segment_from_donor_pipe(
+                let (filled_s, intervals) = render_single_segment_from_donor_pipe(
                     &mut pipe,
                     writer,
                     seg,
                     map.master_duration_s as f64,
                     map.valid_master_start_s as f64,
                     map.valid_master_end_s as f64,
+                    map.donor_intro_end_master_s,
                     xfade_s,
                     cfg,
                     track.donor_index,
                 )?;
-                (out_path, false, filled_s)
+                (out_path, false, filled_s, intervals)
             };
 
         let allow_early_stop = !pipe.hit_eof();
@@ -495,10 +515,247 @@ pub fn apply_to_dubs_direct_pipe(
             pre_encoded,
             effective_cuts_master_s: Vec::new(),
             master_recap_filled_s,
+            master_filled_intervals,
         });
     }
 
     Ok(synced)
+}
+
+/// Stream a single-segment donor track directly from local `.mka` into an
+/// arbitrary [`PcmBlockSink`] (used by single-pass fused `[6-7/7]` muxing).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_to_dub_direct_pipe_to_sink<S: PcmBlockSink>(
+    track: &DirectPipeDubTrack,
+    map: &OffsetMap,
+    cfg: &SpliceConfig,
+    dub_pcm: DubPcmFormat,
+    fps_stretch_ratio: Option<f64>,
+    keep_pitch: bool,
+    decode_threads: Option<u32>,
+    sink: S,
+) -> Result<SyncedDub> {
+    if map.segments.len() != 1 {
+        return Err(crate::error::DubsyncError::FfmpegFailed {
+            stderr: format!(
+                "direct pipe fast-path requires exactly 1 segment, got {}",
+                map.segments.len()
+            ),
+        });
+    }
+    if cfg.crossfade_ms != clamp_crossfade_ms(cfg) {
+        tracing::warn!(
+            requested = cfg.crossfade_ms,
+            applied = clamp_crossfade_ms(cfg),
+            "crossfade_ms clamped to allowed range [1, 50]"
+        );
+    }
+
+    let seg = build_segments(map)[0];
+    let xfade_s = crossfade_s(cfg);
+    let audio_filter = fps_stretch_ratio.map(|ratio| {
+        let method = crate::ffmpeg::select_fps_adjust_method(ratio, keep_pitch);
+        crate::ffmpeg::build_fps_audio_filter(track.sample_rate, ratio, method, None)
+    });
+
+    tracing::info!(
+        track = track.donor_index,
+        source = %track.source_path.display(),
+        stream = track.stream_index,
+        channels = track.channels,
+        rate = track.sample_rate,
+        offset_s = format!("{:+.4}", seg.donor_offset_s),
+        pcm = dub_pcm.ffmpeg_codec(),
+        fps_filter = ?audio_filter,
+        "applying single-segment offset map via fused [6-7/7] pipe"
+    );
+
+    let mut pipe = DonorDubPipe::spawn(
+        &track.source_path,
+        track.stream_index,
+        track.sample_rate,
+        track.channels,
+        dub_pcm,
+        audio_filter.as_deref(),
+        decode_threads,
+    )?;
+
+    let filled_res = render_single_segment_from_donor_pipe(
+        &mut pipe,
+        sink,
+        seg,
+        map.master_duration_s as f64,
+        map.valid_master_start_s as f64,
+        map.valid_master_end_s as f64,
+        map.donor_intro_end_master_s,
+        xfade_s,
+        cfg,
+        track.donor_index,
+    );
+    let (master_recap_filled_s, master_filled_intervals) = match filled_res {
+        Ok(pair) => {
+            let allow_early_stop = !pipe.hit_eof();
+            pipe.close(allow_early_stop)?;
+            pair
+        }
+        Err(e) => {
+            let _ = pipe.close(true);
+            return Err(e);
+        }
+    };
+
+    if track.remove_source_after {
+        match std::fs::remove_file(&track.source_path) {
+            Ok(()) => tracing::info!(
+                track = track.donor_index,
+                path = %track.source_path.display(),
+                "removed local .mka cache after fused [6-7/7] mux"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                track = track.donor_index,
+                path = %track.source_path.display(),
+                error = %e,
+                "failed to remove local .mka cache after fused [6-7/7] mux"
+            ),
+        }
+    }
+
+    Ok(SyncedDub {
+        donor_index: track.donor_index,
+        wav: PathBuf::new(),
+        pre_encoded: true,
+        effective_cuts_master_s: Vec::new(),
+        master_recap_filled_s,
+        master_filled_intervals,
+    })
+}
+
+/// Stream a single WAV-backed dub track directly into an arbitrary [`PcmBlockSink`]
+/// (used by single-pass fused `[6-7/7]` muxing when inputs are WAV files).
+pub fn apply_to_dub_wav_to_sink<S: PcmBlockSink>(
+    dub: &ExtractedDub,
+    map: &OffsetMap,
+    master_silences: &[SilenceInterval],
+    out_dir: &Path,
+    cfg: &SpliceConfig,
+    sink: S,
+) -> Result<SyncedDub> {
+    let silence_min_s = cfg.silence_min_ms as f32 / 1000.0;
+    let radius = cfg.snap_radius_s as f64;
+    if cfg.crossfade_ms != clamp_crossfade_ms(cfg) {
+        tracing::warn!(
+            requested = cfg.crossfade_ms,
+            applied = clamp_crossfade_ms(cfg),
+            "crossfade_ms clamped to allowed range [1, 50]"
+        );
+    }
+
+    let master_decisions: Vec<Option<MasterSnap>> =
+        master_snap_per_boundary(map, master_silences, radius);
+    log_master_snaps(map, &master_decisions);
+
+    let mut master_reader = match cfg.master_anchor_wav.as_deref() {
+        Some(path) => match WavStreamReader::open(path) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "failed to open master anchor WAV for splice audit — falling back to master_silences"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+
+    let mut reader = WavStreamReader::open(&dub.wav)?;
+    let mut segments = build_segments(map);
+    let local_ranges = collect_dub_silence_ranges(
+        map,
+        &segments,
+        &master_decisions,
+        radius,
+        silence_min_s as f64,
+    );
+    let dub_silences = if local_ranges.is_empty() {
+        Vec::new()
+    } else {
+        vad::detect_silence_in_ranges(&mut reader, &local_ranges, cfg.silence_db, silence_min_s)?
+    };
+
+    tracing::info!(
+        track = dub.donor_index,
+        channels = reader.channels(),
+        rate = reader.sample_rate(),
+        duration_s = format!("{:.2}", reader.duration_s()),
+        silences = dub_silences.len(),
+        "applying offset map via fused [6-7/7] WAV sink"
+    );
+
+    let strategies = classify_strategies_for_dub(
+        map,
+        &segments,
+        &master_decisions,
+        master_silences,
+        &dub_silences,
+        &mut reader,
+        master_reader.as_mut(),
+        cfg,
+        dub.donor_index,
+    )?;
+    let mut effective_cuts_master_s = Vec::with_capacity(strategies.len());
+    for (i, strat) in strategies.iter().enumerate() {
+        let boundary_s = segments[i].master_end_s;
+        let delta_s = segments[i + 1].donor_offset_s - segments[i].donor_offset_s;
+        let eff_cut = match *strat {
+            SpliceStrategy::InMasterSilence { snap_master_s, .. }
+            | SpliceStrategy::InDubSilence { snap_master_s, .. } => snap_master_s,
+            SpliceStrategy::AtBoundary { .. } => boundary_s,
+        };
+        effective_cuts_master_s.push(eff_cut);
+        tracing::info!(
+            track = dub.donor_index,
+            boundary = i,
+            boundary_master_s = format!("{:.3}", boundary_s),
+            effective_cut_master_s = format!("{:.3}", eff_cut),
+            shift_s = format!("{:+.3}", eff_cut - boundary_s),
+            delta_s = format!("{:+.3}", delta_s),
+            strategy = format!("{:?}", strat),
+            "splice strategy"
+        );
+    }
+    let xfade_s = crossfade_s(cfg);
+    let boundary_fades =
+        compute_boundary_fades(&segments, &strategies, &mut reader, xfade_s, cfg)?;
+    apply_segment_geometry_with_fades(&mut segments, &strategies, &boundary_fades, xfade_s);
+
+    let (master_recap_filled_s, master_filled_intervals) =
+        render_and_fill_streaming_to_sink_with_fades_and_intro(
+            &mut reader,
+            sink,
+            &segments,
+            &boundary_fades,
+            map.master_duration_s as f64,
+            map.valid_master_start_s as f64,
+            map.valid_master_end_s as f64,
+            map.donor_intro_end_master_s,
+            xfade_s,
+            cfg,
+            out_dir,
+            dub.donor_index,
+        )?;
+    drop(reader);
+
+    Ok(SyncedDub {
+        donor_index: dub.donor_index,
+        wav: PathBuf::new(),
+        pre_encoded: true,
+        effective_cuts_master_s,
+        master_recap_filled_s,
+        master_filled_intervals,
+    })
 }
 
 /// Apply the offset map to every dub **sequentially** (one track at a time) using
@@ -618,7 +875,7 @@ pub fn apply_to_dubs(
             compute_boundary_fades(&segments, &strategies, &mut reader, xfade_s, cfg)?;
         apply_segment_geometry_with_fades(&mut segments, &strategies, &boundary_fades, xfade_s);
 
-        let (out_path, pre_encoded, master_recap_filled_s) =
+        let (out_path, pre_encoded, master_recap_filled_s, master_filled_intervals) =
             if let Some(enc) = cfg.direct_encode.as_ref() {
                 let out_path = out_dir.join(format!(
                     "synced_dub_{}.{}",
@@ -637,7 +894,7 @@ pub fn apply_to_dubs(
                     enc.audio_filter.as_deref(),
                     &out_path,
                 )?;
-                let filled_s = render_and_fill_streaming_to_sink_with_fades(
+                let (filled_s, intervals) = render_and_fill_streaming_to_sink_with_fades_and_intro(
                     &mut reader,
                     pipe_sink,
                     &segments,
@@ -645,28 +902,33 @@ pub fn apply_to_dubs(
                     map.master_duration_s as f64,
                     map.valid_master_start_s as f64,
                     map.valid_master_end_s as f64,
+                    map.donor_intro_end_master_s,
                     xfade_s,
                     cfg,
                     out_dir,
                     dub.donor_index,
                 )?;
-                (out_path, true, filled_s)
+                (out_path, true, filled_s, intervals)
             } else {
                 let out_path = out_dir.join(format!("synced_dub_{}.wav", dub.donor_index));
-                let filled_s = render_and_fill_streaming_with_fades(
+                let sr = reader.sample_rate() as f64;
+                let total_frames = (map.master_duration_s as f64 * sr).round().max(0.0) as u64;
+                let writer = WavStreamWriter::create(&out_path, reader.spec(), total_frames)?;
+                let (filled_s, intervals) = render_and_fill_streaming_to_sink_with_fades_and_intro(
                     &mut reader,
-                    &out_path,
+                    writer,
                     &segments,
                     &boundary_fades,
                     map.master_duration_s as f64,
                     map.valid_master_start_s as f64,
                     map.valid_master_end_s as f64,
+                    map.donor_intro_end_master_s,
                     xfade_s,
                     cfg,
                     out_dir,
                     dub.donor_index,
                 )?;
-                (out_path, false, filled_s)
+                (out_path, false, filled_s, intervals)
             };
         // Drop the reader explicitly before moving on to the next track.
         drop(reader);
@@ -684,6 +946,7 @@ pub fn apply_to_dubs(
             pre_encoded,
             effective_cuts_master_s,
             master_recap_filled_s,
+            master_filled_intervals,
         });
     }
 
@@ -2749,7 +3012,7 @@ fn render_and_fill_streaming_to_sink<S: PcmBlockSink>(
 #[allow(clippy::too_many_arguments)]
 fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
     reader: &mut WavStreamReader,
-    mut writer: S,
+    writer: S,
     segments: &[AdjSegment],
     boundary_fades: &[BoundaryFade],
     master_duration_s: f64,
@@ -2760,6 +3023,38 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
     workspace: &Path,
     track_id: u32,
 ) -> Result<f64> {
+    let (filled_s, _intervals) = render_and_fill_streaming_to_sink_with_fades_and_intro(
+        reader,
+        writer,
+        segments,
+        boundary_fades,
+        master_duration_s,
+        valid_start_s,
+        valid_end_s,
+        None,
+        xfade_s,
+        cfg,
+        workspace,
+        track_id,
+    )?;
+    Ok(filled_s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_and_fill_streaming_to_sink_with_fades_and_intro<S: PcmBlockSink>(
+    reader: &mut WavStreamReader,
+    mut writer: S,
+    segments: &[AdjSegment],
+    boundary_fades: &[BoundaryFade],
+    master_duration_s: f64,
+    valid_start_s: f64,
+    valid_end_s: f64,
+    donor_intro_end_master_s: Option<f32>,
+    xfade_s: f64,
+    cfg: &SpliceConfig,
+    workspace: &Path,
+    track_id: u32,
+) -> Result<(f64, Vec<MasterFilledInterval>)> {
     let sr = reader.sample_rate() as f64;
     let channels = reader.channels();
     let total_frames = (master_duration_s * sr).round().max(0.0) as usize;
@@ -2844,16 +3139,20 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
         }
     }
 
-    let mut recap_zone = detect_initial_master_recap_zone(
+    let mut recap_zones = detect_authorized_master_fill_zones(
         segments,
         &seg_frames,
         total_frames,
         valid_lo_frame,
         valid_hi_frame,
+        donor_intro_end_master_s,
         sr,
         cfg,
     );
-    let skip_smooth_boundary = recap_zone.as_ref().and_then(|z| z.boundary_idx);
+    let skip_smooth_boundaries: Vec<usize> = recap_zones
+        .iter()
+        .filter_map(|z| z.boundary_idx)
+        .collect();
 
     let mut gap_descs = if cfg.smooth_gaps {
         build_gap_descriptors(
@@ -2863,7 +3162,7 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
             xfade_s,
             cfg,
             track_id,
-            skip_smooth_boundary,
+            &skip_smooth_boundaries,
         )
     } else {
         Vec::new()
@@ -2876,33 +3175,37 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
 
     let mut block_start_u = 0usize;
     let mut master_recap_filled_s = 0.0_f64;
+    let mut master_filled_intervals: Vec<MasterFilledInterval> = Vec::new();
     while block_start_u < total_frames {
         let block_start = block_start_u as i64;
 
-        // On-demand streaming Master recap patch (Case A: lead-in >= 5.0 s at t=0,
-        // or Case B: negative-delta recap >= 5.0 s right after a short shared opening).
-        // Streams `s16le` directly in 64 KiB chunks into `writer` with exact frame count
-        // and complementary 30 ms Hann crossfade(s), falling back cleanly to silence on error.
-        if let Some(ref mut zone) = recap_zone {
-            if !zone.handled && block_start == zone.zone_start_frame() {
-                zone.handled = true;
-                if let Some(ref source) = cfg.master_recap_source {
-                    if let Some(filled_s) = try_stream_master_recap_zone(
-                        source,
-                        zone,
-                        reader,
-                        &mut writer,
-                        &seg_frames,
-                        sr,
-                        channels,
-                        track_id,
-                    )? {
-                        master_recap_filled_s += filled_s;
-                        let end_f = zone.zone_end_frame();
-                        active_patches.retain(|p| p.zone_end_frame() > end_f);
-                        block_start_u = end_f as usize;
-                        continue;
-                    }
+        // On-demand streaming Master audio fill for strictly authorized unmapped regions
+        // (>= 2.0 s under Rules 1, 2, or 3a). Streams `s16le` directly in 64 KiB chunks
+        // with exact frame count and 10–30 ms Hann micro-crossfade(s), falling back
+        // cleanly to silence on error.
+        if let Some(z_idx) = recap_zones
+            .iter()
+            .position(|z| !z.handled && block_start == z.zone_start_frame())
+        {
+            recap_zones[z_idx].handled = true;
+            let zone = recap_zones[z_idx];
+            if let Some(ref source) = cfg.master_recap_source {
+                if let Some(filled_s) = try_stream_master_recap_zone(
+                    source,
+                    &zone,
+                    reader,
+                    &mut writer,
+                    &seg_frames,
+                    sr,
+                    channels,
+                    track_id,
+                )? {
+                    master_recap_filled_s += filled_s;
+                    master_filled_intervals.push(zone.to_filled_interval(sr, filled_s));
+                    let end_f = zone.zone_end_frame();
+                    active_patches.retain(|p| p.zone_end_frame() > end_f);
+                    block_start_u = end_f as usize;
+                    continue;
                 }
             }
         }
@@ -2936,8 +3239,8 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
                         .map(|d| d.zone_start_frame),
                 )
                 .chain(
-                    recap_zone
-                        .as_ref()
+                    recap_zones
+                        .iter()
                         .filter(|z| !z.handled)
                         .map(|z| z.zone_start_frame()),
                 )
@@ -3003,6 +3306,46 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
                 } else if !in_fade_in
                     && !in_fade_out
                     && src_start >= 0
+                    && (src_start as u64) >= donor_total_frames
+                    && seg_idx + 1 == seg_frames.len()
+                    && cfg.fill_recap_from_master
+                    && cfg.master_recap_source.is_some()
+                {
+                    // Rule 3b (post-EOF tail): donor audio physically ended while >= 2.0 s
+                    // of active master footage remains on the final segment.
+                    let mut tail_end = (total_frames as i64).min(valid_hi_frame).min(seg.m_end);
+                    if let Some(z) = next_patch_start {
+                        tail_end = tail_end.min(z);
+                    }
+                    if tail_end > block_start {
+                        let tail_frames = (tail_end - block_start) as usize;
+                        if let Some(ref source) = cfg.master_recap_source {
+                            if let Some(filled_s) = try_stream_post_eof_master_tail(
+                                source,
+                                block_start,
+                                tail_end,
+                                reader.sample_rate(),
+                                channels,
+                                cfg,
+                                &mut writer,
+                                track_id,
+                            )? {
+                                master_recap_filled_s += filled_s;
+                                master_filled_intervals.push(MasterFilledInterval {
+                                    kind: "tail".to_string(),
+                                    start_s: block_start as f64 / sr,
+                                    end_s: tail_end as f64 / sr,
+                                    duration_s: filled_s,
+                                });
+                                active_patches.retain(|p| p.zone_end_frame() > tail_end);
+                                block_start_u += tail_frames;
+                                continue;
+                            }
+                        }
+                    }
+                } else if !in_fade_in
+                    && !in_fade_out
+                    && src_start >= 0
                     && (src_start as u64) < donor_total_frames
                 {
                     let mut raw_end = (total_frames as i64)
@@ -3039,14 +3382,13 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
         if let Some(fade_rem) = single_fade_in_rem {
             block_len = block_len.min(fade_rem);
         }
-        if let Some(z_start) = recap_zone
-            .as_ref()
-            .filter(|z| !z.handled)
+        if let Some(z_start) = recap_zones
+            .iter()
+            .filter(|z| !z.handled && z.zone_start_frame() > block_start)
             .map(|z| z.zone_start_frame())
+            .min()
         {
-            if z_start > block_start {
-                block_len = block_len.min((z_start - block_start) as usize);
-            }
+            block_len = block_len.min((z_start - block_start) as usize);
         }
         let block_end = block_start + block_len as i64;
 
@@ -3150,11 +3492,11 @@ fn render_and_fill_streaming_to_sink_with_fades<S: PcmBlockSink>(
     }
 
     writer.finalize()?;
-    Ok(master_recap_filled_s)
+    Ok((master_recap_filled_s, master_filled_intervals))
 }
 
-/// Describes an exclusive initial Master recap zone eligible to be streamed from
-/// `master_anchor_track` directly into the output sink.
+/// Describes an objectively authorized unmapped Master footage zone eligible
+/// to be filled via streaming from `master_anchor_track` into the output sink.
 #[derive(Debug, Clone, Copy)]
 struct MasterRecapZone {
     gap_start_frame: i64,
@@ -3164,6 +3506,7 @@ struct MasterRecapZone {
     right_cf_frames: usize,
     left_seg_idx: Option<usize>,
     right_seg_idx: Option<usize>,
+    reason: &'static str,
     handled: bool,
 }
 
@@ -3175,22 +3518,39 @@ impl MasterRecapZone {
     fn zone_end_frame(&self) -> i64 {
         self.gap_end_frame + self.right_cf_frames as i64
     }
+
+    fn interval_kind(&self) -> &'static str {
+        if self.boundary_idx.is_none() {
+            "recap"
+        } else {
+            "extra"
+        }
+    }
+
+    fn to_filled_interval(&self, sr: f64, filled_s: f64) -> MasterFilledInterval {
+        MasterFilledInterval {
+            kind: self.interval_kind().to_string(),
+            start_s: self.gap_start_frame as f64 / sr,
+            end_s: self.gap_end_frame as f64 / sr,
+            duration_s: filled_s,
+        }
+    }
 }
 
-/// Strictly detect whether the timeline opens with an exclusive initial Master recap
-/// eligible for streaming Master-audio replacement:
-/// - **Case A (direct lead-in at `t = 0`):** `segments[0].donor_offset_s <= -5.0 s`.
-/// - **Case B (short shared opening + exclusive recap):** boundary #0 has
-///   `delta_s <= -5.0 s` within the opening (`boundary <= 35.0 s` or `seg[0]` ends `<= 30.0 s`).
+/// Strictly detect an authorized opening Master-fill zone under Rule 1
+/// (`donor_time < 0`) and/or Rule 2 (positively proven incompatible donor opening
+/// intro `0 <= donor_time < T_entry_donor <= 30 s`), requiring total unmapped
+/// duration `>= 2.0 s`.
 ///
-/// Short black-screen pauses (`< 5.0 s`) and any mid-episode negative gap ALWAYS
-/// return `None` (keeping pure silence / `--smooth-gaps`).
-fn detect_initial_master_recap_zone(
+/// Priority to dubbing: NEVER extends past `donor_time = 0` unless
+/// `donor_intro_end_master_s` was positively proven by `detect_incompatible_donor_intro`.
+#[allow(clippy::too_many_arguments)]
+fn detect_opening_master_fill_zone(
     segments: &[AdjSegment],
     seg_frames: &[SegFrames],
     total_frames: usize,
-    valid_lo_frame: i64,
     valid_hi_frame: i64,
+    donor_intro_end_master_s: Option<f32>,
     sr: f64,
     cfg: &SpliceConfig,
 ) -> Option<MasterRecapZone> {
@@ -3203,88 +3563,221 @@ fn detect_initial_master_recap_zone(
     {
         return None;
     }
-
-    let total_i64 = total_frames as i64;
-    let base_cf = (MASTER_RECAP_XFADE_S * sr).round().max(1.0) as usize;
-
-    // Case A: direct negative lead-in >= 5.0 s at t = 0.
-    if segments[0].master_start_s <= 0.05 && segments[0].donor_offset_s <= -MASTER_RECAP_MIN_GAP_S {
-        let m_onset = ((-segments[0].donor_offset_s) * sr).round() as i64;
-        let gap_end = m_onset.max(valid_lo_frame).min(total_i64);
-        let gap_s = gap_end as f64 / sr;
-        if gap_s >= MASTER_RECAP_MIN_GAP_S && gap_end > 0 {
-            let right_avail = (seg_frames[0].m_end.min(valid_hi_frame) - gap_end).max(0) as usize;
-            let right_cf = if right_avail > 0 && seg_frames[0].m_start <= gap_end {
-                base_cf
-                    .max(seg_frames[0].fade_in_frames)
-                    .min(right_avail / 4)
-                    .min((gap_end as usize) / 4)
-            } else {
-                0
-            };
-            return Some(MasterRecapZone {
-                gap_start_frame: 0,
-                gap_end_frame: gap_end,
-                boundary_idx: None,
-                left_cf_frames: 0,
-                right_cf_frames: right_cf,
-                left_seg_idx: None,
-                right_seg_idx: if right_cf > 0 { Some(0) } else { None },
-                handled: false,
-            });
-        }
+    if segments[0].master_start_s > 0.05 {
+        return None;
     }
 
-    // Case B: short shared opening/vinheta (`seg[0]`) followed by an exclusive
-    // Master recap (`delta_s <= -5.0 s`) at the first interior boundary (#0).
-    if segments.len() >= 2 && seg_frames.len() >= 2 {
-        let delta_s = segments[1].donor_offset_s - segments[0].donor_offset_s;
-        let gap_start_s = segments[0].master_end_s;
-        let gap_end_s = segments[1].master_start_s;
-        let gap_s = gap_end_s - gap_start_s;
-        let boundary_mid_s = 0.5 * (gap_start_s + gap_end_s);
+    let total_i64 = total_frames as i64;
+    let base_cf = (master_fill_xfade_s(cfg) * sr).round().max(1.0) as usize;
+    let t_donor0_s = (-segments[0].donor_offset_s).max(0.0);
+    let intro_end_s = donor_intro_end_master_s
+        .map(f64::from)
+        .filter(|&v| v > t_donor0_s + 0.05);
 
-        if delta_s <= -MASTER_RECAP_MIN_GAP_S
-            && gap_s >= MASTER_RECAP_MIN_GAP_S
-            && (boundary_mid_s <= MASTER_RECAP_MAX_BOUNDARY_S
-                || gap_start_s <= MASTER_RECAP_MAX_OPENING_END_S)
-        {
-            let gap_start_frame = seg_frames[0].m_end.max(valid_lo_frame).min(total_i64);
-            let gap_end_frame = seg_frames[1].m_start.max(gap_start_frame).min(total_i64);
-            if (gap_end_frame - gap_start_frame) as f64 / sr >= MASTER_RECAP_MIN_GAP_S {
-                let left_avail =
-                    (gap_start_frame - seg_frames[0].m_start.max(valid_lo_frame)).max(0) as usize;
-                let right_avail =
-                    (seg_frames[1].m_end.min(valid_hi_frame) - gap_end_frame).max(0) as usize;
-                let left_cf = if left_avail > 0 {
-                    base_cf
-                        .max(seg_frames[0].fade_out_frames)
-                        .min(left_avail / 4)
-                } else {
-                    0
-                };
-                let right_cf = if right_avail > 0 {
-                    base_cf
-                        .max(seg_frames[1].fade_in_frames)
-                        .min(right_avail / 4)
-                } else {
-                    0
-                };
-                return Some(MasterRecapZone {
-                    gap_start_frame,
-                    gap_end_frame,
-                    boundary_idx: Some(0),
-                    left_cf_frames: left_cf,
-                    right_cf_frames: right_cf,
-                    left_seg_idx: if left_cf > 0 { Some(0) } else { None },
-                    right_seg_idx: if right_cf > 0 { Some(1) } else { None },
-                    handled: false,
-                });
+    let (gap_end_s, reason) = match intro_end_s {
+        Some(t_entry) if t_entry >= MASTER_FILL_MIN_GAP_S => {
+            let reason = if t_donor0_s >= 0.5 {
+                "donor_pre_start+donor_intro_incompatible"
+            } else {
+                "donor_intro_incompatible"
+            };
+            (t_entry, reason)
+        }
+        _ if t_donor0_s >= MASTER_FILL_MIN_GAP_S => (t_donor0_s, "donor_pre_start"),
+        _ => return None,
+    };
+
+    let gap_end = (gap_end_s * sr).round().min(total_i64 as f64) as i64;
+    if gap_end <= 0 || (gap_end as f64 / sr) < MASTER_FILL_MIN_GAP_S {
+        return None;
+    }
+
+    let right_avail = (seg_frames[0].m_end.min(valid_hi_frame) - gap_end).max(0) as usize;
+    let right_cf = if right_avail > 0 && seg_frames[0].m_start <= gap_end {
+        base_cf
+            .max(seg_frames[0].fade_in_frames)
+            .min(right_avail / 4)
+            .min((gap_end as usize) / 4)
+    } else {
+        0
+    };
+    Some(MasterRecapZone {
+        gap_start_frame: 0,
+        gap_end_frame: gap_end,
+        boundary_idx: None,
+        left_cf_frames: 0,
+        right_cf_frames: right_cf,
+        left_seg_idx: None,
+        right_seg_idx: if right_cf > 0 { Some(0) } else { None },
+        reason,
+        handled: false,
+    })
+}
+
+/// Strictly detect an authorized interior Master-fill zone at boundary `boundary_idx`
+/// under Rule 3a (`Delta_master - Delta_donor >= 2.0 s`, i.e. confirmed extended scene /
+/// exclusive recap missing in the donor and not covered by `--gap-fill-max-ratio`).
+///
+/// Gaps `< 2.0 s` or gaps covered by `--gap-fill-max-ratio` ALWAYS return `None`.
+#[allow(clippy::too_many_arguments)]
+fn detect_boundary_master_fill_zone(
+    boundary_idx: usize,
+    seg_a: AdjSegment,
+    seg_b: AdjSegment,
+    sf_a: SegFrames,
+    sf_b: SegFrames,
+    left_compact_idx: usize,
+    right_compact_idx: usize,
+    total_frames: usize,
+    valid_lo_frame: i64,
+    valid_hi_frame: i64,
+    sr: f64,
+    cfg: &SpliceConfig,
+) -> Option<MasterRecapZone> {
+    if !cfg.fill_recap_from_master
+        || cfg.master_recap_source.is_none()
+        || total_frames == 0
+        || sr <= 0.0
+    {
+        return None;
+    }
+
+    // Objective proof: (seg_next.master_start - seg_prev.master_end)
+    //   - (seg_next.donor_start - seg_prev.donor_end) == seg_prev.offset - seg_next.offset == -delta_s.
+    let delta_s = seg_b.donor_offset_s - seg_a.donor_offset_s;
+    let gap_start_s = seg_a.master_end_s;
+    let gap_end_s = seg_b.master_start_s;
+    let gap_s = (gap_end_s - gap_start_s).max(0.0);
+    let max_smooth_s = max_smooth_gap_coverage_s(cfg);
+
+    if -delta_s < MASTER_FILL_MIN_GAP_S
+        || gap_s < MASTER_FILL_MIN_GAP_S
+        || (max_smooth_s > 0.0 && gap_s <= max_smooth_s)
+    {
+        return None;
+    }
+
+    let total_i64 = total_frames as i64;
+    let gap_start_frame = sf_a.m_end.max(valid_lo_frame).min(total_i64);
+    let gap_end_frame = sf_b.m_start.max(gap_start_frame).min(total_i64);
+    if (gap_end_frame - gap_start_frame) as f64 / sr < MASTER_FILL_MIN_GAP_S {
+        return None;
+    }
+
+    let base_cf = (master_fill_xfade_s(cfg) * sr).round().max(1.0) as usize;
+    let left_avail = (gap_start_frame - sf_a.m_start.max(valid_lo_frame)).max(0) as usize;
+    let right_avail = (sf_b.m_end.min(valid_hi_frame) - gap_end_frame).max(0) as usize;
+    let left_cf = if left_avail > 0 {
+        base_cf.max(sf_a.fade_out_frames).min(left_avail / 4)
+    } else {
+        0
+    };
+    let right_cf = if right_avail > 0 {
+        base_cf.max(sf_b.fade_in_frames).min(right_avail / 4)
+    } else {
+        0
+    };
+
+    Some(MasterRecapZone {
+        gap_start_frame,
+        gap_end_frame,
+        boundary_idx: Some(boundary_idx),
+        left_cf_frames: left_cf,
+        right_cf_frames: right_cf,
+        left_seg_idx: if left_cf > 0 {
+            Some(left_compact_idx)
+        } else {
+            None
+        },
+        right_seg_idx: if right_cf > 0 {
+            Some(right_compact_idx)
+        } else {
+            None
+        },
+        reason: "extended_scene_gap",
+        handled: false,
+    })
+}
+
+/// Detect all strictly authorized Master-fill zones (Rules 1, 2, and 3a) across
+/// the segment list in ascending master-timeline order.
+#[allow(clippy::too_many_arguments)]
+fn detect_authorized_master_fill_zones(
+    segments: &[AdjSegment],
+    seg_frames: &[SegFrames],
+    total_frames: usize,
+    valid_lo_frame: i64,
+    valid_hi_frame: i64,
+    donor_intro_end_master_s: Option<f32>,
+    sr: f64,
+    cfg: &SpliceConfig,
+) -> Vec<MasterRecapZone> {
+    let mut zones = Vec::new();
+    if let Some(opening) = detect_opening_master_fill_zone(
+        segments,
+        seg_frames,
+        total_frames,
+        valid_hi_frame,
+        donor_intro_end_master_s,
+        sr,
+        cfg,
+    ) {
+        zones.push(opening);
+    }
+
+    if segments.len() >= 2 && seg_frames.len() == segments.len() {
+        for i in 0..segments.len() - 1 {
+            if let Some(z) = detect_boundary_master_fill_zone(
+                i,
+                segments[i],
+                segments[i + 1],
+                seg_frames[i],
+                seg_frames[i + 1],
+                i,
+                i + 1,
+                total_frames,
+                valid_lo_frame,
+                valid_hi_frame,
+                sr,
+                cfg,
+            ) {
+                let overlaps_prev = zones
+                    .last()
+                    .is_some_and(|prev| z.zone_start_frame() < prev.zone_end_frame());
+                if !overlaps_prev {
+                    zones.push(z);
+                }
             }
         }
     }
 
-    None
+    zones
+}
+
+/// Backward-compatible wrapper returning the first authorized Master-fill zone
+/// (opening or boundary) for unit tests.
+#[cfg(test)]
+fn detect_initial_master_recap_zone(
+    segments: &[AdjSegment],
+    seg_frames: &[SegFrames],
+    total_frames: usize,
+    valid_lo_frame: i64,
+    valid_hi_frame: i64,
+    sr: f64,
+    cfg: &SpliceConfig,
+) -> Option<MasterRecapZone> {
+    detect_authorized_master_fill_zones(
+        segments,
+        seg_frames,
+        total_frames,
+        valid_lo_frame,
+        valid_hi_frame,
+        None,
+        sr,
+        cfg,
+    )
+    .into_iter()
+    .next()
 }
 
 /// Stream an initial exclusive Master recap zone directly from `source` (`s16le` pipe,
@@ -3480,10 +3973,146 @@ fn try_stream_master_recap_zone<R: PcmFrameSource, S: PcmBlockSink>(
     let filled_s = written_body as f64 / sr;
     tracing::info!(
         track = track_id,
-        "[sync] Initial master recap patched from master audio: {:.3}s..{:.3}s ({:.3}s)",
-        start_gap_s,
-        end_gap_s,
-        filled_s
+        start_s = format!("{:.3}", start_gap_s),
+        end_s = format!("{:.3}", end_gap_s),
+        duration_s = format!("{:.3}", filled_s),
+        reason = zone.reason,
+        "filling unmapped master footage with original master audio"
+    );
+    Ok(Some(filled_s))
+}
+
+/// Rule 3b: stream original Master audio for a post-EOF tail (`>= 2.0 s`) where
+/// the donor audio physically ended before the end of the master timeline.
+/// Applies a gentle 10–30 ms Hann fade-in at `start_frame` and streams the rest in
+/// 64 KiB `s16le` chunks. Returns `Ok(None)` without writing bytes on `< 2.0 s`
+/// or FFmpeg error (falling back cleanly to silence).
+#[allow(clippy::too_many_arguments)]
+fn try_stream_post_eof_master_tail<S: PcmBlockSink>(
+    source: &MasterRecapSource,
+    start_frame: i64,
+    end_frame: i64,
+    sample_rate: u32,
+    channels: usize,
+    cfg: &SpliceConfig,
+    writer: &mut S,
+    track_id: u32,
+) -> Result<Option<f64>> {
+    let sr = f64::from(sample_rate.max(1));
+    let total_frames = (end_frame - start_frame).max(0) as usize;
+    let duration_s = total_frames as f64 / sr;
+    if !cfg.fill_recap_from_master || duration_s < MASTER_FILL_MIN_GAP_S || total_frames == 0 {
+        return Ok(None);
+    }
+
+    let start_s = start_frame as f64 / sr;
+    let mut pipe = match MasterRecapPipe::spawn(
+        &source.master_file,
+        source.master_anchor_track,
+        start_s,
+        duration_s,
+        sample_rate,
+        channels as u16,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(
+                track = track_id,
+                error = %e,
+                "failed to spawn master post-EOF tail pipe — falling back to silence"
+            );
+            return Ok(None);
+        }
+    };
+
+    let frame_bytes = pipe.frame_bytes();
+    let mut io_buf = vec![0u8; MASTER_RECAP_PIPE_BUF_BYTES];
+    let fade_frames = ((master_fill_xfade_s(cfg) * sr).round().max(1.0) as usize)
+        .min(total_frames / 4);
+
+    let mut fade_f32: Vec<f32> = Vec::new();
+    let mut preloaded_body_frames = 0usize;
+    if fade_frames > 0 {
+        match pipe.read_frames_f32(&mut fade_f32, fade_frames, &mut io_buf) {
+            Ok(0) => {
+                let _ = pipe.close();
+                return Ok(None);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = pipe.close();
+                tracing::warn!(
+                    track = track_id,
+                    error = %e,
+                    "master post-EOF tail pipe read error — falling back to silence"
+                );
+                return Ok(None);
+            }
+        }
+    } else {
+        match pipe.read_frames_s16le(&mut io_buf, total_frames) {
+            Ok(0) => {
+                let _ = pipe.close();
+                return Ok(None);
+            }
+            Ok(n) => preloaded_body_frames = n,
+            Err(e) => {
+                let _ = pipe.close();
+                tracing::warn!(
+                    track = track_id,
+                    error = %e,
+                    "master post-EOF tail pipe read error — falling back to silence"
+                );
+                return Ok(None);
+            }
+        }
+    }
+
+    let mut written = 0usize;
+    if fade_frames > 0 {
+        let want_samples = fade_frames * channels;
+        if fade_f32.len() < want_samples {
+            fade_f32.resize(want_samples, 0.0_f32);
+        }
+        for k in 0..fade_frames {
+            let t = (k as f32 + 0.5) / fade_frames as f32;
+            let g_in = 0.5 * (1.0 - (t * std::f32::consts::PI).cos());
+            let base = k * channels;
+            for c in 0..channels {
+                fade_f32[base + c] *= g_in;
+            }
+        }
+        writer.write_samples(&fade_f32[..want_samples])?;
+        written += fade_frames;
+    } else if preloaded_body_frames > 0 {
+        writer.write_raw_s16le_bytes(&io_buf[..preloaded_body_frames * frame_bytes])?;
+        written += preloaded_body_frames;
+    }
+
+    while written < total_frames {
+        let rem = total_frames - written;
+        match pipe.read_frames_s16le(&mut io_buf, rem) {
+            Ok(0) => break,
+            Ok(got) => {
+                writer.write_raw_s16le_bytes(&io_buf[..got * frame_bytes])?;
+                written += got;
+            }
+            Err(_) => break,
+        }
+    }
+    if written < total_frames {
+        writer.write_silence_frames(total_frames - written)?;
+    }
+    let _ = pipe.close();
+
+    let filled_s = written as f64 / sr;
+    tracing::info!(
+        track = track_id,
+        start_s = format!("{:.3}", start_s),
+        end_s = format!("{:.3}", end_frame as f64 / sr),
+        duration_s = format!("{:.3}", filled_s),
+        reason = "donor_post_eof",
+        "filling unmapped master footage with original master audio"
     );
     Ok(Some(filled_s))
 }
@@ -3639,18 +4268,19 @@ fn try_stream_master_recap_zone_with_donor_pipe<S: PcmBlockSink>(
     let filled_s = written_body as f64 / sr;
     tracing::info!(
         track = track_id,
-        "[sync] Initial master recap patched from master audio: {:.3}s..{:.3}s ({:.3}s)",
-        start_gap_s,
-        end_gap_s,
-        filled_s
+        start_s = format!("{:.3}", start_gap_s),
+        end_s = format!("{:.3}", end_gap_s),
+        duration_s = format!("{:.3}", filled_s),
+        reason = zone.reason,
+        "filling unmapped master footage with original master audio"
     );
     Ok(Some(filled_s))
 }
 
 /// Render a single-segment (`Segments == 1`) dub timeline sequentially from
-/// [`DonorDubPipe`] directly into any [`PcmBlockSink`] (`PipeAudioEncoder` or
-/// `WavStreamWriter`) with `O(1)` RAM (`64 KiB` chunk buffer) and bit-exact
-/// sample parity against [`render_and_fill_streaming_to_sink_with_fades`].
+/// [`DonorDubPipe`] directly into any [`PcmBlockSink`] (`PipeAudioEncoder`,
+/// `PipeFusedMuxEncoder`, or `WavStreamWriter`) with `O(1)` RAM (`64 KiB` chunk
+/// buffer) and bit-exact sample parity against [`render_and_fill_streaming_to_sink_with_fades`].
 #[allow(clippy::too_many_arguments)]
 fn render_single_segment_from_donor_pipe<S: PcmBlockSink>(
     pipe: &mut DonorDubPipe,
@@ -3659,10 +4289,11 @@ fn render_single_segment_from_donor_pipe<S: PcmBlockSink>(
     master_duration_s: f64,
     valid_start_s: f64,
     valid_end_s: f64,
+    donor_intro_end_master_s: Option<f32>,
     xfade_s: f64,
     cfg: &SpliceConfig,
     track_id: u32,
-) -> Result<f64> {
+) -> Result<(f64, Vec<MasterFilledInterval>)> {
     let sr = pipe.sample_rate() as f64;
     let channels = pipe.channels();
     let frame_bytes = pipe.frame_bytes();
@@ -3742,23 +4373,24 @@ fn render_single_segment_from_donor_pipe<S: PcmBlockSink>(
             writer.write_silence_frames(total_frames)?;
         }
         writer.finalize()?;
-        return Ok(0.0);
+        return Ok((0.0, Vec::new()));
     };
 
     let segments_slice = [seg];
     let seg_frames_slice = [sf];
-    let recap_zone = detect_initial_master_recap_zone(
+    let recap_zone = detect_opening_master_fill_zone(
         &segments_slice,
         &seg_frames_slice,
         total_frames,
-        valid_lo_frame,
         valid_hi_frame,
+        donor_intro_end_master_s,
         sr,
         cfg,
     );
 
     let mut master_cursor: i64 = 0;
     let mut master_recap_filled_s = 0.0_f64;
+    let mut master_filled_intervals: Vec<MasterFilledInterval> = Vec::new();
 
     // 1. Optional Case A initial Master recap streaming (`off <= -5.0 s`).
     if let (Some(zone), Some(source)) = (recap_zone, cfg.master_recap_source.as_ref()) {
@@ -3775,6 +4407,7 @@ fn render_single_segment_from_donor_pipe<S: PcmBlockSink>(
                 track_id,
             )? {
                 master_recap_filled_s = filled_s;
+                master_filled_intervals.push(zone.to_filled_interval(sr, filled_s));
                 master_cursor = zone.zone_end_frame();
             }
         }
@@ -3848,10 +4481,39 @@ fn render_single_segment_from_donor_pipe<S: PcmBlockSink>(
                 }
             }
 
-            // Pad with silence if donor ended before `eff_hi`.
+            // Rule 3b (post-EOF tail): if donor ended >= 2.0 s before `eff_hi`,
+            // fill the unmapped post-EOF tail from original master audio; shorter
+            // tails (< 2.0 s) stay silent.
             if rem_body > 0 {
-                writer.write_silence_frames(rem_body)?;
-                master_cursor += rem_body as i64;
+                let mut filled_tail = false;
+                if let Some(ref source) = cfg.master_recap_source {
+                    if let Some(filled_s) = try_stream_post_eof_master_tail(
+                        source,
+                        master_cursor,
+                        master_cursor + rem_body as i64,
+                        pipe.sample_rate(),
+                        channels,
+                        cfg,
+                        &mut writer,
+                        track_id,
+                    )? {
+                        let tail_start = master_cursor;
+                        let tail_end = master_cursor + rem_body as i64;
+                        master_recap_filled_s += filled_s;
+                        master_filled_intervals.push(MasterFilledInterval {
+                            kind: "tail".to_string(),
+                            start_s: tail_start as f64 / sr,
+                            end_s: tail_end as f64 / sr,
+                            duration_s: filled_s,
+                        });
+                        master_cursor = tail_end;
+                        filled_tail = true;
+                    }
+                }
+                if !filled_tail {
+                    writer.write_silence_frames(rem_body)?;
+                    master_cursor += rem_body as i64;
+                }
             }
         }
     }
@@ -3862,7 +4524,7 @@ fn render_single_segment_from_donor_pipe<S: PcmBlockSink>(
     }
 
     writer.finalize()?;
-    Ok(master_recap_filled_s)
+    Ok((master_recap_filled_s, master_filled_intervals))
 }
 
 /// Preflight streaming feasibility & dynamic RAM window plan for multi-segment
@@ -3889,18 +4551,19 @@ pub struct MultiSegmentStreamPlan {
     pub fallback_reason: Option<String>,
 }
 
-/// Ring buffer budget (`512 KiB`) for the lazy sequential scout pipe used ONLY
-/// when an individual boundary's `LocalEnergyPrefix` / VAD search span exceeds
-/// `MAX_DONOR_WINDOW_BYTES` (e.g. 5.1 with `--snap-radius-s 30` on a commercial cut).
+/// Ring buffer budget (`512 KiB`) for the lazy sequential scout pipe used when
+/// an individual boundary's `LocalEnergyPrefix` / VAD search span exceeds the
+/// `< 2 MiB` main ring budget (`RESEEK_DONOR_WINDOW_BYTES`).
 const SCOUT_PIPE_WINDOW_BYTES: usize = 512 * 1024;
-/// Ceiling for `main_pipe` when `uses_lazy_scout` is true, leaving `>= 4 MiB` of
-/// headroom inside the `16 MiB` total RAM budget for the `512 KiB` scout ring +
-/// temporary `LocalEnergyPrefix` tables.
-const MAX_MAIN_WINDOW_WITH_SCOUT_BYTES: usize = 12 * 1024 * 1024;
+/// Ceiling for `main_pipe` when `uses_lazy_scout` is true, keeping main + scout
+/// ring buffers strictly `< 2 MiB` total in RAM (`1.25 MiB + 512 KiB = 1.75 MiB`).
+const MAX_MAIN_WINDOW_WITH_SCOUT_BYTES: usize = 1_280 * 1024;
 
-/// Assess whether a multi-segment `OffsetMap` can be rendered via 100% streaming
-/// [`WindowedDonorPipe`] -> [`PipeAudioEncoder`] within the strict `16 MiB` RAM
-/// window budget, and compute the dynamic window size for the track.
+/// Plan the `< 2 MiB` re-seekable streaming window for a multi-segment `OffsetMap`.
+///
+/// With direct `.mka` re-seek (`WindowedDonorPipe::reseek_to`), every multi-segment
+/// timeline — including Director's Cut backward jumps and wide commercial skips —
+/// streams directly from `.mka` with `< 2 MiB` ring RAM and ZERO `.wav` fallback.
 pub fn assess_multi_segment_streaming(
     map: &OffsetMap,
     master_silences: &[SilenceInterval],
@@ -3934,7 +4597,6 @@ pub fn assess_multi_segment_streaming(
 
     let master_decisions = master_snap_per_boundary(map, master_silences, radius);
 
-    // 1. Check `--smooth-gaps` margin window budget when any negative-delta gap exists.
     let has_neg_delta = orig_segs
         .windows(2)
         .any(|w| w[1].donor_offset_s - w[0].donor_offset_s < -1e-6);
@@ -3943,23 +4605,7 @@ pub fn assess_multi_segment_streaming(
     } else {
         0
     };
-    if gap_fill_bytes > MAX_DONOR_WINDOW_BYTES {
-        return MultiSegmentStreamPlan {
-            can_stream: false,
-            window_bytes: MAX_DONOR_WINDOW_BYTES,
-            max_lookback_bytes: gap_fill_bytes,
-            uses_lazy_scout: false,
-            fallback_reason: Some(format!(
-                "--smooth-gaps margin ({:.2}s × 2 = {:.2} MiB) exceeds 16 MiB RAM window cap",
-                margin_s,
-                gap_fill_bytes as f64 / (1024.0 * 1024.0)
-            )),
-        };
-    }
 
-    // 2. Simulate nominal + worst-case segment geometry across boundaries to detect
-    //    any true backward donor jumps (e.g. Director's Cut scene reordering or
-    //    collapsed intermediate segments jumping backward beyond 16 MiB).
     let simulate_lookback_s = |use_worst_case_snap: bool| -> f64 {
         let mut sim_segs = orig_segs.clone();
         let mut max_backward_s = 0.0_f64;
@@ -4010,55 +4656,19 @@ pub fn assess_multi_segment_streaming(
         max_backward_s
     };
 
-    let nominal_back_s = simulate_lookback_s(false);
-    let worst_back_s = simulate_lookback_s(true);
-    let max_back_s = nominal_back_s.max(worst_back_s);
+    let max_back_s = simulate_lookback_s(false).max(simulate_lookback_s(true));
     let back_headroom_s = if has_neg_delta { margin_s + 0.35 } else { 0.35 };
     let lookback_bytes = if max_back_s > 0.0 {
         ((max_back_s + back_headroom_s) * bytes_per_sec).ceil() as usize
     } else {
         0
     };
-
-    // 3. Also check if any non-contiguous OffsetMap jumps backward in raw donor space
-    //    even before collapse (e.g. synthetic Director's Cut where seg[k] starts earlier
-    //    in donor time than seg[k-1] ended and cannot be absorbed by a positive gap).
-    let mut raw_back_s = 0.0_f64;
-    let mut raw_max_donor_s = f64::NEG_INFINITY;
-    for seg in &orig_segs {
-        if seg.master_end_s <= seg.master_start_s {
-            continue;
-        }
-        let d_start = (seg.master_start_s + seg.donor_offset_s).max(0.0);
-        let d_end = (seg.master_end_s + seg.donor_offset_s).max(0.0);
-        // Note: a standard negative-delta scene extension (`delta < 0`) starts at
-        // `m_b + off_b < m_b + off_a` before `apply_segment_geometry` inserts `|delta|`
-        // of gap, which shifts `m_a_end` left by `|delta|/2` and `m_b_start` right by
-        // `|delta|/2`, making `d_start_post == d_end_post` (0 backward jump!).
-        // That's why we rely on `simulate_lookback_s` for the true post-geometry lookback,
-        // and only flag `raw_back_s` when `seg` overlaps an earlier master time.
-        let _ = (d_start, d_end, &mut raw_back_s, &mut raw_max_donor_s);
-    }
-
     let max_lookback_bytes = lookback_bytes.max(gap_fill_bytes);
-    if lookback_bytes > MAX_DONOR_WINDOW_BYTES {
-        return MultiSegmentStreamPlan {
-            can_stream: false,
-            window_bytes: MAX_DONOR_WINDOW_BYTES,
-            max_lookback_bytes,
-            uses_lazy_scout: false,
-            fallback_reason: Some(format!(
-                "backward donor jump of {:.2}s ({:.2} MiB) exceeds 16 MiB RAM window ceiling",
-                max_back_s,
-                lookback_bytes as f64 / (1024.0 * 1024.0)
-            )),
-        };
-    }
 
-    // 4. Size `window_bytes` dynamically based on actual job needs (render lookback +
-    //    `--smooth-gaps` margins + in-window JIT boundary search spans that fit <= 16 MiB).
     let base_render_bytes = ((0.90 + 2.0 * margin_s) * bytes_per_sec).ceil() as usize;
-    let mut desired_bytes = base_render_bytes.max(lookback_bytes).max(MIN_DONOR_WINDOW_BYTES);
+    let mut desired_bytes = base_render_bytes
+        .max(lookback_bytes)
+        .max(MIN_DONOR_WINDOW_BYTES);
     let mut uses_lazy_scout = false;
     let pad = silence_min_s + 0.04;
     let half_cf = xfade_s.max(POS_MIN_SEAM_WINDOW_S) * 0.5;
@@ -4095,7 +4705,7 @@ pub fn assess_multi_segment_streaming(
 
         if search_span_s > 0.0 {
             let search_bytes = (search_span_s * bytes_per_sec).ceil() as usize;
-            if search_bytes <= MAX_DONOR_WINDOW_BYTES {
+            if search_bytes <= RESEEK_DONOR_WINDOW_BYTES {
                 desired_bytes = desired_bytes.max(search_bytes);
             } else {
                 uses_lazy_scout = true;
@@ -4104,21 +4714,9 @@ pub fn assess_multi_segment_streaming(
     }
 
     let main_cap = if uses_lazy_scout {
-        if base_render_bytes.max(lookback_bytes) > MAX_MAIN_WINDOW_WITH_SCOUT_BYTES {
-            return MultiSegmentStreamPlan {
-                can_stream: false,
-                window_bytes: MAX_DONOR_WINDOW_BYTES,
-                max_lookback_bytes,
-                uses_lazy_scout: true,
-                fallback_reason: Some(format!(
-                    "combined render window ({:.2} MiB) + lazy scout exceeds 16 MiB RAM budget",
-                    base_render_bytes.max(lookback_bytes) as f64 / (1024.0 * 1024.0)
-                )),
-            };
-        }
         MAX_MAIN_WINDOW_WITH_SCOUT_BYTES
     } else {
-        MAX_DONOR_WINDOW_BYTES
+        RESEEK_DONOR_WINDOW_BYTES
     };
 
     let window_bytes = desired_bytes.clamp(MIN_DONOR_WINDOW_BYTES, main_cap);
@@ -4348,14 +4946,7 @@ struct LazyScoutPipe {
 
 impl LazyScoutPipe {
     fn acquire_at(&mut self, min_frame: u64) -> Result<&mut WindowedDonorPipe> {
-        let need_respawn = match self.pipe.as_ref() {
-            None => true,
-            Some(p) => min_frame < p.buffered_start_frame().max(p.min_retain_frame()),
-        };
-        if need_respawn {
-            if let Some(old) = self.pipe.take() {
-                let _ = old.close(true);
-            }
+        if self.pipe.is_none() {
             let raw_pipe = DonorDubPipe::spawn(
                 &self.source_path,
                 self.stream_index,
@@ -4367,7 +4958,11 @@ impl LazyScoutPipe {
             )?;
             self.pipe = Some(WindowedDonorPipe::new(raw_pipe, SCOUT_PIPE_WINDOW_BYTES));
         }
-        Ok(self.pipe.as_mut().unwrap())
+        let pipe = self.pipe.as_mut().unwrap();
+        if min_frame < pipe.buffered_start_frame() {
+            pipe.reseek_to(min_frame)?;
+        }
+        Ok(pipe)
     }
 
     fn close(mut self) {
@@ -4409,9 +5004,9 @@ struct MultiSegStreamState<'a> {
     gap_desc_checked: Vec<bool>,
     seg_frames: Vec<Option<SegFrames>>,
     gap_descs: Vec<GapDescriptor>,
-    recap_zone: Option<MasterRecapZone>,
-    recap_case_b_checked: bool,
-    skip_smooth_boundary: Option<usize>,
+    recap_zones: Vec<MasterRecapZone>,
+    boundary_master_fill_checked: Vec<bool>,
+    skip_smooth_boundaries: Vec<usize>,
     pinned_tails: Vec<PinnedDonorSlice>,
 
     main_pipe: &'a mut WindowedDonorPipe,
@@ -4526,9 +5121,9 @@ impl<'a> MultiSegStreamState<'a> {
             gap_desc_checked: vec![false; num_bounds],
             seg_frames,
             gap_descs: Vec::new(),
-            recap_zone: None,
-            recap_case_b_checked: false,
-            skip_smooth_boundary: None,
+            recap_zones: Vec::new(),
+            boundary_master_fill_checked: vec![false; num_bounds],
+            skip_smooth_boundaries: Vec::new(),
             pinned_tails: Vec::new(),
             main_pipe,
             scout_pipe,
@@ -4588,6 +5183,15 @@ impl<'a> MultiSegStreamState<'a> {
         self.seg_frames.iter().filter_map(|s| *s).collect()
     }
 
+    fn compact_index_of_seg(&self, raw_seg_idx: usize) -> Option<usize> {
+        self.seg_frames.get(raw_seg_idx)?.as_ref()?;
+        let compact_idx = self.seg_frames[..raw_seg_idx]
+            .iter()
+            .filter(|s| s.is_some())
+            .count();
+        Some(compact_idx)
+    }
+
     fn maybe_detect_case_a_recap(&mut self) -> Result<()> {
         if !self.cfg.fill_recap_from_master
             || self.cfg.master_recap_source.is_none()
@@ -4595,81 +5199,109 @@ impl<'a> MultiSegStreamState<'a> {
         {
             return Ok(());
         }
-        if !(self.orig_segments[0].master_start_s <= 0.05
-            && self.orig_segments[0].donor_offset_s <= -MASTER_RECAP_MIN_GAP_S)
-        {
+        if self.orig_segments[0].master_start_s > 0.05 {
             return Ok(());
         }
-        let m_onset_s = -self.orig_segments[0].donor_offset_s;
-        let gap_end_s = m_onset_s.max(self.map.valid_master_start_s as f64);
-        let max_cf_s = MASTER_RECAP_XFADE_S.max(self.xfade_s);
+        let m_onset_s = (-self.orig_segments[0].donor_offset_s).max(0.0);
+        let intro_end_s = self
+            .map
+            .donor_intro_end_master_s
+            .map(f64::from)
+            .filter(|&v| v > m_onset_s + 0.05);
+        let gap_end_s = intro_end_s.unwrap_or(m_onset_s);
+        if gap_end_s < MASTER_FILL_MIN_GAP_S {
+            return Ok(());
+        }
+        let max_cf_s = master_fill_xfade_s(self.cfg).max(self.xfade_s);
         // Only if `seg[0]` after the recap could be shorter than `4 * max_cf` do we
         // need boundary 0 finalized upfront before measuring `right_avail / 4`.
         if self.worst_case_min_seg_end_s(0) < gap_end_s + 4.0 * max_cf_s + 0.05 {
             self.finalize_boundary_jit(0, 0)?;
         }
         let compact = self.compact_seg_frames();
-        if let Some(z) = detect_initial_master_recap_zone(
+        if let Some(z) = detect_opening_master_fill_zone(
             &self.segments,
             &compact,
             self.total_frames,
-            self.valid_lo_frame,
             self.valid_hi_frame,
+            self.map.donor_intro_end_master_s,
             self.sr,
             self.cfg,
         ) {
-            if z.boundary_idx.is_none() {
-                self.recap_zone = Some(z);
-                self.recap_case_b_checked = true;
-            }
+            self.recap_zones.push(z);
         }
         Ok(())
     }
 
-    fn maybe_detect_case_b_recap(&mut self, cur_block_start: i64) -> Result<()> {
-        if self.recap_case_b_checked || self.recap_zone.is_some() || !self.boundary_finalized[0] {
+    /// Rule 3a: check whether finalized interior boundary `i` has an objectively
+    /// proven missing scene (`Delta_master - Delta_donor >= 2.0 s`, not covered by
+    /// `--gap-fill-max-ratio`) eligible for Master audio fill.
+    fn maybe_detect_boundary_master_fill(&mut self, i: usize, cur_block_start: i64) -> Result<()> {
+        if i >= self.num_boundaries()
+            || self.boundary_master_fill_checked[i]
+            || !self.boundary_finalized[i]
+        {
             return Ok(());
         }
-        self.recap_case_b_checked = true;
+        self.boundary_master_fill_checked[i] = true;
         if !self.cfg.fill_recap_from_master
             || self.cfg.master_recap_source.is_none()
-            || self.segments.len() < 2
+            || self.segments.len() < i + 2
         {
             return Ok(());
         }
-        let delta_s = self.segments[1].donor_offset_s - self.segments[0].donor_offset_s;
-        let gap_start_s = self.segments[0].master_end_s;
-        let gap_end_s = self.segments[1].master_start_s;
-        let gap_s = gap_end_s - gap_start_s;
-        let boundary_mid_s = 0.5 * (gap_start_s + gap_end_s);
-        if !(delta_s <= -MASTER_RECAP_MIN_GAP_S
-            && gap_s >= MASTER_RECAP_MIN_GAP_S
-            && (boundary_mid_s <= MASTER_RECAP_MAX_BOUNDARY_S
-                || gap_start_s <= MASTER_RECAP_MAX_OPENING_END_S))
+        let seg_a = self.segments[i];
+        let seg_b = self.segments[i + 1];
+        let delta_s = seg_b.donor_offset_s - seg_a.donor_offset_s;
+        let gap_s = (seg_b.master_start_s - seg_a.master_end_s).max(0.0);
+        let max_smooth_s = max_smooth_gap_coverage_s(self.cfg);
+        if -delta_s < MASTER_FILL_MIN_GAP_S
+            || gap_s < MASTER_FILL_MIN_GAP_S
+            || (max_smooth_s > 0.0 && gap_s <= max_smooth_s)
         {
             return Ok(());
         }
-        // Ensure `seg[1].m_end` cannot clip `right_avail / 4` below `base_cf.max(fade_in)`.
-        let max_cf_s = MASTER_RECAP_XFADE_S.max(self.xfade_s);
-        if self.num_boundaries() >= 2
-            && !self.boundary_finalized[1]
-            && self.worst_case_min_seg_end_s(1) < gap_end_s + 4.0 * max_cf_s + 0.05
+
+        // Ensure `seg[i+1].m_end` cannot clip `right_avail / 4` below `base_cf.max(fade_in)`.
+        let max_cf_s = master_fill_xfade_s(self.cfg).max(self.xfade_s);
+        if i + 1 < self.num_boundaries()
+            && !self.boundary_finalized[i + 1]
+            && self.worst_case_min_seg_end_s(i + 1) < seg_b.master_start_s + 4.0 * max_cf_s + 0.05
         {
-            self.finalize_boundary_jit(1, cur_block_start)?;
+            self.finalize_boundary_jit(i + 1, cur_block_start)?;
         }
-        let compact = self.compact_seg_frames();
-        if let Some(z) = detect_initial_master_recap_zone(
-            &self.segments,
-            &compact,
+
+        let (Some(sf_a), Some(sf_b)) = (self.seg_frames[i], self.seg_frames[i + 1]) else {
+            return Ok(());
+        };
+        let (Some(left_c), Some(right_c)) = (
+            self.compact_index_of_seg(i),
+            self.compact_index_of_seg(i + 1),
+        ) else {
+            return Ok(());
+        };
+
+        if let Some(z) = detect_boundary_master_fill_zone(
+            i,
+            self.segments[i],
+            self.segments[i + 1],
+            sf_a,
+            sf_b,
+            left_c,
+            right_c,
             self.total_frames,
             self.valid_lo_frame,
             self.valid_hi_frame,
             self.sr,
             self.cfg,
         ) {
-            if z.boundary_idx == Some(0) {
-                self.skip_smooth_boundary = Some(0);
-                self.recap_zone = Some(z);
+            let overlaps_prev = self
+                .recap_zones
+                .iter()
+                .any(|prev| z.zone_start_frame() < prev.zone_end_frame() && z.zone_end_frame() > prev.zone_start_frame());
+            if !overlaps_prev {
+                self.skip_smooth_boundaries.push(i);
+                self.recap_zones.push(z);
             }
         }
         Ok(())
@@ -4801,7 +5433,7 @@ impl<'a> MultiSegStreamState<'a> {
             || self.cfg.gap_fill_margin_s <= 0.0
             || !self.boundary_finalized[i]
             || self.gap_desc_checked[i]
-            || self.skip_smooth_boundary == Some(i)
+            || self.skip_smooth_boundaries.contains(&i)
         {
             return None;
         }
@@ -5298,10 +5930,8 @@ impl<'a> MultiSegStreamState<'a> {
             }
         }
 
-        // Check Case B initial Master recap as soon as boundary #0 is finalized.
-        if i == 0 {
-            self.maybe_detect_case_b_recap(cur_block_start)?;
-        }
+        // Check Rule 3a (extended scene / exclusive recap gap >= 2.0 s) for boundary `i`.
+        self.maybe_detect_boundary_master_fill(i, cur_block_start)?;
 
         // Cascade any immediately following zero-read boundaries.
         if i + 1 < self.num_boundaries() {
@@ -5320,7 +5950,7 @@ impl<'a> MultiSegStreamState<'a> {
         self.gap_desc_checked[i] = true;
         if !self.cfg.smooth_gaps
             || self.cfg.gap_fill_margin_s <= 0.0
-            || self.skip_smooth_boundary == Some(i)
+            || self.skip_smooth_boundaries.contains(&i)
         {
             return Ok(());
         }
@@ -5459,7 +6089,7 @@ impl<'a> MultiSegStreamState<'a> {
             for i in 0..self.num_boundaries() {
                 if self.boundary_finalized[i]
                     && !self.gap_desc_checked[i]
-                    && self.skip_smooth_boundary != Some(i)
+                    && !self.skip_smooth_boundaries.contains(&i)
                 {
                     let gap_start_s = self.segments[i].master_end_s;
                     let gap_end_s = self.segments[i + 1].master_start_s;
@@ -5477,21 +6107,27 @@ impl<'a> MultiSegStreamState<'a> {
             }
         }
 
-        // 4. Unhandled `MasterRecapZone` crossfade edges.
-        if let Some(z) = self.recap_zone {
-            if !z.handled {
-                let compact = self.compact_seg_frames();
-                if z.left_cf_frames > 0 {
-                    if let Some(left_idx) = z.left_seg_idx {
-                        if let Some(left_seg) = compact.get(left_idx) {
-                            consider(left_seg.donor_start + (z.zone_start_frame() - left_seg.m_start));
+        // 4. Unhandled Master-fill zone crossfade edges.
+        if !self.recap_zones.is_empty() {
+            let compact = self.compact_seg_frames();
+            for z in &self.recap_zones {
+                if !z.handled {
+                    if z.left_cf_frames > 0 {
+                        if let Some(left_idx) = z.left_seg_idx {
+                            if let Some(left_seg) = compact.get(left_idx) {
+                                consider(
+                                    left_seg.donor_start + (z.zone_start_frame() - left_seg.m_start),
+                                );
+                            }
                         }
                     }
-                }
-                if z.right_cf_frames > 0 {
-                    if let Some(right_idx) = z.right_seg_idx {
-                        if let Some(right_seg) = compact.get(right_idx) {
-                            consider(right_seg.donor_start + (z.gap_end_frame - right_seg.m_start));
+                    if z.right_cf_frames > 0 {
+                        if let Some(right_idx) = z.right_seg_idx {
+                            if let Some(right_seg) = compact.get(right_idx) {
+                                consider(
+                                    right_seg.donor_start + (z.gap_end_frame - right_seg.m_start),
+                                );
+                            }
                         }
                     }
                 }
@@ -5541,7 +6177,7 @@ impl<'a> MultiSegStreamState<'a> {
 /// `WavStreamWriter`) with JIT boundary resolution, `<= 16 MiB` RAM ceiling, and
 /// 100% bit-exact parity against [`apply_to_dubs`].
 ///
-/// Returns `(effective_cuts_master_s, master_recap_filled_s)`.
+/// Returns `(effective_cuts_master_s, master_recap_filled_s, master_filled_intervals)`.
 #[allow(clippy::too_many_arguments)]
 fn render_multi_segment_from_windowed_pipe<S: PcmBlockSink>(
     main_pipe: &mut WindowedDonorPipe,
@@ -5555,7 +6191,7 @@ fn render_multi_segment_from_windowed_pipe<S: PcmBlockSink>(
     cfg: &SpliceConfig,
     workspace: &Path,
     track_id: u32,
-) -> Result<(Vec<f64>, f64)> {
+) -> Result<(Vec<f64>, f64, Vec<MasterFilledInterval>)> {
     let mut state = MultiSegStreamState::new(
         map,
         master_silences,
@@ -5580,6 +6216,7 @@ fn render_multi_segment_from_windowed_pipe<S: PcmBlockSink>(
 
     let mut block_start_u = 0usize;
     let mut master_recap_filled_s = 0.0_f64;
+    let mut master_filled_intervals: Vec<MasterFilledInterval> = Vec::new();
 
     while block_start_u < total_frames {
         let block_start = block_start_u as i64;
@@ -5588,36 +6225,38 @@ fn render_multi_segment_from_windowed_pipe<S: PcmBlockSink>(
         state.advance_triggers_until(block_start, block_start)?;
         state.prune_finished_pins(block_start);
 
-        // 1. On-demand streaming Master recap patch (Case A or Case B).
-        if let Some(zone) = state.recap_zone {
-            if !zone.handled && block_start == zone.zone_start_frame() {
-                if let Some(ref mut z) = state.recap_zone {
-                    z.handled = true;
-                }
-                if let Some(ref source) = cfg.master_recap_source {
-                    let compact_segs = state.compact_seg_frames();
-                    let mut comp = CompositeDonorSource {
-                        main_pipe: state.main_pipe,
-                        pinned_tails: &state.pinned_tails,
-                    };
-                    if let Some(filled_s) = try_stream_master_recap_zone(
-                        source,
-                        &zone,
-                        &mut comp,
-                        &mut writer,
-                        &compact_segs,
-                        sr,
-                        channels,
-                        track_id,
-                    )? {
-                        master_recap_filled_s += filled_s;
-                        let end_f = zone.zone_end_frame();
-                        active_patches.retain(|p| p.zone_end_frame() > end_f);
-                        block_start_u = end_f as usize;
-                        let retain = state.safe_min_retain_frame(end_f);
-                        state.main_pipe.set_min_retain_frame(retain);
-                        continue;
-                    }
+        // 1. On-demand streaming Master audio fill for authorized regions (Rules 1, 2, 3a).
+        if let Some(z_idx) = state
+            .recap_zones
+            .iter()
+            .position(|z| !z.handled && block_start == z.zone_start_frame())
+        {
+            state.recap_zones[z_idx].handled = true;
+            let zone = state.recap_zones[z_idx];
+            if let Some(ref source) = cfg.master_recap_source {
+                let compact_segs = state.compact_seg_frames();
+                let mut comp = CompositeDonorSource {
+                    main_pipe: state.main_pipe,
+                    pinned_tails: &state.pinned_tails,
+                };
+                if let Some(filled_s) = try_stream_master_recap_zone(
+                    source,
+                    &zone,
+                    &mut comp,
+                    &mut writer,
+                    &compact_segs,
+                    sr,
+                    channels,
+                    track_id,
+                )? {
+                    master_recap_filled_s += filled_s;
+                    master_filled_intervals.push(zone.to_filled_interval(sr, filled_s));
+                    let end_f = zone.zone_end_frame();
+                    active_patches.retain(|p| p.zone_end_frame() > end_f);
+                    block_start_u = end_f as usize;
+                    let retain = state.safe_min_retain_frame(end_f);
+                    state.main_pipe.set_min_retain_frame(retain);
+                    continue;
                 }
             }
         }
@@ -5649,8 +6288,8 @@ fn render_multi_segment_from_windowed_pipe<S: PcmBlockSink>(
                 )
                 .chain(
                     state
-                        .recap_zone
-                        .as_ref()
+                        .recap_zones
+                        .iter()
                         .filter(|z| !z.handled)
                         .map(|z| z.zone_start_frame()),
                 )
@@ -5781,6 +6420,46 @@ fn render_multi_segment_from_windowed_pipe<S: PcmBlockSink>(
                                 continue;
                             }
                         }
+                    } else if eof_reached
+                        && seg_idx + 1 == state.seg_frames.len()
+                        && cfg.fill_recap_from_master
+                        && cfg.master_recap_source.is_some()
+                    {
+                        // Rule 3b (post-EOF tail): donor physically ended with >= 2.0 s
+                        // of active master footage remaining on the final segment.
+                        let mut tail_end = (total_frames as i64).min(valid_hi_frame).min(seg.m_end);
+                        if let Some(z) = next_patch_start {
+                            tail_end = tail_end.min(z);
+                        }
+                        if let Some(t) = next_trig {
+                            tail_end = tail_end.min(t);
+                        }
+                        if tail_end > block_start {
+                            let tail_frames = (tail_end - block_start) as usize;
+                            if let Some(ref source) = cfg.master_recap_source {
+                                if let Some(filled_s) = try_stream_post_eof_master_tail(
+                                    source,
+                                    block_start,
+                                    tail_end,
+                                    state.main_pipe.sample_rate(),
+                                    channels,
+                                    cfg,
+                                    &mut writer,
+                                    track_id,
+                                )? {
+                                    master_recap_filled_s += filled_s;
+                                    master_filled_intervals.push(MasterFilledInterval {
+                                        kind: "tail".to_string(),
+                                        start_s: block_start as f64 / sr,
+                                        end_s: tail_end as f64 / sr,
+                                        duration_s: filled_s,
+                                    });
+                                    active_patches.retain(|p| p.zone_end_frame() > tail_end);
+                                    block_start_u += tail_frames;
+                                    continue;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -5797,14 +6476,13 @@ fn render_multi_segment_from_windowed_pipe<S: PcmBlockSink>(
         state.advance_triggers_until(prelim_end - 1, block_start)?;
 
         if let Some(z_start) = state
-            .recap_zone
-            .as_ref()
-            .filter(|z| !z.handled)
+            .recap_zones
+            .iter()
+            .filter(|z| !z.handled && z.zone_start_frame() > block_start)
             .map(|z| z.zone_start_frame())
+            .min()
         {
-            if z_start > block_start {
-                block_len = block_len.min((z_start - block_start) as usize);
-            }
+            block_len = block_len.min((z_start - block_start) as usize);
         }
         let block_end = block_start + block_len as i64;
 
@@ -5932,7 +6610,11 @@ fn render_multi_segment_from_windowed_pipe<S: PcmBlockSink>(
     writer.finalize()?;
     let effective_cuts_master_s = state.finalize_remaining_strategies_for_report()?;
     state.scout_pipe.close();
-    Ok((effective_cuts_master_s, master_recap_filled_s))
+    Ok((
+        effective_cuts_master_s,
+        master_recap_filled_s,
+        master_filled_intervals,
+    ))
 }
 
 /// Multi-segment 100% streaming `[6/7]` pipeline (`map.segments.len() > 1`):
@@ -6153,18 +6835,19 @@ pub fn apply_to_dubs_multi_segment_pipe_with_pcm(
             )
         };
 
-        let (effective_cuts_master_s, master_recap_filled_s) = match render_res {
-            Ok(pair) => {
-                let allow_early_stop = !main_pipe.hit_eof();
-                main_pipe.close(allow_early_stop)?;
-                pair
-            }
-            Err(e) => {
-                let _ = main_pipe.close(true);
-                let _ = std::fs::remove_file(&out_path);
-                return Err(e);
-            }
-        };
+        let (effective_cuts_master_s, master_recap_filled_s, master_filled_intervals) =
+            match render_res {
+                Ok(triple) => {
+                    let allow_early_stop = !main_pipe.hit_eof();
+                    main_pipe.close(allow_early_stop)?;
+                    triple
+                }
+                Err(e) => {
+                    let _ = main_pipe.close(true);
+                    let _ = std::fs::remove_file(&out_path);
+                    return Err(e);
+                }
+            };
 
         if track.remove_source_after {
             match std::fs::remove_file(&track.source_path) {
@@ -6196,10 +6879,165 @@ pub fn apply_to_dubs_multi_segment_pipe_with_pcm(
             pre_encoded,
             effective_cuts_master_s,
             master_recap_filled_s,
+            master_filled_intervals,
         });
     }
 
     Ok(synced)
+}
+
+/// Stream a multi-segment donor track directly from local `.mka` via re-seekable
+/// [`WindowedDonorPipe`] into an arbitrary [`PcmBlockSink`] (used by single-pass
+/// fused `[6-7/7]` muxing).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_to_dub_multi_segment_pipe_to_sink<S: PcmBlockSink>(
+    track: &DirectPipeDubTrack,
+    map: &OffsetMap,
+    master_silences: &[SilenceInterval],
+    out_dir: &Path,
+    cfg: &SpliceConfig,
+    dub_pcm: DubPcmFormat,
+    fps_stretch_ratio: Option<f64>,
+    keep_pitch: bool,
+    decode_threads: Option<u32>,
+    sink: S,
+) -> Result<SyncedDub> {
+    if map.segments.len() < 2 {
+        return Err(DubsyncError::FfmpegFailed {
+            stderr: format!(
+                "multi-segment streaming pipe requires >= 2 segments, got {}",
+                map.segments.len()
+            ),
+        });
+    }
+    if cfg.crossfade_ms != clamp_crossfade_ms(cfg) {
+        tracing::warn!(
+            requested = cfg.crossfade_ms,
+            applied = clamp_crossfade_ms(cfg),
+            "crossfade_ms clamped to allowed range [1, 50]"
+        );
+    }
+
+    let radius = cfg.snap_radius_s as f64;
+    let xfade_s = crossfade_s(cfg);
+    let master_decisions = master_snap_per_boundary(map, master_silences, radius);
+    log_master_snaps(map, &master_decisions);
+
+    let mut master_reader = match cfg.master_anchor_wav.as_deref() {
+        Some(path) => match WavStreamReader::open(path) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "failed to open master anchor WAV for splice audit — falling back to master_silences"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+
+    let plan = assess_multi_segment_streaming(
+        map,
+        master_silences,
+        track.sample_rate,
+        track.channels,
+        dub_pcm,
+        cfg,
+    );
+    let audio_filter = fps_stretch_ratio.map(|ratio| {
+        let method = crate::ffmpeg::select_fps_adjust_method(ratio, keep_pitch);
+        crate::ffmpeg::build_fps_audio_filter(track.sample_rate, ratio, method, None)
+    });
+
+    tracing::info!(
+        track = track.donor_index,
+        source = %track.source_path.display(),
+        stream = track.stream_index,
+        segments = map.segments.len(),
+        channels = track.channels,
+        rate = track.sample_rate,
+        pcm = dub_pcm.ffmpeg_codec(),
+        window_mib = format!("{:.2}", plan.window_bytes as f64 / (1024.0 * 1024.0)),
+        lazy_scout = plan.uses_lazy_scout,
+        fps_filter = ?audio_filter,
+        "applying multi-segment offset map via fused [6-7/7] windowed pipe (0 PCM WAV)"
+    );
+
+    let raw_pipe = DonorDubPipe::spawn(
+        &track.source_path,
+        track.stream_index,
+        track.sample_rate,
+        track.channels,
+        dub_pcm,
+        audio_filter.as_deref(),
+        decode_threads,
+    )?;
+    let mut main_pipe = WindowedDonorPipe::new(raw_pipe, plan.window_bytes);
+    let scout_pipe = LazyScoutPipe {
+        source_path: track.source_path.clone(),
+        stream_index: track.stream_index,
+        sample_rate: track.sample_rate,
+        channels: track.channels,
+        pcm_format: dub_pcm,
+        audio_filter,
+        decode_threads,
+        pipe: None,
+    };
+
+    let render_res = render_multi_segment_from_windowed_pipe(
+        &mut main_pipe,
+        scout_pipe,
+        sink,
+        map,
+        master_silences,
+        master_decisions,
+        master_reader.as_mut(),
+        xfade_s,
+        cfg,
+        out_dir,
+        track.donor_index,
+    );
+
+    let (effective_cuts_master_s, master_recap_filled_s, master_filled_intervals) =
+        match render_res {
+            Ok(triple) => {
+                let allow_early_stop = !main_pipe.hit_eof();
+                main_pipe.close(allow_early_stop)?;
+                triple
+            }
+            Err(e) => {
+                let _ = main_pipe.close(true);
+                return Err(e);
+            }
+        };
+
+    if track.remove_source_after {
+        match std::fs::remove_file(&track.source_path) {
+            Ok(()) => tracing::info!(
+                track = track.donor_index,
+                path = %track.source_path.display(),
+                "removed local .mka cache after fused [6-7/7] mux"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                track = track.donor_index,
+                path = %track.source_path.display(),
+                error = %e,
+                "failed to remove local .mka cache after fused [6-7/7] mux"
+            ),
+        }
+    }
+
+    Ok(SyncedDub {
+        donor_index: track.donor_index,
+        wav: PathBuf::new(),
+        pre_encoded: true,
+        effective_cuts_master_s,
+        master_recap_filled_s,
+        master_filled_intervals,
+    })
 }
 
 /// Build a single [`GapDescriptor`] for interior boundary `i` between `seg_a`
@@ -6298,7 +7136,7 @@ fn build_gap_descriptors(
     xfade_s: f64,
     cfg: &SpliceConfig,
     track_id: u32,
-    skip_boundary_idx: Option<usize>,
+    skip_boundary_indices: &[usize],
 ) -> Vec<GapDescriptor> {
     if segments.len() < 2 {
         return Vec::new();
@@ -6310,7 +7148,7 @@ fn build_gap_descriptors(
 
     let mut out = Vec::new();
     for i in 0..segments.len() - 1 {
-        if skip_boundary_idx == Some(i) {
+        if skip_boundary_indices.contains(&i) {
             continue;
         }
         if let Some(desc) = build_single_gap_descriptor(
@@ -6684,6 +7522,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: 5.0,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
         let segs = build_segments(&map);
         let mut cfg = test_splice_cfg();
@@ -6730,6 +7569,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: 200.0,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
         let decisions = master_snap_per_boundary(&map, &silences, 30.0);
         assert_eq!(decisions.len(), 1);
@@ -6765,6 +7605,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: 200.0,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
         let decisions = master_snap_per_boundary(&map, &silences, 30.0);
         assert!(decisions[0].is_none());
@@ -6792,6 +7633,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: 200.0,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
         let segs = build_segments(&map);
         let strategies = classify_strategies(&map, &segs, &[None], &[], 30.0);
@@ -6831,6 +7673,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: 200.0,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
         let segs = build_segments(&map);
         let master_decisions = master_snap_per_boundary(&map, &master, 30.0);
@@ -7237,6 +8080,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: 10.0,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
         let mut cfg = test_splice_cfg();
         cfg.smooth_gaps = false;
@@ -7386,6 +8230,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: 2.5,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
 
         let mut cfg = test_splice_cfg();
@@ -7579,6 +8424,7 @@ mod tests {
                 next_anchor_start_s: 18.0,
                 next_anchor_window_s: 10.0, // center = 23.0s -> hi = 22.5s
             }],
+            donor_intro_end_master_s: None,
         };
 
         // 1. Silences outside the anchor lock (at t=0..3s opening, t=9..12s before
@@ -7690,6 +8536,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: 120.0,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
         let opening_only = vec![SilenceInterval {
             start_s: 0.0,
@@ -7791,6 +8638,7 @@ mod tests {
                 next_anchor_start_s: 1112.0,
                 next_anchor_window_s: 10.0, // center 1117.0 -> guard_hi 1116.5
             }],
+            donor_intro_end_master_s: None,
         };
         let master_silences = vec![SilenceInterval {
             start_s: 1109.28,
@@ -7925,6 +8773,7 @@ mod tests {
                 next_anchor_start_s: 329.5,
                 next_anchor_window_s: 4.0, // center 331.5 -> guard_hi 331.0 (cand_hi capped at 329.5)
             }],
+            donor_intro_end_master_s: None,
         };
 
         let mut cfg = test_splice_cfg();
@@ -8061,6 +8910,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: master_dur_s as f32,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
         let dubs = vec![ExtractedDub {
             donor_index: 0,
@@ -8392,6 +9242,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: master_dur_s as f32,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
 
         let mut cfg = test_splice_cfg();
@@ -8522,6 +9373,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: master_dur_s as f32,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
 
         let mut cfg = test_splice_cfg();
@@ -8634,6 +9486,7 @@ mod tests {
                 valid_master_start_s: 0.0,
                 valid_master_end_s: master_dur_s as f32,
                 boundary_guards: Vec::new(),
+                donor_intro_end_master_s: None,
             };
 
             let mut cfg = test_splice_cfg();
@@ -8719,6 +9572,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: master_dur_s as f32,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
 
         let mut cfg = test_splice_cfg();
@@ -8885,6 +9739,7 @@ mod tests {
                     next_anchor_start_s: next_center_s - 4.0,
                     next_anchor_window_s: 8.0, // center = next_center_s
                 }],
+                donor_intro_end_master_s: None,
             };
 
             let (lo, hi) = snap_search_bounds(&map, 0, 30.0);
@@ -8963,6 +9818,7 @@ mod tests {
                 next_anchor_start_s: 17.0,
                 next_anchor_window_s: 8.0, // center 21.0 -> hi = 20.5
             }],
+            donor_intro_end_master_s: None,
         };
         let (neg_lo, neg_hi) = snap_search_bounds(&neg_map, 0, 30.0);
         assert!((neg_lo - 16.5).abs() < 1e-6);
@@ -9031,6 +9887,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: master_dur_s as f32,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
 
         let mut cfg = test_splice_cfg();
@@ -9151,6 +10008,7 @@ mod tests {
                 next_anchor_start_s: 23.0,
                 next_anchor_window_s: 25.0, // center 35.5
             }],
+            donor_intro_end_master_s: None,
         };
 
         let (lo, hi) = snap_search_bounds(&map, 0, 30.0);
@@ -9247,6 +10105,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: master_dur_s as f32,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
 
         let mut cfg = test_splice_cfg();
@@ -9381,6 +10240,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: dur_s as f32,
             boundary_guards: vec![],
+            donor_intro_end_master_s: None,
             suppressed_jumps: 0,
         };
 
@@ -9716,8 +10576,8 @@ mod tests {
             "short lead-in (-1.2s < 5.0s) must stay pure digital silence (never inject master audio)"
         );
 
-        // 2. Mid-episode negative gap (t = 600 s, delta_s = -8.0 s):
-        //    `detect_initial_master_recap_zone` MUST return None!
+        // 2. Mid-episode confirmed extra scene (t = 600 s, Delta_master - Delta_donor = 8.0 s >= 2.0 s):
+        //    Rule 3a authorizes Master audio fill; whereas a short gap (< 2.0 s) stays silence.
         let mid_segs = vec![
             AdjSegment {
                 master_start_s: 0.0,
@@ -9760,10 +10620,61 @@ mod tests {
             (1200.0 * sr as f64) as i64,
             sr as f64,
             &cfg,
-        );
+        )
+        .expect("confirmed mid-episode 8.0s extra scene must be authorized by Rule 3a");
+        assert_eq!(mid_zone.reason, "extended_scene_gap");
         assert!(
-            mid_zone.is_none(),
-            "mid-episode negative gap at t=600s (delta=-8s) must NEVER trigger master recap fill"
+            ((mid_zone.gap_end_frame - mid_zone.gap_start_frame) as f64 / sr as f64 - 8.0).abs()
+                < 0.05
+        );
+
+        // Short mid-episode gap (< 2.0 s) must NEVER trigger master fill (stays silence).
+        let short_mid_segs = vec![
+            AdjSegment {
+                master_start_s: 0.0,
+                master_end_s: 599.0,
+                donor_offset_s: 0.0,
+            },
+            AdjSegment {
+                master_start_s: 600.2,
+                master_end_s: 1200.0,
+                donor_offset_s: -1.2,
+            },
+        ];
+        let short_mid_frames = vec![
+            SegFrames {
+                m_start: 0,
+                m_end: (599.0 * sr as f64) as i64,
+                donor_start: 0,
+                seg_len: (599.0 * sr as f64) as usize,
+                fade_in_frames: 0,
+                fade_out_frames: 160,
+                fade_in_hann: false,
+                fade_out_hann: false,
+            },
+            SegFrames {
+                m_start: (600.2 * sr as f64) as i64,
+                m_end: (1200.0 * sr as f64) as i64,
+                donor_start: (599.0 * sr as f64) as i64,
+                seg_len: (599.8 * sr as f64) as usize,
+                fade_in_frames: 160,
+                fade_out_frames: 0,
+                fade_in_hann: false,
+                fade_out_hann: false,
+            },
+        ];
+        assert!(
+            detect_initial_master_recap_zone(
+                &short_mid_segs,
+                &short_mid_frames,
+                (1200.0 * sr as f64) as usize,
+                0,
+                (1200.0 * sr as f64) as i64,
+                sr as f64,
+                &cfg,
+            )
+            .is_none(),
+            "short mid-episode gap (1.2s < 2.0s) must stay silence"
         );
 
         // 3. Case B: short 4.0 s shared opening + 6.0 s exclusive recap [4.0..10.0s]
@@ -10046,6 +10957,7 @@ mod tests {
             map.master_duration_s as f64,
             map.valid_master_start_s as f64,
             map.valid_master_end_s as f64,
+            map.donor_intro_end_master_s,
             xfade_s,
             &cfg_wav,
             1,
@@ -10212,6 +11124,7 @@ mod tests {
                 valid_master_start_s: valid_start,
                 valid_master_end_s: valid_end,
                 boundary_guards: Vec::new(),
+                donor_intro_end_master_s: None,
             }
         };
 
@@ -10837,6 +11750,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: 10.5,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
         let master_silences = vec![
             SilenceInterval { start_s: 2.7, end_s: 3.3 },
@@ -10908,6 +11822,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: 12.5,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
         let master_silences = vec![
             SilenceInterval { start_s: 3.2, end_s: 4.8 },
@@ -11018,6 +11933,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: 13.0,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
         let empty_master_silences: Vec<SilenceInterval> = Vec::new();
         let mut cfg = test_splice_cfg();
@@ -11119,6 +12035,7 @@ mod tests {
             valid_master_start_s: 5.5,
             valid_master_end_s: 13.5,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
         let master_silences = vec![
             SilenceInterval { start_s: 11.0, end_s: 12.1 },
@@ -11215,6 +12132,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: 9.0,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
         let master_silences = vec![
             SilenceInterval { start_s: 5.5, end_s: 6.5 },
@@ -11344,9 +12262,8 @@ mod tests {
             }
         }
 
-        // 2. Test automatic safe fallback when an `OffsetMap` has a genuine reverse scene jump
-        //    exceeding the 16 MiB lookback ceiling (e.g. Director's Cut where a scene collapse
-        //    jumps backward 30 s on 5.1 F32Le = ~33 MiB > 16 MiB).
+        // 2. Verify that a Director's Cut reverse scene jump ALWAYS streams directly via
+        //    `.mka` re-seek with a strict `< 2 MiB` ring buffer and ZERO `.wav` disk fallback!
         let reverse_map = OffsetMap {
             segments: vec![
                 Segment { master_start_s: 0.0, master_end_s: 100.0, donor_offset_s: 300.0 },
@@ -11360,6 +12277,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: 300.0,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
         let plan = assess_multi_segment_streaming(
             &reverse_map,
@@ -11370,42 +12288,267 @@ mod tests {
             &cfg,
         );
         assert!(
-            !plan.can_stream,
-            "Director's Cut 30s backward jump on 5.1 F32Le must trigger safe fallback, got {plan:?}"
+            plan.can_stream,
+            "Director's Cut backward jump must stream directly via .mka re-seek, got {plan:?}"
         );
         assert!(
-            plan.max_lookback_bytes > MAX_DONOR_WINDOW_BYTES,
-            "max_lookback_bytes ({}) should exceed 16 MiB",
-            plan.max_lookback_bytes
+            plan.window_bytes < 2 * 1024 * 1024,
+            "re-seekable ring buffer ({}) must stay strictly < 2 MiB",
+            plan.window_bytes
         );
-        assert!(plan.fallback_reason.is_some());
+        assert!(plan.fallback_reason.is_none());
 
-        // Calling `apply_to_dubs_multi_segment_pipe_with_pcm` must return `DonorWindowExceeded`
-        // cleanly so `run_pipeline` automatically materializes the local WAV fallback.
-        let dummy_mka = dir.path().join("donor_dub_opus.mka");
-        let err = apply_to_dubs_multi_segment_pipe_with_pcm(
+        // Exercise a real backward jump on an actual `.mka` file: seg 0 reads donor [6..10s],
+        // seg 1 jumps backward to donor [1..5s], verifying zero `.wav` files and clean completion!
+        let back_mka = dir.path().join("reverse_jump_donor.mka");
+        let st = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&src_wav)
+            .args(["-c:a", "libopus", "-b:a", "128k", "-f", "matroska"])
+            .arg(&back_mka)
+            .status()
+            .expect("encode reverse jump mka");
+        assert!(st.success());
+        let back_work = dir.path().join("reverse_work");
+        std::fs::create_dir_all(&back_work).unwrap();
+        let back_map = OffsetMap {
+            segments: vec![
+                Segment { master_start_s: 0.0, master_end_s: 4.0, donor_offset_s: 6.0 },
+                Segment { master_start_s: 4.0, master_end_s: 8.0, donor_offset_s: -3.0 },
+            ],
+            master_duration_s: 8.0,
+            anchor_count: 20,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 8.0,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+        };
+        let mut back_cfg = cfg.clone();
+        back_cfg.fill_recap_from_master = false;
+        back_cfg.direct_encode = Some(DirectEncodeConfig {
+            codec: crate::cli::DubCodec::Opus,
+            bitrate_override_kbps: Some(128),
+            opus_complexity: 0,
+            audio_filter: None,
+        });
+        let back_synced = apply_to_dubs_multi_segment_pipe_with_pcm(
             &[DirectPipeDubTrack {
                 donor_index: 2,
-                source_path: dummy_mka,
+                source_path: back_mka,
                 stream_index: 0,
-                sample_rate: 48_000,
-                channels: 6,
+                sample_rate: sr,
+                channels,
                 remove_source_after: false,
             }],
-            &reverse_map,
+            &back_map,
             &[],
-            dir.path(),
-            &cfg,
-            DubPcmFormat::F32Le,
+            &back_work,
+            &back_cfg,
+            DubPcmFormat::S16Le,
             None,
             false,
             Some(2),
             &NullReporter,
         )
-        .expect_err("reverse jump > 16 MiB must return DonorWindowExceeded");
+        .expect("backward jump on .mka must succeed via direct re-seek without .wav fallback");
+        assert_eq!(back_synced.len(), 1);
+        assert!(back_synced[0].wav.exists());
+        for entry in std::fs::read_dir(&back_work).unwrap() {
+            let p = entry.unwrap().path();
+            assert_ne!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("wav"),
+                "zero .wav files may be created during multi-segment re-seek: {}",
+                p.display()
+            );
+        }
+    }
+
+    /// Part 2 strict dubbing-priority lock + all 3 objective master-fill rules:
+    /// 1. Continuous same-offset segment (even with silent/action/low-corr middle)
+    ///    keeps 100% dubbing untouched (0.0 s master fill).
+    /// 2. Rule 1 (`donor_time < 0`) + Rule 2 (incompatible donor opening intro `<= 30 s`
+    ///    with positive evidence vs `None` preserving dubbing from `donor_time = 0`).
+    /// 3. Rule 3b (post-EOF tail overrun `>= 2.0 s` fills from master; `< 2.0 s` stays silence).
+    #[test]
+    fn strict_dubbing_priority_and_three_objective_master_fill_rules() {
+        if !std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 16_000u32;
+        let channels = 2usize;
+
+        // Distinct 500 Hz master audio (14 s).
+        let master_dur_s = 14.0_f64;
+        let master_frames = (master_dur_s * sr as f64).round() as usize;
+        let mut master_pcm = Vec::with_capacity(master_frames * channels);
+        for f in 0..master_frames {
+            let t = f as f32 / sr as f32;
+            master_pcm.push((2.0 * std::f32::consts::PI * 500.0 * t).sin() * 0.5);
+            master_pcm.push((2.0 * std::f32::consts::PI * 550.0 * t).cos() * 0.4);
+        }
+        let master_path = dir.path().join("master_rules.wav");
+        wav::write_interleaved_f32(&master_path, &master_pcm, &float_spec(channels as u16, sr))
+            .expect("write master wav");
+
+        // Distinct 180 Hz donor dub (10 s, with a quiet/uncorrelated middle [4..7s]).
+        let donor_dur_s = 10.0_f64;
+        let donor_frames = (donor_dur_s * sr as f64).round() as usize;
+        let mut donor_pcm = Vec::with_capacity(donor_frames * channels);
+        for f in 0..donor_frames {
+            let t = f as f32 / sr as f32;
+            let amp = if (4.0..7.0).contains(&t) { 0.02 } else { 0.35 };
+            donor_pcm.push((2.0 * std::f32::consts::PI * 180.0 * t).sin() * amp);
+            donor_pcm.push((2.0 * std::f32::consts::PI * 210.0 * t).cos() * amp);
+        }
+
+        let mut cfg = test_splice_cfg();
+        cfg.smooth_gaps = false;
+        cfg.fill_recap_from_master = true;
+        cfg.keep_tail = true;
+        cfg.master_recap_source = Some(MasterRecapSource {
+            master_file: master_path,
+            master_anchor_track: 0,
+        });
+
+        // A. Continuous segment (offset 0.0s, duration 10.0s <= donor 10.0s):
+        //    ZERO master audio fill; 100% dubbing untouched (including quiet [4..7s]!).
+        let seg_cont = vec![AdjSegment {
+            master_start_s: 0.0,
+            master_end_s: 10.0,
+            donor_offset_s: 0.0,
+        }];
+        let (out_cont, filled_cont) = render_via_stream_with_recap_filled(
+            &donor_pcm,
+            channels as u16,
+            sr,
+            &seg_cont,
+            10.0,
+            0.0,
+            10.0,
+            0.010,
+            &cfg,
+        );
+        assert_eq!(filled_cont, 0.0, "continuous segment must NEVER replace dubbing");
+        let mid_start = 5 * sr as usize * channels;
+        let mid_end = 6 * sr as usize * channels;
+        let max_diff: f32 = out_cont[mid_start..mid_end]
+            .iter()
+            .zip(donor_pcm[mid_start..mid_end].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff < 1e-5, "dubbing in quiet/low-corr middle must remain bit-identical");
+
+        // B. Rule 3b: post-EOF overrun of 4.0 s (`master=14.0s`, `donor=10.0s`, `offset=0.0s`):
+        //    MUST fill `[10.0..14.0s]` with master audio (`filled >= 3.9 s`) while keeping `[0..10s]` dubbing!
+        let seg_eof = vec![AdjSegment {
+            master_start_s: 0.0,
+            master_end_s: 14.0,
+            donor_offset_s: 0.0,
+        }];
+        let (out_eof, filled_eof) = render_via_stream_with_recap_filled(
+            &donor_pcm,
+            channels as u16,
+            sr,
+            &seg_eof,
+            14.0,
+            0.0,
+            10.0,
+            0.010,
+            &cfg,
+        );
         assert!(
-            matches!(err, DubsyncError::DonorWindowExceeded { .. }),
-            "expected DonorWindowExceeded, got {err:?}"
+            filled_eof >= 3.9,
+            "4.0s post-EOF tail overrun must fill from master (got {filled_eof:.3}s)"
+        );
+        let slice_rms = |s: &[f32]| -> f32 {
+            let ms = s.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / s.len().max(1) as f64;
+            ms.sqrt() as f32
+        };
+        let tail_rms = slice_rms(&out_eof[11 * sr as usize * channels..13 * sr as usize * channels]);
+        assert!(
+            tail_rms > 0.20,
+            "post-EOF tail [11..13s] must carry original master audio (rms={tail_rms:.4})"
+        );
+
+        // C. Post-EOF overrun < 2.0 s (`master=11.0s`, `donor=10.0s`): MUST stay pure silence!
+        let seg_short_eof = vec![AdjSegment {
+            master_start_s: 0.0,
+            master_end_s: 11.0,
+            donor_offset_s: 0.0,
+        }];
+        let (out_short_eof, filled_short_eof) = render_via_stream_with_recap_filled(
+            &donor_pcm,
+            channels as u16,
+            sr,
+            &seg_short_eof,
+            11.0,
+            0.0,
+            10.0,
+            0.010,
+            &cfg,
+        );
+        assert_eq!(filled_short_eof, 0.0, "post-EOF overrun < 2.0s must NOT fill from master");
+        let short_tail_rms =
+            slice_rms(&out_short_eof[(10.2 * sr as f64) as usize * channels..]);
+        assert!(short_tail_rms < 1e-6, "short post-EOF tail must remain silence");
+
+        // D. Rule 2: donor intro border (`offset = -3.0s`, `donor_intro_end_master_s = Some(5.5)`):
+        //    zone extends from 0..5.5s with reason `donor_prestart_and_incompatible_intro`;
+        //    with `None`, zone stops at `3.0s` (`donor_time = 0`) preserving dubbing!
+        let seg_intro = vec![AdjSegment {
+            master_start_s: 0.0,
+            master_end_s: 12.0,
+            donor_offset_s: -3.0,
+        }];
+        let sf_intro = vec![SegFrames {
+            m_start: 0,
+            m_end: (12.0 * sr as f64) as i64,
+            donor_start: (-3.0 * sr as f64) as i64,
+            seg_len: (12.0 * sr as f64) as usize,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            fade_in_hann: false,
+            fade_out_hann: false,
+        }];
+        let z_with_intro = detect_opening_master_fill_zone(
+            &seg_intro,
+            &sf_intro,
+            (12.0 * sr as f64) as usize,
+            (5.5 * sr as f64) as i64,
+            Some(5.5),
+            sr as f64,
+            &cfg,
+        )
+        .expect("opening with incompatible donor intro must authorize master fill");
+        assert_eq!(z_with_intro.reason, "donor_pre_start+donor_intro_incompatible");
+        assert!(
+            (z_with_intro.gap_end_frame as f64 / sr as f64 - 5.5).abs() < 0.02,
+            "incompatible intro must extend fill to 5.5s"
+        );
+
+        let z_no_intro = detect_opening_master_fill_zone(
+            &seg_intro,
+            &sf_intro,
+            (12.0 * sr as f64) as usize,
+            (5.5 * sr as f64) as i64,
+            None,
+            sr as f64,
+            &cfg,
+        )
+        .expect("pre-start alone must still authorize 0..3.0s");
+        assert_eq!(z_no_intro.reason, "donor_pre_start");
+        assert!(
+            (z_no_intro.gap_end_frame as f64 / sr as f64 - 3.0).abs() < 0.02,
+            "without Rule 2 evidence, fill must stop at donor_time=0 (3.0s) to preserve dubbing"
         );
     }
 }

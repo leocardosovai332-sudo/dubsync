@@ -2175,6 +2175,550 @@ impl Drop for PipeAudioEncoder {
     }
 }
 
+/// Bounded `-thread_queue_size` used by the single-pass fused `[6-7/7]` muxer
+/// so video packets from the master MKV never accumulate unboundedly in RAM
+/// while `libopus` / audio encoding runs in lockstep.
+pub const FUSED_MUX_THREAD_QUEUE_SIZE: u32 = 64;
+
+/// Bounded `-max_interleave_delta` (2 s in microseconds) for the single-pass
+/// fused `[6-7/7]` muxer to prevent video packet buffering spikes in RAM.
+pub const FUSED_MUX_MAX_INTERLEAVE_DELTA_US: u64 = 2_000_000;
+
+/// Configuration for the single-pass fused `[6-7/7]` splice + encode + MKV muxer.
+#[derive(Debug, Clone)]
+pub struct FusedMuxConfig {
+    pub master_file: PathBuf,
+    pub master_anchor_track: Option<u32>,
+    pub master_anchor_lang: Option<String>,
+    pub donor_index: u32,
+    pub dub_language: Option<String>,
+    pub dub_title: Option<String>,
+    pub output_file: PathBuf,
+    pub dub_codec: DubCodec,
+    pub bitrate_kbps: Option<u32>,
+    pub opus_complexity: u8,
+    pub audio_filter: Option<String>,
+    pub keep_master_subs: bool,
+    pub donor_synced_subs: Vec<DonorSyncedSub>,
+}
+
+/// Build the FFmpeg argument vector for single-pass fused `[6-7/7]` encoding +
+/// final MKV remux. Preserves the exact stream mapping, codecs, titles,
+/// languages, dispositions, chapters, metadata, and attachments of
+/// [`build_remux_args`] while keeping muxer RAM strictly bounded.
+pub(crate) fn build_fused_mux_args(
+    cfg: &FusedMuxConfig,
+    sample_rate: u32,
+    channels: u16,
+    master_sub_count: usize,
+    output_target: &Path,
+    tq: ThreadQueueSupport,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    let sample_format = PipeSampleFormat::for_codec(cfg.dub_codec);
+    let tq_str = FUSED_MUX_THREAD_QUEUE_SIZE.to_string();
+
+    for a in ["-hide_banner", "-loglevel", "error", "-y"] {
+        push(&mut args, a);
+    }
+
+    // Input 0: master MKV (bounded thread_queue_size when supported so video
+    // demux never reads far ahead of the live audio encoder).
+    if tq.input {
+        push(&mut args, "-thread_queue_size");
+        push(&mut args, &tq_str);
+    }
+    push(&mut args, "-i");
+    args.push(cfg.master_file.as_os_str().to_os_string());
+
+    // Input 1: synchronized raw interleaved PCM arriving via pipe:0.
+    if tq.input {
+        push(&mut args, "-thread_queue_size");
+        push(&mut args, &tq_str);
+    }
+    push(&mut args, "-f");
+    push(&mut args, sample_format.ffmpeg_format());
+    push(&mut args, "-ar");
+    push(&mut args, &sample_rate.to_string());
+    if cfg.dub_codec == DubCodec::Opus {
+        if let Some(layout) = opus_input_channel_layout(channels) {
+            push(&mut args, "-ch_layout");
+            push(&mut args, layout);
+        } else {
+            push(&mut args, "-ac");
+            push(&mut args, &channels.to_string());
+        }
+    } else {
+        push(&mut args, "-ac");
+        push(&mut args, &channels.to_string());
+    }
+    push(&mut args, "-i");
+    push(&mut args, "pipe:0");
+
+    // Inputs 2..: shifted donor subtitles (SRT), identical to build_remux_args.
+    for sub in &cfg.donor_synced_subs {
+        push(&mut args, "-i");
+        args.push(sub.srt_path.as_os_str().to_os_string());
+    }
+    let donor_subs_first_input = 2usize;
+
+    // Stream layout: master video, optional master anchor, synced dub (input 1),
+    // master subtitles, donor synced subtitles, attachments, metadata, chapters.
+    push(&mut args, "-map");
+    push(&mut args, "0:v");
+    let master_anchor_present = cfg.master_anchor_track.is_some();
+    if let Some(t) = cfg.master_anchor_track {
+        push(&mut args, "-map");
+        push(&mut args, &format!("0:{t}"));
+    }
+    push(&mut args, "-map");
+    push(&mut args, "1:a");
+    if cfg.keep_master_subs && master_sub_count > 0 {
+        push(&mut args, "-map");
+        push(&mut args, "0:s");
+    }
+    for i in 0..cfg.donor_synced_subs.len() {
+        push(&mut args, "-map");
+        push(&mut args, &format!("{}:0", donor_subs_first_input + i));
+    }
+    push(&mut args, "-map");
+    push(&mut args, "0:t?");
+    push(&mut args, "-map_metadata");
+    push(&mut args, "0");
+    push(&mut args, "-map_chapters");
+    push(&mut args, "0");
+
+    // Codecs.
+    push(&mut args, "-c:v");
+    push(&mut args, "copy");
+    let synced_idx = if master_anchor_present {
+        push(&mut args, "-c:a:0");
+        push(&mut args, "copy");
+        1usize
+    } else {
+        0usize
+    };
+
+    if let Some(af) = cfg.audio_filter.as_deref() {
+        if !af.is_empty() {
+            push(&mut args, &format!("-filter:a:{synced_idx}"));
+            push(&mut args, af);
+        }
+    }
+
+    push(&mut args, &format!("-c:a:{synced_idx}"));
+    push(&mut args, cfg.dub_codec.ffmpeg_name());
+    if let Some(kbps) = cfg.bitrate_kbps {
+        push(&mut args, &format!("-b:a:{synced_idx}"));
+        push(&mut args, &format!("{kbps}k"));
+    }
+    if cfg.dub_codec == DubCodec::Opus {
+        let complexity = cfg.opus_complexity.min(10).to_string();
+        let mapping_family = if channels <= 2 { "0" } else { "1" };
+        push(&mut args, &format!("-vbr:a:{synced_idx}"));
+        push(&mut args, "on");
+        push(&mut args, &format!("-compression_level:a:{synced_idx}"));
+        push(&mut args, &complexity);
+        push(&mut args, &format!("-frame_duration:a:{synced_idx}"));
+        push(&mut args, "60");
+        push(&mut args, &format!("-application:a:{synced_idx}"));
+        push(&mut args, "audio");
+        push(&mut args, &format!("-mapping_family:a:{synced_idx}"));
+        push(&mut args, mapping_family);
+        if !opus_is_native_sample_rate(sample_rate) {
+            push(&mut args, &format!("-ar:a:{synced_idx}"));
+            push(&mut args, "48000");
+        }
+    }
+
+    let total_subs = master_sub_count + cfg.donor_synced_subs.len();
+    for n in 0..total_subs {
+        push(&mut args, &format!("-c:s:{n}"));
+        push(&mut args, "copy");
+    }
+    push(&mut args, "-c:t");
+    push(&mut args, "copy");
+
+    // Metadata & dispositions (bit-exact parity with build_remux_args).
+    if master_anchor_present {
+        if let Some(lang) = cfg.master_anchor_lang.as_deref() {
+            push(&mut args, "-metadata:s:a:0");
+            push(&mut args, &format!("language={lang}"));
+        }
+        push(&mut args, "-disposition:a:0");
+        push(&mut args, "default");
+    }
+
+    if let Some(lang) = cfg.dub_language.as_deref() {
+        push(&mut args, &format!("-metadata:s:a:{synced_idx}"));
+        push(&mut args, &format!("language={lang}"));
+    }
+    let title = cfg
+        .dub_title
+        .clone()
+        .unwrap_or_else(|| format!("dubsync (track #{})", cfg.donor_index));
+    push(&mut args, &format!("-metadata:s:a:{synced_idx}"));
+    push(&mut args, &format!("title={title}"));
+    let dub_disposition = if !master_anchor_present {
+        "default"
+    } else {
+        "0"
+    };
+    push(&mut args, &format!("-disposition:a:{synced_idx}"));
+    push(&mut args, dub_disposition);
+
+    for (i, sub) in cfg.donor_synced_subs.iter().enumerate() {
+        let n = master_sub_count + i;
+        if let Some(lang) = &sub.language {
+            push(&mut args, &format!("-metadata:s:s:{n}"));
+            push(&mut args, &format!("language={lang}"));
+        }
+        if let Some(title) = &sub.title {
+            push(&mut args, &format!("-metadata:s:s:{n}"));
+            push(&mut args, &format!("title={title}"));
+        }
+        let mut flags: Vec<&str> = Vec::new();
+        if sub.forced {
+            flags.push("forced");
+        }
+        if sub.default {
+            flags.push("default");
+        }
+        let disposition = if flags.is_empty() {
+            "0".to_string()
+        } else {
+            flags.join("+")
+        };
+        push(&mut args, &format!("-disposition:s:{n}"));
+        push(&mut args, &disposition);
+    }
+
+    // Strict muxer RAM controls: bound interleave queue and output thread queue.
+    push(&mut args, "-max_interleave_delta");
+    push(&mut args, &FUSED_MUX_MAX_INTERLEAVE_DELTA_US.to_string());
+    if tq.output {
+        push(&mut args, "-thread_queue_size");
+        push(&mut args, &tq_str);
+    }
+
+    push(&mut args, "-f");
+    push(&mut args, "matroska");
+    args.push(output_target.as_os_str().to_os_string());
+    args
+}
+
+/// Single-pass fused `[6-7/7]` FFmpeg encoder + MKV muxer implementing
+/// [`PcmBlockSink`]. Streams synchronized raw PCM via `pipe:0` while copying
+/// master video, original audio, subtitles, chapters, and attachments straight
+/// into a `.part.mkv` staging file committed atomically on exit 0.
+pub struct PipeFusedMuxEncoder {
+    child: Option<Child>,
+    stdin: Option<BufWriter<ChildStdin>>,
+    stderr_thread: Option<std::thread::JoinHandle<String>>,
+    staging: Option<StagingFileGuard>,
+    output_file: PathBuf,
+    channels: u64,
+    sample_format: PipeSampleFormat,
+    byte_buf: Vec<u8>,
+}
+
+impl PipeFusedMuxEncoder {
+    /// Spawn a single-pass fused FFmpeg process encoding `pipe:0` PCM directly
+    /// into the final MKV alongside the stream-copied master streams.
+    pub fn spawn(cfg: &FusedMuxConfig, sample_rate: u32, channels: u16) -> Result<Self> {
+        if let Some(parent) = cfg.output_file.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let master_sub_count = if cfg.keep_master_subs {
+            crate::ffprobe::list_subtitle_streams(&cfg.master_file)?.len()
+        } else {
+            0
+        };
+        let staging = StagingFileGuard::new(remux_staging_path(&cfg.output_file));
+        let tq = thread_queue_support();
+        let sample_format = PipeSampleFormat::for_codec(cfg.dub_codec);
+        let args = build_fused_mux_args(
+            cfg,
+            sample_rate,
+            channels,
+            master_sub_count,
+            staging.path(),
+            tq,
+        );
+
+        let mut cmd = crate::binpath::ffmpeg_command();
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        tracing::info!(
+            codec = cfg.dub_codec.ffmpeg_name(),
+            pipe_fmt = sample_format.ffmpeg_format(),
+            bitrate_kbps = ?cfg.bitrate_kbps,
+            opus_complexity = if cfg.dub_codec == DubCodec::Opus { Some(cfg.opus_complexity.min(10)) } else { None },
+            sample_rate,
+            channels,
+            out = %cfg.output_file.display(),
+            "spawning single-pass fused [6-7/7] encoder + MKV muxer"
+        );
+
+        let mut child = cmd.spawn()?;
+        let child_stdin = child.stdin.take().ok_or_else(|| DubsyncError::FfmpegFailed {
+            stderr: "failed to capture ffmpeg fused-mux stdin pipe".into(),
+        })?;
+        let stderr_thread = child.stderr.take().map(|mut stderr| {
+            std::thread::Builder::new()
+                .name("dubsync-ffmpeg-fused-stderr".into())
+                .spawn(move || {
+                    let mut buf = String::new();
+                    let _ = stderr.read_to_string(&mut buf);
+                    buf
+                })
+                .expect("spawn ffmpeg fused-mux stderr drain thread")
+        });
+
+        Ok(Self {
+            child: Some(child),
+            stdin: Some(BufWriter::with_capacity(PIPE_ENCODER_BUF_BYTES, child_stdin)),
+            stderr_thread,
+            staging: Some(staging),
+            output_file: cfg.output_file.clone(),
+            channels: channels as u64,
+            sample_format,
+            byte_buf: vec![0u8; PIPE_BATCH_BYTES],
+        })
+    }
+
+    fn handle_write_error(&mut self, io_err: std::io::Error) -> DubsyncError {
+        drop(self.stdin.take());
+        let mut stderr_text = String::new();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            if let Ok(s) = handle.join() {
+                stderr_text = s;
+            }
+        }
+        // Remove partial staging file immediately now that child has exited.
+        drop(self.staging.take());
+        if !stderr_text.trim().is_empty() {
+            DubsyncError::FfmpegFailed {
+                stderr: stderr_text,
+            }
+        } else {
+            io_err.into()
+        }
+    }
+
+    fn write_all_checked(&mut self, bytes: &[u8]) -> Result<()> {
+        let res = match self.stdin.as_mut() {
+            Some(w) => w.write_all(bytes),
+            None => {
+                return Err(DubsyncError::FfmpegFailed {
+                    stderr: "fused mux encoder stdin already closed".into(),
+                });
+            }
+        };
+        if let Err(io_err) = res {
+            return Err(self.handle_write_error(io_err));
+        }
+        Ok(())
+    }
+}
+
+impl PcmBlockSink for PipeFusedMuxEncoder {
+    fn write_raw_le_f32_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        debug_assert_eq!(bytes.len() % 4, 0);
+        match self.sample_format {
+            PipeSampleFormat::F32Le => self.write_all_checked(bytes),
+            PipeSampleFormat::S16Le => {
+                for in_chunk in bytes.chunks(PIPE_BATCH_S16_SAMPLES * 4) {
+                    let n_samples = in_chunk.len() / 4;
+                    let out_bytes = n_samples * 2;
+                    for (dst, src) in self.byte_buf[..out_bytes]
+                        .chunks_exact_mut(2)
+                        .zip(in_chunk.chunks_exact(4))
+                    {
+                        let s = f32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+                        dst.copy_from_slice(&f32_to_i16_le(s));
+                    }
+                    let res = match self.stdin.as_mut() {
+                        Some(w) => w.write_all(&self.byte_buf[..out_bytes]),
+                        None => {
+                            return Err(DubsyncError::FfmpegFailed {
+                                stderr: "fused mux encoder stdin already closed".into(),
+                            });
+                        }
+                    };
+                    if let Err(io_err) = res {
+                        return Err(self.handle_write_error(io_err));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn write_raw_s16le_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        debug_assert_eq!(bytes.len() % 2, 0);
+        match self.sample_format {
+            PipeSampleFormat::S16Le => self.write_all_checked(bytes),
+            PipeSampleFormat::F32Le => {
+                const INV_I16: f32 = 1.0 / 32_768.0;
+                for in_chunk in bytes.chunks(PIPE_BATCH_F32_SAMPLES * 2) {
+                    let n_samples = in_chunk.len() / 2;
+                    let out_bytes = n_samples * 4;
+                    for (dst, src) in self.byte_buf[..out_bytes]
+                        .chunks_exact_mut(4)
+                        .zip(in_chunk.chunks_exact(2))
+                    {
+                        let s = i16::from_le_bytes([src[0], src[1]]) as f32 * INV_I16;
+                        dst.copy_from_slice(&s.to_le_bytes());
+                    }
+                    let res = match self.stdin.as_mut() {
+                        Some(w) => w.write_all(&self.byte_buf[..out_bytes]),
+                        None => {
+                            return Err(DubsyncError::FfmpegFailed {
+                                stderr: "fused mux encoder stdin already closed".into(),
+                            });
+                        }
+                    };
+                    if let Err(io_err) = res {
+                        return Err(self.handle_write_error(io_err));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn write_samples(&mut self, samples: &[f32]) -> Result<()> {
+        match self.sample_format {
+            PipeSampleFormat::F32Le => {
+                for chunk in samples.chunks(PIPE_BATCH_F32_SAMPLES) {
+                    let n_bytes = chunk.len() * 4;
+                    for (dst, &s) in self.byte_buf[..n_bytes]
+                        .chunks_exact_mut(4)
+                        .zip(chunk.iter())
+                    {
+                        dst.copy_from_slice(&s.to_le_bytes());
+                    }
+                    let res = match self.stdin.as_mut() {
+                        Some(w) => w.write_all(&self.byte_buf[..n_bytes]),
+                        None => {
+                            return Err(DubsyncError::FfmpegFailed {
+                                stderr: "fused mux encoder stdin already closed".into(),
+                            });
+                        }
+                    };
+                    if let Err(io_err) = res {
+                        return Err(self.handle_write_error(io_err));
+                    }
+                }
+            }
+            PipeSampleFormat::S16Le => {
+                for chunk in samples.chunks(PIPE_BATCH_S16_SAMPLES) {
+                    let n_bytes = chunk.len() * 2;
+                    for (dst, &s) in self.byte_buf[..n_bytes]
+                        .chunks_exact_mut(2)
+                        .zip(chunk.iter())
+                    {
+                        dst.copy_from_slice(&f32_to_i16_le(s));
+                    }
+                    let res = match self.stdin.as_mut() {
+                        Some(w) => w.write_all(&self.byte_buf[..n_bytes]),
+                        None => {
+                            return Err(DubsyncError::FfmpegFailed {
+                                stderr: "fused mux encoder stdin already closed".into(),
+                            });
+                        }
+                    };
+                    if let Err(io_err) = res {
+                        return Err(self.handle_write_error(io_err));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_silence_frames(&mut self, frame_count: usize) -> Result<()> {
+        static ZEROS: [u8; PIPE_BATCH_BYTES] = [0u8; PIPE_BATCH_BYTES];
+        let mut remaining_bytes = (frame_count as u64)
+            .saturating_mul(self.channels)
+            .saturating_mul(self.sample_format.bytes_per_sample());
+        while remaining_bytes > 0 {
+            let chunk = (ZEROS.len() as u64).min(remaining_bytes) as usize;
+            self.write_all_checked(&ZEROS[..chunk])?;
+            remaining_bytes -= chunk as u64;
+        }
+        Ok(())
+    }
+
+    fn finalize(mut self) -> Result<()> {
+        let flush_res = if let Some(mut w) = self.stdin.take() {
+            let r = w.flush();
+            drop(w);
+            r
+        } else {
+            Ok(())
+        };
+
+        let status = match self.child.take() {
+            Some(mut child) => child.wait()?,
+            None => {
+                return Err(DubsyncError::FfmpegFailed {
+                    stderr: "fused mux encoder child already waited".into(),
+                });
+            }
+        };
+        let stderr_text = self
+            .stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        if !status.success() {
+            drop(self.staging.take());
+            return Err(DubsyncError::FfmpegFailed {
+                stderr: if stderr_text.trim().is_empty() {
+                    format!("ffmpeg fused mux exited with status {status}")
+                } else {
+                    stderr_text
+                },
+            });
+        }
+        if let Err(e) = flush_res {
+            drop(self.staging.take());
+            return Err(e.into());
+        }
+        if let Some(staging) = self.staging.take() {
+            staging.commit(&self.output_file)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PipeFusedMuxEncoder {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+        // Remove partial `.part.mkv` AFTER FFmpeg has exited.
+        drop(self.staging.take());
+    }
+}
+
 /// Chunk size (64 KiB) used when streaming initial Master recap `s16le` audio
 /// directly from FFmpeg `pipe:1` into the output `PcmBlockSink`.
 pub const MASTER_RECAP_PIPE_BUF_BYTES: usize = 64 * 1024;
@@ -2200,18 +2744,37 @@ pub(crate) fn build_master_recap_pipe_args(
         push(&mut args, "-threads");
         push(&mut args, &n.to_string());
     }
-    push(&mut args, "-i");
-    args.push(master_file.as_os_str().to_os_string());
-    push(&mut args, "-map");
-    push(&mut args, &format!("0:{master_anchor_track}"));
-    for a in ["-vn", "-sn", "-dn"] {
-        push(&mut args, a);
-    }
-    if start_s > 1e-6 {
-        // Output-side accurate seek for short opening cold-opens (<= 35 s):
-        // guarantees sample-accurate alignment without MKV keyframe snapping.
+    if start_s > 10.0 {
+        // Hybrid fast+accurate seek for mid-episode scenes and post-EOF tails:
+        // seeks instantly near keyframe (`start_s - 5.0 s`), then decodes 5.0 s
+        // of warm-up with output-side `-ss` for sample-exact alignment.
+        let fast_ss = (start_s - 5.0).max(0.0);
+        let fine_ss = start_s - fast_ss;
         push(&mut args, "-ss");
-        push(&mut args, &format!("{start_s:.6}"));
+        push(&mut args, &format!("{fast_ss:.6}"));
+        push(&mut args, "-i");
+        args.push(master_file.as_os_str().to_os_string());
+        push(&mut args, "-map");
+        push(&mut args, &format!("0:{master_anchor_track}"));
+        for a in ["-vn", "-sn", "-dn"] {
+            push(&mut args, a);
+        }
+        push(&mut args, "-ss");
+        push(&mut args, &format!("{fine_ss:.6}"));
+    } else {
+        push(&mut args, "-i");
+        args.push(master_file.as_os_str().to_os_string());
+        push(&mut args, "-map");
+        push(&mut args, &format!("0:{master_anchor_track}"));
+        for a in ["-vn", "-sn", "-dn"] {
+            push(&mut args, a);
+        }
+        if start_s > 1e-6 {
+            // Output-side accurate seek for short opening cold-opens (<= 10 s):
+            // guarantees sample-accurate alignment without MKV keyframe snapping.
+            push(&mut args, "-ss");
+            push(&mut args, &format!("{start_s:.6}"));
+        }
     }
     // Slight +50 ms pad ensures codec packet boundaries never truncate the last
     // few frames; the Rust streaming consumer caps output to the exact frame count.
@@ -2383,10 +2946,25 @@ impl Drop for MasterRecapPipe {
 /// dub PCM directly from FFmpeg `pipe:1` into `[6/7]` with `O(1)` RAM.
 pub const DONOR_DUB_PIPE_BUF_BYTES: usize = 64 * 1024;
 
+/// Descriptor retained by [`DonorDubPipe`] so [`WindowedDonorPipe`] can close
+/// and re-open FFmpeg directly on `$TMPDIR/donor_dub_<track>.mka` with `-ss`
+/// pre-roll + exact sample discard whenever a segment jump moves backward or
+/// jumps far forward (`> 30 s`), eliminating any `.wav` fallback on disk.
+#[derive(Debug, Clone)]
+pub struct DonorPipeSpec {
+    pub source_path: PathBuf,
+    pub stream_index: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub pcm_format: DubPcmFormat,
+    pub audio_filter: Option<String>,
+    pub threads: Option<u32>,
+}
+
 /// Build the FFmpeg argument vector for sequential direct-pipe decoding of one
-/// donor dub track starting strictly from `t = 0` (NEVER passes container `-ss`,
-/// guaranteeing sample-exact frame counting in Rust) with optional FPS filter
+/// donor dub track starting strictly from `t = 0` with optional FPS filter
 /// matching the disk `RawS16Le`/`RawF32Le` extraction path bit-for-bit.
+#[cfg(test)]
 pub(crate) fn build_donor_dub_pipe_args(
     src: &Path,
     stream_index: u32,
@@ -2394,7 +2972,21 @@ pub(crate) fn build_donor_dub_pipe_args(
     audio_filter: Option<&str>,
     threads: Option<u32>,
 ) -> Vec<OsString> {
-    let mut args: Vec<OsString> = Vec::with_capacity(24);
+    build_donor_dub_pipe_args_with_seek(src, stream_index, dub_pcm, audio_filter, threads, None)
+}
+
+/// Same as [`build_donor_dub_pipe_args`], optionally passing an exact millisecond
+/// input `-ss` seek before `-i` for direct `.mka` re-seek (`max(0, target_s - 0.5s)`
+/// pre-roll + exact Rust sample discard).
+pub(crate) fn build_donor_dub_pipe_args_with_seek(
+    src: &Path,
+    stream_index: u32,
+    dub_pcm: DubPcmFormat,
+    audio_filter: Option<&str>,
+    threads: Option<u32>,
+    seek_ms: Option<u64>,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::with_capacity(28);
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
     for a in ["-nostdin", "-hide_banner", "-loglevel", "error"] {
         push(&mut args, a);
@@ -2403,9 +2995,14 @@ pub(crate) fn build_donor_dub_pipe_args(
         push(&mut args, "-threads");
         push(&mut args, &n.to_string());
     }
-    for a in ["-vn", "-sn", "-dn", "-i"] {
+    for a in ["-vn", "-sn", "-dn"] {
         push(&mut args, a);
     }
+    if let Some(ms) = seek_ms.filter(|&m| m > 0) {
+        push(&mut args, "-ss");
+        push(&mut args, &format!("{:.3}", ms as f64 / 1000.0));
+    }
+    push(&mut args, "-i");
     args.push(src.as_os_str().to_os_string());
     for a in ["-map", &format!("0:{stream_index}"), "-vn", "-sn", "-dn"] {
         push(&mut args, a);
@@ -2428,15 +3025,17 @@ pub(crate) fn build_donor_dub_pipe_args(
     args
 }
 
-/// Sequential local-pipe PCM reader for `[6/7]` Fast-Path (`Segments == 1`).
+/// Sequential local-pipe PCM reader for `[6/7]` Fast-Path (`Segments == 1`) and
+/// [`WindowedDonorPipe`] multi-segment re-seekable streaming.
 /// Streams raw interleaved PCM (`pcm_s16le` for Opus, `pcm_f32le` for other codecs)
-/// from `$TMPDIR/donor_dub_<track>.mka` starting strictly at `t = 0` in fixed `64 KiB`
-/// chunks with `O(1)` RAM (`<= 128 KiB` total pipe buffers) and a tiny release-after-read
-/// onset lookahead buffer (~4–12 KiB) for conditional `-48 dBFS` fade-in detection.
+/// from `$TMPDIR/donor_dub_<track>.mka` in fixed `64 KiB` chunks with `O(1)` RAM
+/// (`<= 128 KiB` total pipe buffers) and a tiny release-after-read onset lookahead
+/// buffer (~4–12 KiB) for conditional `-48 dBFS` fade-in detection.
 pub struct DonorDubPipe {
     child: Option<Child>,
     stdout: Option<BufReader<ChildStdout>>,
     stderr_thread: Option<std::thread::JoinHandle<String>>,
+    spec: DonorPipeSpec,
     sample_rate: u32,
     channels: usize,
     pcm_format: DubPcmFormat,
@@ -2456,6 +3055,29 @@ impl DonorDubPipe {
         audio_filter: Option<&str>,
         threads: Option<u32>,
     ) -> Result<Self> {
+        Self::spawn_with_seek(
+            src,
+            stream_index,
+            sample_rate,
+            channels,
+            pcm_format,
+            audio_filter,
+            threads,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_seek(
+        src: &Path,
+        stream_index: u32,
+        sample_rate: u32,
+        channels: u16,
+        pcm_format: DubPcmFormat,
+        audio_filter: Option<&str>,
+        threads: Option<u32>,
+        seek_ms: Option<u64>,
+    ) -> Result<Self> {
         let ch = channels as usize;
         let frame_bytes = ch.saturating_mul(pcm_format.bytes_per_sample());
         if frame_bytes == 0 || sample_rate == 0 {
@@ -2463,17 +3085,26 @@ impl DonorDubPipe {
                 stderr: "invalid audio format for donor dub pipe".into(),
             });
         }
-        let args = build_donor_dub_pipe_args(src, stream_index, pcm_format, audio_filter, threads);
-        tracing::info!(
-            src = %src.display(),
-            stream = stream_index,
-            sample_rate,
-            channels,
-            pcm = pcm_format.ffmpeg_codec(),
-            filter = ?audio_filter,
-            threads = ?threads,
-            "spawning local donor dub pipe (parallel decode -> encode)"
+        let args = build_donor_dub_pipe_args_with_seek(
+            src,
+            stream_index,
+            pcm_format,
+            audio_filter,
+            threads,
+            seek_ms,
         );
+        if seek_ms.is_none() {
+            tracing::info!(
+                src = %src.display(),
+                stream = stream_index,
+                sample_rate,
+                channels,
+                pcm = pcm_format.ffmpeg_codec(),
+                filter = ?audio_filter,
+                threads = ?threads,
+                "spawning local donor dub pipe (parallel decode -> encode)"
+            );
+        }
         let mut child = crate::binpath::ffmpeg_command()
             .args(&args)
             .stdin(Stdio::null())
@@ -2503,6 +3134,15 @@ impl DonorDubPipe {
             child: Some(child),
             stdout: Some(BufReader::with_capacity(DONOR_DUB_PIPE_BUF_BYTES, stdout)),
             stderr_thread,
+            spec: DonorPipeSpec {
+                source_path: src.to_path_buf(),
+                stream_index,
+                sample_rate,
+                channels,
+                pcm_format,
+                audio_filter: audio_filter.map(str::to_owned),
+                threads,
+            },
             sample_rate,
             channels: ch,
             pcm_format,
@@ -2511,6 +3151,10 @@ impl DonorDubPipe {
             lookahead_pos: 0,
             reached_eof: false,
         })
+    }
+
+    pub fn spec(&self) -> &DonorPipeSpec {
+        &self.spec
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -2741,25 +3385,67 @@ impl Drop for DonorDubPipe {
     }
 }
 
-/// Hard safety ceiling (`16 MiB`) for [`WindowedDonorPipe`]'s sliding PCM ring buffer
-/// per audio track. Tracks are processed sequentially in `[6/7]`, keeping peak RSS
-/// strictly bounded on RAM-constrained ARM64 / Termux devices.
+/// Legacy safety ceiling (`16 MiB`) kept as upper clamp for explicit callers.
 pub const MAX_DONOR_WINDOW_BYTES: usize = 16 * 1024 * 1024;
+
+/// Strict `< 2 MiB` (`1.5 MiB`) ring buffer ceiling used by re-seekable
+/// [`WindowedDonorPipe`] in multi-segment streaming, eliminating `.wav` disk
+/// fallbacks while bounding RAM strictly below `2 MiB`.
+pub const RESEEK_DONOR_WINDOW_BYTES: usize = 1_536 * 1024;
 
 /// Minimum ring buffer allocation (`256 KiB`) for [`WindowedDonorPipe`].
 pub const MIN_DONOR_WINDOW_BYTES: usize = 256 * 1024;
 
-/// Frame-aligned sliding-window ring buffer over [`DonorDubPipe`].
+/// Pre-roll duration (`0.5 s`) decoded before `target_frame` on direct `.mka`
+/// re-seek so Opus / EAC3 / AC3 / AAC decoder state settles cleanly before
+/// discarding exact samples up to `target_frame`.
+pub const DONOR_RESEEK_PREROLL_S: f64 = 0.5;
+
+/// Forward jump threshold (`30.0 s`) above which [`WindowedDonorPipe`] closes
+/// and re-opens FFmpeg directly at `max(0, target_s - 0.5 s)` instead of
+/// decoding and discarding intermediate frames.
+pub const DONOR_RESEEK_FORWARD_JUMP_S: f64 = 30.0;
+
+/// Compute the millisecond-aligned seek timestamp (`seek_ms`, `seek_frame`,
+/// `discard_frames`) for sample-exact re-seek to `target_frame` with `0.5 s`
+/// decoder pre-roll. Snapping `seek_ms` to an exact integer-frame millisecond
+/// multiple eliminates Matroska 1 ms timestamp-scale drift across EAC3/AC3/AAC/Opus.
+pub(crate) fn compute_reseek_plan(
+    target_frame: u64,
+    sample_rate: u32,
+    has_audio_filter: bool,
+) -> (Option<u64>, u64, u64) {
+    let sr = u64::from(sample_rate.max(1));
+    let preroll_frames = (DONOR_RESEEK_PREROLL_S * sr as f64).round() as u64;
+    if has_audio_filter || target_frame <= preroll_frames {
+        return (None, 0, target_frame);
+    }
+    let raw_seek_frame = target_frame - preroll_frames;
+    let unit_ms: u64 = if sr % 1000 == 0 {
+        1
+    } else if sr % 100 == 0 {
+        10
+    } else if sr % 10 == 0 {
+        100
+    } else {
+        1000
+    };
+    let seek_units = (raw_seek_frame.saturating_mul(1000)) / (sr.saturating_mul(unit_ms));
+    let seek_ms = seek_units.saturating_mul(unit_ms);
+    let seek_frame = (seek_ms.saturating_mul(sr)) / 1000;
+    let discard_frames = target_frame.saturating_sub(seek_frame);
+    let seek_ms_opt = (seek_ms > 0).then_some(seek_ms);
+    (seek_ms_opt, seek_frame, discard_frames)
+}
+
+/// Frame-aligned re-seekable sliding-window ring buffer over [`DonorDubPipe`].
 ///
-/// Decodes `$TMPDIR/donor_dub_<track>.mka` continuously from `t = 0` (NEVER passing
-/// `-ss` to FFmpeg, guaranteeing sample-exact alignment across AAC/AC3/EAC3/Opus)
-/// with support for `pcm_s16le`, `pcm_f32le`, and optional FPS `-af` filters.
-///
-/// Supports:
-/// - Random-access reads within the retained `[buffered_start_frame .. buffered_end_frame)`
-///   window (`read_frames_into`, `read_raw_frames_into`, `copy_raw_frames_to`),
-/// - Monotonic eviction & fast-forward skipping (`set_min_retain_frame`),
-/// - Bounded lookahead preloading (`ensure_buffered_until`) capped at `<= 16 MiB`.
+/// Streams `$TMPDIR/donor_dub_<track>.mka` sequentially with a compact ring
+/// buffer (`< 2 MiB` in multi-segment streaming) and automatically closes +
+/// re-opens FFmpeg directly on the `.mka` with `-ss max(0, target_s - 0.5 s)`
+/// pre-roll + exact Rust sample discard whenever a segment jump moves backward
+/// past the ring or jumps far forward (`> 30 s`), completely eliminating `.wav`
+/// disk fallbacks.
 pub struct WindowedDonorPipe {
     pipe: DonorDubPipe,
     ring: Vec<u8>,
@@ -2771,6 +3457,74 @@ pub struct WindowedDonorPipe {
     min_retain_frame: u64,
     scratch: Vec<u8>,
     eof_total_frames: Option<u64>,
+    reseek_count: usize,
+    /// Cached per-file sample offset between container PTS timeline (used by
+    /// FFmpeg `-ss`) and sequential decoded frame 0 (which may skip codec
+    /// priming samples whose duration isn't an integer Matroska millisecond,
+    /// e.g. EAC3/AC3 256-sample priming = 5.333 ms vs -5 ms PTS = +16 samples).
+    reseek_pts_offset_frames: Option<i64>,
+}
+
+/// Probe the first 5 decoded audio frames of `src` (only invoked lazily on the
+/// first `.mka` re-seek) to measure the exact sample delta between container
+/// PTS (`-ss`) and sequential frame 0, giving 0-sample-lag accuracy across
+/// EAC3 / AC3 / AAC / PCM containers.
+fn probe_stream_pts_sample_offset(src: &Path, stream_index: u32, sample_rate: u32) -> i64 {
+    if sample_rate == 0 {
+        return 0;
+    }
+    let out = match crate::binpath::ffprobe_command()
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            &stream_index.to_string(),
+            "-read_intervals",
+            "%+#5",
+            "-show_frames",
+            "-show_entries",
+            "frame=pts_time,nb_samples",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(src)
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return 0,
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut frames: Vec<(f64, u64)> = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.trim().split(',');
+        let Some(p0) = parts.next() else { continue };
+        let Some(p1) = parts.next() else { continue };
+        // `pts_time` always contains a decimal point (e.g. `0.027000`) while
+        // `nb_samples` is an integer (e.g. `1536`), so try integer-first on each side.
+        let p0 = p0.trim();
+        let p1 = p1.trim();
+        if let (Ok(n), Ok(pts)) = (p0.parse::<u64>(), p1.parse::<f64>()) {
+            if !p0.contains('.') && pts.is_finite() && n > 0 {
+                frames.push((pts, n));
+            }
+        } else if let (Ok(pts), Ok(n)) = (p0.parse::<f64>(), p1.parse::<u64>()) {
+            if !p1.contains('.') && pts.is_finite() && n > 0 {
+                frames.push((pts, n));
+            }
+        }
+    }
+    if frames.len() < 2 {
+        return 0;
+    }
+    let cum_samples: u64 = frames[..frames.len() - 1].iter().map(|&(_, n)| n).sum();
+    let last_pts = frames.last().unwrap().0;
+    let delta = (last_pts * f64::from(sample_rate)).round() as i64 - cum_samples as i64;
+    let max_reasonable = i64::from(sample_rate) / 4;
+    if delta.abs() <= max_reasonable {
+        delta
+    } else {
+        0
+    }
 }
 
 impl WindowedDonorPipe {
@@ -2793,6 +3547,8 @@ impl WindowedDonorPipe {
             min_retain_frame: 0,
             scratch: vec![0u8; DONOR_DUB_PIPE_BUF_BYTES],
             eof_total_frames: None,
+            reseek_count: 0,
+            reseek_pts_offset_frames: None,
         }
     }
 
@@ -2840,6 +3596,84 @@ impl WindowedDonorPipe {
         self.eof_total_frames.is_some() || self.pipe.hit_eof()
     }
 
+    pub fn reseek_count(&self) -> usize {
+        self.reseek_count
+    }
+
+    fn should_forward_reseek(&self, target_frame: u64) -> bool {
+        if self.pipe.spec().audio_filter.is_some() {
+            return false;
+        }
+        let thresh = (DONOR_RESEEK_FORWARD_JUMP_S * f64::from(self.sample_rate())).round() as u64;
+        target_frame > self.pipe_pos_frame.saturating_add(thresh)
+    }
+
+    /// Close the current FFmpeg pipe and re-open directly on the `.mka` cache
+    /// with `-ss max(0, target_s - 0.5 s)` pre-roll + exact sample discard up to
+    /// `target_frame`, preserving sample-exact alignment and `< 2 MiB` RAM with
+    /// zero `.wav` files on disk.
+    pub fn reseek_to(&mut self, target_frame: u64) -> Result<()> {
+        let spec = self.pipe.spec().clone();
+        let (seek_ms_opt, seek_frame, base_discard_frames) = compute_reseek_plan(
+            target_frame,
+            spec.sample_rate,
+            spec.audio_filter.is_some(),
+        );
+        let pts_offset = if seek_ms_opt.is_some() {
+            *self.reseek_pts_offset_frames.get_or_insert_with(|| {
+                probe_stream_pts_sample_offset(&spec.source_path, spec.stream_index, spec.sample_rate)
+            })
+        } else {
+            0
+        };
+        let effective_seek_seq_frame = (seek_frame as i64 - pts_offset).max(0) as u64;
+        let discard_frames = if seek_ms_opt.is_some() {
+            (base_discard_frames as i64 + pts_offset).max(0) as u64
+        } else {
+            base_discard_frames
+        };
+        let new_pipe = DonorDubPipe::spawn_with_seek(
+            &spec.source_path,
+            spec.stream_index,
+            spec.sample_rate,
+            spec.channels,
+            spec.pcm_format,
+            spec.audio_filter.as_deref(),
+            spec.threads,
+            seek_ms_opt,
+        )?;
+        let old_pipe = std::mem::replace(&mut self.pipe, new_pipe);
+        let _ = old_pipe.close(true);
+
+        let skipped = if discard_frames > 0 {
+            self.pipe.skip_frames(discard_frames, &mut self.scratch)?
+        } else {
+            0
+        };
+        let landed_frame = effective_seek_seq_frame.saturating_add(skipped);
+        self.head_slot = 0;
+        self.len_frames = 0;
+        self.pipe_pos_frame = landed_frame;
+        self.buf_start_frame = landed_frame;
+        self.min_retain_frame = landed_frame;
+        self.eof_total_frames = if skipped < discard_frames || self.pipe.hit_eof() {
+            Some(landed_frame)
+        } else {
+            None
+        };
+        self.reseek_count += 1;
+        tracing::info!(
+            src = %spec.source_path.display(),
+            target_frame,
+            seek_ms = ?seek_ms_opt,
+            pts_offset_frames = pts_offset,
+            discard_frames,
+            reseek_count = self.reseek_count,
+            "re-seeked donor pipe directly on .mka without .wav fallback"
+        );
+        Ok(())
+    }
+
     /// Advance the monotonic retention floor to `frame` and immediately discard
     /// any buffered frames strictly earlier than `self.min_retain_frame`.
     pub fn set_min_retain_frame(&mut self, frame: u64) {
@@ -2870,49 +3704,80 @@ impl WindowedDonorPipe {
         }
     }
 
+    fn evict_front_frames(&mut self, drop_n: usize) {
+        let actual = drop_n.min(self.len_frames);
+        if actual > 0 {
+            self.head_slot = (self.head_slot + actual) % self.cap_frames;
+            self.len_frames -= actual;
+            self.buf_start_frame += actual as u64;
+        }
+        if self.len_frames == 0 {
+            self.head_slot = 0;
+            self.buf_start_frame = self.pipe_pos_frame;
+        }
+        if self.buf_start_frame > self.min_retain_frame {
+            self.min_retain_frame = self.buf_start_frame;
+        }
+    }
+
     /// Ensure all donor frames up to `end_frame` (or until EOF) are loaded in the
-    /// ring buffer without evicting any frame `>= self.min_retain_frame`.
-    ///
-    /// Frames strictly earlier than `self.min_retain_frame` are fast-skipped straight
-    /// from the pipe without touching the ring buffer. Returns
-    /// [`DubsyncError::DonorWindowExceeded`] if retaining `[min_retain_frame .. end_frame)`
-    /// would exceed `self.cap_frames`.
+    /// ring buffer. If the ring fills up, evicts the oldest frames from the front
+    /// (future backward reads transparently re-seek directly on `.mka`). If the
+    /// forward skip exceeds `30 s`, jumps immediately via direct `.mka` re-seek.
     pub fn ensure_buffered_until(&mut self, end_frame: u64) -> Result<()> {
         self.discard_below_min_retain();
         if self.eof_total_frames.is_some() || end_frame <= self.pipe_pos_frame {
             return Ok(());
         }
 
-        // Fast-skip frames strictly before `min_retain_frame` directly from the pipe.
+        // Fast-skip (or direct re-seek for > 30 s jumps) frames strictly before `min_retain_frame`.
         if self.min_retain_frame > self.pipe_pos_frame {
             debug_assert_eq!(self.len_frames, 0);
             let skip_target = self.min_retain_frame.min(end_frame);
-            let to_skip = skip_target - self.pipe_pos_frame;
-            let skipped = self.pipe.skip_frames(to_skip, &mut self.scratch)?;
-            self.pipe_pos_frame += skipped;
-            self.head_slot = 0;
-            self.buf_start_frame = self.pipe_pos_frame;
-            if skipped < to_skip || self.pipe.hit_eof() {
-                self.eof_total_frames = Some(self.pipe_pos_frame);
-                return Ok(());
+            if self.should_forward_reseek(skip_target) {
+                self.reseek_to(skip_target)?;
+            } else {
+                let to_skip = skip_target - self.pipe_pos_frame;
+                let skipped = self.pipe.skip_frames(to_skip, &mut self.scratch)?;
+                self.pipe_pos_frame += skipped;
+                self.head_slot = 0;
+                self.buf_start_frame = self.pipe_pos_frame;
+                if skipped < to_skip || self.pipe.hit_eof() {
+                    self.eof_total_frames = Some(self.pipe_pos_frame);
+                    return Ok(());
+                }
             }
-            if self.pipe_pos_frame >= end_frame {
+            if self.pipe_pos_frame >= end_frame || self.eof_total_frames.is_some() {
                 return Ok(());
             }
         }
 
         let need = end_frame - self.pipe_pos_frame;
-        if need > (self.cap_frames - self.len_frames) as u64 {
-            return Err(DubsyncError::DonorWindowExceeded {
-                reason: format!(
-                    "cannot retain donor frames [{}..{}) ({} frames) within {} frame ({:.2} MiB) ring buffer",
-                    self.buf_start_frame,
-                    end_frame,
-                    end_frame.saturating_sub(self.buf_start_frame),
-                    self.cap_frames,
-                    self.capacity_bytes() as f64 / (1024.0 * 1024.0)
-                ),
-            });
+        if need > self.cap_frames as u64 {
+            // Asking to advance past an entire ring capacity: jump to `end_frame - cap_frames`
+            // via re-seek (if > 30 s) or fast-skip, then fill the trailing window.
+            let keep_start = end_frame - self.cap_frames as u64;
+            self.head_slot = 0;
+            self.len_frames = 0;
+            self.buf_start_frame = self.pipe_pos_frame;
+            self.min_retain_frame = keep_start;
+            if self.should_forward_reseek(keep_start) {
+                self.reseek_to(keep_start)?;
+            } else if keep_start > self.pipe_pos_frame {
+                let to_skip = keep_start - self.pipe_pos_frame;
+                let skipped = self.pipe.skip_frames(to_skip, &mut self.scratch)?;
+                self.pipe_pos_frame += skipped;
+                self.buf_start_frame = self.pipe_pos_frame;
+                if skipped < to_skip || self.pipe.hit_eof() {
+                    self.eof_total_frames = Some(self.pipe_pos_frame);
+                    return Ok(());
+                }
+            }
+        } else {
+            let free = (self.cap_frames - self.len_frames) as u64;
+            if need > free {
+                self.evict_front_frames((need - free) as usize);
+            }
         }
 
         let frame_bytes = self.pipe.frame_bytes();
@@ -2921,6 +3786,10 @@ impl WindowedDonorPipe {
             let tail_slot = (self.head_slot + self.len_frames) % self.cap_frames;
             let contig_free = (self.cap_frames - self.len_frames).min(self.cap_frames - tail_slot);
             let want = rem.min(contig_free);
+            if want == 0 {
+                self.evict_front_frames(rem.min(self.len_frames).max(1));
+                continue;
+            }
             let byte_lo = tail_slot * frame_bytes;
             let byte_hi = byte_lo + want * frame_bytes;
             let got = self
@@ -2980,7 +3849,8 @@ impl WindowedDonorPipe {
 
     /// Read `frame_count` interleaved frames starting at `start_frame` into `dst`
     /// (`dst.len() == frame_count * channels`), zero-filling frames `< 0` or past EOF —
-    /// 100% bit-identical to [`crate::audio::wav::WavStreamReader::read_frames_into`].
+    /// automatically re-seeking on `.mka` whenever `start_frame` is behind the ring
+    /// buffer or far ahead (`> 30 s`), and chunking reads larger than `cap_frames`.
     pub fn read_frames_into(
         &mut self,
         start_frame: i64,
@@ -3006,49 +3876,63 @@ impl WindowedDonorPipe {
         let avail_req_start = req_start.max(0) as u64;
         let avail_req_end = req_end as u64;
 
-        let floor = self.buf_start_frame.max(self.min_retain_frame);
-        if avail_req_start < floor {
-            return Err(DubsyncError::DonorWindowExceeded {
-                reason: format!(
-                    "requested donor frame {} is behind retention floor {} (buffered starts at {})",
-                    avail_req_start, floor, self.buf_start_frame
-                ),
-            });
+        if let Some(eof) = self.eof_total_frames {
+            if avail_req_start >= eof {
+                dst.fill(0.0_f32);
+                return Ok(());
+            }
         }
 
-        self.ensure_buffered_until(avail_req_end)?;
-
-        let avail_end = avail_req_end.min(self.pipe_pos_frame);
-        if avail_end <= avail_req_start {
-            dst.fill(0.0_f32);
-            return Ok(());
+        if avail_req_start < self.buf_start_frame || self.should_forward_reseek(avail_req_start) {
+            self.reseek_to(avail_req_start)?;
         }
 
         let dst_frame_offset = (avail_req_start as i64 - req_start) as usize;
-        let read_frames = (avail_end - avail_req_start) as usize;
         let lead_samples = dst_frame_offset * channels;
-        let body_end_samples = (dst_frame_offset + read_frames) * channels;
         if lead_samples > 0 {
             dst[..lead_samples].fill(0.0_f32);
         }
-        if body_end_samples < total_samples {
-            dst[body_end_samples..].fill(0.0_f32);
-        }
 
         let pcm_format = self.pcm_format();
-        let (s1, s2) = self.ring_slices(avail_req_start, read_frames);
-        let first_samples = (s1.len() / self.frame_bytes()) * channels;
-        let target = &mut dst[lead_samples..body_end_samples];
-        Self::decode_raw_bytes_into_f32(pcm_format, s1, &mut target[..first_samples]);
-        if !s2.is_empty() {
-            Self::decode_raw_bytes_into_f32(pcm_format, s2, &mut target[first_samples..]);
+        let frame_bytes = self.frame_bytes();
+        let mut cur = avail_req_start;
+        let mut out_frame = dst_frame_offset;
+        while cur < avail_req_end {
+            let chunk = ((avail_req_end - cur) as usize).min(self.cap_frames);
+            let chunk_end = cur + chunk as u64;
+            self.ensure_buffered_until(chunk_end)?;
+            let avail_end = chunk_end.min(self.pipe_pos_frame);
+            if avail_end <= cur {
+                break;
+            }
+            let got = (avail_end - cur) as usize;
+            let (s1, s2) = self.ring_slices(cur, got);
+            let first_samples = (s1.len() / frame_bytes) * channels;
+            let out_lo = out_frame * channels;
+            let out_hi = (out_frame + got) * channels;
+            let target = &mut dst[out_lo..out_hi];
+            Self::decode_raw_bytes_into_f32(pcm_format, s1, &mut target[..first_samples]);
+            if !s2.is_empty() {
+                Self::decode_raw_bytes_into_f32(pcm_format, s2, &mut target[first_samples..]);
+            }
+            cur += got as u64;
+            out_frame += got;
+            if self.eof_total_frames.is_some() && cur >= self.pipe_pos_frame {
+                break;
+            }
+        }
+
+        let body_end_samples = out_frame * channels;
+        if body_end_samples < total_samples {
+            dst[body_end_samples..].fill(0.0_f32);
         }
         Ok(())
     }
 
     /// Snapshot up to `frame_count` raw in-bounds PCM bytes starting at `start_frame`
     /// into `dst` (returning the actual number of frames copied, `< frame_count` only
-    /// on EOF). Used to pin tiny `<= 150 ms` crossfade tails across huge commercial breaks.
+    /// on EOF). Re-seeks directly on `.mka` if `start_frame` is behind the ring or
+    /// far ahead (`> 30 s`).
     pub fn read_raw_frames_into(
         &mut self,
         start_frame: u64,
@@ -3059,40 +3943,45 @@ impl WindowedDonorPipe {
         if frame_count == 0 {
             return Ok(0);
         }
-        let floor = self.buf_start_frame.max(self.min_retain_frame);
-        if start_frame < floor {
-            return Err(DubsyncError::DonorWindowExceeded {
-                reason: format!(
-                    "requested raw donor frame {} is behind retention floor {} (buffered starts at {})",
-                    start_frame, floor, self.buf_start_frame
-                ),
-            });
+        if let Some(eof) = self.eof_total_frames {
+            if start_frame >= eof {
+                return Ok(0);
+            }
+        }
+        if start_frame < self.buf_start_frame || self.should_forward_reseek(start_frame) {
+            self.reseek_to(start_frame)?;
         }
         let req_end = start_frame.saturating_add(frame_count as u64);
-        self.ensure_buffered_until(req_end)?;
-        let avail_end = req_end.min(self.pipe_pos_frame);
-        if avail_end <= start_frame {
-            return Ok(0);
+        dst.reserve(frame_count.saturating_mul(self.frame_bytes()));
+        let mut cur = start_frame;
+        let mut copied = 0usize;
+        while cur < req_end {
+            let chunk = ((req_end - cur) as usize).min(self.cap_frames);
+            let chunk_end = cur + chunk as u64;
+            self.ensure_buffered_until(chunk_end)?;
+            let avail_end = chunk_end.min(self.pipe_pos_frame);
+            if avail_end <= cur {
+                break;
+            }
+            let got = (avail_end - cur) as usize;
+            let (s1, s2) = self.ring_slices(cur, got);
+            dst.extend_from_slice(s1);
+            dst.extend_from_slice(s2);
+            cur += got as u64;
+            copied += got;
+            if self.eof_total_frames.is_some() && cur >= self.pipe_pos_frame {
+                break;
+            }
         }
-        let copy_frames = (avail_end - start_frame) as usize;
-        dst.reserve(copy_frames * self.frame_bytes());
-        let (s1, s2) = self.ring_slices(start_frame, copy_frames);
-        dst.extend_from_slice(s1);
-        dst.extend_from_slice(s2);
-        Ok(copy_frames)
+        Ok(copied)
     }
 
     /// Stream up to `frame_count` raw interleaved PCM frames starting at `start_frame`
     /// directly into `writer` (`write_raw_s16le_bytes` / `write_raw_le_f32_bytes`),
     /// advancing `min_retain_frame` up to `retain_from_frame` as frames are emitted.
     ///
-    /// - Frames already buffered in the ring are written zero-copy straight from `self.ring`.
-    /// - Frames `< retain_from_frame` beyond the ring stream directly in 64 KiB
-    ///   chunks from `DonorDubPipe` into `writer` with zero ring copy overhead.
-    /// - Frames `>= retain_from_frame` are buffered into `self.ring` AND written to
-    ///   `writer` so lookback (e.g. `--smooth-gaps` pre-margin or crossfade) stays warm.
-    ///
-    /// Returns the exact number of donor frames written (`< frame_count` iff donor hit EOF).
+    /// Automatically re-seeks directly on `.mka` when `start_frame` is behind the
+    /// ring buffer or jumps far forward (`> 30 s`), never falling back to `.wav`.
     pub fn copy_raw_frames_to<S: PcmBlockSink>(
         &mut self,
         start_frame: u64,
@@ -3103,14 +3992,13 @@ impl WindowedDonorPipe {
         if frame_count == 0 {
             return Ok(0);
         }
-        let floor = self.buf_start_frame.max(self.min_retain_frame);
-        if start_frame < floor {
-            return Err(DubsyncError::DonorWindowExceeded {
-                reason: format!(
-                    "raw passthrough requested donor frame {} behind retention floor {} (buffered starts at {})",
-                    start_frame, floor, self.buf_start_frame
-                ),
-            });
+        if let Some(eof) = self.eof_total_frames {
+            if start_frame >= eof {
+                return Ok(0);
+            }
+        }
+        if start_frame < self.buf_start_frame || self.should_forward_reseek(start_frame) {
+            self.reseek_to(start_frame)?;
         }
 
         let pcm_format = self.pcm_format();
@@ -3149,18 +4037,25 @@ impl WindowedDonorPipe {
             return Ok(written);
         }
 
-        // 2. If `cur > self.pipe_pos_frame`, skip or buffer up to `cur` first.
+        // 2. If `cur > self.pipe_pos_frame`, re-seek (> 30 s), fast-skip, or buffer up to `cur`.
         if cur > self.pipe_pos_frame {
             if effective_retain >= cur {
                 self.set_min_retain_frame(cur);
-                let to_skip = cur - self.pipe_pos_frame;
-                let skipped = self.pipe.skip_frames(to_skip, &mut self.scratch)?;
-                self.pipe_pos_frame += skipped;
-                self.head_slot = 0;
-                self.buf_start_frame = self.pipe_pos_frame;
-                if skipped < to_skip || self.pipe.hit_eof() {
-                    self.eof_total_frames = Some(self.pipe_pos_frame);
-                    return Ok(written);
+                if self.should_forward_reseek(cur) {
+                    self.reseek_to(cur)?;
+                    if self.eof_total_frames.is_some() {
+                        return Ok(written);
+                    }
+                } else {
+                    let to_skip = cur - self.pipe_pos_frame;
+                    let skipped = self.pipe.skip_frames(to_skip, &mut self.scratch)?;
+                    self.pipe_pos_frame += skipped;
+                    self.head_slot = 0;
+                    self.buf_start_frame = self.pipe_pos_frame;
+                    if skipped < to_skip || self.pipe.hit_eof() {
+                        self.eof_total_frames = Some(self.pipe_pos_frame);
+                        return Ok(written);
+                    }
                 }
             } else {
                 if effective_retain > self.min_retain_frame {
@@ -3205,7 +4100,9 @@ impl WindowedDonorPipe {
 
         // 4. Retained tail: buffer into `self.ring` in chunks and write directly from
         //    the ring so lookback frames remain available after this span completes.
-        let chunk_frames = (DONOR_DUB_PIPE_BUF_BYTES / frame_bytes).max(1);
+        let chunk_frames = (DONOR_DUB_PIPE_BUF_BYTES / frame_bytes)
+            .max(1)
+            .min(self.cap_frames);
         while cur < target_end && self.eof_total_frames.is_none() {
             let step = ((target_end - cur) as usize).min(chunk_frames);
             let step_end = cur + step as u64;
@@ -3658,6 +4555,7 @@ mod tests {
             pre_encoded: true,
             effective_cuts_master_s: Vec::new(),
             master_recap_filled_s: 0.0,
+            master_filled_intervals: Vec::new(),
         };
         let dubs = [DubForRemux {
             synced: &synced_dub,
@@ -3875,6 +4773,7 @@ mod tests {
             pre_encoded: true,
             effective_cuts_master_s: Vec::new(),
             master_recap_filled_s: 0.0,
+            master_filled_intervals: Vec::new(),
         };
         let for_remux = [DubForRemux {
             synced: &synced_dub,
@@ -3915,6 +4814,7 @@ mod tests {
             pre_encoded: true,
             effective_cuts_master_s: Vec::new(),
             master_recap_filled_s: 0.0,
+            master_filled_intervals: Vec::new(),
         };
         let bad_remux = [DubForRemux {
             synced: &bad_dub,
@@ -4479,16 +5379,29 @@ mod tests {
             assert_eq!(a.to_bits(), b.to_bits(), "neg read mismatch at {i}");
         }
 
-        // 2. Exceeding window capacity without advancing min_retain_frame returns DonorWindowExceeded.
-        let err = win
-            .ensure_buffered_until((cap + 100) as u64)
-            .expect_err("must reject retaining beyond capacity");
-        assert!(
-            matches!(err, DubsyncError::DonorWindowExceeded { .. }),
-            "expected DonorWindowExceeded, got {err:?}"
-        );
+        // 2. Advancing past window capacity automatically evicts old frames instead of
+        //    failing with DonorWindowExceeded (future backward reads re-seek directly).
+        win.ensure_buffered_until((cap + 100) as u64)
+            .expect("ring must auto-evict instead of returning DonorWindowExceeded");
+        assert!(win.buffered_start_frame() > 0);
 
-        // 3. Advance min_retain_frame across multiple wrap-arounds + fast-skip + EOF padding.
+        // 3. Re-reading frame 0 after eviction triggers direct re-seek and matches bit-exact.
+        let prev_reseeks = win.reseek_count();
+        win.read_frames_into(0, 500, &mut got)
+            .expect("backward read must re-seek cleanly");
+        ref_reader
+            .read_frames_into(0, 500, &mut exp)
+            .expect("ref read at 0");
+        assert!(
+            win.reseek_count() > prev_reseeks,
+            "evicted backward read must increment reseek_count"
+        );
+        assert_eq!(got.len(), exp.len());
+        for (i, (&a, &b)) in got.iter().zip(exp.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "reseek read mismatch at {i}");
+        }
+
+        // 4. Advance min_retain_frame across multiple wrap-arounds + fast-skip + EOF padding.
         let mut cursor = 0usize;
         let step = cap / 3;
         while cursor < total_frames {
@@ -4513,12 +5426,246 @@ mod tests {
         assert!(win.hit_eof());
         assert_eq!(win.eof_total_frames(), Some(total_frames as u64));
 
-        // 4. Attempting to read an already-evicted frame returns DonorWindowExceeded.
-        let underflow = win
-            .read_frames_into(0, 10, &mut got)
-            .expect_err("must reject reading evicted frame");
-        assert!(matches!(underflow, DubsyncError::DonorWindowExceeded { .. }));
+        // 5. Reading frame 0 after EOF also succeeds cleanly via direct re-seek (0 .wav fallback).
+        let before_eof_reseek = win.reseek_count();
+        win.read_frames_into(0, 256, &mut got)
+            .expect("post-EOF backward read must re-seek cleanly");
+        ref_reader
+            .read_frames_into(0, 256, &mut exp)
+            .expect("ref post-EOF read");
+        assert!(win.reseek_count() > before_eof_reseek);
+        assert_eq!(got.len(), exp.len());
+        for (i, (&a, &b)) in got.iter().zip(exp.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "post-EOF reseek mismatch at {i}");
+        }
 
-        win.close(false).expect("close windowed pipe");
+        win.close(true).expect("close windowed pipe");
+    }
+
+    /// Part 3: verify sample-exact direct `.mka` re-seek on both a large forward
+    /// jump (`> 30 s`) and a backward jump using `< 2 MiB` ring buffer and zero `.wav` files.
+    #[test]
+    fn windowed_donor_pipe_sample_exact_reseek_on_real_mka_backward_and_large_forward() {
+        if !has_ffmpeg() {
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let channels = 2u16;
+        let dur_s = 38.0_f32;
+        let wav_path = dir.path().join("src_38s.wav");
+        // Chirp + distinct frequencies so any lag > 1 sample is immediately visible.
+        let total_frames = (dur_s * sr as f32) as usize;
+        let mut samples = Vec::with_capacity(total_frames * channels as usize);
+        for f in 0..total_frames {
+            let t = f as f64 / sr as f64;
+            let phase = 2.0 * std::f64::consts::PI * (220.0 * t + 12.0 * t * t);
+            let s0 = (phase.sin() * 0.45) as f32;
+            let s1 = ((phase * 1.13).cos() * 0.40) as f32;
+            samples.push(s0);
+            samples.push(s1);
+        }
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate: sr,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        crate::audio::wav::write_interleaved_f32(&wav_path, &samples, &spec).expect("write wav");
+
+        let mka_path = dir.path().join("donor_38s.mka");
+        let st = crate::binpath::ffmpeg_command()
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&wav_path)
+            .args(["-c:a", "eac3", "-b:a", "192k", "-f", "matroska"])
+            .arg(&mka_path)
+            .status()
+            .expect("encode eac3 mka");
+        assert!(st.success());
+
+        // Reference sequential decode from frame 0 via DonorDubPipe.
+        let mut ref_pipe = DonorDubPipe::spawn(
+            &mka_path,
+            0,
+            sr,
+            channels,
+            DubPcmFormat::S16Le,
+            None,
+            Some(2),
+        )
+        .expect("spawn ref pipe");
+        let mut ref_all = Vec::new();
+        let mut scratch = vec![0u8; 64 * 1024];
+        loop {
+            let mut chunk = Vec::new();
+            let got = ref_pipe
+                .read_frames_f32(&mut chunk, 48_000, &mut scratch)
+                .expect("read ref");
+            if got == 0 {
+                break;
+            }
+            ref_all.extend_from_slice(&chunk);
+        }
+        ref_pipe.close(false).expect("close ref");
+
+        let raw_pipe = DonorDubPipe::spawn(
+            &mka_path,
+            0,
+            sr,
+            channels,
+            DubPcmFormat::S16Le,
+            None,
+            Some(2),
+        )
+        .expect("spawn windowed pipe");
+        let mut win = WindowedDonorPipe::new(raw_pipe, RESEEK_DONOR_WINDOW_BYTES);
+        assert!(
+            win.capacity_bytes() < 2 * 1024 * 1024,
+            "ring buffer must stay strictly < 2 MiB"
+        );
+
+        let ch = channels as usize;
+        let check_slice = |win: &mut WindowedDonorPipe, frame: usize, len: usize, label: &str| {
+            let mut got = Vec::new();
+            win.read_frames_into(frame as i64, len, &mut got)
+                .expect("windowed read");
+            let ref_slice = &ref_all[frame * ch..(frame + len) * ch];
+            assert_eq!(got.len(), ref_slice.len());
+            // Verify 0-sample lag: lag 0 MAE must be tiny and strictly smaller than ±1 sample lag!
+            let mae_at = |lag: isize| -> f64 {
+                let mut sum = 0.0_f64;
+                let mut cnt = 0usize;
+                for f_i in 4..(len - 4) {
+                    let g_i = (f_i as isize + lag) as usize;
+                    for c in 0..ch {
+                        sum += (got[f_i * ch + c] - ref_slice[g_i * ch + c]).abs() as f64;
+                        cnt += 1;
+                    }
+                }
+                sum / cnt.max(1) as f64
+            };
+            let mae0 = mae_at(0);
+            let mae_m1 = mae_at(-1);
+            let mae_p1 = mae_at(1);
+            assert!(
+                mae0 < 0.01 && mae0 < mae_m1 * 0.25 && mae0 < mae_p1 * 0.25,
+                "{label}: expected 0-sample lag parity (mae0={mae0:.6}, mae-1={mae_m1:.6}, mae+1={mae_p1:.6})"
+            );
+        };
+
+        // 1. Large forward jump (> 30 s) triggers direct `.mka` re-seek.
+        let fwd_frame = (34.321 * sr as f64).round() as usize;
+        check_slice(&mut win, fwd_frame, 2048, "forward >30s jump");
+        assert_eq!(win.reseek_count(), 1, "forward >30s jump must trigger 1 re-seek");
+
+        // 2. Backward jump triggers a second direct `.mka` re-seek with 0-sample lag.
+        let back_frame = (5.173 * sr as f64).round() as usize;
+        check_slice(&mut win, back_frame, 2048, "backward jump");
+        assert_eq!(win.reseek_count(), 2, "backward jump must trigger 2nd re-seek");
+
+        win.close(true).expect("close win");
+    }
+
+    /// Part 4: verify `build_fused_mux_args` emits RAM-bounded queue flags,
+    /// preserves exact stream layout/metadata/dispositions, avoids redundant Opus
+    /// resampling at 48 kHz, and `PipeFusedMuxEncoder` removes partial `.part.mkv` on failure.
+    #[test]
+    fn build_fused_mux_args_ram_limits_opus_parity_and_partial_cleanup_on_error() {
+        let cfg_51 = FusedMuxConfig {
+            master_file: PathBuf::from("/tmp/master.mkv"),
+            master_anchor_track: Some(1),
+            master_anchor_lang: Some("eng".into()),
+            donor_index: 1,
+            dub_language: Some("por".into()),
+            dub_title: Some("Portuguese 5.1".into()),
+            output_file: PathBuf::from("/tmp/out.mkv"),
+            dub_codec: DubCodec::Opus,
+            bitrate_kbps: Some(256),
+            opus_complexity: 0,
+            audio_filter: None,
+            keep_master_subs: true,
+            donor_synced_subs: vec![DonorSyncedSub {
+                srt_path: PathBuf::from("/tmp/sub.srt"),
+                language: Some("por".into()),
+                title: Some("Forced".into()),
+                forced: true,
+                default: false,
+            }],
+        };
+        let args_48k: Vec<String> = build_fused_mux_args(
+            &cfg_51,
+            48_000,
+            6,
+            2,
+            Path::new("/tmp/.out.part.mkv"),
+            ThreadQueueSupport {
+                input: true,
+                output: true,
+            },
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+        assert!(args_48k.windows(2).any(|w| w == ["-f", "s16le"]));
+        assert!(args_48k.windows(2).any(|w| w == ["-ch_layout", "5.1"]));
+        assert!(args_48k.windows(2).any(|w| w == ["-i", "pipe:0"]));
+        assert!(args_48k.windows(2).any(|w| w == ["-c:a:1", "libopus"]));
+        assert!(args_48k.windows(2).any(|w| w == ["-frame_duration:a:1", "60"]));
+        assert!(args_48k.windows(2).any(|w| w == ["-mapping_family:a:1", "1"]));
+        assert!(args_48k.windows(2).any(|w| w == ["-thread_queue_size", "64"]));
+        assert!(args_48k.windows(2).any(|w| w == ["-max_interleave_delta", "2000000"]));
+        assert!(args_48k.windows(2).any(|w| w == ["-metadata:s:a:1", "language=por"]));
+        assert!(args_48k.windows(2).any(|w| w == ["-disposition:a:0", "default"]));
+        assert!(args_48k.windows(2).any(|w| w == ["-disposition:a:1", "0"]));
+        assert!(args_48k.windows(2).any(|w| w == ["-disposition:s:2", "forced"]));
+        assert!(
+            !args_48k.iter().any(|a| a == "-ar:a:1"),
+            "48 kHz native Opus must NOT emit redundant output -ar:a:1"
+        );
+
+        let args_44k: Vec<String> = build_fused_mux_args(
+            &cfg_51,
+            44_100,
+            2,
+            0,
+            Path::new("/tmp/.out.part.mkv"),
+            ThreadQueueSupport {
+                input: false,
+                output: true,
+            },
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(args_44k.windows(2).any(|w| w == ["-ar:a:1", "48000"]));
+        assert!(args_44k.windows(2).any(|w| w == ["-mapping_family:a:1", "0"]));
+
+        // Partial output cleanup check on failure (non-existent master file).
+        if has_ffmpeg() {
+            let dir = tempdir().expect("tempdir");
+            let out_mkv = dir.path().join("should_not_exist.mkv");
+            let part_mkv = remux_staging_path(&out_mkv);
+            let bad_cfg = FusedMuxConfig {
+                master_file: dir.path().join("missing_master.mkv"),
+                master_anchor_track: None,
+                master_anchor_lang: None,
+                donor_index: 1,
+                dub_language: Some("por".into()),
+                dub_title: None,
+                output_file: out_mkv.clone(),
+                dub_codec: DubCodec::Opus,
+                bitrate_kbps: Some(128),
+                opus_complexity: 0,
+                audio_filter: None,
+                keep_master_subs: false,
+                donor_synced_subs: Vec::new(),
+            };
+            let enc = PipeFusedMuxEncoder::spawn(&bad_cfg, 48_000, 2).expect("spawn");
+            let res = enc.finalize();
+            assert!(res.is_err(), "missing master must return error on finalize");
+            assert!(!out_mkv.exists(), "failed fused mux must not create final MKV");
+            assert!(!part_mkv.exists(), "failed fused mux must delete partial .part.mkv");
+        }
     }
 }

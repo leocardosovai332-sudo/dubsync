@@ -402,6 +402,13 @@ pub struct Cli {
         value_name = "0..=10"
     )]
     pub opus_complexity: u8,
+
+    /// Disable single-pass fused `[6-7/7]` splice + encode + remux and fall back
+    /// to the classic two-stage `[6/7]` + `[7/7]` pipeline (intermediate encoded
+    /// audio file followed by separate MKV remux). Automatically used when more
+    /// than one donor dub track is requested.
+    #[arg(long)]
+    pub no_fused_mux: bool,
 }
 
 impl Cli {
@@ -458,6 +465,7 @@ pub struct RunConfig {
     pub keep_master_subs: bool,
     pub include_donor_forced_subs: bool,
     pub donor_subs_explicit: Vec<u32>,
+    pub no_fused_mux: bool,
 }
 
 #[cfg(test)]
@@ -647,5 +655,14 @@ mod tests {
 
         let enabled_cli = Cli::parse_from(["dubsync", "--fill-recap-from-master", "true"]);
         assert!(enabled_cli.fill_recap_from_master);
+    }
+
+    #[test]
+    fn no_fused_mux_flag_defaults_false_and_parses_true() {
+        let default_cli = Cli::parse_from(["dubsync"]);
+        assert!(!default_cli.no_fused_mux);
+
+        let disabled_cli = Cli::parse_from(["dubsync", "--no-fused-mux"]);
+        assert!(disabled_cli.no_fused_mux);
     }
 }

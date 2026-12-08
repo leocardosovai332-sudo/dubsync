@@ -21,6 +21,33 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// One unmapped master footage region filled from the original master audio track.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MasterFilledInterval {
+    /// Region kind: `"recap"` (opening), `"extra"` (mid-episode extended scene),
+    /// or `"tail"` (post-donor-EOF tail).
+    pub kind: String,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub duration_s: f64,
+}
+
+/// Format a timestamp in seconds as `mm:ss.mmm` (or `hh:mm:ss.mmm` when >= 60 min).
+pub fn format_timestamp_ms(seconds: f64) -> String {
+    let total_ms = (seconds.max(0.0) * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let s = total_s % 60;
+    let total_m = total_s / 60;
+    if total_m >= 60 {
+        let h = total_m / 60;
+        let m = total_m % 60;
+        format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+    } else {
+        format!("{total_m:02}:{s:02}.{ms:03}")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSummary {
     pub master_duration_s: f32,
@@ -53,6 +80,8 @@ pub struct RunSummary {
     pub total_silence_inserted_s: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_recap_filled_s: Option<f64>,
+    #[serde(default, skip_serializing)]
+    pub master_filled_intervals: Vec<MasterFilledInterval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,10 +179,37 @@ impl RunSummary {
                 self.total_silence_inserted_s
             ));
         }
-        if let Some(filled_s) = self.master_recap_filled_s {
-            if filled_s > 0.0 {
-                out.push(format!("Master recap filled: {:.3}s", filled_s));
-            }
+        if !self.master_filled_intervals.is_empty() {
+            let total_from_intervals: f64 = self
+                .master_filled_intervals
+                .iter()
+                .map(|iv| iv.duration_s)
+                .sum();
+            let total_filled = self
+                .master_recap_filled_s
+                .filter(|&v| v > 0.0)
+                .unwrap_or(total_from_intervals);
+            let spans: Vec<String> = self
+                .master_filled_intervals
+                .iter()
+                .map(|iv| {
+                    format!(
+                        "{} {}..{}",
+                        iv.kind,
+                        format_timestamp_ms(iv.start_s),
+                        format_timestamp_ms(iv.end_s)
+                    )
+                })
+                .collect();
+            out.push(format!(
+                "Master audio filled: {:.3}s [{}]",
+                total_filled,
+                spans.join(", ")
+            ));
+        } else if let Some(filled_s) = self.master_recap_filled_s.filter(|&v| v > 0.0) {
+            out.push(format!("Master audio filled: {:.3}s", filled_s));
+        } else {
+            out.push("Master audio filled: 0.000s".to_string());
         }
         if self.anchor_only_validation {
             out.push("Mode: anchor-only validation (no dubs synced)".to_string());
@@ -193,6 +249,8 @@ pub struct OffsetMapReport {
     pub summary: RunSummary,
     pub segments: Vec<SegmentRow>,
     pub boundaries: Vec<BoundaryRow>,
+    #[serde(default)]
+    pub master_filled_intervals: Vec<MasterFilledInterval>,
 }
 
 impl OffsetMapReport {
@@ -207,10 +265,12 @@ impl OffsetMapReport {
     ) -> Self {
         let segments = build_segment_rows(map);
         let boundaries = build_boundary_rows(map, master_silences, f64::from(snap_radius_s));
+        let master_filled_intervals = summary.master_filled_intervals.clone();
         Self {
             summary,
             segments,
             boundaries,
+            master_filled_intervals,
         }
     }
 
@@ -481,6 +541,7 @@ mod tests {
             fallback_required_count: 1,
             total_silence_inserted_s: 3.250,
             master_recap_filled_s: None,
+            master_filled_intervals: Vec::new(),
             master_file: Some("/tmp/master.mkv".to_string()),
             donor_file: Some("/tmp/donor.mkv".to_string()),
             master_anchor_track: Some(1),
@@ -512,6 +573,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: 1830.5,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         }
     }
 
@@ -661,10 +723,16 @@ mod tests {
     fn master_recap_filled_json_and_human_lines() {
         let dir = tempfile::tempdir().unwrap();
 
-        // Case 1: Recap filled from Master (70.188s) -> no silence line, Master recap filled line present.
+        // Case 1: Single opening recap filled from Master (211.375s) -> exact formatting + JSON array.
         let mut s_filled = fake_summary(PathBuf::from("/tmp/out.mkv"));
         s_filled.total_silence_inserted_s = 0.0;
-        s_filled.master_recap_filled_s = Some(70.188);
+        s_filled.master_recap_filled_s = Some(211.375);
+        s_filled.master_filled_intervals = vec![MasterFilledInterval {
+            kind: "recap".to_string(),
+            start_s: 0.0,
+            end_s: 211.375,
+            duration_s: 211.375,
+        }];
         let lines_filled = s_filled.human_lines();
         assert!(
             !lines_filled
@@ -673,8 +741,10 @@ mod tests {
             "silence line must be omitted when total_silence_inserted_s == 0.0"
         );
         assert!(
-            lines_filled.iter().any(|l| l == "Master recap filled: 70.188s"),
-            "expected 'Master recap filled: 70.188s', got {lines_filled:?}"
+            lines_filled
+                .iter()
+                .any(|l| l == "Master audio filled: 211.375s [recap 00:00.000..03:31.375]"),
+            "expected exact recap summary line, got {lines_filled:?}"
         );
         let path_filled = dir.path().join("filled.json");
         let report_filled = OffsetMapReport::build(s_filled, &fake_map(), &[], 30.0);
@@ -682,12 +752,64 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_reader(std::fs::File::open(&path_filled).unwrap()).unwrap();
         assert_eq!(parsed["summary"]["total_silence_inserted_s"], 0.0);
-        assert!((parsed["summary"]["master_recap_filled_s"].as_f64().unwrap() - 70.188).abs() < 1e-6);
+        assert!(
+            (parsed["summary"]["master_recap_filled_s"].as_f64().unwrap() - 211.375).abs() < 1e-6
+        );
+        let arr = parsed["master_filled_intervals"]
+            .as_array()
+            .expect("master_filled_intervals must be serialized as JSON array");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["kind"], "recap");
+        assert_eq!(arr[0]["start_s"], 0.0);
+        assert_eq!(arr[0]["end_s"], 211.375);
+        assert_eq!(arr[0]["duration_s"], 211.375);
 
-        // Case 2: Recap NOT filled (--fill-recap-from-master false / fallback) -> silence reported, field omitted.
+        // Case 2: Combined recap + mid-episode extra + post-EOF tail (>= 60 min hh:mm:ss.mmm).
+        let mut s_multi = fake_summary(PathBuf::from("/tmp/out.mkv"));
+        s_multi.total_silence_inserted_s = 0.0;
+        s_multi.master_recap_filled_s = Some(235.875);
+        s_multi.master_filled_intervals = vec![
+            MasterFilledInterval {
+                kind: "recap".to_string(),
+                start_s: 0.0,
+                end_s: 211.375,
+                duration_s: 211.375,
+            },
+            MasterFilledInterval {
+                kind: "extra".to_string(),
+                start_s: 24.0 * 60.0 + 10.5,
+                end_s: 24.0 * 60.0 + 25.0,
+                duration_s: 14.5,
+            },
+            MasterFilledInterval {
+                kind: "tail".to_string(),
+                start_s: 3600.0 + 125.25,
+                end_s: 3600.0 + 135.25,
+                duration_s: 10.0,
+            },
+        ];
+        let lines_multi = s_multi.human_lines();
+        assert!(
+            lines_multi.iter().any(|l| {
+                l == "Master audio filled: 235.875s [recap 00:00.000..03:31.375, extra 24:10.500..24:25.000, tail 01:02:05.250..01:02:15.250]"
+            }),
+            "expected multi-interval recap/extra/tail line, got {lines_multi:?}"
+        );
+        let path_multi = dir.path().join("multi.json");
+        let report_multi = OffsetMapReport::build(s_multi, &fake_map(), &[], 30.0);
+        write_report(&path_multi, &report_multi).unwrap();
+        let parsed_multi: OffsetMapReport =
+            serde_json::from_reader(std::fs::File::open(&path_multi).unwrap()).unwrap();
+        assert_eq!(parsed_multi.master_filled_intervals.len(), 3);
+        assert_eq!(parsed_multi.master_filled_intervals[0].kind, "recap");
+        assert_eq!(parsed_multi.master_filled_intervals[1].kind, "extra");
+        assert_eq!(parsed_multi.master_filled_intervals[2].kind, "tail");
+
+        // Case 3: No master fill -> always prints `Master audio filled: 0.000s`, empty JSON array.
         let mut s_silent = fake_summary(PathBuf::from("/tmp/out.mkv"));
         s_silent.total_silence_inserted_s = 70.188;
         s_silent.master_recap_filled_s = None;
+        s_silent.master_filled_intervals = Vec::new();
         let lines_silent = s_silent.human_lines();
         assert!(
             lines_silent
@@ -696,15 +818,23 @@ mod tests {
             "expected 'Total silence inserted: 70.188s', got {lines_silent:?}"
         );
         assert!(
-            !lines_silent
+            lines_silent
                 .iter()
-                .any(|l| l.starts_with("Master recap filled:")),
-            "Master recap filled line must be omitted when None"
+                .any(|l| l == "Master audio filled: 0.000s"),
+            "Master audio filled: 0.000s must always be emitted when none filled, got {lines_silent:?}"
         );
         let path_silent = dir.path().join("silent.json");
         let report_silent = OffsetMapReport::build(s_silent, &fake_map(), &[], 30.0);
         write_report(&path_silent, &report_silent).unwrap();
         let raw_silent = std::fs::read_to_string(&path_silent).unwrap();
         assert!(!raw_silent.contains("master_recap_filled_s"));
+        let parsed_silent: serde_json::Value = serde_json::from_str(&raw_silent).unwrap();
+        assert_eq!(
+            parsed_silent["master_filled_intervals"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
     }
 }

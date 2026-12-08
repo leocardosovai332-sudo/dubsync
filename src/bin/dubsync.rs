@@ -111,5 +111,6 @@ fn resolve_from_cli(args: Cli) -> Result<RunConfig> {
         keep_master_subs: !args.no_master_subs,
         include_donor_forced_subs: args.include_donor_forced_subs,
         donor_subs_explicit: args.include_donor_subs.unwrap_or_default(),
+        no_fused_mux: args.no_fused_mux,
     })
 }

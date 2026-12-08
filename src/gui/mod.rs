@@ -571,6 +571,7 @@ impl App {
             keep_master_subs: opts.keep_master_subs,
             include_donor_forced_subs: opts.include_donor_forced_subs,
             donor_subs_explicit: self.state.last_donor_subs.clone(),
+            no_fused_mux: false,
         };
 
         // Persist current state before kicking off the run so a crash mid-run still

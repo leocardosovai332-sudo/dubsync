@@ -85,6 +85,13 @@ pub struct OffsetMap {
     /// when built from anchors; may be empty for synthetic maps).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub boundary_guards: Vec<BoundaryAnchorGuard>,
+    /// Optional master timestamp `T_entry_master` when positive-evidence auditing
+    /// proves that the donor opens with an incompatible streaming intro/bumper
+    /// (`0 <= donor_t < T_entry_donor <= 30 s`) while the master has active speech
+    /// (`>= speech_db`) and correlation steps up abruptly at `T_entry_master`.
+    /// `None` whenever uncertain (e.g. silent/musical opening) so dubbing plays from `donor_t = 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donor_intro_end_master_s: Option<f32>,
 }
 
 impl OffsetMap {
@@ -126,6 +133,7 @@ impl OffsetMap {
         }
 
         let smoothed = median_filter_offsets(&kept, 5);
+        let global_dom = find_global_dominant_plateau(&kept, correlation_window_s);
 
         let frame_threshold = 1.0 / frame_rate;
         let plateau_tol = frame_threshold.max(0.05);
@@ -137,6 +145,10 @@ impl OffsetMap {
         let mut suppressed_jumps = 0usize;
         let mut suppressed_log: Vec<SuppressedJump> = Vec::new();
         let mut alias_suppress_until = 0usize;
+        let mut visited_global_dom = global_dom.is_some_and(|d| {
+            d.is_clearly_dominant
+                && (current_offset - d.offset_s).abs() <= DOMINANT_PLATEAU_CLUSTER_TOL_S
+        });
 
         // Track the strongest confirmed plateau seen so far using RAW `kept` anchor
         // agreement (immune to 5-wide median-filter copying a single noise outlier
@@ -190,15 +202,32 @@ impl OffsetMap {
                 continue;
             }
             if jump_abs > max_jump_s {
-                // Opening/recap dominant-plateau exception: if the opening minutes had
-                // an exclusive recap (or short cold-open + exclusive recap > max_jump_s)
-                // and `curr` starts a strictly larger contiguous RAW-anchor plateau
-                // (>= 4 anchors) than any plateau seen so far, accept the transition
-                // instead of locking the entire episode onto a short opening/noise
-                // offset. Back-half / credits jumps after a larger main plateau remain
-                // strictly suppressed.
-                let (is_dominant_opening_plateau, new_run_count) =
-                    check_dominant_opening_plateau(
+                // Global Dominant Plateau exception:
+                // Before allowing `--max-segment-jump-s` to block a large jump, check
+                // whether `curr` enters the file's globally dominant offset plateau
+                // (never previously visited) that clearly dominates every micro-plateau
+                // seen so far (e.g. a false 4-window lock inside a long opening recap
+                // must never block entering the 200-window episode body at `-195.08 s`).
+                let (is_entering_global_dom, rem_dom_count, rem_dom_span_s) =
+                    check_entering_global_dominant_plateau(
+                        &kept,
+                        idx,
+                        curr.offset_s,
+                        global_dom,
+                        visited_global_dom,
+                        correlation_window_s,
+                        max_prev_plateau_count,
+                        max_prev_plateau_span_s,
+                    );
+
+                // Opening/recap dominant-plateau exception: also allow a strictly larger
+                // opening plateau when no dominant global plateau exists at a different offset
+                // (prevents premature lock onto a 4-window recap false match when the true
+                // global plateau is far larger at another offset).
+                let (is_dominant_opening_plateau, new_run_count) = if is_entering_global_dom {
+                    (true, rem_dom_count)
+                } else {
+                    let (ok, run_cnt, run_span_s) = check_dominant_opening_plateau_with_span(
                         &smoothed,
                         &kept,
                         idx,
@@ -207,6 +236,15 @@ impl OffsetMap {
                         max_prev_plateau_count,
                         max_prev_plateau_span_s,
                     );
+                    let blocked_by_larger_global = global_dom.is_some_and(|d| {
+                        d.is_clearly_dominant
+                            && !visited_global_dom
+                            && (curr.offset_s - d.offset_s).abs() > DOMINANT_PLATEAU_CLUSTER_TOL_S
+                            && run_span_s < d.covered_duration_s * 0.40
+                            && run_cnt < 8
+                    });
+                    (ok && !blocked_by_larger_global, run_cnt)
+                };
 
                 if !is_dominant_opening_plateau {
                     // GCC-PHAT picked a different correlation peak in a low-information
@@ -240,7 +278,9 @@ impl OffsetMap {
                     jump_s = jump,
                     new_run_count,
                     max_prev_plateau_count,
-                    "accepting large opening jump into dominant episode plateau (recap/lead-in)"
+                    global_dominant = is_entering_global_dom,
+                    rem_dom_span_s = format!("{:.1}", rem_dom_span_s),
+                    "accepting large jump into global dominant episode plateau (recap/lead-in)"
                 );
             } else if cur_agree_count >= 2 {
                 // Defense 1: block short runs (<= 2 RAW anchors) adjacent to suppressed
@@ -294,6 +334,12 @@ impl OffsetMap {
             run_start_idx = idx;
             seg_start_s = boundary;
             current_offset = curr.offset_s;
+            if global_dom.is_some_and(|d| {
+                d.is_clearly_dominant
+                    && (current_offset - d.offset_s).abs() <= DOMINANT_PLATEAU_CLUSTER_TOL_S
+            }) {
+                visited_global_dom = true;
+            }
             cur_agree_count =
                 usize::from((kept[idx].offset_s - current_offset).abs() <= plateau_tol);
             cur_agree_first_t = kept[idx].master_time_s;
@@ -365,6 +411,7 @@ impl OffsetMap {
             valid_master_start_s: first_t,
             valid_master_end_s,
             boundary_guards,
+            donor_intro_end_master_s: None,
         })
     }
 
@@ -842,19 +889,8 @@ impl OffsetMap {
             return 0;
         }
 
-        // Fast-exit guard (< 0.2 ms): if segment 0 is already substantial (>= 25 s)
-        // and genuinely confirmed on the PCM, normal episodes (no opening staircase)
-        // return immediately with zero work.
-        let seg0 = self.segments[0];
-        let seg0_dur = seg0.master_end_s - seg0.master_start_s;
-        if seg0_dur >= LEADIN_FAST_EXIT_SEG0_DUR_S {
-            let audit0 = audit_segment_pcm(master, donor, sample_rate, seg0, donor_scale_ratio);
-            if audit0.passes_fast_pcm() {
-                return 0;
-            }
-        }
-
-        // Locate the first substantial PCM-verified dominant segment `S_main` (`idx >= 1`).
+        // Locate the longest segment in the map (strongest candidate for the global
+        // dominant episode plateau).
         let longest_idx = self
             .segments
             .iter()
@@ -866,12 +902,61 @@ impl OffsetMap {
             .map(|(i, _)| i)
             .unwrap_or(0);
 
-        let mut main_choice: Option<(usize, SegmentPcmAudit)> = None;
-        for (i, &seg) in self.segments.iter().enumerate().skip(1) {
-            let dur = seg.master_end_s - seg.master_start_s;
-            if dur < LEADIN_MAIN_MIN_DUR_S && i != longest_idx {
-                continue;
+        // Fast-exit guard (< 0.2 ms): if segment 0 is already substantial (>= 25 s),
+        // genuinely confirmed on the PCM, AND does NOT collide with donor audio belonging
+        // to a later dominant episode segment, return immediately with zero work.
+        let seg0 = self.segments[0];
+        let seg0_dur = seg0.master_end_s - seg0.master_start_s;
+        let seg0_collides_with_longest = if longest_idx > 0 {
+            let seg_long = self.segments[longest_idx];
+            let anchor_tol = (1.0 / frame_rate).max(0.25);
+            let t_entry_master = anchors
+                .iter()
+                .filter(|a| {
+                    a.confidence >= min_confidence
+                        && (a.offset_s - seg_long.donor_offset_s).abs() <= anchor_tol
+                })
+                .map(|a| a.master_time_s)
+                .fold(f32::INFINITY, f32::min);
+            let t_entry_master = if t_entry_master.is_finite() {
+                t_entry_master
+            } else {
+                seg_long.master_start_s
+            };
+            let t_entry_donor = (t_entry_master + seg_long.donor_offset_s).max(0.0);
+            let long_d_hi = (seg_long.master_end_s + seg_long.donor_offset_s).max(t_entry_donor);
+            let s0_anchor_d_lo = anchors
+                .iter()
+                .filter(|a| {
+                    a.confidence >= min_confidence
+                        && a.master_time_s <= seg0.master_end_s
+                        && (a.offset_s - seg0.donor_offset_s).abs() <= anchor_tol
+                })
+                .map(|a| a.master_time_s + seg0.donor_offset_s)
+                .fold(f32::INFINITY, f32::min);
+            let s0_d_lo = if s0_anchor_d_lo.is_finite() {
+                s0_anchor_d_lo
+            } else {
+                seg0.master_start_s + seg0.donor_offset_s
+            };
+            let s0_d_hi = seg0.master_end_s + seg0.donor_offset_s;
+            s0_d_hi <= 0.5 || (s0_d_lo >= t_entry_donor - 0.5 && s0_d_lo < long_d_hi)
+        } else {
+            false
+        };
+        if seg0_dur >= LEADIN_FAST_EXIT_SEG0_DUR_S && !seg0_collides_with_longest {
+            let audit0 = audit_segment_pcm(master, donor, sample_rate, seg0, donor_scale_ratio);
+            if audit0.passes_fast_pcm() {
+                return 0;
             }
+        }
+
+        // Locate the dominant PCM-verified episode segment `S_main` (`idx >= 1`).
+        // Prefer `longest_idx` first (the global dominant episode plateau) if it is
+        // PCM-verified so a spurious intermediate pre-episode match cannot shadow the
+        // true episode body; otherwise fall back to the first verified substantial segment.
+        let mut main_choice: Option<(usize, SegmentPcmAudit)> = None;
+        let check_main = |seg: Segment| -> Option<SegmentPcmAudit> {
             let audit = audit_segment_pcm(master, donor, sample_rate, seg, donor_scale_ratio);
             if audit.passes_fast_pcm()
                 || audit.passes_envelope_pcm()
@@ -879,8 +964,26 @@ impl OffsetMap {
                     .0
                     >= LEADIN_PHAT_MIN_CONF
             {
-                main_choice = Some((i, audit));
-                break;
+                Some(audit)
+            } else {
+                None
+            }
+        };
+        if longest_idx >= 1 {
+            if let Some(audit) = check_main(self.segments[longest_idx]) {
+                main_choice = Some((longest_idx, audit));
+            }
+        }
+        if main_choice.is_none() {
+            for (i, &seg) in self.segments.iter().enumerate().skip(1) {
+                let dur = seg.master_end_s - seg.master_start_s;
+                if dur < LEADIN_MAIN_MIN_DUR_S && i != longest_idx {
+                    continue;
+                }
+                if let Some(audit) = check_main(seg) {
+                    main_choice = Some((i, audit));
+                    break;
+                }
             }
         }
 
@@ -890,8 +993,12 @@ impl OffsetMap {
         let seg_main = self.segments[main_idx];
         let tol = (1.0 / frame_rate).max(0.05);
 
-        // Audit every candidate segment strictly before `S_main`.
+        // Audit every candidate segment strictly before `S_main`, preserving real
+        // monotonic cold opens (`0 <= donor_t < T_entry_donor`) while discarding false
+        // recap matches that reuse episode-body audio (`donor_t >= T_entry_donor`) or
+        // have erratic/uncorrelated offsets.
         let mut kept_pre: Vec<Segment> = Vec::new();
+        let mut prev_kept_donor_end: Option<f32> = None;
         for &cand in &self.segments[..main_idx] {
             let audit = audit_segment_pcm(master, donor, sample_rate, cand, donor_scale_ratio);
             let confirmed = is_leadin_candidate_confirmed(
@@ -899,6 +1006,7 @@ impl OffsetMap {
                 &audit,
                 seg_main,
                 &main_audit,
+                prev_kept_donor_end,
                 master,
                 donor,
                 sample_rate,
@@ -909,6 +1017,10 @@ impl OffsetMap {
                 donor_scale_ratio,
             );
             if confirmed {
+                let cand_d_end = cand.master_end_s + cand.donor_offset_s;
+                prev_kept_donor_end = Some(
+                    prev_kept_donor_end.map_or(cand_d_end, |p| p.max(cand_d_end)),
+                );
                 kept_pre.push(cand);
             }
         }
@@ -999,6 +1111,337 @@ impl OffsetMap {
         self.boundary_guards.clear();
         self.update_boundary_guards(anchors, frame_rate, default_window_s, min_confidence);
         collapsed
+    }
+
+    /// Positive-evidence audit for Rule 2 (donor initial intro/bumper border,
+    /// `0 <= donor_t < T_entry_donor`, strictly capped at the first `30.0 s` of the donor).
+    ///
+    /// Extends opening Master-audio fill beyond `donor_t = 0` (`t_donor0 = max(0, -offset_dom)`)
+    /// up to `T_entry_master` ONLY when ALL of the following hold:
+    /// 1. The master carries active speech/energy (`>= speech_db`) across the sub-interval
+    ///    `[t_donor0 .. T_entry_master)` (`>= 1.0 s` and `>= 25%` of the sub-interval);
+    /// 2. Correlation at `offset_dom` remains clearly below the valid match floor throughout
+    ///    `[t_donor0 .. T_entry_master)`;
+    /// 3. Correlation steps up abruptly to a strong valid match at `T_entry_master`.
+    ///
+    /// Whenever uncertain (e.g. silent/musical intro on both tracks, or valid correlation
+    /// already present at `donor_t = 0`), leaves `donor_intro_end_master_s = None` so
+    /// dubbing plays untouched from `donor_time = 0`.
+    pub fn detect_incompatible_donor_intro(
+        &mut self,
+        master: &[f32],
+        donor: &[f32],
+        sample_rate: u32,
+        speech_db: f32,
+        donor_scale_ratio: f64,
+    ) -> Option<f32> {
+        let res = self.detect_incompatible_donor_intro_inner(
+            master,
+            donor,
+            sample_rate,
+            speech_db,
+            donor_scale_ratio,
+        );
+        if res.is_none() {
+            // Priority-to-dubbing rule: when no positive incompatibility evidence
+            // proves an incompatible donor opening intro/bumper, preserve the dub
+            // cleanly starting from physical `donor_time = 0` (`t_donor0 = max(0, -offset)`).
+            if let Some(seg0) = self.segments.first() {
+                if seg0.master_start_s <= 0.05 {
+                    let t_donor0 = (-seg0.donor_offset_s).max(0.0).min(self.master_duration_s);
+                    if self.valid_master_start_s > t_donor0 {
+                        self.valid_master_start_s = t_donor0;
+                    }
+                }
+            }
+        }
+        res
+    }
+
+    fn detect_incompatible_donor_intro_inner(
+        &mut self,
+        master: &[f32],
+        donor: &[f32],
+        sample_rate: u32,
+        speech_db: f32,
+        donor_scale_ratio: f64,
+    ) -> Option<f32> {
+        self.donor_intro_end_master_s = None;
+        if self.segments.is_empty() || master.is_empty() || donor.len() < 2 || sample_rate == 0 {
+            return None;
+        }
+        let seg0 = self.segments[0];
+        if seg0.master_start_s > 0.05 {
+            return None;
+        }
+        let sr = sample_rate as f32;
+        let master_dur_s = master.len() as f32 / sr;
+        let offset_dom = seg0.donor_offset_s;
+        let t_donor0 = (-offset_dom).max(0.0);
+        let seg0_end = seg0.master_end_s.min(master_dur_s);
+
+        // Strictly limited to the first 30.0 s of the donor, leaving >= 8 s of episode
+        // body afterwards to verify an abrupt correlation step-up.
+        let max_intro_s = DONOR_INTRO_MAX_SCAN_S.min((seg0_end - t_donor0 - 8.0).max(0.0));
+        if max_intro_s < 1.5 {
+            return None;
+        }
+
+        // Step A: Phase-invariant 2.0 s local GCC-PHAT scan at 1.0 s step over
+        // `[t_donor0 .. t_donor0 + max_intro_s + 12.0 s]`.
+        let probe_win_s = 2.0_f32;
+        let win_samps = (probe_win_s * sr).round() as usize;
+        if win_samps < 64 || master.len() < win_samps || donor.len() < win_samps {
+            return None;
+        }
+        let probe_margin_samps = (LOCAL_PHAT_PROBE_MARGIN_S * sr).round() as usize;
+        let donor_probe_len = win_samps + 2 * probe_margin_samps;
+        let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
+        let lag_tol_s = 0.045_f32;
+
+        let engine = PhatEngine::new(win_samps, donor_probe_len, sample_rate);
+        let mut time_buf = vec![0.0_f32; engine.fft_len()];
+        let mut master_spec = vec![Complex::new(0.0_f32, 0.0); engine.spectrum_len()];
+        let mut donor_spec = vec![Complex::new(0.0_f32, 0.0); engine.spectrum_len()];
+        let mut scratch = vec![Complex::new(0.0_f32, 0.0); engine.scratch_len()];
+        let mut scaled_buf: Vec<f32> = Vec::new();
+
+        let scan_total_s = (max_intro_s + 12.0).min((seg0_end - t_donor0 - probe_win_s).max(0.0));
+        let n_steps = (scan_total_s.floor() as usize) + 1;
+        let max_intro_idx = (max_intro_s.floor() as usize).min(n_steps.saturating_sub(4));
+        if max_intro_idx < 1 || n_steps < 6 {
+            return None;
+        }
+
+        let mut phat_scores = Vec::with_capacity(n_steps);
+        for k in 0..n_steps {
+            let t_m = t_donor0 + k as f32;
+            let m_start = (t_m * sr).round() as usize;
+            if m_start + win_samps > master.len() {
+                break;
+            }
+            let m_slice = &master[m_start..m_start + win_samps];
+            engine.prepare_master_spectrum(m_slice, &mut time_buf, &mut master_spec, &mut scratch);
+            let sc = score_probe_offset(
+                &engine,
+                win_samps,
+                &master_spec,
+                donor,
+                m_start,
+                offset_dom,
+                probe_margin_samps,
+                donor_probe_len,
+                lag_tol_s,
+                sr,
+                is_scaled,
+                donor_scale_ratio,
+                &mut scaled_buf,
+                &mut time_buf,
+                &mut donor_spec,
+                &mut scratch,
+            );
+            phat_scores.push(sc);
+        }
+        if phat_scores.len() < 6 {
+            return None;
+        }
+
+        // If the donor already matches right at t = 0, preserve dubbing untouched.
+        if phat_scores[0] >= DONOR_INTRO_PHAT_VALID {
+            return None;
+        }
+
+        // Locate the earliest entry step `k_entry` in `[1 ..= max_intro_idx]` where
+        // correlation rises abruptly and stays strongly matched while all earlier
+        // probes `[0 .. k_entry)` stay below the valid match threshold.
+        let mut k_entry_opt: Option<usize> = None;
+        let max_k = max_intro_idx.min(phat_scores.len().saturating_sub(4));
+        for k in 1..=max_k {
+            if phat_scores[k] < DONOR_INTRO_PHAT_VALID {
+                continue;
+            }
+            let post_hi = (k + 6).min(phat_scores.len());
+            let post_slice = &phat_scores[k..post_hi];
+            let post_strong = post_slice
+                .iter()
+                .filter(|&&s| s >= DONOR_INTRO_PHAT_VALID)
+                .count();
+            let mut post_vals: Vec<f64> = post_slice.iter().map(|&s| f64::from(s)).collect();
+            let post_med = median_f64(&mut post_vals).unwrap_or(0.0);
+            if post_strong < 3 || post_med < f64::from(DONOR_INTRO_POST_MED_MIN) {
+                continue;
+            }
+
+            let pre_slice = &phat_scores[..k];
+            let pre_has_valid = pre_slice.iter().any(|&s| s >= DONOR_INTRO_PHAT_VALID);
+            if pre_has_valid {
+                // Valid correlation existed earlier — do NOT overwrite dubbing.
+                return None;
+            }
+            let mut pre_vals: Vec<f64> = pre_slice.iter().map(|&s| f64::from(s)).collect();
+            let pre_med = median_f64(&mut pre_vals).unwrap_or(0.0);
+            if pre_med < f64::from(DONOR_INTRO_PRE_MED_MAX)
+                && post_med >= pre_med + f64::from(DONOR_INTRO_STEP_MIN_DELTA)
+            {
+                k_entry_opt = Some(k);
+                break;
+            }
+        }
+        let k_entry = k_entry_opt?;
+
+        // Step B: Fine boundary refinement inside `[t_donor0 + max(0, k_entry - 1.5) .. t_donor0 + k_entry + 2.5]`
+        // using 1.0 s local PHAT at 0.15 s hop (phase-invariant across AAC/EAC3/AC3/Opus).
+        let coarse_entry_s = t_donor0 + k_entry as f32;
+        let fine_lo_s = (coarse_entry_s - 1.5).max(t_donor0);
+        let fine_hi_s = (coarse_entry_s + 2.5)
+            .min(t_donor0 + DONOR_INTRO_MAX_SCAN_S)
+            .min(seg0_end - 1.0);
+        let mut refined_entry_s = coarse_entry_s;
+
+        let fine_win_s = 1.0_f32;
+        let fine_win_samps = (fine_win_s * sr).round() as usize;
+        if fine_win_samps >= 64 && fine_hi_s > fine_lo_s + 0.3 {
+            let fine_donor_len = fine_win_samps + 2 * probe_margin_samps;
+            let fine_engine = PhatEngine::new(fine_win_samps, fine_donor_len, sample_rate);
+            let mut f_time = vec![0.0_f32; fine_engine.fft_len()];
+            let mut f_mspec = vec![Complex::new(0.0_f32, 0.0); fine_engine.spectrum_len()];
+            let mut f_dspec = vec![Complex::new(0.0_f32, 0.0); fine_engine.spectrum_len()];
+            let mut f_scratch = vec![Complex::new(0.0_f32, 0.0); fine_engine.scratch_len()];
+            let mut f_scaled: Vec<f32> = Vec::new();
+
+            let mut fine_pts: Vec<(f32, f32)> = Vec::new();
+            let mut t = fine_lo_s;
+            while t <= fine_hi_s {
+                let m_start = (t * sr).round() as usize;
+                if m_start + fine_win_samps > master.len() {
+                    break;
+                }
+                fine_engine.prepare_master_spectrum(
+                    &master[m_start..m_start + fine_win_samps],
+                    &mut f_time,
+                    &mut f_mspec,
+                    &mut f_scratch,
+                );
+                let sc = score_probe_offset(
+                    &fine_engine,
+                    fine_win_samps,
+                    &f_mspec,
+                    donor,
+                    m_start,
+                    offset_dom,
+                    probe_margin_samps,
+                    fine_donor_len,
+                    lag_tol_s,
+                    sr,
+                    is_scaled,
+                    donor_scale_ratio,
+                    &mut f_scaled,
+                    &mut f_time,
+                    &mut f_dspec,
+                    &mut f_scratch,
+                );
+                fine_pts.push((t, sc));
+                t += 0.15;
+            }
+            // Pick earliest `t` where 2 consecutive 1.0 s probes clear `DONOR_INTRO_FINE_PHAT_VALID`
+            // (a 1.0 s window starting at `t` spans `[t .. t + 1.0]`, so the match begins near `t`).
+            if let Some(pos) = fine_pts
+                .windows(2)
+                .position(|w| w[0].1 >= DONOR_INTRO_FINE_PHAT_VALID && w[1].1 >= DONOR_INTRO_FINE_PHAT_VALID)
+            {
+                refined_entry_s = fine_pts[pos].0;
+            } else if let Some(&(t_hit, _)) = fine_pts
+                .iter()
+                .find(|&&(_, sc)| sc >= DONOR_INTRO_FINE_PHAT_VALID)
+            {
+                refined_entry_s = t_hit;
+            }
+        }
+
+        // Clamp strictly to donor's initial 30.0 s and enforce minimum total unmapped
+        // duration >= 2.0 s.
+        refined_entry_s = refined_entry_s.clamp(t_donor0 + 0.5, t_donor0 + DONOR_INTRO_MAX_SCAN_S);
+        let intro_dur_s = refined_entry_s - t_donor0;
+        if intro_dur_s < 0.5 || refined_entry_s < 2.0 {
+            return None;
+        }
+
+        // Step C: Positive speech/energy gate on `[t_donor0 .. refined_entry_s)` in 0.25 s blocks.
+        // Require master to carry active speech/energy (`>= speech_db`) across at least
+        // `max(1.0 s, 25% of intro_dur_s)`. Also trim `refined_entry_s` back into any
+        // trailing quiet pause right before Scene 1 so the first dubbed syllable is never clipped.
+        let blk_s = 0.25_f32;
+        let blk_samps = (blk_s * sr).round().max(1.0) as usize;
+        let speech_msq = 10.0_f64.powf(f64::from(speech_db) / 10.0);
+        let quiet_msq = 10.0_f64.powf((f64::from(speech_db) - 8.0) / 10.0);
+        let lo_samp = (t_donor0 * sr).round() as usize;
+        let hi_samp = ((refined_entry_s * sr).round() as usize).min(master.len());
+        let nb = hi_samp.saturating_sub(lo_samp) / blk_samps;
+        if nb < 2 {
+            return None;
+        }
+        let mut active_blocks = 0usize;
+        let mut last_active_block: Option<usize> = None;
+        for b in 0..nb {
+            let s0 = lo_samp + b * blk_samps;
+            let mut sum_sq = 0.0_f64;
+            for &x in &master[s0..s0 + blk_samps] {
+                let xf = f64::from(x);
+                sum_sq += xf * xf;
+            }
+            let msq = sum_sq / blk_samps as f64;
+            if msq >= speech_msq {
+                active_blocks += 1;
+                last_active_block = Some(b);
+            } else if msq >= quiet_msq && last_active_block.is_some() {
+                // Keep soft speech decay tails inside the recap.
+                last_active_block = Some(b);
+            }
+        }
+        let active_s = active_blocks as f32 * blk_s;
+        let min_active_s = 1.0_f32.max(intro_dur_s * 0.25).min(intro_dur_s);
+        if active_s < min_active_s {
+            return None;
+        }
+
+        // If there is a brief quiet pause (`0.25..2.0 s`) between the end of master recap
+        // speech and `refined_entry_s`, place the switch inside the midpoint of that pause.
+        if let Some(last_b) = last_active_block {
+            let last_active_end_s = t_donor0 + (last_b + 1) as f32 * blk_s;
+            let pause_s = refined_entry_s - last_active_end_s;
+            if pause_s >= 0.25 && pause_s <= 2.5 {
+                refined_entry_s = (last_active_end_s + 0.5 * pause_s).max(t_donor0 + 0.5);
+            }
+        }
+
+        if refined_entry_s < 2.0 {
+            return None;
+        }
+
+        let pre_med = {
+            let mut v: Vec<f64> = phat_scores[..k_entry].iter().map(|&s| f64::from(s)).collect();
+            median_f64(&mut v).unwrap_or(0.0)
+        };
+        let post_med = {
+            let hi = (k_entry + 6).min(phat_scores.len());
+            let mut v: Vec<f64> = phat_scores[k_entry..hi].iter().map(|&s| f64::from(s)).collect();
+            median_f64(&mut v).unwrap_or(0.0)
+        };
+
+        self.donor_intro_end_master_s = Some(refined_entry_s);
+        if self.valid_master_start_s < refined_entry_s {
+            self.valid_master_start_s = refined_entry_s;
+        }
+        tracing::info!(
+            t_donor0_s = format!("{:.3}", t_donor0),
+            t_entry_master_s = format!("{:.3}", refined_entry_s),
+            t_entry_donor_s = format!("{:.3}", refined_entry_s - t_donor0),
+            pre_phat_med = format!("{:.2}", pre_med),
+            post_phat_med = format!("{:.2}", post_med),
+            active_master_s = format!("{:.2}", active_s),
+            "detected incompatible donor opening intro/bumper — extending master fill to episode entry"
+        );
+        Some(refined_entry_s)
     }
 
     pub fn dump_json(&self, path: &Path) -> Result<()> {
@@ -1254,8 +1697,184 @@ const SYMMETRIC_ISLAND_MIN_DUR_WIN_MULT: f32 = 1.45;
 /// island is treated as spurious even if its span slightly exceeds `1.45 * W`.
 const SYMMETRIC_ISLAND_LARGE_JUMP_S: f32 = 5.0;
 
+/// Offset clustering tolerance (seconds) used to identify the file's global
+/// dominant alignment plateau before sequential `--max-segment-jump-s` locking.
+const DOMINANT_PLATEAU_CLUSTER_TOL_S: f32 = 0.25;
+
+/// Donor initial intro/bumper incompatibility audit constants (Rule 2).
+const DONOR_INTRO_MAX_SCAN_S: f32 = 30.0;
+const DONOR_INTRO_PHAT_VALID: f32 = 10.0;
+const DONOR_INTRO_FINE_PHAT_VALID: f32 = 8.5;
+const DONOR_INTRO_PRE_MED_MAX: f32 = 6.0;
+const DONOR_INTRO_POST_MED_MIN: f32 = 12.0;
+const DONOR_INTRO_STEP_MIN_DELTA: f32 = 6.0;
+
+#[derive(Debug, Clone, Copy)]
+struct GlobalDominantPlateau {
+    offset_s: f32,
+    anchor_count: usize,
+    covered_duration_s: f32,
+    is_clearly_dominant: bool,
+}
+
+/// Compute the total union duration (seconds) covered by a list of `[start, end]`
+/// master-time intervals (sorts a small scratch copy; O(K log K)).
+fn union_interval_duration_s(intervals: &mut [(f32, f32)]) -> f32 {
+    if intervals.is_empty() {
+        return 0.0;
+    }
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut total = 0.0_f32;
+    let mut cur_lo = intervals[0].0;
+    let mut cur_hi = intervals[0].1;
+    for &(lo, hi) in &intervals[1..] {
+        if lo <= cur_hi {
+            if hi > cur_hi {
+                cur_hi = hi;
+            }
+        } else {
+            total += (cur_hi - cur_lo).max(0.0);
+            cur_lo = lo;
+            cur_hi = hi;
+        }
+    }
+    total += (cur_hi - cur_lo).max(0.0);
+    total
+}
+
+/// Identify the file's global dominant offset plateau across all kept anchors
+/// within `DOMINANT_PLATEAU_CLUSTER_TOL_S` (`0.25 s`), ranked by total covered
+/// master duration (union of window intervals) and anchor count.
+fn find_global_dominant_plateau(
+    kept: &[AnchorPoint],
+    correlation_window_s: f32,
+) -> Option<GlobalDominantPlateau> {
+    if kept.len() < 4 {
+        return None;
+    }
+
+    let mut all_intervals: Vec<(f32, f32)> = kept
+        .iter()
+        .map(|a| (a.master_time_s, a.master_time_s + a.effective_window_s(correlation_window_s)))
+        .collect();
+    let total_kept_duration_s = union_interval_duration_s(&mut all_intervals).max(1e-3);
+
+    let mut by_off: Vec<(f32, usize)> = kept
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (a.offset_s, i))
+        .collect();
+    by_off.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut best_l = 0usize;
+    let mut best_r = 0usize;
+    let mut best_dur = -1.0_f32;
+    let mut best_cnt = 0usize;
+    let mut scratch_intervals: Vec<(f32, f32)> = Vec::with_capacity(kept.len());
+
+    let mut l = 0usize;
+    for r in 0..by_off.len() {
+        while by_off[r].0 - by_off[l].0 > DOMINANT_PLATEAU_CLUSTER_TOL_S {
+            l += 1;
+        }
+        let cnt = r - l + 1;
+        if cnt < 4 {
+            continue;
+        }
+        scratch_intervals.clear();
+        for &(_, orig_i) in &by_off[l..=r] {
+            let a = kept[orig_i];
+            scratch_intervals.push((
+                a.master_time_s,
+                a.master_time_s + a.effective_window_s(correlation_window_s),
+            ));
+        }
+        let dur = union_interval_duration_s(&mut scratch_intervals);
+        let better = dur > best_dur + 1e-3 || ((dur - best_dur).abs() <= 1e-3 && cnt > best_cnt);
+        if better {
+            best_dur = dur;
+            best_cnt = cnt;
+            best_l = l;
+            best_r = r;
+        }
+    }
+
+    if best_cnt < 4 {
+        return None;
+    }
+    let mid = (best_l + best_r) / 2;
+    let offset_s = if best_cnt % 2 == 1 {
+        by_off[mid].0
+    } else {
+        0.5 * (by_off[mid].0 + by_off[mid + 1].0)
+    };
+    let is_clearly_dominant = best_cnt >= 4
+        && best_dur >= (correlation_window_s * 1.5).min(total_kept_duration_s * 0.5)
+        && (best_dur >= total_kept_duration_s * 0.35 || best_cnt >= 8);
+
+    Some(GlobalDominantPlateau {
+        offset_s,
+        anchor_count: best_cnt,
+        covered_duration_s: best_dur,
+        is_clearly_dominant,
+    })
+}
+
+/// Check whether `curr_offset_s` at `idx` enters the file's unvisited global
+/// dominant plateau, clearly dominating every micro-plateau seen earlier in the
+/// sequential scan (preventing a short false recap run from locking out the main
+/// episode under `--max-segment-jump-s`).
 #[allow(clippy::too_many_arguments)]
-fn check_dominant_opening_plateau(
+fn check_entering_global_dominant_plateau(
+    kept: &[AnchorPoint],
+    idx: usize,
+    curr_offset_s: f32,
+    global_dom: Option<GlobalDominantPlateau>,
+    visited_global_dom: bool,
+    correlation_window_s: f32,
+    max_prev_plateau_count: usize,
+    max_prev_plateau_span_s: f32,
+) -> (bool, usize, f32) {
+    let Some(dom) = global_dom else {
+        return (false, 0, 0.0);
+    };
+    if !dom.is_clearly_dominant || visited_global_dom {
+        return (false, 0, 0.0);
+    }
+    if (curr_offset_s - dom.offset_s).abs() > DOMINANT_PLATEAU_CLUSTER_TOL_S {
+        return (false, 0, 0.0);
+    }
+    // Count remaining raw anchors from `idx..` belonging to the global dominant plateau
+    // (and verify at least 2 of the immediate next 4 raw anchors agree with `dom`).
+    let near_hi = (idx + 4).min(kept.len());
+    let near_agree = kept[idx..near_hi]
+        .iter()
+        .filter(|a| (a.offset_s - dom.offset_s).abs() <= DOMINANT_PLATEAU_CLUSTER_TOL_S)
+        .count();
+    if near_agree < 2 {
+        return (false, 0, 0.0);
+    }
+    let mut rem_intervals: Vec<(f32, f32)> = Vec::new();
+    for a in &kept[idx..] {
+        if (a.offset_s - dom.offset_s).abs() <= DOMINANT_PLATEAU_CLUSTER_TOL_S {
+            rem_intervals.push((
+                a.master_time_s,
+                a.master_time_s + a.effective_window_s(correlation_window_s),
+            ));
+        }
+    }
+    let rem_count = rem_intervals.len();
+    let rem_span_s = union_interval_duration_s(&mut rem_intervals);
+    let dominates_prior = rem_count >= 4
+        && rem_count > max_prev_plateau_count
+        && max_prev_plateau_count < dom.anchor_count
+        && rem_span_s > max_prev_plateau_span_s
+        && max_prev_plateau_span_s < dom.covered_duration_s * 0.5;
+    (dominates_prior, rem_count, rem_span_s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_dominant_opening_plateau_with_span(
     smoothed: &[AnchorPoint],
     kept: &[AnchorPoint],
     idx: usize,
@@ -1263,7 +1882,7 @@ fn check_dominant_opening_plateau(
     correlation_window_s: f32,
     max_prev_plateau_count: usize,
     max_prev_plateau_span_s: f32,
-) -> (bool, usize) {
+) -> (bool, usize, f32) {
     let curr = smoothed[idx];
     let mut new_run_count = 0usize;
     let mut new_run_first_t: Option<f32> = None;
@@ -1292,7 +1911,29 @@ fn check_dominant_opening_plateau(
         && new_run_count >= 4
         && new_run_count > max_prev_plateau_count
         && new_run_span_s > max_prev_plateau_span_s;
-    (is_dominant, new_run_count)
+    (is_dominant, new_run_count, new_run_span_s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_dominant_opening_plateau(
+    smoothed: &[AnchorPoint],
+    kept: &[AnchorPoint],
+    idx: usize,
+    plateau_tol: f32,
+    correlation_window_s: f32,
+    max_prev_plateau_count: usize,
+    max_prev_plateau_span_s: f32,
+) -> (bool, usize) {
+    let (ok, cnt, _) = check_dominant_opening_plateau_with_span(
+        smoothed,
+        kept,
+        idx,
+        plateau_tol,
+        correlation_window_s,
+        max_prev_plateau_count,
+        max_prev_plateau_span_s,
+    );
+    (ok, cnt)
 }
 
 /// Returns `true` when `|suppressed_jump_s - proposed_jump_s|` is an integer
@@ -2865,6 +3506,7 @@ fn is_leadin_candidate_confirmed(
     audit: &SegmentPcmAudit,
     seg_main: Segment,
     main_audit: &SegmentPcmAudit,
+    prev_kept_donor_end: Option<f32>,
     master: &[f32],
     donor: &[f32],
     sample_rate: u32,
@@ -2874,11 +3516,77 @@ fn is_leadin_candidate_confirmed(
     tol: f32,
     donor_scale_ratio: f64,
 ) -> bool {
+    let anchor_tol = tol.max(0.25);
+    let t_entry_master = anchors
+        .iter()
+        .filter(|a| {
+            a.confidence >= min_confidence
+                && (a.offset_s - seg_main.donor_offset_s).abs() <= anchor_tol
+        })
+        .map(|a| a.master_time_s)
+        .fold(f32::INFINITY, f32::min);
+    let t_entry_master = if t_entry_master.is_finite() {
+        t_entry_master
+    } else {
+        seg_main.master_start_s
+    };
+    let t_entry_donor = (t_entry_master + seg_main.donor_offset_s).max(0.0);
+    let main_d_hi = (seg_main.master_end_s + seg_main.donor_offset_s).max(t_entry_donor);
+
+    let mut cand_anchor_starts: Vec<f32> = Vec::new();
+    let mut cand_anchor_centers: Vec<f32> = Vec::new();
+    for a in anchors {
+        if a.confidence >= min_confidence
+            && a.master_time_s >= cand.master_start_s - default_window_s
+            && a.master_time_s <= cand.master_end_s
+            && (a.offset_s - cand.donor_offset_s).abs() <= anchor_tol
+        {
+            let w = a.effective_window_s(default_window_s);
+            cand_anchor_starts.push(a.master_time_s + cand.donor_offset_s);
+            cand_anchor_centers.push(a.master_time_s + 0.5 * w + cand.donor_offset_s);
+        }
+    }
+    let cand_d_lo = cand_anchor_starts
+        .iter()
+        .copied()
+        .fold(f32::INFINITY, f32::min);
+    let cand_d_lo = if cand_d_lo.is_finite() {
+        cand_d_lo
+    } else {
+        cand.master_start_s + cand.donor_offset_s
+    };
+    let cand_d_med = if !cand_anchor_centers.is_empty() {
+        cand_anchor_centers.sort_by(|a, b| a.total_cmp(b));
+        cand_anchor_centers[cand_anchor_centers.len() / 2]
+    } else {
+        0.5 * (cand.master_start_s + cand.master_end_s) + cand.donor_offset_s
+    };
+    let cand_d_hi = cand.master_end_s + cand.donor_offset_s;
+
+    // 1. Discard segments that map entirely before donor t = 0.
+    if cand_d_hi <= 0.5 {
+        return false;
+    }
+
+    // 2. Discard pre-episode recap matches that collide with / duplicate donor audio
+    //    belonging to the body of the dominant episode plateau (`donor_t >= T_entry_donor`,
+    //    e.g. a false `+142.9 s` match during a Blu-ray recap before entering `-195.08 s`).
+    //    Real cold opens strictly map into `0 <= donor_t < T_entry_donor` monotonically.
+    let collides_episode_body = cand_d_lo < main_d_hi
+        && (cand_d_lo >= t_entry_donor - 0.5 || cand_d_med >= t_entry_donor + 2.0);
+    if collides_episode_body && (t_entry_donor <= 45.0 || seg_main.donor_offset_s < -2.0) {
+        return false;
+    }
+
+    // 3. Enforce monotonic donor timeline among kept pre-episode segments (real cold opens).
+    if let Some(prev_end) = prev_kept_donor_end {
+        if cand_d_lo < prev_end - 2.0 {
+            return false;
+        }
+    }
+
     let reuses_main_donor = if seg_main.donor_offset_s < -2.0 {
         let t_onset = -seg_main.donor_offset_s;
-        let cand_d_lo = cand.master_start_s + cand.donor_offset_s;
-        let cand_d_hi = cand.master_end_s + cand.donor_offset_s;
-        let main_d_hi = (seg_main.master_end_s + seg_main.donor_offset_s).max(0.0);
         cand.master_start_s < t_onset + 2.0
             && cand_d_hi > 0.0
             && cand_d_lo < main_d_hi
@@ -3238,6 +3946,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: total_s,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
 
         // half_hop=2 → strict bracket [5, 9]. With the +/-FINE_WINDOW_MAX_S buffer the
@@ -3299,6 +4008,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: total_s,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
 
         let traces = map.refine_transitions(&signal, &donor, sr, 2.0);
@@ -3373,6 +4083,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: total_s,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
 
         let traces = map.refine_transitions(&signal, &donor, sr, 2.0);
@@ -3592,6 +4303,7 @@ mod tests {
             valid_master_start_s: 0.0,
             valid_master_end_s: total_s as f32,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
 
         let traces = map.refine_transitions_with_ratio(&master, &donor, sr, 2.5, ratio);
@@ -3766,6 +4478,7 @@ mod tests {
                 next_anchor_start_s: lagged_boundary_s - window_s * 0.25,
                 next_anchor_window_s: window_s,
             }],
+            donor_intro_end_master_s: None,
         };
 
         let _traces = map.refine_transitions(&master, &donor, sr, window_s * 0.25);
@@ -4367,5 +5080,173 @@ mod tests {
         assert!(recap_cold_map.segments[0].donor_offset_s.abs() < 1e-3);
         assert!((recap_cold_map.segments[1].donor_offset_s - (-22.0)).abs() < 1e-3);
         assert_eq!(recap_cold_map.suppressed_jumps, 0);
+    }
+
+    /// Part 1 real-world regression (`Peaky.Blinders.S06E01`):
+    /// - Master has a 212 s exclusive recap + 600 s episode (`812 s` total).
+    /// - Donor has a 17 s exclusive streaming bumper + 600 s identical episode
+    ///   (`617 s` total, true episode offset = `-195.0 s`).
+    /// - Run with `max_drift_s = 60` and `max_segment_jump_s = 15`:
+    ///   1. Global probe in `correlate_sliding` discovers `-195.0 s` without needing
+    ///      a manual `--max-drift-s` bump.
+    ///   2. Even if 4 spurious opening anchors falsely lock at `+142.91 s` inside the
+    ///      recap, `OffsetMap::build` accepts the global dominant `-195.0 s` plateau,
+    ///      `collapse_spurious_lead_in_staircase` discards the colliding `+142.91 s`
+    ///      pre-episode segment, and `detect_incompatible_donor_intro` identifies the
+    ///      incompatible 17 s donor bumper (`donor_intro_end_master_s ≈ 212 s`).
+    #[test]
+    fn long_recap_195s_under_max_drift_60_recovers_dominant_plateau_and_discards_false_lock() {
+        use crate::correlation::correlate_sliding;
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let sr = 2_000u32;
+        let recap_s = 212.0_f32;
+        let intro_s = 17.0_f32;
+        let ep_s = 500.0_f32;
+        let true_off = intro_s - recap_s; // -195.0 s
+        let total_s = recap_s + ep_s;
+
+        let mut rng = StdRng::seed_from_u64(0x5E60_01B1);
+        let recap_n = (recap_s * sr as f32) as usize;
+        let intro_n = (intro_s * sr as f32) as usize;
+        let ep_n = (ep_s * sr as f32) as usize;
+
+        let recap_audio: Vec<f32> = (0..recap_n)
+            .map(|_| rng.gen_range(-0.35_f32..0.35))
+            .collect();
+        let intro_audio: Vec<f32> = (0..intro_n)
+            .map(|_| rng.gen_range(-0.30_f32..0.30))
+            .collect();
+        let ep_audio: Vec<f32> = (0..ep_n).map(|_| rng.gen_range(-0.40_f32..0.40)).collect();
+
+        let mut master = Vec::with_capacity(recap_n + ep_n);
+        master.extend_from_slice(&recap_audio);
+        master.extend_from_slice(&ep_audio);
+
+        let mut donor = Vec::with_capacity(intro_n + ep_n);
+        donor.extend_from_slice(&intro_audio);
+        for &s in &ep_audio {
+            donor.push(s + rng.gen_range(-0.02_f32..0.02));
+        }
+
+        // 1. Sliding correlation under tight `max_drift_s = 60` MUST auto-discover `-195.0 s`.
+        let mut anchors = correlate_sliding(&master, &donor, sr, 25.0, 12.5, 60.0, &|_| {});
+        let dom_hits = anchors
+            .iter()
+            .filter(|a| a.confidence >= 6.0 && (a.offset_s - true_off).abs() < 0.25)
+            .count();
+        assert!(
+            dom_hits >= 25,
+            "expected global probe to recover >= 25 anchors near {true_off}s under max_drift_s=60, got {dom_hits}"
+        );
+
+        // 2. Inject a synthetic 4-window false opening lock at +142.91 s (exact Peaky Blinders
+        //    failure mode) before the real `-195.0 s` plateau and verify `OffsetMap::build` +
+        //    `collapse_spurious_lead_in_staircase` reject it and land cleanly on `-195.0 s`.
+        for i in 0..4 {
+            anchors.push(AnchorPoint {
+                master_time_s: 140.0 + i as f32 * 12.5,
+                offset_s: 142.91,
+                confidence: 22.0,
+                window_s: 25.0,
+            });
+        }
+        anchors.sort_by(|a, b| a.master_time_s.total_cmp(&b.master_time_s));
+
+        let mut map =
+            OffsetMap::build(&anchors, 25.0, total_s, 25.0, 6.0, 15.0).expect("build map");
+        map.collapse_spurious_lead_in_staircase(
+            &master, &donor, sr, &anchors, 25.0, 25.0, 6.0, 1.0,
+        );
+        assert_eq!(
+            map.segments.len(),
+            1,
+            "false opening lock (+142.91s) must be discarded leaving 1 dominant segment, got {:?}",
+            map.segments
+        );
+        assert!(
+            (map.segments[0].donor_offset_s - true_off).abs() < 0.05,
+            "expected dominant offset {true_off}s, got {}",
+            map.segments[0].donor_offset_s
+        );
+
+        // 3. Rule 2 audit: incompatible 17 s donor bumper with active master recap speech
+        //    MUST be detected (`donor_intro_end_master_s ≈ 212 s`).
+        let detected_intro = map.detect_incompatible_donor_intro(&master, &donor, sr, -34.0, 1.0);
+        assert!(
+            detected_intro.is_some(),
+            "incompatible 17s donor intro must be detected"
+        );
+        let intro_end = map
+            .donor_intro_end_master_s
+            .expect("donor_intro_end_master_s must be populated");
+        assert!(
+            (intro_end - recap_s).abs() < 1.5,
+            "expected recap/episode boundary ~{recap_s}s, got {intro_end:.3}s"
+        );
+    }
+
+    /// Part 2 Rule 2 dubbing-priority lock: when the master opening `[195..212 s]`
+    /// corresponding to donor `[0..17 s]` is silent/quiet (`< speech_db`),
+    /// `detect_incompatible_donor_intro` MUST NOT extend master fill past `donor_time = 0`,
+    /// preserving the dubbing track cleanly from `donor_time = 0`.
+    #[test]
+    fn detect_incompatible_donor_intro_preserves_dub_when_master_opening_is_quiet() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let sr = 2_000u32;
+        let pre_s = 195.0_f32;
+        let intro_s = 17.0_f32;
+        let ep_s = 120.0_f32;
+        let total_s = pre_s + intro_s + ep_s;
+
+        let mut rng = StdRng::seed_from_u64(0x001E_7001);
+        let pre_n = (pre_s * sr as f32) as usize;
+        let intro_n = (intro_s * sr as f32) as usize;
+        let ep_n = (ep_s * sr as f32) as usize;
+
+        let mut master = vec![0.0_f32; pre_n + intro_n + ep_n];
+        // Active recap only before donor t=0; master [195..212s] is silent!
+        for s in &mut master[..pre_n] {
+            *s = rng.gen_range(-0.30_f32..0.30);
+        }
+        let ep_audio: Vec<f32> = (0..ep_n).map(|_| rng.gen_range(-0.40_f32..0.40)).collect();
+        master[pre_n + intro_n..].copy_from_slice(&ep_audio);
+
+        let mut donor = vec![0.0_f32; intro_n + ep_n];
+        for s in &mut donor[..intro_n] {
+            *s = rng.gen_range(-0.15_f32..0.15);
+        }
+        donor[intro_n..].copy_from_slice(&ep_audio);
+
+        let mut map = OffsetMap {
+            segments: vec![Segment {
+                master_start_s: 0.0,
+                master_end_s: total_s,
+                donor_offset_s: -pre_s,
+            }],
+            master_duration_s: total_s,
+            anchor_count: 20,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: pre_s + intro_s,
+            valid_master_end_s: total_s,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+        };
+
+        let detected = map.detect_incompatible_donor_intro(&master, &donor, sr, -34.0, 1.0);
+        assert!(
+            detected.is_none(),
+            "silent master opening must NOT trigger incompatible donor intro override"
+        );
+        assert_eq!(map.donor_intro_end_master_s, None);
+        assert!(
+            (map.valid_master_start_s - pre_s).abs() < 0.05,
+            "dubbing must be preserved starting at donor_time=0 (master={pre_s}s), got {}",
+            map.valid_master_start_s
+        );
     }
 }

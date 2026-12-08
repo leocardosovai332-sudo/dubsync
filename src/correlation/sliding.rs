@@ -28,6 +28,21 @@ const LEADIN_EXPAND_MIN_HORIZON_S: f32 = 240.0;
 const LEADIN_MAX_BACK_BANDS: usize = 2;
 const LEADIN_MAX_FWD_BANDS: usize = 1;
 
+/// Global sparse wide-probe parameters for automatic discovery of large initial
+/// offsets (e.g. long Blu-ray recaps > `--max-drift-s` such as `-195 s` under
+/// `--max-drift-s 60`). Runs on decimated `~1.6 kHz` audio in bounded `<= 260 s`
+/// bands (`<= 8 MiB` per worker) across 10 windows in the episode body.
+const GLOBAL_PROBE_TARGET_SR: u32 = 1_600;
+const GLOBAL_PROBE_NUM_WINDOWS: usize = 10;
+const GLOBAL_PROBE_WIN_S: f32 = 12.0;
+const GLOBAL_PROBE_MIN_DRIFT_S: f32 = 360.0;
+const GLOBAL_PROBE_MAX_DRIFT_S: f32 = 600.0;
+const GLOBAL_PROBE_BAND_SPAN_S: f32 = 260.0;
+const GLOBAL_PROBE_MIN_CONF: f32 = 8.0;
+const GLOBAL_PROBE_MIN_P2S: f32 = 1.5;
+const GLOBAL_PROBE_CLUSTER_TOL_S: f32 = 0.50;
+const GLOBAL_PROBE_MIN_CLUSTER_HITS: usize = 4;
+
 /// Maximum offset disagreement (seconds) between two consecutive valid anchors
 /// required to activate predictive narrow-window correlation (~50 ms).
 const PREDICT_AGREE_TOL_S: f32 = 0.050;
@@ -469,6 +484,272 @@ pub fn correlate_sliding(
     anchors
 }
 
+/// Boxcar-decimate `src` by `decim` (`>= 1`) into `dst` (reusing allocation).
+fn decimate_boxcar_into(src: &[f32], decim: usize, dst: &mut Vec<f32>) {
+    dst.clear();
+    if decim <= 1 {
+        dst.extend_from_slice(src);
+        return;
+    }
+    let out_len = src.len() / decim;
+    dst.reserve(out_len);
+    let inv = 1.0_f32 / decim as f32;
+    for chunk in src.chunks_exact(decim) {
+        let mut sum = 0.0_f32;
+        for &s in chunk {
+            sum += s;
+        }
+        dst.push(sum * inv);
+    }
+}
+
+/// Sparse wide-range global plateau probe (`±360 s`, or wider when duration delta
+/// demands it) distributed across the middle/back body (`18%..85%`) of the episode
+/// using decimated `~1.6 kHz` audio in bounded `<= 260 s` bands (`<= 8 MiB` FFT
+/// workspace per worker).
+///
+/// Discovers cohesive global episode offsets far outside `--max-drift-s` (e.g. a
+/// 3.5-minute Blu-ray recap producing `-195.08 s` under `--max-drift-s 60`) in
+/// `< 0.25 s` so sliding correlation can re-anchor from the first common scene
+/// without requiring manual `--max-drift-s` tuning.
+pub(crate) fn probe_global_dominant_offset(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    window_s: f32,
+    max_drift_s: f32,
+) -> Option<f32> {
+    if sample_rate == 0 || master.is_empty() || donor.is_empty() {
+        return None;
+    }
+    let sr = sample_rate as f32;
+    let master_dur_s = master.len() as f32 / sr;
+    let donor_dur_s = donor.len() as f32 / sr;
+
+    let probe_win_s = GLOBAL_PROBE_WIN_S
+        .min(window_s.max(4.0))
+        .min(master_dur_s * 0.15)
+        .max(4.0);
+    if master_dur_s < probe_win_s * 3.0 || donor_dur_s < probe_win_s * 2.0 {
+        return None;
+    }
+
+    let decim = (sample_rate / GLOBAL_PROBE_TARGET_SR).max(1) as usize;
+    let probe_sr = (sample_rate / decim as u32).max(1);
+    let probe_sr_f = probe_sr as f32;
+    let win_samps_full = (probe_win_s * sr).round() as usize;
+    let win_samps_dec = win_samps_full / decim;
+    if win_samps_dec < 64 || win_samps_full > master.len() {
+        return None;
+    }
+
+    let dur_diff_s = (master_dur_s - donor_dur_s).abs();
+    let probe_drift_s = GLOBAL_PROBE_MIN_DRIFT_S
+        .max(max_drift_s * 3.0)
+        .max(dur_diff_s + 120.0)
+        .min(GLOBAL_PROBE_MAX_DRIFT_S)
+        .min(master_dur_s.max(donor_dur_s));
+
+    let band_span_s = GLOBAL_PROBE_BAND_SPAN_S
+        .min(2.0 * probe_drift_s + probe_win_s)
+        .max(probe_win_s * 2.0);
+    let band_samps_dec = ((band_span_s * probe_sr_f).round() as usize).max(win_samps_dec + 64);
+    let band_step_s = (band_span_s - probe_win_s).max(probe_win_s);
+
+    // Distribute 10 probe windows evenly across [18% .. 85%] of master duration.
+    let start_lo_s = (master_dur_s * 0.18).min((master_dur_s - probe_win_s).max(0.0));
+    let start_hi_s = (master_dur_s * 0.85 - probe_win_s).max(start_lo_s);
+    let n_probes = GLOBAL_PROBE_NUM_WINDOWS;
+    let mut probe_starts: Vec<usize> = Vec::with_capacity(n_probes);
+    for i in 0..n_probes {
+        let frac = if n_probes > 1 {
+            i as f32 / (n_probes - 1) as f32
+        } else {
+            0.5
+        };
+        let t_s = start_lo_s + frac * (start_hi_s - start_lo_s);
+        let s0 = ((t_s * sr).round() as usize).min(master.len() - win_samps_full);
+        if slice_mean_sq(&master[s0..s0 + win_samps_full]) >= SILENCE_GATE_MEAN_SQ {
+            probe_starts.push(s0);
+        }
+    }
+    if probe_starts.len() < 3 {
+        return None;
+    }
+
+    let engine = PhatEngine::new(win_samps_dec, band_samps_dec, probe_sr);
+    let fft_len = engine.fft_len();
+    let spec_len = engine.spectrum_len();
+    let scratch_len = engine.scratch_len();
+
+    let hits: Vec<(f32, f32)> = probe_starts
+        .par_iter()
+        .filter_map(|&master_start| {
+            let mut time_buf = vec![0.0_f32; fft_len];
+            let mut master_spec = vec![realfft::num_complex::Complex::new(0.0_f32, 0.0); spec_len];
+            let mut donor_spec = vec![realfft::num_complex::Complex::new(0.0_f32, 0.0); spec_len];
+            let mut scratch = vec![realfft::num_complex::Complex::new(0.0_f32, 0.0); scratch_len];
+            let mut master_dec = Vec::with_capacity(win_samps_dec);
+            let mut donor_dec = Vec::with_capacity(band_samps_dec);
+
+            decimate_boxcar_into(
+                &master[master_start..master_start + win_samps_full],
+                decim,
+                &mut master_dec,
+            );
+            if master_dec.len() < win_samps_dec {
+                return None;
+            }
+            master_dec.truncate(win_samps_dec);
+            engine.prepare_master_spectrum(
+                &master_dec,
+                &mut time_buf,
+                &mut master_spec,
+                &mut scratch,
+            );
+
+            let m_t_s = master_start as f32 / sr;
+            let search_lo_s = (m_t_s - probe_drift_s).max(0.0);
+            let search_hi_s = (m_t_s + probe_drift_s + probe_win_s).min(donor_dur_s);
+            if search_hi_s <= search_lo_s + probe_win_s {
+                return None;
+            }
+
+            let mut best: Option<(f32, f32, f32)> = None; // (conf, p2s, offset_s)
+            let mut band_lo_s = search_lo_s;
+            while band_lo_s + probe_win_s < search_hi_s {
+                let band_hi_s = (band_lo_s + band_span_s).min(search_hi_s);
+                let d_lo = ((band_lo_s * sr).round() as usize).min(donor.len());
+                let d_hi = ((band_hi_s * sr).round() as usize).min(donor.len());
+                let full_avail = d_hi.saturating_sub(d_lo);
+                if full_avail >= win_samps_full {
+                    let capped_full = full_avail.min(band_samps_dec * decim);
+                    decimate_boxcar_into(&donor[d_lo..d_lo + capped_full], decim, &mut donor_dec);
+                    if donor_dec.len() >= win_samps_dec {
+                        if donor_dec.len() > band_samps_dec {
+                            donor_dec.truncate(band_samps_dec);
+                        }
+                        let res = engine.locate_with_master_spectrum(
+                            win_samps_dec,
+                            &master_spec,
+                            &donor_dec,
+                            &mut time_buf,
+                            &mut donor_spec,
+                            &mut scratch,
+                        );
+                        let donor_pos_full =
+                            d_lo as f64 + f64::from(res.donor_offset_exact) * decim as f64;
+                        let off_s = ((donor_pos_full - master_start as f64) / f64::from(sr)) as f32;
+                        let is_better = match best {
+                            None => true,
+                            Some((b_conf, _, _)) => res.confidence > b_conf,
+                        };
+                        if is_better {
+                            best = Some((res.confidence, res.peak_to_second_ratio, off_s));
+                        }
+                    }
+                }
+                if band_hi_s >= search_hi_s - 0.01 {
+                    break;
+                }
+                band_lo_s += band_step_s;
+            }
+
+            let (conf, p2s, off_s) = best?;
+            if conf >= GLOBAL_PROBE_MIN_CONF && p2s >= GLOBAL_PROBE_MIN_P2S {
+                Some((off_s, conf))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let min_hits = if probe_starts.len() <= 5 {
+        3
+    } else {
+        GLOBAL_PROBE_MIN_CLUSTER_HITS
+    };
+    if hits.len() < min_hits {
+        return None;
+    }
+
+    let mut sorted = hits;
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut best_l = 0usize;
+    let mut best_r = 0usize;
+    let mut best_count = 0usize;
+    let mut best_conf_sum = 0.0_f32;
+    let mut l = 0usize;
+    for r in 0..sorted.len() {
+        while sorted[r].0 - sorted[l].0 > GLOBAL_PROBE_CLUSTER_TOL_S {
+            l += 1;
+        }
+        let cnt = r - l + 1;
+        let conf_sum: f32 = sorted[l..=r].iter().map(|&(_, c)| c).sum();
+        if cnt > best_count || (cnt == best_count && conf_sum > best_conf_sum) {
+            best_count = cnt;
+            best_conf_sum = conf_sum;
+            best_l = l;
+            best_r = r;
+        }
+    }
+
+    if best_count < min_hits || (best_count as f32 / sorted.len() as f32) < 0.40 {
+        return None;
+    }
+    let mid = (best_l + best_r) / 2;
+    let median_off = if best_count % 2 == 1 {
+        sorted[mid].0
+    } else {
+        0.5 * (sorted[mid].0 + sorted[mid + 1].0)
+    };
+    Some(median_off)
+}
+
+/// Returns `true` when the opening group shows signs of an unmapped recap or
+/// large initial offset outside `±max_drift_s` (high offset dispersion, lack of
+/// clean lock, late/large lock, or major master/donor duration discrepancy).
+fn opening_needs_global_probe(
+    anchors: &[AnchorPoint],
+    early_locked: bool,
+    master_dur_s: f32,
+    donor_dur_s: f32,
+    max_drift_s: f32,
+) -> bool {
+    if (master_dur_s - donor_dur_s).abs() > max_drift_s * 0.75 {
+        return true;
+    }
+    if !early_locked {
+        return true;
+    }
+    let valid: Vec<AnchorPoint> = anchors
+        .iter()
+        .copied()
+        .filter(|a| a.confidence >= MIN_CONF_FOR_SEED)
+        .collect();
+    if valid.len() < STABLE_LOCK_CONSECUTIVE {
+        return true;
+    }
+    let locked_off = valid.last().unwrap().offset_s;
+    if locked_off.abs() > max_drift_s * 0.5 {
+        return true;
+    }
+    let agreeing = valid
+        .iter()
+        .filter(|a| (a.offset_s - locked_off).abs() <= 0.25)
+        .count();
+    if (agreeing as f32 / valid.len() as f32) < 0.60 {
+        return true;
+    }
+    let first_agree_t = valid
+        .iter()
+        .find(|a| (a.offset_s - locked_off).abs() <= 0.25)
+        .map(|a| a.master_time_s)
+        .unwrap_or(f32::INFINITY);
+    first_agree_t > 30.0
+}
+
 /// Core sliding-window correlation returning both anchors and search statistics.
 /// `enable_predictive` is exposed for unit tests to verify equivalence against
 /// full-wide-only correlation.
@@ -518,11 +799,16 @@ pub(crate) fn correlate_sliding_with_stats(
         .round()
         .max(0.0) as usize;
 
+    let master_dur_s = master.len() as f32 / sr;
+    let donor_dur_s = donor.len() as f32 / sr;
+
     let steady_chunk_size = rayon::current_num_threads().max(1) * 2;
     let bootstrap_chunk_size = rayon::current_num_threads().clamp(2, 4);
 
     let mut anchors: Vec<AnchorPoint> = Vec::with_capacity(total_windows);
     let mut seed_offset_samps: i64 = 0;
+    let mut global_hint_samps: Option<i64> = None;
+    let mut global_probe_attempted = false;
 
     let total_windows_est = AtomicUsize::new(total_windows);
     let done = AtomicUsize::new(0);
@@ -562,6 +848,26 @@ pub(crate) fn correlate_sliding_with_stats(
     let opening_slice = &schedule[..opening_end];
     let mut opening_windows_run = 0usize;
     let mut early_locked_next_start: Option<usize> = None;
+
+    // When there is no dense opening group (global window <= 10s & hop <= 4s),
+    // check immediately if duration delta signals a large initial offset outside max_drift_s.
+    if opening_slice.is_empty() && (master_dur_s - donor_dur_s).abs() > max_drift_s * 0.75 {
+        global_probe_attempted = true;
+        if let Some(global_off_s) =
+            probe_global_dominant_offset(master, donor, sample_rate, window_s, max_drift_s)
+        {
+            if global_off_s.abs() > max_drift_s * 0.75 {
+                let hint = (f64::from(global_off_s) * f64::from(sr)).round() as i64;
+                tracing::info!(
+                    global_offset_s = format!("{:+.3}", global_off_s),
+                    max_drift_s,
+                    "sparse wide probe detected global dominant episode plateau outside --max-drift-s"
+                );
+                global_hint_samps = Some(hint);
+                seed_offset_samps = hint;
+            }
+        }
+    }
 
     // Helper closure-style block executed for group 0 (opening) and group 1 (main).
     // When opening early-locks (4 consecutive valid windows agreeing within ±15 ms),
@@ -609,6 +915,7 @@ pub(crate) fn correlate_sliding_with_stats(
         };
 
         let mut idx = 0usize;
+        let mut main_unreliable_streak = 0usize;
         while idx < group.len() {
             let has_locked_pred = predict_offset_samps(&anchors, sr).is_some();
             let predicted_offset = if narrow_engine.is_some() {
@@ -642,6 +949,7 @@ pub(crate) fn correlate_sliding_with_stats(
             };
             let chunk_end = (idx + chunk_len).min(group.len());
             let slice = &group[idx..chunk_end];
+            let active_global_hint = global_hint_samps;
 
             let chunk: Vec<(AnchorPoint, bool)> = slice
                 .par_iter()
@@ -870,6 +1178,42 @@ pub(crate) fn correlate_sliding_with_stats(
                             best_res = Some((res, donor_start));
                         }
 
+                        let is_strong_lock = |r: &PhatResult| {
+                            r.confidence >= LEADIN_LOCK_CONF
+                                && r.peak_to_second_ratio >= LEADIN_LOCK_P2S
+                        };
+
+                        // Global plateau re-anchoring: if the sparse wide probe discovered
+                        // a global dominant episode plateau outside `±max_drift_s` from the
+                        // current seed, check the `±max_drift_s` band centered on that hint
+                        // (reusing `wide_engine` and `ws`, zero extra RAM) as soon as the
+                        // master window reaches the donor timeline for that plateau.
+                        if let Some(hint_samps) = active_global_hint {
+                            if (hint_samps - seed_offset_samps).abs() > (drift_samps as i64 / 2)
+                                && spec.master_start as i64 + hint_samps + (drift_samps as i64) >= 0
+                            {
+                                let hint_target: i64 =
+                                    spec.master_start as i64 + hint_samps - drift_samps as i64;
+                                let h_start = hint_target.max(0) as usize;
+                                let h_end = (h_start + wide_donor_samps).min(donor.len());
+                                if h_end > h_start + spec.window_samps {
+                                    let cand =
+                                        wide_engine.locate(master_slice, &donor[h_start..h_end], ws);
+                                    let cand_strong = is_strong_lock(&cand);
+                                    let normal_strong = best_res
+                                        .as_ref()
+                                        .is_some_and(|(b, _)| is_strong_lock(b));
+                                    if (cand_strong && !normal_strong)
+                                        || best_res
+                                            .as_ref()
+                                            .map_or(true, |(b, _)| cand.confidence > b.confidence)
+                                    {
+                                        best_res = Some((cand, h_start));
+                                    }
+                                }
+                            }
+                        }
+
                         // Opening / lead-in expanded drift fallback: if the opening minutes
                         // have not yet locked (or normal `±max_drift_s` found only noise),
                         // probe adjacent unsearched donor bands reusing the exact same
@@ -878,10 +1222,6 @@ pub(crate) fn correlate_sliding_with_stats(
                         // and `!has_locked_pred` also prevents repeating theme-song riffs
                         // inside `[donor_start..]` from masking a far stronger true onset
                         // near `donor = 0` (e.g. a 70 s Blu-ray recap with `--max-drift-s 60`).
-                        let is_strong_lock = |r: &PhatResult| {
-                            r.confidence >= LEADIN_LOCK_CONF
-                                && r.peak_to_second_ratio >= LEADIN_LOCK_P2S
-                        };
                         let normal_is_strong =
                             best_res.as_ref().is_some_and(|(r, _)| is_strong_lock(r));
                         if spec.master_start <= leadin_horizon_samps
@@ -967,8 +1307,19 @@ pub(crate) fn correlate_sliding_with_stats(
                 )
                 .collect();
 
+            let chunk_had_reliable = chunk.iter().any(|(_, r)| *r);
             if let Some((last_good, _)) = chunk.iter().rev().find(|(_, reliable)| *reliable) {
-                seed_offset_samps = (f64::from(last_good.offset_s) * f64::from(sr)).round() as i64;
+                let new_seed = (f64::from(last_good.offset_s) * f64::from(sr)).round() as i64;
+                // If a global dominant plateau hint was discovered and we are still in
+                // the pre-entry recap zone (`master_t + hint < 0`), do not let a stray
+                // recap false match pull `seed_offset_samps` away from the true plateau.
+                let keep_global_hint = global_hint_samps.is_some_and(|hint| {
+                    let last_m_samps = (f64::from(last_good.master_time_s) * f64::from(sr)).round() as i64;
+                    last_m_samps + hint < 0 && (new_seed - hint).abs() > drift_samps as i64
+                });
+                if !keep_global_hint {
+                    seed_offset_samps = new_seed;
+                }
             } else if let Some(pair) = chunk.windows(2).rev().find(|w| {
                 w[0].0.confidence >= MIN_CONF_FOR_SEED
                     && w[1].0.confidence >= MIN_CONF_FOR_SEED
@@ -993,6 +1344,136 @@ pub(crate) fn correlate_sliding_with_stats(
                     early_locked_next_start =
                         Some((last_start + open_hop_samps).min(open_limit_samps));
                     break;
+                }
+            } else {
+                // Lazy safety-net during main phase: if a real cold open early-locked
+                // near 0 s and then hit a long recap exceeding `±max_drift_s` with
+                // balanced episode durations, trigger the sparse wide probe once we
+                // observe a sustained run of unreliable windows.
+                if chunk_had_reliable {
+                    main_unreliable_streak = 0;
+                } else {
+                    main_unreliable_streak = main_unreliable_streak.saturating_add(slice.len());
+                }
+                if !global_probe_attempted && main_unreliable_streak >= 4 {
+                    global_probe_attempted = true;
+                    if let Some(global_off_s) = probe_global_dominant_offset(
+                        master,
+                        donor,
+                        sample_rate,
+                        window_s,
+                        max_drift_s,
+                    ) {
+                        let hint = (f64::from(global_off_s) * f64::from(sr)).round() as i64;
+                        if (hint - seed_offset_samps).abs() > (drift_samps as i64 / 2) {
+                            tracing::info!(
+                                global_offset_s = format!("{:+.3}", global_off_s),
+                                current_seed_s = format!("{:+.3}", seed_offset_samps as f64 / f64::from(sr)),
+                                max_drift_s,
+                                "mid-opening dry spell triggered sparse wide probe — re-anchoring to global plateau"
+                            );
+                            global_hint_samps = Some(hint);
+                            seed_offset_samps = hint;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Right after the opening group finishes, run the sparse wide probe if the
+        // opening did not achieve a clean low-dispersion lock near 0 s (or durations
+        // diverge beyond 0.75 * max_drift_s). This catches long Blu-ray/WEB-DL recaps
+        // (e.g. -195.08 s under --max-drift-s 60) BEFORE the main group runs so every
+        // window from the first common scene hits the true plateau immediately.
+        if is_opening_group
+            && !global_probe_attempted
+            && opening_needs_global_probe(
+                &anchors,
+                early_locked_next_start.is_some(),
+                master_dur_s,
+                donor_dur_s,
+                max_drift_s,
+            )
+        {
+            global_probe_attempted = true;
+            if let Some(global_off_s) =
+                probe_global_dominant_offset(master, donor, sample_rate, window_s, max_drift_s)
+            {
+                let hint = (f64::from(global_off_s) * f64::from(sr)).round() as i64;
+                let seed_diff_s = (global_off_s - (seed_offset_samps as f64 / f64::from(sr)) as f32).abs();
+                if global_off_s.abs() > max_drift_s * 0.75 || seed_diff_s > max_drift_s * 0.75 {
+                    tracing::info!(
+                        global_offset_s = format!("{:+.3}", global_off_s),
+                        opening_seed_s = format!("{:+.3}", seed_offset_samps as f64 / f64::from(sr)),
+                        max_drift_s,
+                        "sparse wide probe detected global dominant episode plateau — re-centering search anchor"
+                    );
+                    global_hint_samps = Some(hint);
+
+                    // Re-evaluate any already-computed opening anchors that fall past
+                    // the global plateau entry (`master_t + global_off >= -0.5s`) and
+                    // failed to match `global_off_s` (e.g. a 70 s recap under max_drift_s = 30 s).
+                    let opening_hint_engine = PhatEngine::new(
+                        group_win_samps,
+                        group_win_samps + 2 * drift_samps,
+                        sample_rate,
+                    );
+                    let mut guard = pool.checkout();
+                    let ws = guard.ws.as_mut().expect("FFT workspace lives until Drop");
+                    for (a_idx, spec) in opening_slice.iter().take(opening_windows_run).enumerate() {
+                        if (anchors[a_idx].offset_s - global_off_s).abs() <= 0.25
+                            && anchors[a_idx].confidence >= LEADIN_LOCK_CONF
+                        {
+                            continue;
+                        }
+                        if spec.master_start as i64 + hint < -(sr as i64 / 2) {
+                            continue;
+                        }
+                        let m_slice =
+                            &master[spec.master_start..spec.master_start + spec.window_samps];
+                        if slice_mean_sq(m_slice) < SILENCE_GATE_MEAN_SQ {
+                            continue;
+                        }
+                        let h_target =
+                            spec.master_start as i64 + hint - drift_samps as i64;
+                        let h_start = h_target.max(0) as usize;
+                        let h_end = (h_start + wide_donor_samps).min(donor.len());
+                        if h_end > h_start + spec.window_samps {
+                            let res = opening_hint_engine.locate(
+                                m_slice,
+                                &donor[h_start..h_end],
+                                ws,
+                            );
+                            if res.confidence >= LEADIN_LOCK_CONF
+                                && res.peak_to_second_ratio >= LEADIN_LOCK_P2S
+                                && res.confidence > anchors[a_idx].confidence
+                            {
+                                anchors[a_idx] = anchor_from_phat(
+                                    &res,
+                                    spec.master_start,
+                                    h_start,
+                                    sr,
+                                    spec.window_s,
+                                );
+                            }
+                        }
+                    }
+                    drop(guard);
+
+                    // If the opening did NOT cleanly lock onto a valid pre-plateau cold open,
+                    // immediately re-center `seed_offset_samps` on the global dominant plateau
+                    // so the main group captures the first common scene directly.
+                    let opening_is_valid_cold_open = early_locked_next_start.is_some()
+                        && anchors.last().is_some_and(|last| {
+                            let d_end = last.master_time_s + last.window_s + last.offset_s;
+                            let entry_donor = (last.master_time_s + global_off_s).max(0.0);
+                            last.offset_s.abs() <= max_drift_s * 0.5
+                                && (last.master_time_s + last.offset_s) >= -0.5
+                                && (global_off_s < -5.0 && d_end <= entry_donor + 60.0)
+                        });
+                    if !opening_is_valid_cold_open {
+                        seed_offset_samps = hint;
+                    }
                 }
             }
         }

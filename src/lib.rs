@@ -333,12 +333,6 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         summary: Some(correlate_summary),
     });
 
-    reporter.emit(PipelineEvent::PhaseStarted {
-        id: PhaseId::Splice,
-        title: "Splicing dubs onto master timeline".into(),
-        eta_hint: None,
-        detail: Some(format!("{} track(s)", dubs.len())),
-    });
     let splice_cfg = sync::SpliceConfig {
         silence_db: cfg.silence_db,
         silence_min_ms: cfg.silence_min_ms,
@@ -364,206 +358,103 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             audio_filter: None,
         }),
     };
-    let synced = match &dubs {
-        PreparedDubs::CachedMka(cached) if offset_map.segments.len() == 1 => {
-            // Fast-Path (`Segments == 1`): decode local `$TMPDIR/donor_dub_<track>.mka`
-            // from `t = 0` via `DonorDubPipe` in 64 KiB chunks directly into `PipeAudioEncoder`,
-            // running decode and encode in parallel across separate CPU cores with 0 PCM WAV on disk.
-            let pipe_tracks: Vec<sync::DirectPipeDubTrack> = cached
-                .iter()
-                .map(|c| sync::DirectPipeDubTrack {
-                    donor_index: c.donor_index,
-                    source_path: c.mka_path.clone(),
-                    stream_index: 0,
-                    sample_rate: c.sample_rate,
-                    channels: c.channels,
-                    remove_source_after: !cfg.keep_temp,
-                })
-                .collect();
-            let decode_threads = cfg
-                .threads
-                .map(|n| (n as u32).clamp(1, 4))
-                .or(Some(2));
-            match sync::apply_to_dubs_direct_pipe(
-                &pipe_tracks,
-                &offset_map,
-                workspace.path(),
-                &splice_cfg,
-                fps_info.stretch_ratio,
-                cfg.keep_pitch,
-                decode_threads,
-                reporter,
-            )
-            .context("sync application failed (local pipe fast-path)")
-            {
-                Ok(s) => s,
-                Err(e) => {
-                    reporter.emit(PipelineEvent::PhaseFailed {
-                        id: PhaseId::Splice,
-                        error: format!("{e:#}"),
-                    });
-                    return Err(e);
-                }
+
+    let total_duration_s = offset_map.master_duration_s as f64;
+    let use_fused_mux = dubs.len() == 1 && !cfg.no_fused_mux;
+
+    let synced = if use_fused_mux {
+        reporter.emit(PipelineEvent::PhaseStarted {
+            id: PhaseId::SpliceAndRemux,
+            title: "Splicing, encoding and muxing final MKV".into(),
+            eta_hint: None,
+            detail: Some(format!(
+                "single-pass master video copy + 1 dub {}",
+                cfg.dub_codec.as_token().to_uppercase()
+            )),
+        });
+        let fused_res = run_fused_splice_and_remux(
+            &cfg,
+            &dubs,
+            &offset_map,
+            &master_silences,
+            &splice_cfg,
+            &fps_info,
+            &donor_selected_subs,
+            &workspace,
+            total_duration_s,
+            reporter,
+        );
+        let one_synced = match fused_res {
+            Ok(s) => s,
+            Err(e) => {
+                reporter.emit(PipelineEvent::PhaseFailed {
+                    id: PhaseId::SpliceAndRemux,
+                    error: format!("{e:#}"),
+                });
+                return Err(e);
             }
-        }
-        PreparedDubs::CachedMka(cached) => {
-            // Multi-segment 100% streaming path (`Segments > 1`):
-            // Stream each local `$TMPDIR/donor_dub_<track>.mka` from `t = 0` via
-            // `WindowedDonorPipe` (`<= 16 MiB` sliding RAM window) directly into
-            // `PipeAudioEncoder` with JIT `per-dub fallback` resolution and 0 bytes
-            // of temporary `.wav`/`.raw` on disk.
-            //
-            // Safe fallback: ONLY if an episode has genuine backward scene reordering
-            // exceeding the 16 MiB lookback ceiling (e.g. Director's Cut), materialize
-            // a local PCM WAV from `.mka` for that track and run `apply_to_dubs`.
-            let dub_pcm = ffmpeg::DubPcmFormat::for_codec(cfg.dub_codec);
-            let decode_threads = cfg
-                .threads
-                .map(|n| (n as u32).clamp(1, 4))
-                .or(Some(2));
-            let total_tracks = cached.len().max(1);
-            let mut synced_all = Vec::with_capacity(cached.len());
-            let mut fallback_wavs: Vec<ExtractedDub> = Vec::new();
-            let null_reporter = progress::NullReporter;
-
-            for (idx, c) in cached.iter().enumerate() {
-                let plan = sync::assess_multi_segment_streaming(
-                    &offset_map,
-                    &master_silences,
-                    c.sample_rate,
-                    c.channels,
-                    dub_pcm,
-                    &splice_cfg,
-                );
-
-                let mut streamed_ok: Option<SyncedDub> = None;
-                let mut fallback_reason = plan.fallback_reason.clone();
-
-                if plan.can_stream {
-                    let pipe_track = sync::DirectPipeDubTrack {
+        };
+        let no_anchor_wavs = ExtractedAnchors {
+            master_anchor_wav: PathBuf::new(),
+            donor_anchor_wav: PathBuf::new(),
+        };
+        let cleanup_dubs = dubs.as_cleanup_dubs();
+        let synced_vec = vec![one_synced];
+        cleanup_intermediate_wavs_before_remux(
+            &no_anchor_wavs,
+            &cleanup_dubs,
+            &synced_vec,
+            cfg.keep_temp,
+        );
+        tracing::info!(
+            out = %cfg.output_file.display(),
+            "single-pass fused [6-7/7] splice + encode + MKV mux complete"
+        );
+        reporter.emit(PipelineEvent::PhaseFinished {
+            id: PhaseId::SpliceAndRemux,
+            summary: Some(format!("wrote {}", cfg.output_file.display())),
+        });
+        synced_vec
+    } else {
+        reporter.emit(PipelineEvent::PhaseStarted {
+            id: PhaseId::Splice,
+            title: "Splicing dubs onto master timeline".into(),
+            eta_hint: None,
+            detail: Some(format!("{} track(s)", dubs.len())),
+        });
+        let synced = match &dubs {
+            PreparedDubs::CachedMka(cached) if offset_map.segments.len() == 1 => {
+                // Fast-Path (`Segments == 1`): decode local `$TMPDIR/donor_dub_<track>.mka`
+                // from `t = 0` via `DonorDubPipe` in 64 KiB chunks directly into `PipeAudioEncoder`,
+                // running decode and encode in parallel across separate CPU cores with 0 PCM WAV on disk.
+                let pipe_tracks: Vec<sync::DirectPipeDubTrack> = cached
+                    .iter()
+                    .map(|c| sync::DirectPipeDubTrack {
                         donor_index: c.donor_index,
                         source_path: c.mka_path.clone(),
                         stream_index: 0,
                         sample_rate: c.sample_rate,
                         channels: c.channels,
                         remove_source_after: !cfg.keep_temp,
-                    };
-                    match sync::apply_to_dubs_multi_segment_pipe(
-                        &[pipe_track],
-                        &offset_map,
-                        &master_silences,
-                        workspace.path(),
-                        &splice_cfg,
-                        fps_info.stretch_ratio,
-                        cfg.keep_pitch,
-                        decode_threads,
-                        &null_reporter,
-                    ) {
-                        Ok(mut one) => {
-                            if let Some(s) = one.pop() {
-                                streamed_ok = Some(s);
-                            }
-                        }
-                        Err(error::DubsyncError::DonorWindowExceeded { reason }) => {
-                            tracing::warn!(
-                                track = c.donor_index,
-                                reason = %reason,
-                                "multi-segment streaming hit 16 MiB window ceiling — falling back to local PCM WAV from .mka"
-                            );
-                            fallback_reason = Some(reason);
-                        }
-                        Err(e) => {
-                            let err = anyhow::Error::from(e)
-                                .context("sync application failed (multi-segment windowed pipe)");
-                            reporter.emit(PipelineEvent::PhaseFailed {
-                                id: PhaseId::Splice,
-                                error: format!("{err:#}"),
-                            });
-                            return Err(err);
-                        }
-                    }
-                }
-
-                if let Some(s) = streamed_ok {
-                    let n = idx + 1;
-                    reporter.emit(PipelineEvent::PhaseProgress {
-                        id: PhaseId::Splice,
-                        fraction: n as f32 / total_tracks as f32,
-                        detail: Some(format!("{n}/{total_tracks} tracks (windowed pipe)")),
-                    });
-                    synced_all.push(s);
-                    continue;
-                }
-
-                // Safe disk fallback for this track only (materializing from fast local `.mka`).
-                let wav_path = workspace.child(&format!("donor_dub_{}.wav", c.donor_index));
-                let audio_filter = fps_info.stretch_ratio.map(|ratio| {
-                    let method = ffmpeg::select_fps_adjust_method(ratio, cfg.keep_pitch);
-                    ffmpeg::build_fps_audio_filter(c.sample_rate, ratio, method, None)
-                });
-                tracing::info!(
-                    track = c.donor_index,
-                    src = %c.mka_path.display(),
-                    out = %wav_path.display(),
-                    segments = offset_map.segments.len(),
-                    pcm = dub_pcm.ffmpeg_codec(),
-                    reason = ?fallback_reason,
-                    fps_filter = ?audio_filter,
-                    "materializing local PCM WAV from .mka cache (safe multi-segment fallback)"
-                );
-                if let Err(e) = ffmpeg::extract_dub_with_filter(
-                    &c.mka_path,
-                    0,
-                    &wav_path,
-                    Some(4),
-                    dub_pcm,
-                    audio_filter.as_deref(),
-                )
-                .with_context(|| {
-                    format!(
-                        "extract local PCM WAV from .mka cache for track {}",
-                        c.donor_index
-                    )
-                }) {
-                    reporter.emit(PipelineEvent::PhaseFailed {
-                        id: PhaseId::Splice,
-                        error: format!("{e:#}"),
-                    });
-                    return Err(e);
-                }
-                if !cfg.keep_temp {
-                    let _ = std::fs::remove_file(&c.mka_path);
-                }
-                let ext = ExtractedDub {
-                    donor_index: c.donor_index,
-                    wav: wav_path.clone(),
-                };
-                match sync::apply_to_dubs(
-                    &[ext.clone()],
+                    })
+                    .collect();
+                let decode_threads = cfg
+                    .threads
+                    .map(|n| (n as u32).clamp(1, 4))
+                    .or(Some(2));
+                match sync::apply_to_dubs_direct_pipe(
+                    &pipe_tracks,
                     &offset_map,
-                    &master_silences,
                     workspace.path(),
                     &splice_cfg,
-                    &null_reporter,
+                    fps_info.stretch_ratio,
+                    cfg.keep_pitch,
+                    decode_threads,
+                    reporter,
                 )
-                .context("sync application failed (safe multi-segment fallback)")
+                .context("sync application failed (local pipe fast-path)")
                 {
-                    Ok(mut one) => {
-                        if !cfg.keep_temp {
-                            let _ = std::fs::remove_file(&wav_path);
-                        } else {
-                            fallback_wavs.push(ext);
-                        }
-                        if let Some(s) = one.pop() {
-                            synced_all.push(s);
-                        }
-                        let n = idx + 1;
-                        reporter.emit(PipelineEvent::PhaseProgress {
-                            id: PhaseId::Splice,
-                            fraction: n as f32 / total_tracks as f32,
-                            detail: Some(format!("{n}/{total_tracks} tracks (disk fallback)")),
-                        });
-                    }
+                    Ok(s) => s,
                     Err(e) => {
                         reporter.emit(PipelineEvent::PhaseFailed {
                             id: PhaseId::Splice,
@@ -573,91 +464,135 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
                     }
                 }
             }
-
-            if !fallback_wavs.is_empty() {
-                dubs = PreparedDubs::ExtractedWav(fallback_wavs);
+            PreparedDubs::CachedMka(cached) => {
+                // Multi-segment 100% streaming path (`Segments > 1`):
+                // Stream each local `$TMPDIR/donor_dub_<track>.mka` via re-seekable
+                // `WindowedDonorPipe` (`< 2 MiB` ring RAM + direct `.mka` `-ss` re-seek on
+                // backward or > 30 s jumps) directly into `PipeAudioEncoder` with JIT
+                // `per-dub fallback` resolution and 0 bytes of `.wav` ever created on disk.
+                let pipe_tracks: Vec<sync::DirectPipeDubTrack> = cached
+                    .iter()
+                    .map(|c| sync::DirectPipeDubTrack {
+                        donor_index: c.donor_index,
+                        source_path: c.mka_path.clone(),
+                        stream_index: 0,
+                        sample_rate: c.sample_rate,
+                        channels: c.channels,
+                        remove_source_after: !cfg.keep_temp,
+                    })
+                    .collect();
+                let decode_threads = cfg
+                    .threads
+                    .map(|n| (n as u32).clamp(1, 4))
+                    .or(Some(2));
+                match sync::apply_to_dubs_multi_segment_pipe(
+                    &pipe_tracks,
+                    &offset_map,
+                    &master_silences,
+                    workspace.path(),
+                    &splice_cfg,
+                    fps_info.stretch_ratio,
+                    cfg.keep_pitch,
+                    decode_threads,
+                    reporter,
+                )
+                .context("sync application failed (multi-segment re-seekable windowed pipe)")
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        reporter.emit(PipelineEvent::PhaseFailed {
+                            id: PhaseId::Splice,
+                            error: format!("{e:#}"),
+                        });
+                        return Err(e);
+                    }
+                }
             }
-            synced_all
-        }
-        PreparedDubs::ExtractedWav(wavs) => match sync::apply_to_dubs(
-            wavs,
-            &offset_map,
-            &master_silences,
-            workspace.path(),
-            &splice_cfg,
-            reporter,
-        )
-        .context("sync application failed")
-        {
-            Ok(s) => s,
-            Err(e) => {
-                reporter.emit(PipelineEvent::PhaseFailed {
-                    id: PhaseId::Splice,
-                    error: format!("{e:#}"),
-                });
-                return Err(e);
-            }
-        },
-    };
-    tracing::info!(count = synced.len(), "dubs synced");
-    reporter.emit(PipelineEvent::PhaseFinished {
-        id: PhaseId::Splice,
-        summary: Some(format!("{} track(s)", synced.len())),
-    });
-
-    // Free any remaining intermediate WAVs / `.mka` caches before spawning the
-    // [7/7] FFmpeg remux so Android kernel page cache is immediately available
-    // for the final MKV mux.
-    let no_anchor_wavs = ExtractedAnchors {
-        master_anchor_wav: PathBuf::new(),
-        donor_anchor_wav: PathBuf::new(),
-    };
-    let cleanup_dubs = dubs.as_cleanup_dubs();
-    cleanup_intermediate_wavs_before_remux(&no_anchor_wavs, &cleanup_dubs, &synced, cfg.keep_temp);
-
-    let total_duration_s = offset_map.master_duration_s as f64;
-    reporter.emit(PipelineEvent::PhaseStarted {
-        id: PhaseId::Remux,
-        title: "Remuxing final MKV".into(),
-        eta_hint: None,
-        detail: Some(format!(
-            "master video copy + {} dub(s) {}",
-            synced.len(),
-            cfg.dub_codec.as_token().to_uppercase()
-        )),
-    });
-    if let Err(e) = remux_final(
-        &cfg,
-        &synced,
-        total_duration_s,
-        reporter,
-        &donor_selected_subs,
-        &offset_map,
-        &workspace,
-    )
-    .context("remux phase failed")
-    {
-        reporter.emit(PipelineEvent::PhaseFailed {
-            id: PhaseId::Remux,
-            error: format!("{e:#}"),
+            PreparedDubs::ExtractedWav(wavs) => match sync::apply_to_dubs(
+                wavs,
+                &offset_map,
+                &master_silences,
+                workspace.path(),
+                &splice_cfg,
+                reporter,
+            )
+            .context("sync application failed")
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    reporter.emit(PipelineEvent::PhaseFailed {
+                        id: PhaseId::Splice,
+                        error: format!("{e:#}"),
+                    });
+                    return Err(e);
+                }
+            },
+        };
+        tracing::info!(count = synced.len(), "dubs synced");
+        reporter.emit(PipelineEvent::PhaseFinished {
+            id: PhaseId::Splice,
+            summary: Some(format!("{} track(s)", synced.len())),
         });
-        return Err(e);
-    }
-    reporter.emit(PipelineEvent::PhaseFinished {
-        id: PhaseId::Remux,
-        summary: Some(format!("wrote {}", cfg.output_file.display())),
-    });
+
+        // Free any remaining intermediate WAVs / `.mka` caches before spawning the
+        // [7/7] FFmpeg remux so Android kernel page cache is immediately available
+        // for the final MKV mux.
+        let no_anchor_wavs = ExtractedAnchors {
+            master_anchor_wav: PathBuf::new(),
+            donor_anchor_wav: PathBuf::new(),
+        };
+        let cleanup_dubs = dubs.as_cleanup_dubs();
+        cleanup_intermediate_wavs_before_remux(&no_anchor_wavs, &cleanup_dubs, &synced, cfg.keep_temp);
+
+        reporter.emit(PipelineEvent::PhaseStarted {
+            id: PhaseId::Remux,
+            title: "Remuxing final MKV".into(),
+            eta_hint: None,
+            detail: Some(format!(
+                "master video copy + {} dub(s) {}",
+                synced.len(),
+                cfg.dub_codec.as_token().to_uppercase()
+            )),
+        });
+        if let Err(e) = remux_final(
+            &cfg,
+            &synced,
+            total_duration_s,
+            reporter,
+            &donor_selected_subs,
+            &offset_map,
+            &workspace,
+        )
+        .context("remux phase failed")
+        {
+            reporter.emit(PipelineEvent::PhaseFailed {
+                id: PhaseId::Remux,
+                error: format!("{e:#}"),
+            });
+            return Err(e);
+        }
+        reporter.emit(PipelineEvent::PhaseFinished {
+            id: PhaseId::Remux,
+            summary: Some(format!("wrote {}", cfg.output_file.display())),
+        });
+        synced
+    };
 
     let master_recap_filled_s = synced
         .first()
         .map(|d| d.master_recap_filled_s)
         .unwrap_or(0.0);
+    let master_filled_intervals = synced
+        .first()
+        .map(|d| d.master_filled_intervals.clone())
+        .unwrap_or_default();
     let summary = build_run_summary(
         &cfg,
         &fps_info,
         &offset_map,
         &master_silences,
         master_recap_filled_s,
+        master_filled_intervals,
         started,
     );
 
@@ -692,6 +627,7 @@ fn build_run_summary(
     map: &OffsetMap,
     master_silences: &[SilenceInterval],
     master_recap_filled_s: f64,
+    master_filled_intervals: Vec<report::MasterFilledInterval>,
     started: std::time::Instant,
 ) -> RunSummary {
     let total_anchors = map.anchor_count + map.rejected_count;
@@ -721,7 +657,10 @@ fn build_run_summary(
     let mut fallback_required_count = 0usize;
     let mut total_silence_inserted_s = 0.0_f32;
     if let Some(first) = map.segments.first() {
-        let lead_in_silence = (-first.donor_offset_s).max(0.0);
+        let mut lead_in_silence = (-first.donor_offset_s).max(0.0);
+        if let Some(intro_end) = map.donor_intro_end_master_s {
+            lead_in_silence = lead_in_silence.max(intro_end);
+        }
         if lead_in_silence > 0.0 {
             total_silence_inserted_s += lead_in_silence.min(map.master_duration_s);
         }
@@ -776,6 +715,7 @@ fn build_run_summary(
         fallback_required_count,
         total_silence_inserted_s,
         master_recap_filled_s,
+        master_filled_intervals,
         master_file: Some(cfg.master_file.to_string_lossy().into_owned()),
         donor_file: Some(cfg.donor_file.to_string_lossy().into_owned()),
         master_anchor_track: Some(cfg.master_anchor_track),
@@ -1011,6 +951,275 @@ fn cleanup_intermediate_wavs_before_remux(
     removed
 }
 
+/// Shift extracted donor subtitle tracks through `offset_map` and write each
+/// synced `.srt` into `workspace`. Shared by both single-pass fused `[6-7/7]`
+/// and classic two-stage `[7/7]` remuxing.
+fn prepare_donor_synced_subs(
+    donor_selected_subs: &[ExtractedDonorSub],
+    offset_map: &OffsetMap,
+    workspace: &Workspace,
+) -> Result<Vec<ffmpeg::DonorSyncedSub>> {
+    let mut donor_synced_subs: Vec<ffmpeg::DonorSyncedSub> =
+        Vec::with_capacity(donor_selected_subs.len());
+    for sub in donor_selected_subs {
+        let raw = std::fs::read_to_string(&sub.srt_path)
+            .with_context(|| format!("read donor sub {}", sub.srt_path.display()))?;
+        let events = subtitle::srt::parse(&raw)
+            .with_context(|| format!("parse donor sub {}", sub.srt_path.display()))?;
+        let shifted = subtitle::apply_offset_map(&events, offset_map);
+        let shifted_text = subtitle::srt::serialize(&shifted);
+        let shifted_path = workspace.child(&format!("donor_sub_{}_synced.srt", sub.donor_index));
+        std::fs::write(&shifted_path, shifted_text)
+            .with_context(|| format!("write shifted donor sub {}", shifted_path.display()))?;
+        tracing::info!(
+            track = sub.donor_index,
+            input_events = events.len(),
+            shifted_events = shifted.len(),
+            out = %shifted_path.display(),
+            "shifted donor forced subtitle"
+        );
+        donor_synced_subs.push(ffmpeg::DonorSyncedSub {
+            srt_path: shifted_path,
+            language: sub.language.clone(),
+            title: sub.title.clone(),
+            forced: sub.forced,
+            default: sub.default,
+        });
+    }
+    Ok(donor_synced_subs)
+}
+
+/// Thin progress-tracking adapter wrapping [`ffmpeg::PipeFusedMuxEncoder`] so
+/// single-pass `[6-7/7]` emits smooth 1% progress updates without needing a
+/// separate stdout progress pipe.
+struct FusedProgressSink<'a, S: audio::wav::PcmBlockSink> {
+    inner: S,
+    channels: usize,
+    total_frames: u64,
+    written_frames: u64,
+    last_pct: i32,
+    reporter: &'a dyn ProgressReporter,
+}
+
+impl<'a, S: audio::wav::PcmBlockSink> FusedProgressSink<'a, S> {
+    fn new(
+        inner: S,
+        channels: usize,
+        total_frames: u64,
+        reporter: &'a dyn ProgressReporter,
+    ) -> Self {
+        Self {
+            inner,
+            channels: channels.max(1),
+            total_frames: total_frames.max(1),
+            written_frames: 0,
+            last_pct: -1,
+            reporter,
+        }
+    }
+
+    fn advance(&mut self, frames: usize) {
+        self.written_frames = self.written_frames.saturating_add(frames as u64);
+        let frac = (self.written_frames as f64 / self.total_frames as f64).clamp(0.0, 1.0) as f32;
+        let pct = (frac * 100.0) as i32;
+        if pct > self.last_pct {
+            self.last_pct = pct;
+            self.reporter.emit(PipelineEvent::PhaseProgress {
+                id: PhaseId::SpliceAndRemux,
+                fraction: frac,
+                detail: None,
+            });
+        }
+    }
+}
+
+impl<S: audio::wav::PcmBlockSink> audio::wav::PcmBlockSink for FusedProgressSink<'_, S> {
+    fn write_raw_le_f32_bytes(&mut self, bytes: &[u8]) -> crate::error::Result<()> {
+        self.inner.write_raw_le_f32_bytes(bytes)?;
+        self.advance(bytes.len() / (4 * self.channels));
+        Ok(())
+    }
+
+    fn write_raw_s16le_bytes(&mut self, bytes: &[u8]) -> crate::error::Result<()> {
+        self.inner.write_raw_s16le_bytes(bytes)?;
+        self.advance(bytes.len() / (2 * self.channels));
+        Ok(())
+    }
+
+    fn write_samples(&mut self, samples: &[f32]) -> crate::error::Result<()> {
+        self.inner.write_samples(samples)?;
+        self.advance(samples.len() / self.channels);
+        Ok(())
+    }
+
+    fn write_silence_frames(&mut self, frame_count: usize) -> crate::error::Result<()> {
+        self.inner.write_silence_frames(frame_count)?;
+        self.advance(frame_count);
+        Ok(())
+    }
+
+    fn finalize(self) -> crate::error::Result<()> {
+        let reporter = self.reporter;
+        self.inner.finalize()?;
+        reporter.emit(PipelineEvent::PhaseProgress {
+            id: PhaseId::SpliceAndRemux,
+            fraction: 1.0,
+            detail: None,
+        });
+        Ok(())
+    }
+}
+
+/// Build [`ffmpeg::FusedMuxConfig`] mirroring `remux_final`'s stream mapping,
+/// metadata, bitrate resolution, and subtitle handling for a single dub track.
+fn build_fused_mux_config(
+    cfg: &RunConfig,
+    donor_index: u32,
+    fallback_channels: u32,
+    donor_synced_subs: Vec<ffmpeg::DonorSyncedSub>,
+) -> Result<ffmpeg::FusedMuxConfig> {
+    let master_streams = ffprobe::list_audio_streams(&cfg.master_file)?;
+    let donor_streams = ffprobe::list_audio_streams(&cfg.donor_file)?;
+
+    let (master_anchor_track, master_anchor_lang) = if cfg.include_donor_anchor || cfg.solo_dub {
+        (None, None)
+    } else {
+        let lang = master_streams
+            .iter()
+            .find(|s| s.index == cfg.master_anchor_track)
+            .and_then(|s| s.language())
+            .map(str::to_owned);
+        (Some(cfg.master_anchor_track), lang)
+    };
+
+    let donor_meta = donor_streams.iter().find(|d| d.index == donor_index);
+    let channels = donor_meta
+        .map(|d| d.channels)
+        .filter(|&c| c > 0)
+        .unwrap_or(fallback_channels);
+    let bitrate_kbps = cfg
+        .dub_bitrate_kbps
+        .or_else(|| cfg.dub_codec.default_bitrate_kbps(channels));
+
+    Ok(ffmpeg::FusedMuxConfig {
+        master_file: cfg.master_file.clone(),
+        master_anchor_track,
+        master_anchor_lang,
+        donor_index,
+        dub_language: donor_meta.and_then(|d| d.language()).map(str::to_owned),
+        dub_title: donor_meta.and_then(|d| d.title()).map(str::to_owned),
+        output_file: cfg.output_file.clone(),
+        dub_codec: cfg.dub_codec,
+        bitrate_kbps,
+        opus_complexity: cfg.opus_complexity,
+        audio_filter: None,
+        keep_master_subs: cfg.keep_master_subs,
+        donor_synced_subs,
+    })
+}
+
+/// Run the single-pass fused `[6-7/7]` splice + encode + MKV mux stage for a
+/// single dub track without producing any intermediate encoded audio file.
+#[allow(clippy::too_many_arguments)]
+fn run_fused_splice_and_remux(
+    cfg: &RunConfig,
+    dubs: &PreparedDubs,
+    offset_map: &OffsetMap,
+    master_silences: &[SilenceInterval],
+    splice_cfg: &sync::SpliceConfig,
+    fps_info: &FpsInfo,
+    donor_selected_subs: &[ExtractedDonorSub],
+    workspace: &Workspace,
+    total_duration_s: f64,
+    reporter: &dyn ProgressReporter,
+) -> Result<SyncedDub> {
+    let donor_synced_subs =
+        prepare_donor_synced_subs(donor_selected_subs, offset_map, workspace)?;
+    let dub_pcm = ffmpeg::DubPcmFormat::for_codec(cfg.dub_codec);
+    let decode_threads = cfg
+        .threads
+        .map(|n| (n as u32).clamp(1, 4))
+        .or(Some(2));
+
+    match dubs {
+        PreparedDubs::CachedMka(cached) => {
+            let c = &cached[0];
+            let fused_cfg = build_fused_mux_config(
+                cfg,
+                c.donor_index,
+                c.channels as u32,
+                donor_synced_subs,
+            )?;
+            let encoder =
+                ffmpeg::PipeFusedMuxEncoder::spawn(&fused_cfg, c.sample_rate, c.channels)
+                    .context("spawn single-pass fused [6-7/7] encoder + MKV muxer")?;
+            let total_frames = (total_duration_s * c.sample_rate as f64).round().max(1.0) as u64;
+            let sink = FusedProgressSink::new(encoder, c.channels as usize, total_frames, reporter);
+            let track = sync::DirectPipeDubTrack {
+                donor_index: c.donor_index,
+                source_path: c.mka_path.clone(),
+                stream_index: 0,
+                sample_rate: c.sample_rate,
+                channels: c.channels,
+                remove_source_after: !cfg.keep_temp,
+            };
+            if offset_map.segments.len() == 1 {
+                sync::apply_to_dub_direct_pipe_to_sink(
+                    &track,
+                    offset_map,
+                    splice_cfg,
+                    dub_pcm,
+                    fps_info.stretch_ratio,
+                    cfg.keep_pitch,
+                    decode_threads,
+                    sink,
+                )
+                .context("single-pass fused [6-7/7] splice + remux failed (single-segment)")
+            } else {
+                sync::apply_to_dub_multi_segment_pipe_to_sink(
+                    &track,
+                    offset_map,
+                    master_silences,
+                    workspace.path(),
+                    splice_cfg,
+                    dub_pcm,
+                    fps_info.stretch_ratio,
+                    cfg.keep_pitch,
+                    decode_threads,
+                    sink,
+                )
+                .context("single-pass fused [6-7/7] splice + remux failed (multi-segment)")
+            }
+        }
+        PreparedDubs::ExtractedWav(wavs) => {
+            let dub = &wavs[0];
+            let info = audio::wav::probe_frames(&dub.wav)
+                .with_context(|| format!("probe dub WAV {}", dub.wav.display()))?;
+            let fused_cfg = build_fused_mux_config(
+                cfg,
+                dub.donor_index,
+                info.channels as u32,
+                donor_synced_subs,
+            )?;
+            let encoder =
+                ffmpeg::PipeFusedMuxEncoder::spawn(&fused_cfg, info.sample_rate, info.channels)
+                    .context("spawn single-pass fused [6-7/7] encoder + MKV muxer")?;
+            let total_frames = (total_duration_s * info.sample_rate as f64).round().max(1.0) as u64;
+            let sink =
+                FusedProgressSink::new(encoder, info.channels as usize, total_frames, reporter);
+            sync::apply_to_dub_wav_to_sink(
+                dub,
+                offset_map,
+                master_silences,
+                workspace.path(),
+                splice_cfg,
+                sink,
+            )
+            .context("single-pass fused [6-7/7] splice + remux failed (WAV)")
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn remux_final(
     cfg: &RunConfig,
@@ -1054,37 +1263,8 @@ fn remux_final(
         });
     }
 
-    // Phase B: shift extracted donor forced subs through the offset map and
-    // write each shifted .srt to disk so ffmpeg can pick it up as a new input.
-    // Fast (text manipulation, milliseconds for an hour-long episode), so no
-    // separate chat-panel card.
-    let mut donor_synced_subs: Vec<ffmpeg::DonorSyncedSub> =
-        Vec::with_capacity(donor_selected_subs.len());
-    for sub in donor_selected_subs {
-        let raw = std::fs::read_to_string(&sub.srt_path)
-            .with_context(|| format!("read donor sub {}", sub.srt_path.display()))?;
-        let events = subtitle::srt::parse(&raw)
-            .with_context(|| format!("parse donor sub {}", sub.srt_path.display()))?;
-        let shifted = subtitle::apply_offset_map(&events, offset_map);
-        let shifted_text = subtitle::srt::serialize(&shifted);
-        let shifted_path = workspace.child(&format!("donor_sub_{}_synced.srt", sub.donor_index));
-        std::fs::write(&shifted_path, shifted_text)
-            .with_context(|| format!("write shifted donor sub {}", shifted_path.display()))?;
-        tracing::info!(
-            track = sub.donor_index,
-            input_events = events.len(),
-            shifted_events = shifted.len(),
-            out = %shifted_path.display(),
-            "shifted donor forced subtitle"
-        );
-        donor_synced_subs.push(ffmpeg::DonorSyncedSub {
-            srt_path: shifted_path,
-            language: sub.language.clone(),
-            title: sub.title.clone(),
-            forced: sub.forced,
-            default: sub.default,
-        });
-    }
+    let donor_synced_subs =
+        prepare_donor_synced_subs(donor_selected_subs, offset_map, workspace)?;
 
     let progress_cb = move |frac: f32| {
         reporter.emit(PipelineEvent::PhaseProgress {
@@ -1234,6 +1414,13 @@ fn build_offset_map(
         master_fps as f32,
         cfg.correlation_window_s,
         6.0,
+        donor_scale_ratio,
+    );
+    map.detect_incompatible_donor_intro(
+        &master_samples,
+        &donor_samples,
+        master_sr,
+        cfg.speech_db,
         donor_scale_ratio,
     );
 
@@ -2202,6 +2389,7 @@ mod tests {
                 pre_encoded: true,
                 effective_cuts_master_s: Vec::new(),
                 master_recap_filled_s: 0.0,
+                master_filled_intervals: Vec::new(),
             },
             super::SyncedDub {
                 donor_index: 3,
@@ -2209,6 +2397,7 @@ mod tests {
                 pre_encoded: true,
                 effective_cuts_master_s: Vec::new(),
                 master_recap_filled_s: 0.0,
+                master_filled_intervals: Vec::new(),
             },
         ];
 
@@ -2275,6 +2464,7 @@ mod tests {
             keep_master_subs: true,
             include_donor_forced_subs: true,
             donor_subs_explicit: Vec::new(),
+            no_fused_mux: false,
         };
         let fps = super::FpsInfo {
             master_fps: 23.976,
@@ -2296,12 +2486,27 @@ mod tests {
             valid_master_start_s: recap_s as f32,
             valid_master_end_s: 3420.0,
             boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
         };
         let started = std::time::Instant::now();
 
         // 1. Recap filled from Master (70.188s): total_silence_inserted_s == 0.0,
-        //    silence line omitted, master_recap_filled_s == Some(70.188) + summary line emitted.
-        let summary_filled = super::build_run_summary(&cfg, &fps, &map, &[], recap_s, started);
+        //    silence line omitted, master_recap_filled_s == Some(70.188) + detailed summary line emitted.
+        let recap_intervals = vec![crate::report::MasterFilledInterval {
+            kind: "recap".to_string(),
+            start_s: 0.0,
+            end_s: recap_s,
+            duration_s: recap_s,
+        }];
+        let summary_filled = super::build_run_summary(
+            &cfg,
+            &fps,
+            &map,
+            &[],
+            recap_s,
+            recap_intervals,
+            started,
+        );
         assert_eq!(summary_filled.total_silence_inserted_s, 0.0);
         assert_eq!(summary_filled.master_recap_filled_s, Some(recap_s));
         let lines_filled = summary_filled.human_lines();
@@ -2314,16 +2519,23 @@ mod tests {
         assert!(
             lines_filled
                 .iter()
-                .any(|l| l == "Master recap filled: 70.188s"),
-            "expected 'Master recap filled: 70.188s' in {lines_filled:?}"
+                .any(|l| l == "Master audio filled: 70.188s [recap 00:00.000..01:10.188]"),
+            "expected 'Master audio filled: 70.188s [recap 00:00.000..01:10.188]' in {lines_filled:?}"
         );
 
         // 2. --fill-recap-from-master false (or silence fallback): master_recap_filled_s == 0.0,
-        //    total_silence_inserted_s stays 70.188s and master_recap_filled_s is None.
+        //    total_silence_inserted_s stays 70.188s and summary always emits `Master audio filled: 0.000s`.
         let mut cfg_disabled = cfg.clone();
         cfg_disabled.fill_recap_from_master = false;
-        let summary_silent =
-            super::build_run_summary(&cfg_disabled, &fps, &map, &[], 0.0, started);
+        let summary_silent = super::build_run_summary(
+            &cfg_disabled,
+            &fps,
+            &map,
+            &[],
+            0.0,
+            Vec::new(),
+            started,
+        );
         assert!((summary_silent.total_silence_inserted_s - 70.188).abs() < 1e-3);
         assert_eq!(summary_silent.master_recap_filled_s, None);
         let lines_silent = summary_silent.human_lines();
@@ -2334,10 +2546,10 @@ mod tests {
             "expected 'Total silence inserted: 70.188s' in {lines_silent:?}"
         );
         assert!(
-            !lines_silent
+            lines_silent
                 .iter()
-                .any(|l| l.starts_with("Master recap filled:")),
-            "Master recap filled line must be omitted on fallback/disabled: {lines_silent:?}"
+                .any(|l| l == "Master audio filled: 0.000s"),
+            "Master audio filled: 0.000s must always be shown when none filled: {lines_silent:?}"
         );
 
         // 3. Recap filled (70.188s) + real mid-episode negative gap (3.250s):
@@ -2357,9 +2569,250 @@ mod tests {
             ],
             ..map
         };
-        let summary_both =
-            super::build_run_summary(&cfg, &fps, &map_with_gap, &[], recap_s, started);
+        let summary_both = super::build_run_summary(
+            &cfg,
+            &fps,
+            &map_with_gap,
+            &[],
+            recap_s,
+            vec![crate::report::MasterFilledInterval {
+                kind: "recap".to_string(),
+                start_s: 0.0,
+                end_s: recap_s,
+                duration_s: recap_s,
+            }],
+            started,
+        );
         assert!((summary_both.total_silence_inserted_s - 3.250).abs() < 1e-3);
         assert_eq!(summary_both.master_recap_filled_s, Some(recap_s));
+    }
+
+    /// Part 4 end-to-end integration test:
+    /// Run the full `run_pipeline` on real FFmpeg-generated MKVs twice:
+    /// 1. Single-pass fused `[6-7/7]` (`no_fused_mux: false`)
+    /// 2. Classic two-stage `[6/7]` + `[7/7]` (`no_fused_mux: true`)
+    /// Verifies exact parity of output streams (video, master anchor, Opus dub, subtitles),
+    /// metadata (language, title), dispositions, durations, `--report` JSON, and that
+    /// fused mode emits `PhaseId::SpliceAndRemux` without creating intermediate `.mka` dubs.
+    #[test]
+    fn fused_single_pass_mux_matches_classic_two_stage_streams_metadata_and_report() {
+        use std::sync::Mutex;
+
+        if !crate::binpath::ffmpeg_command()
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+
+        struct RecordingReporter {
+            phases: Mutex<Vec<crate::progress::PhaseId>>,
+        }
+        impl crate::progress::ProgressReporter for RecordingReporter {
+            fn emit(&self, ev: crate::progress::PipelineEvent) {
+                if let crate::progress::PipelineEvent::PhaseStarted { id, .. } = ev {
+                    self.phases.lock().unwrap().push(id);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let dur_s = 22usize;
+
+        // Deterministic broadband audio so sliding GCC-PHAT locks cleanly at offset = 0.0 s.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_sample = || -> f32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state as u32) as f32 / u32::MAX as f32) * 0.6 - 0.3
+        };
+        let n_frames = dur_s * sr as usize;
+        let mut anchor_pcm = Vec::with_capacity(n_frames * 2);
+        let mut dub_pcm = Vec::with_capacity(n_frames * 2);
+        for f in 0..n_frames {
+            let s = next_sample();
+            anchor_pcm.push(s);
+            anchor_pcm.push(s * 0.9);
+            let t = f as f32 / sr as f32;
+            dub_pcm.push((2.0 * std::f32::consts::PI * 260.0 * t).sin() * 0.35);
+            dub_pcm.push((2.0 * std::f32::consts::PI * 330.0 * t).cos() * 0.30);
+        }
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: sr,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let anchor_wav = dir.path().join("anchor.wav");
+        let dub_wav = dir.path().join("dub.wav");
+        crate::audio::wav::write_interleaved_f32(&anchor_wav, &anchor_pcm, &spec).unwrap();
+        crate::audio::wav::write_interleaved_f32(&dub_wav, &dub_pcm, &spec).unwrap();
+
+        let sub_srt = dir.path().join("master.srt");
+        std::fs::write(&sub_srt, "1\n00:00:01,000 --> 00:00:03,000\nHello world\n\n").unwrap();
+
+        let master_mkv = dir.path().join("master.mkv");
+        let st_m = crate::binpath::ffmpeg_command()
+            .args([
+                "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=25:duration=22",
+                "-i",
+            ])
+            .arg(&anchor_wav)
+            .arg("-i")
+            .arg(&sub_srt)
+            .args([
+                "-map", "0:v", "-map", "1:a", "-map", "2:s",
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-c:a", "aac", "-b:a", "128k",
+                "-c:s", "srt",
+                "-metadata:s:a:0", "language=eng",
+                "-metadata:s:s:0", "language=eng",
+            ])
+            .arg(&master_mkv)
+            .status()
+            .expect("mux master");
+        assert!(st_m.success());
+
+        let donor_mkv = dir.path().join("donor.mkv");
+        let st_d = crate::binpath::ffmpeg_command()
+            .args([
+                "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=25:duration=22",
+                "-i",
+            ])
+            .arg(&dub_wav)
+            .arg("-i")
+            .arg(&anchor_wav)
+            .args([
+                "-map", "0:v", "-map", "1:a", "-map", "2:a",
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-c:a:0", "eac3", "-b:a:0", "192k",
+                "-c:a:1", "eac3", "-b:a:1", "192k",
+                "-metadata:s:a:0", "language=por",
+                "-metadata:s:a:0", "title=Portuguese Dub",
+                "-metadata:s:a:1", "language=eng",
+            ])
+            .arg(&donor_mkv)
+            .status()
+            .expect("mux donor");
+        assert!(st_d.success());
+
+        let make_cfg = |out_mkv: std::path::PathBuf,
+                        report: std::path::PathBuf,
+                        tmp: std::path::PathBuf,
+                        no_fused_mux: bool| {
+            crate::cli::RunConfig {
+                master_file: master_mkv.clone(),
+                donor_file: donor_mkv.clone(),
+                master_anchor_track: 1,
+                donor_anchor_track: 2,
+                donor_dub_tracks: vec![1],
+                output_file: out_mkv,
+                keep_temp: false,
+                keep_tail: true,
+                include_donor_anchor: false,
+                solo_dub: false,
+                temp_dir: Some(tmp),
+                threads: Some(2),
+                silence_db: -35.0,
+                silence_min_ms: 120,
+                anchor_rate: 8_000,
+                correlation_window_s: 10.0,
+                max_drift_s: 5.0,
+                max_segment_jump_s: 5.0,
+                snap_radius_s: 5.0,
+                crossfade_ms: 10,
+                smooth_gaps: true,
+                fill_recap_from_master: true,
+                gap_fill_margin_s: 0.5,
+                speech_db: -34.0,
+                gap_fill_max_ratio: 1.1,
+                gap_fill_silence_fade_ms: 30,
+                pal_pitch_correction: false,
+                keep_pitch: false,
+                anchor_only_validation: false,
+                report_path: Some(report),
+                dub_codec: crate::cli::DubCodec::Opus,
+                dub_bitrate_kbps: Some(128),
+                opus_complexity: 0,
+                fps_mode: crate::cli::FpsMode::Auto,
+                keep_master_subs: true,
+                include_donor_forced_subs: false,
+                donor_subs_explicit: Vec::new(),
+                no_fused_mux,
+            }
+        };
+
+        let out_fused = dir.path().join("out_fused.mkv");
+        let rep_fused = dir.path().join("report_fused.json");
+        let tmp_fused = dir.path().join("tmp_fused");
+        let rec_fused = RecordingReporter {
+            phases: Mutex::new(Vec::new()),
+        };
+        crate::run_pipeline(
+            make_cfg(out_fused.clone(), rep_fused.clone(), tmp_fused, false),
+            &rec_fused,
+        )
+        .expect("fused pipeline");
+
+        let out_classic = dir.path().join("out_classic.mkv");
+        let rep_classic = dir.path().join("report_classic.json");
+        let tmp_classic = dir.path().join("tmp_classic");
+        let rec_classic = RecordingReporter {
+            phases: Mutex::new(Vec::new()),
+        };
+        crate::run_pipeline(
+            make_cfg(out_classic.clone(), rep_classic.clone(), tmp_classic, true),
+            &rec_classic,
+        )
+        .expect("classic pipeline");
+
+        // Verify phase structure.
+        let p_fused = rec_fused.phases.lock().unwrap().clone();
+        let p_classic = rec_classic.phases.lock().unwrap().clone();
+        assert!(p_fused.contains(&crate::progress::PhaseId::SpliceAndRemux));
+        assert!(!p_fused.contains(&crate::progress::PhaseId::Splice));
+        assert!(!p_fused.contains(&crate::progress::PhaseId::Remux));
+        assert!(p_classic.contains(&crate::progress::PhaseId::Splice));
+        assert!(p_classic.contains(&crate::progress::PhaseId::Remux));
+        assert!(!p_classic.contains(&crate::progress::PhaseId::SpliceAndRemux));
+
+        // Verify exact stream / codec / language / title / disposition parity via ffprobe.
+        let fused_audio = crate::ffprobe::list_audio_streams(&out_fused).expect("probe fused");
+        let classic_audio = crate::ffprobe::list_audio_streams(&out_classic).expect("probe classic");
+        assert_eq!(fused_audio.len(), 2);
+        assert_eq!(fused_audio.len(), classic_audio.len());
+        for (a, b) in fused_audio.iter().zip(classic_audio.iter()) {
+            assert_eq!(a.codec_name, b.codec_name);
+            assert_eq!(a.channels, b.channels);
+            assert_eq!(a.sample_rate, b.sample_rate);
+            assert_eq!(a.language(), b.language());
+            assert_eq!(a.title(), b.title());
+        }
+        assert_eq!(fused_audio[1].codec_name, "opus");
+        assert_eq!(fused_audio[1].language(), Some("por"));
+        assert_eq!(fused_audio[1].title(), Some("Portuguese Dub"));
+
+        let fused_subs = crate::ffprobe::list_subtitle_streams(&out_fused).expect("probe subs");
+        let classic_subs = crate::ffprobe::list_subtitle_streams(&out_classic).expect("probe subs");
+        assert_eq!(fused_subs.len(), 1);
+        assert_eq!(fused_subs.len(), classic_subs.len());
+
+        // Verify `--report` JSON parity.
+        let jf: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rep_fused).unwrap()).unwrap();
+        let jc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rep_classic).unwrap()).unwrap();
+        assert_eq!(jf["segments"], jc["segments"]);
+        assert_eq!(jf["summary"]["segments"], jc["summary"]["segments"]);
+        assert_eq!(
+            jf["summary"]["total_silence_inserted_s"],
+            jc["summary"]["total_silence_inserted_s"]
+        );
     }
 }

@@ -26,6 +26,8 @@ pub enum PhaseId {
     Correlate,
     Splice,
     Remux,
+    /// Single-pass fused `[6-7/7]` splice + encode + MKV remux.
+    SpliceAndRemux,
 }
 
 impl PhaseId {
@@ -38,8 +40,16 @@ impl PhaseId {
             PhaseId::ExtractDubs => 3,
             PhaseId::FpsNormalize => 4,
             PhaseId::Correlate => 5,
-            PhaseId::Splice => 6,
+            PhaseId::Splice | PhaseId::SpliceAndRemux => 6,
             PhaseId::Remux => 7,
+        }
+    }
+
+    /// Compact step badge shown in CLI logs, e.g. `"3/7"` or `"6-7/7"`.
+    pub fn badge(self) -> String {
+        match self {
+            PhaseId::SpliceAndRemux => format!("6-7/{}", Self::TOTAL),
+            _ => format!("{}/{}", self.ordinal(), Self::TOTAL),
         }
     }
 
@@ -146,9 +156,8 @@ impl ProgressReporter for StderrReporter {
                 let detail = detail.map(|d| format!(" — {d}")).unwrap_or_default();
                 let _ = writeln!(
                     err,
-                    "[{}/{}] {}{}{}",
-                    id.ordinal(),
-                    PhaseId::TOTAL,
+                    "[{}] {}{}{}",
+                    id.badge(),
                     title,
                     eta,
                     detail
@@ -171,9 +180,8 @@ impl ProgressReporter for StderrReporter {
                 let detail = detail.map(|d| format!(" — {d}")).unwrap_or_default();
                 let _ = write!(
                     err,
-                    "\r    [{}/{}] {pct:>3}%{}",
-                    id.ordinal(),
-                    PhaseId::TOTAL,
+                    "\r    [{}] {pct:>3}%{}",
+                    id.badge(),
                     detail
                 );
                 let _ = err.flush();
@@ -183,9 +191,8 @@ impl ProgressReporter for StderrReporter {
                 let summary = summary.map(|s| format!(" — {s}")).unwrap_or_default();
                 let _ = writeln!(
                     err,
-                    "    [{}/{}] done{}",
-                    id.ordinal(),
-                    PhaseId::TOTAL,
+                    "    [{}] done{}",
+                    id.badge(),
                     summary
                 );
                 state.last_fraction_pct = -1;
@@ -193,9 +200,8 @@ impl ProgressReporter for StderrReporter {
             PipelineEvent::PhaseFailed { id, error } => {
                 let _ = writeln!(
                     err,
-                    "    [{}/{}] FAILED: {error}",
-                    id.ordinal(),
-                    PhaseId::TOTAL
+                    "    [{}] FAILED: {error}",
+                    id.badge()
                 );
                 state.last_fraction_pct = -1;
             }
@@ -282,6 +288,9 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), ids.len(), "ordinals must be unique");
+        assert_eq!(PhaseId::SpliceAndRemux.badge(), "6-7/7");
+        assert_eq!(PhaseId::Splice.badge(), "6/7");
+        assert_eq!(PhaseId::Remux.badge(), "7/7");
     }
 
     #[test]

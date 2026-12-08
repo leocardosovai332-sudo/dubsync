@@ -154,6 +154,7 @@ pub fn run_interactive(defaults: &Cli) -> Result<RunConfig> {
         keep_master_subs: !defaults.no_master_subs,
         include_donor_forced_subs: defaults.include_donor_forced_subs,
         donor_subs_explicit: defaults.include_donor_subs.clone().unwrap_or_default(),
+        no_fused_mux: defaults.no_fused_mux,
     };
 
     // Advanced options gate. Default off so the typical user enters 4 prompts
