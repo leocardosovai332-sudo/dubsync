@@ -354,6 +354,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         crossfade_ms: cfg.crossfade_ms,
         smooth_gaps: cfg.smooth_gaps,
         fill_recap_from_master: cfg.fill_recap_from_master,
+        fill_extended_scenes: cfg.fill_extended_scenes,
         master_recap_source: Some(sync::applier::MasterRecapSource {
             master_file: cfg.master_file.clone(),
             master_anchor_track: cfg.master_anchor_track,
@@ -2680,6 +2681,7 @@ mod tests {
             crossfade_ms: 10,
             smooth_gaps: true,
             fill_recap_from_master: true,
+            fill_extended_scenes: false,
             gap_fill_margin_s: 1.0,
             speech_db: -35.0,
             gap_fill_max_ratio: 1.2,
@@ -2961,6 +2963,7 @@ mod tests {
                 crossfade_ms: 10,
                 smooth_gaps: true,
                 fill_recap_from_master: true,
+            fill_extended_scenes: false,
                 gap_fill_margin_s: 0.5,
                 speech_db: -34.0,
                 gap_fill_max_ratio: 1.1,

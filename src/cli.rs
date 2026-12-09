@@ -277,12 +277,20 @@ pub struct Cli {
     #[arg(long, default_value_t = 10, value_name = "MS")]
     pub crossfade_ms: u32,
 
-    /// Automatically fill an exclusive initial Master recap (lead-in >= 5.0 s at t = 0
-    /// or negative-delta recap gap >= 5.0 s right after a short shared opening <= 35 s)
-    /// using the Master's own anchor audio track instead of digital silence.
-    /// Never activates on short black-screen pauses (< 5.0 s) or mid-episode gaps.
+    /// Automatically fill an exclusive initial Master recap (lead-in >= 2.0 s at t = 0
+    /// or proven incompatible donor opening intro) using the Master's own anchor audio
+    /// track instead of digital silence. Enabled by default; mid-episode gaps stay
+    /// dubbed silence/gap-fill unless `--fill-extended-scenes` is also passed.
     #[arg(long, action = clap::ArgAction::Set, default_value_t = true, value_name = "BOOL")]
     pub fill_recap_from_master: bool,
+
+    /// Fill long mid-episode negative-delta gaps (extended scenes missing from the donor,
+    /// `delta_s <= -2.0 s`) with the Master's original audio (`extra`). Disabled by default:
+    /// when omitted, only opening `recap` audio uses the Master track while mid-episode
+    /// gaps use standard dub silence / smooth gap-fill; when enabled, eligible mid-episode
+    /// gaps are filled from the Master (`[extra MM:SS..MM:SS]`).
+    #[arg(long)]
+    pub fill_extended_scenes: bool,
 
     /// Replace literal silence at segment splices with time-stretched ambient copied
     /// from the neighbouring dub audio (via the bundled `rubberband` CLI). On by
@@ -450,6 +458,7 @@ pub struct RunConfig {
     pub crossfade_ms: u32,
     pub smooth_gaps: bool,
     pub fill_recap_from_master: bool,
+    pub fill_extended_scenes: bool,
     pub gap_fill_margin_s: f32,
     pub speech_db: f32,
     pub gap_fill_max_ratio: f32,
@@ -655,6 +664,15 @@ mod tests {
 
         let enabled_cli = Cli::parse_from(["dubsync", "--fill-recap-from-master", "true"]);
         assert!(enabled_cli.fill_recap_from_master);
+    }
+
+    #[test]
+    fn fill_extended_scenes_flag_defaults_false_and_parses_true() {
+        let default_cli = Cli::parse_from(["dubsync"]);
+        assert!(!default_cli.fill_extended_scenes);
+
+        let enabled_cli = Cli::parse_from(["dubsync", "--fill-extended-scenes"]);
+        assert!(enabled_cli.fill_extended_scenes);
     }
 
     #[test]

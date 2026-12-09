@@ -162,11 +162,17 @@ pub struct SpliceConfig {
     /// is never stretched: if the neighbour buffer is dominated by speech the gap
     /// stays as silence. Default ON.
     pub smooth_gaps: bool,
-    /// Automatically patch an exclusive initial Master recap (lead-in `>= 5.0 s`
-    /// at `t = 0` or negative-delta recap gap `>= 5.0 s` right after a short shared
-    /// opening `<= 35 s`) using audio streamed from `master_recap_source`.
-    /// Never activates on short black-screen pauses (`< 5.0 s`) or mid-episode gaps.
+    /// Automatically patch an exclusive initial Master recap (lead-in `>= 2.0 s`
+    /// at `t = 0` or proven incompatible donor opening intro) using audio streamed
+    /// from `master_recap_source`. Default ON; mid-episode gaps stay dub silence /
+    /// gap-fill unless `fill_extended_scenes` is explicitly enabled.
     pub fill_recap_from_master: bool,
+    /// Opt-in flag (`--fill-extended-scenes`, default `false`): when `true`, fill
+    /// eligible long mid-episode negative-delta gaps (`delta_s <= -2.0 s`, not
+    /// covered by `--gap-fill-max-ratio`) from `master_recap_source` (`extra`).
+    /// When `false` (default), mid-episode gaps never spawn `MasterRecapPipe` and
+    /// use standard dub silence / `--smooth-gaps`.
+    pub fill_extended_scenes: bool,
     /// Optional `(master_file, master_anchor_track)` descriptor used when
     /// `fill_recap_from_master` is active. When `None` (e.g. unit tests without a
     /// master file), falls back cleanly to digital silence.
@@ -3948,7 +3954,7 @@ fn detect_boundary_master_fill_zone(
     sr: f64,
     cfg: &SpliceConfig,
 ) -> Option<MasterRecapZone> {
-    if !cfg.fill_recap_from_master
+    if !cfg.fill_extended_scenes
         || cfg.master_recap_source.is_none()
         || total_frames == 0
         || sr <= 0.0
@@ -6327,7 +6333,7 @@ impl<'a> MultiSegStreamState<'a> {
             return Ok(());
         }
         self.boundary_master_fill_checked[i] = true;
-        if !self.cfg.fill_recap_from_master
+        if !self.cfg.fill_extended_scenes
             || self.cfg.master_recap_source.is_none()
             || self.segments.len() < i + 2
         {
@@ -8992,11 +8998,12 @@ struct ParallelOpusTimelinePlan {
     pts_offset_frames: i64,
 }
 
-/// Verify that every non-trivial zone (`recap_zones` and `gap_descs`) is cleanly
-/// isolated inside ONE unique block's non-overlapping range (never straddling a
-/// split point or preroll/lookahead overlap).
+/// Verify that every non-trivial zone (`recap_zones`, `gap_descs`, and interior
+/// segment splices / silence gaps) is cleanly isolated inside ONE unique block's
+/// non-overlapping range (never straddling a split point or preroll/lookahead overlap).
 fn verify_zones_isolated_in_blocks(
     block_ranges: &[(u64, u64)],
+    seg_frames: &[SegFrames],
     recap_zones: &[MasterRecapZone],
     gap_descs: &[GapDescriptor],
 ) -> std::result::Result<(), String> {
@@ -9026,6 +9033,13 @@ fn verify_zones_isolated_in_blocks(
         Ok(())
     };
 
+    for pair in seg_frames.windows(2) {
+        let s_lo = pair[0].m_end.saturating_sub(pair[0].fade_out_frames as i64);
+        let s_hi = pair[1].m_start.saturating_add(pair[1].fade_in_frames as i64);
+        let lo = s_lo.min(pair[1].m_start);
+        let hi = s_hi.max(pair[0].m_end);
+        check_zone("interior splice/gap", lo, hi)?;
+    }
     for z in recap_zones {
         check_zone(
             z.interval_kind(),
@@ -9618,7 +9632,9 @@ fn build_parallel_opus_timeline_plan(
     };
 
     let block_ranges = compute_parallel_opus_block_ranges(&split_packets, total_frames);
-    if let Err(reason) = verify_zones_isolated_in_blocks(&block_ranges, &recap_zones, &gap_descs) {
+    if let Err(reason) =
+        verify_zones_isolated_in_blocks(&block_ranges, &seg_frames, &recap_zones, &gap_descs)
+    {
         return Ok(Err(reason));
     }
 
@@ -10690,6 +10706,7 @@ mod tests {
             crossfade_ms: 10,
             smooth_gaps: true,
             fill_recap_from_master: true,
+            fill_extended_scenes: false,
             master_recap_source: None,
             gap_fill_margin_s: 1.0,
             speech_db: -25.0,
@@ -13568,6 +13585,23 @@ mod tests {
                 fade_out_hann: false,
             },
         ];
+        // Default (`fill_extended_scenes = false`) must NOT authorize mid-episode extra fill!
+        assert!(
+            detect_initial_master_recap_zone(
+                &mid_segs,
+                &mid_seg_frames,
+                (1200.0 * sr as f64) as usize,
+                0,
+                (1200.0 * sr as f64) as i64,
+                sr as f64,
+                &cfg,
+            )
+            .is_none(),
+            "mid-episode 8.0s gap must stay silence/gap-fill by default (fill_extended_scenes = false)"
+        );
+
+        // Opt-in (`--fill-extended-scenes`): Rule 3a authorizes the 8.0s extra scene.
+        cfg.fill_extended_scenes = true;
         let mid_zone = detect_initial_master_recap_zone(
             &mid_segs,
             &mid_seg_frames,
@@ -13577,7 +13611,7 @@ mod tests {
             sr as f64,
             &cfg,
         )
-        .expect("confirmed mid-episode 8.0s extra scene must be authorized by Rule 3a");
+        .expect("confirmed mid-episode 8.0s extra scene must be authorized when fill_extended_scenes = true");
         assert_eq!(mid_zone.reason, "extended_scene_gap");
         assert!(
             ((mid_zone.gap_end_frame - mid_zone.gap_start_frame) as f64 / sr as f64 - 8.0).abs()
@@ -16229,6 +16263,7 @@ mod tests {
                 crossfade_ms: 10,
                 smooth_gaps: false,
                 fill_recap_from_master: false,
+                fill_extended_scenes: false,
                 master_recap_source: None,
                 gap_fill_margin_s: 1.0,
                 speech_db: -25.0,
@@ -16820,5 +16855,540 @@ mod tests {
                 .any(|l| l == "Splices: 4 into master silence, 0 need per-dub fallback"),
             "expected unchanged Splices line without brackets when fallback == 0, got {lines_no_fb:#?}"
         );
+    }
+
+    /// Test 1 & Test 2 for `--fill-extended-scenes`:
+    /// 1. **Default (`fill_extended_scenes = false`)**:
+    ///    - Large mid-episode negative jump (`delta_s = -4.0s`) leaves dub silence / gap-fill
+    ///      (0.0s of `extra`, NO Master English audio injected in the middle, `MasterRecapPipe`
+    ///      not used for the interior gap) and counts the full `4.0s` in `Total silence inserted`.
+    ///    - An opening `recap` (`6.0s` at `t = 0`) in the SAME pipeline continues filling from
+    ///      the Master (`kind == "recap"`) while the mid-episode `delta_s = -4.0s` stays silence.
+    ///    - Without opening recap, `Master audio filled: 0.000s` and `Total silence inserted: 4.800s`.
+    /// 2. **Opt-in (`fill_extended_scenes = true`)**:
+    ///    - The exact same mid-episode negative jump (`delta_s = -4.0s`) fills from the Master
+    ///      as `[extra ...]` matching Master audio, with `Total silence inserted == 0.0s`.
+    #[test]
+    fn fill_extended_scenes_default_off_preserves_opening_recap_and_opt_in_fills_extra() {
+        if !has_ffmpeg_for_tests() {
+            eprintln!("skipping fill_extended_scenes test: ffmpeg not in PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 16_000u32;
+        let channels = 2usize;
+
+        // Distinct 500 Hz Master audio (22 s total).
+        let master_dur_s = 22.0_f64;
+        let master_frames = (master_dur_s * sr as f64).round() as usize;
+        let mut master_pcm = Vec::with_capacity(master_frames * channels);
+        for f in 0..master_frames {
+            let t = f as f32 / sr as f32;
+            master_pcm.push((2.0 * std::f32::consts::PI * 500.0 * t).sin() * 0.45);
+            master_pcm.push((2.0 * std::f32::consts::PI * 550.0 * t).cos() * 0.40);
+        }
+        let master_path = dir.path().join("master_ext_test.wav");
+        wav::write_interleaved_f32(&master_path, &master_pcm, &float_spec(channels as u16, sr))
+            .expect("write master wav");
+
+        // Distinct 190 Hz Donor dub audio (16 s).
+        let donor_dur_s = 16.0_f64;
+        let donor_frames = (donor_dur_s * sr as f64).round() as usize;
+        let mut donor_pcm = Vec::with_capacity(donor_frames * channels);
+        for f in 0..donor_frames {
+            let t = f as f32 / sr as f32;
+            donor_pcm.push((2.0 * std::f32::consts::PI * 190.0 * t).sin() * 0.30);
+            donor_pcm.push((2.0 * std::f32::consts::PI * 220.0 * t).cos() * 0.25);
+        }
+        let donor_path = dir.path().join("donor_ext_test.wav");
+        wav::write_interleaved_f32(&donor_path, &donor_pcm, &float_spec(channels as u16, sr))
+            .expect("write donor wav");
+
+        // Timeline:
+        // - Opening recap [0.0..6.0s] (donor starts at master 6.0s -> off_0 = -6.0s)
+        // - Act 1 dubbed [6.0..12.0s] (off_0 = -6.0s)
+        // - Mid-episode negative gap [12.0..16.0s] (delta_s = -4.0s -> off_1 = -10.0s)
+        // - Act 2 dubbed [16.0..22.0s] (off_1 = -10.0s)
+        let segs_recap_and_mid = vec![
+            AdjSegment {
+                master_start_s: 0.0,
+                master_end_s: 12.0,
+                donor_offset_s: -6.0,
+            },
+            AdjSegment {
+                master_start_s: 16.0,
+                master_end_s: master_dur_s,
+                donor_offset_s: -10.0,
+            },
+        ];
+
+        let mut cfg = test_splice_cfg();
+        cfg.smooth_gaps = false;
+        cfg.fill_recap_from_master = true;
+        cfg.fill_extended_scenes = false; // default!
+        cfg.master_recap_source = Some(MasterRecapSource {
+            master_file: master_path.clone(),
+            master_anchor_track: 0,
+        });
+
+        // 1A. Default (`fill_extended_scenes = false`) with opening recap + 4.0s mid-episode gap:
+        let out_default_wav = dir.path().join("out_default.wav");
+        let mut reader = WavStreamReader::open(&donor_path).expect("open donor");
+        let writer = WavStreamWriter::create(
+            &out_default_wav,
+            float_spec(channels as u16, sr),
+            master_frames as u64,
+        )
+        .expect("create out_default");
+        let (filled_def, intervals_def) = render_and_fill_streaming_to_sink_with_fades_and_intro(
+            &mut reader,
+            writer,
+            &segs_recap_and_mid,
+            &[],
+            master_dur_s,
+            6.0,
+            master_dur_s,
+            None,
+            0.010,
+            &cfg,
+            dir.path(),
+            1,
+        )
+        .expect("render default");
+
+        // Opening recap MUST be filled (`kind == "recap"`), mid-episode gap MUST have 0 `"extra"`.
+        assert_eq!(intervals_def.len(), 1, "expected only opening recap, got {intervals_def:?}");
+        assert_eq!(intervals_def[0].kind, "recap");
+        assert!((filled_def - 6.0).abs() < 0.05, "expected ~6.0s recap filled, got {filled_def}");
+
+        let pcm_def = wav::read_interleaved_f32(&out_default_wav).expect("read out_default");
+        let rms_range = |samples: &[f32], t0: f64, t1: f64| -> f32 {
+            let f0 = (t0 * sr as f64) as usize * channels;
+            let f1 = (t1 * sr as f64) as usize * channels;
+            let s = &samples[f0..f1];
+            (s.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / s.len().max(1) as f64).sqrt()
+                as f32
+        };
+        assert!(
+            rms_range(&pcm_def.samples, 1.0, 5.0) > 0.25,
+            "opening recap [1..5s] must carry Master audio"
+        );
+        assert!(
+            rms_range(&pcm_def.samples, 12.5, 15.5) < 1e-6,
+            "default fill_extended_scenes=false must keep mid-episode gap [12.5..15.5s] silent, not English Master audio"
+        );
+
+        // Verify RunSummary reports 6.0s recap filled AND 4.0s Total silence inserted.
+        let map_recap_and_mid = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 14.0,
+                    donor_offset_s: -6.0,
+                },
+                Segment {
+                    master_start_s: 14.0,
+                    master_end_s: master_dur_s as f32,
+                    donor_offset_s: -10.0,
+                },
+            ],
+            master_duration_s: master_dur_s as f32,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 6.0,
+            valid_master_end_s: master_dur_s as f32,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
+        };
+        let run_cfg = crate::cli::RunConfig {
+            master_file: master_path.clone(),
+            donor_file: donor_path.clone(),
+            master_anchor_track: 0,
+            donor_anchor_track: 0,
+            donor_dub_tracks: vec![0],
+            output_file: dir.path().join("out.mkv"),
+            keep_temp: false,
+            keep_tail: false,
+            include_donor_anchor: false,
+            solo_dub: false,
+            temp_dir: None,
+            threads: None,
+            silence_db: -35.0,
+            silence_min_ms: 300,
+            anchor_rate: 16_000,
+            correlation_window_s: 25.0,
+            max_drift_s: 60.0,
+            max_segment_jump_s: 10.0,
+            snap_radius_s: 10.0,
+            crossfade_ms: 10,
+            smooth_gaps: false,
+            fill_recap_from_master: true,
+            fill_extended_scenes: false,
+            gap_fill_margin_s: 1.0,
+            speech_db: -34.0,
+            gap_fill_max_ratio: 1.2,
+            gap_fill_silence_fade_ms: 100,
+            pal_pitch_correction: true,
+            keep_pitch: false,
+            anchor_only_validation: false,
+            report_path: None,
+            dub_codec: crate::cli::DubCodec::Opus,
+            dub_bitrate_kbps: None,
+            opus_complexity: 0,
+            fps_mode: crate::cli::FpsMode::Auto,
+            keep_master_subs: true,
+            include_donor_forced_subs: true,
+            donor_subs_explicit: Vec::new(),
+            no_fused_mux: false,
+        };
+        let fps = crate::FpsInfo {
+            master_fps: 23.976,
+            donor_fps: Some(23.976),
+            stretch_ratio: None,
+            pal_pitch_applied: false,
+        };
+        let summary_def = crate::build_run_summary(
+            &run_cfg,
+            &fps,
+            &map_recap_and_mid,
+            &[],
+            filled_def,
+            intervals_def,
+            std::time::Instant::now(),
+        );
+        assert!(
+            (summary_def.total_silence_inserted_s - 4.0).abs() < 0.05,
+            "expected Total silence inserted = 4.0s for unfilled mid-episode gap, got {:.3}s",
+            summary_def.total_silence_inserted_s
+        );
+        let lines_def = summary_def.human_lines();
+        assert!(
+            lines_def.iter().any(|l| l == "Total silence inserted: 4.000s"),
+            "expected Total silence inserted: 4.000s in {lines_def:?}"
+        );
+        assert!(
+            lines_def.iter().any(|l| l.contains("[recap ") && !l.contains("extra")),
+            "expected only [recap ...] (no extra) in {lines_def:?}"
+        );
+
+        // 1B. Default (`fill_extended_scenes = false`) with NO opening recap + 4.8s mid-episode gap:
+        let segs_mid_only = vec![
+            AdjSegment {
+                master_start_s: 0.0,
+                master_end_s: 8.0,
+                donor_offset_s: 0.0,
+            },
+            AdjSegment {
+                master_start_s: 12.8,
+                master_end_s: 20.0,
+                donor_offset_s: -4.8,
+            },
+        ];
+        let out_mid_only_wav = dir.path().join("out_mid_only.wav");
+        let mut reader_mid = WavStreamReader::open(&donor_path).expect("open donor");
+        let writer_mid = WavStreamWriter::create(
+            &out_mid_only_wav,
+            float_spec(channels as u16, sr),
+            (20.0 * sr as f64) as u64,
+        )
+        .expect("create out_mid_only");
+        let (filled_mid_only, intervals_mid_only) =
+            render_and_fill_streaming_to_sink_with_fades_and_intro(
+                &mut reader_mid,
+                writer_mid,
+                &segs_mid_only,
+                &[],
+                20.0,
+                0.0,
+                20.0,
+                None,
+                0.010,
+                &cfg,
+                dir.path(),
+                1,
+            )
+            .expect("render mid_only default");
+        assert_eq!(filled_mid_only, 0.0);
+        assert!(intervals_mid_only.is_empty());
+
+        let map_mid_only = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 10.4,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 10.4,
+                    master_end_s: 20.0,
+                    donor_offset_s: -4.8,
+                },
+            ],
+            master_duration_s: 20.0,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 20.0,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
+        };
+        let summary_mid_only = crate::build_run_summary(
+            &run_cfg,
+            &fps,
+            &map_mid_only,
+            &[],
+            filled_mid_only,
+            intervals_mid_only,
+            std::time::Instant::now(),
+        );
+        let lines_mid_only = summary_mid_only.human_lines();
+        assert!(
+            lines_mid_only.iter().any(|l| l == "Total silence inserted: 4.800s"),
+            "expected Total silence inserted: 4.800s in {lines_mid_only:?}"
+        );
+        assert!(
+            lines_mid_only.iter().any(|l| l == "Master audio filled: 0.000s"),
+            "expected Master audio filled: 0.000s in {lines_mid_only:?}"
+        );
+
+        // 2. Opt-in (`fill_extended_scenes = true`): same mid-episode 4.0s gap fills as `extra`!
+        let mut cfg_opt_in = cfg.clone();
+        cfg_opt_in.fill_extended_scenes = true;
+        let out_opt_in_wav = dir.path().join("out_opt_in.wav");
+        let mut reader_opt = WavStreamReader::open(&donor_path).expect("open donor");
+        let writer_opt = WavStreamWriter::create(
+            &out_opt_in_wav,
+            float_spec(channels as u16, sr),
+            master_frames as u64,
+        )
+        .expect("create out_opt_in");
+        let (filled_opt, intervals_opt) = render_and_fill_streaming_to_sink_with_fades_and_intro(
+            &mut reader_opt,
+            writer_opt,
+            &segs_recap_and_mid,
+            &[],
+            master_dur_s,
+            6.0,
+            master_dur_s,
+            None,
+            0.010,
+            &cfg_opt_in,
+            dir.path(),
+            1,
+        )
+        .expect("render opt-in");
+
+        assert_eq!(
+            intervals_opt.len(),
+            2,
+            "opt-in must fill both opening recap and mid-episode extra, got {intervals_opt:?}"
+        );
+        assert_eq!(intervals_opt[0].kind, "recap");
+        assert_eq!(intervals_opt[1].kind, "extra");
+        assert!(
+            (filled_opt - 10.0).abs() < 0.25,
+            "expected ~10.0s total Master audio filled (6s recap + 4s extra), got {filled_opt:.3}s"
+        );
+        let pcm_opt = wav::read_interleaved_f32(&out_opt_in_wav).expect("read out_opt_in");
+        assert!(
+            rms_range(&pcm_opt.samples, 12.5, 15.5) > 0.25,
+            "opt-in fill_extended_scenes=true must inject Master audio into [12.5..15.5s]"
+        );
+
+        let mut run_cfg_opt = run_cfg;
+        run_cfg_opt.fill_extended_scenes = true;
+        let summary_opt = crate::build_run_summary(
+            &run_cfg_opt,
+            &fps,
+            &map_recap_and_mid,
+            &[],
+            filled_opt,
+            intervals_opt,
+            std::time::Instant::now(),
+        );
+        assert!(
+            summary_opt.total_silence_inserted_s < 0.25,
+            "opt-in extra fill must clear silence inserted, got {:.3}s",
+            summary_opt.total_silence_inserted_s
+        );
+        let lines_opt = summary_opt.human_lines();
+        assert!(
+            lines_opt.iter().any(|l| l.contains("[recap ") && l.contains("extra ")),
+            "expected both recap and extra in {lines_opt:?}"
+        );
+    }
+
+    /// Test 3 — Parallel Opus block planner with 5 segments and multiple 4s–5s silence /
+    /// `rubberband` splices (Jericho S01E01 topology, default `fill_extended_scenes = false`):
+    /// Verifies zero `extra` Master-fill zones (no `MasterRecapPipe`), clean `K = 4` split
+    /// selection, and strict isolation of every cut `p_k` (including its preroll/lookahead
+    /// ±500 ms neighborhood) from all 4 silence and `--smooth-gaps` (`rubberband`) windows.
+    #[test]
+    fn parallel_opus_split_points_stay_isolated_across_five_segments_with_4s_5s_gaps() {
+        let sr = f64::from(OPUS_PARALLEL_SAMPLE_RATE); // 48_000 Hz
+        let total_s = 2400.0_f64; // 40 min episode (5 acts)
+        let total_frames = (total_s * sr).round() as u64;
+        let xfade_s = 0.010_f64;
+        let xfade_n = (xfade_s * sr).round() as usize;
+
+        // 5 segments separated by 4 negative-delta commercial breaks of 4.0s, 4.5s, 4.8s, 4.2s
+        // placed right near 1/4, 1/2, 3/4 block targets (600s, 1200s, 1800s) to stress isolation!
+        let segments = vec![
+            AdjSegment {
+                master_start_s: 0.0,
+                master_end_s: 598.0,
+                donor_offset_s: 0.0,
+            },
+            AdjSegment {
+                master_start_s: 602.0, // 4.0 s gap right on 600s (1/4 mark!)
+                master_end_s: 1197.75,
+                donor_offset_s: -4.0,
+            },
+            AdjSegment {
+                master_start_s: 1202.25, // 4.5 s gap right on 1200s (1/2 mark!)
+                master_end_s: 1797.6,
+                donor_offset_s: -8.5,
+            },
+            AdjSegment {
+                master_start_s: 1802.4, // 4.8 s gap right on 1800s (3/4 mark!)
+                master_end_s: 2097.9,
+                donor_offset_s: -13.3,
+            },
+            AdjSegment {
+                master_start_s: 2102.1, // 4.2 s gap
+                master_end_s: total_s,
+                donor_offset_s: -17.5,
+            },
+        ];
+
+        let seg_frames: Vec<SegFrames> = segments
+            .iter()
+            .enumerate()
+            .map(|(idx, seg)| {
+                let m_start = (seg.master_start_s * sr).round() as i64;
+                let m_end = (seg.master_end_s * sr).round() as i64;
+                let donor_start = ((seg.master_start_s + seg.donor_offset_s) * sr).round() as i64;
+                SegFrames {
+                    m_start,
+                    m_end,
+                    donor_start,
+                    seg_len: (m_end - m_start) as usize,
+                    fade_in_frames: if idx > 0 { xfade_n } else { 0 },
+                    fade_out_frames: if idx + 1 < segments.len() { xfade_n } else { 0 },
+                    fade_in_hann: false,
+                    fade_out_hann: false,
+                }
+            })
+            .collect();
+
+        // Offer master silences BOTH inside the 4s-5s commercial gaps (must NOT be picked as p_k!)
+        // and inside stable dialogue pauses 12s away from each break (valid p_k candidates!).
+        let master_silences = vec![
+            SilenceInterval { start_s: 598.0, end_s: 602.0 },
+            SilenceInterval { start_s: 615.0, end_s: 616.0 },
+            SilenceInterval { start_s: 1197.75, end_s: 1202.25 },
+            SilenceInterval { start_s: 1216.0, end_s: 1217.0 },
+            SilenceInterval { start_s: 1797.6, end_s: 1802.4 },
+            SilenceInterval { start_s: 1815.0, end_s: 1816.0 },
+            SilenceInterval { start_s: 2097.9, end_s: 2102.1 },
+        ];
+
+        for smooth_gaps in [true, false] {
+            let mut cfg = test_splice_cfg();
+            cfg.smooth_gaps = smooth_gaps;
+            cfg.fill_recap_from_master = true;
+            cfg.fill_extended_scenes = false; // default: zero `extra`!
+            cfg.gap_fill_margin_s = 1.0;
+            cfg.gap_fill_max_ratio = 1.2;
+            cfg.master_recap_source = Some(MasterRecapSource {
+                master_file: PathBuf::from("/tmp/dummy_master.mkv"),
+                master_anchor_track: 0,
+            });
+
+            // 1. Default `fill_extended_scenes = false` produces ZERO Master fill zones
+            //    (no `extra`, no unnecessary `MasterRecapPipe`).
+            let recap_zones = detect_authorized_master_fill_zones(
+                &segments,
+                &seg_frames,
+                total_frames as usize,
+                0,
+                total_frames as i64,
+                None,
+                sr,
+                &cfg,
+            );
+            assert!(
+                recap_zones.is_empty(),
+                "smooth_gaps={smooth_gaps}: default fill_extended_scenes=false must yield 0 recap_zones, got {:?}",
+                recap_zones
+            );
+
+            // 2. When `smooth_gaps = true`, all 4 commercial breaks get `GapDescriptor`s.
+            let gap_descs = if smooth_gaps {
+                build_gap_descriptors(&segments, usize::MAX, sr, xfade_s, &cfg, 1, &[])
+            } else {
+                Vec::new()
+            };
+            assert_eq!(gap_descs.len(), if smooth_gaps { 4 } else { 0 });
+
+            // 3. Planner selects K = 4 blocks cleanly with every p_k isolated from every
+            //    4s-5s silence / rubberband splice zone!
+            let stable_spans = compute_stable_dub_spans(
+                &seg_frames,
+                &recap_zones,
+                &gap_descs,
+                0,
+                total_frames as i64,
+                total_frames,
+                None,
+            );
+            let (k_actual, splits, reasons) = select_parallel_opus_split_points(
+                4,
+                total_frames,
+                &stable_spans,
+                &master_silences,
+                None,
+            )
+            .expect("split planning ok")
+            .expect("must find 3 clean split points for K=4 blocks");
+            assert_eq!(k_actual, 4);
+            assert_eq!(splits.len(), 3);
+            assert!(reasons.iter().all(|&r| r == "silence"));
+
+            let block_ranges = compute_parallel_opus_block_ranges(&splits, total_frames);
+            verify_zones_isolated_in_blocks(&block_ranges, &seg_frames, &recap_zones, &gap_descs)
+                .unwrap_or_else(|e| {
+                    panic!("smooth_gaps={smooth_gaps}: block isolation failed: {e}")
+                });
+
+            // Explicitly verify NO split neighborhood touches any of the 4s-5s gaps or gap_descs.
+            for &p in &splits {
+                let neigh_lo =
+                    OPUS_PARALLEL_FRAME_SAMPLES * (p - OPUS_PARALLEL_PREROLL_PACKETS)
+                        - OPUS_PARALLEL_CUT_MARGIN_FRAMES;
+                let neigh_hi =
+                    OPUS_PARALLEL_FRAME_SAMPLES * (p + 2) + OPUS_PARALLEL_CUT_MARGIN_FRAMES;
+                for pair in seg_frames.windows(2) {
+                    let g_lo = (pair[0].m_end - pair[0].fade_out_frames as i64) as u64;
+                    let g_hi = (pair[1].m_start + pair[1].fade_in_frames as i64) as u64;
+                    assert!(
+                        neigh_hi <= g_lo || neigh_lo >= g_hi,
+                        "smooth_gaps={smooth_gaps}: split p={p} neighborhood [{neigh_lo}..{neigh_hi}) overlaps splice/gap [{g_lo}..{g_hi})"
+                    );
+                }
+                for d in &gap_descs {
+                    let d_lo = d.zone_start_frame as u64;
+                    let d_hi = (d.zone_start_frame + d.zone_n as i64) as u64;
+                    assert!(
+                        neigh_hi <= d_lo || neigh_lo >= d_hi,
+                        "smooth_gaps={smooth_gaps}: split p={p} neighborhood [{neigh_lo}..{neigh_hi}) overlaps rubberband zone [{d_lo}..{d_hi})"
+                    );
+                }
+            }
+        }
     }
 }
