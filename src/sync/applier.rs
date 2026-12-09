@@ -10178,6 +10178,7 @@ mod tests {
             valid_master_end_s: 5.0,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let segs = build_segments(&map);
         let mut cfg = test_splice_cfg();
@@ -10225,6 +10226,7 @@ mod tests {
             valid_master_end_s: 200.0,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let decisions = master_snap_per_boundary(&map, &silences, 30.0);
         assert_eq!(decisions.len(), 1);
@@ -10261,6 +10263,7 @@ mod tests {
             valid_master_end_s: 200.0,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let decisions = master_snap_per_boundary(&map, &silences, 30.0);
         assert!(decisions[0].is_none());
@@ -10289,6 +10292,7 @@ mod tests {
             valid_master_end_s: 200.0,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let segs = build_segments(&map);
         let strategies = classify_strategies(&map, &segs, &[None], &[], 30.0);
@@ -10329,6 +10333,7 @@ mod tests {
             valid_master_end_s: 200.0,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let segs = build_segments(&map);
         let master_decisions = master_snap_per_boundary(&map, &master, 30.0);
@@ -10736,6 +10741,7 @@ mod tests {
             valid_master_end_s: 10.0,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let mut cfg = test_splice_cfg();
         cfg.smooth_gaps = false;
@@ -10886,6 +10892,7 @@ mod tests {
             valid_master_end_s: 2.5,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
 
         let mut cfg = test_splice_cfg();
@@ -11080,6 +11087,7 @@ mod tests {
                 next_anchor_window_s: 10.0, // center = 23.0s -> hi = 22.5s
             }],
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
 
         // 1. Silences outside the anchor lock (at t=0..3s opening, t=9..12s before
@@ -11192,6 +11200,7 @@ mod tests {
             valid_master_end_s: 120.0,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let opening_only = vec![SilenceInterval {
             start_s: 0.0,
@@ -11294,6 +11303,7 @@ mod tests {
                 next_anchor_window_s: 10.0, // center 1117.0 -> guard_hi 1116.5
             }],
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let master_silences = vec![SilenceInterval {
             start_s: 1109.28,
@@ -11429,6 +11439,7 @@ mod tests {
                 next_anchor_window_s: 4.0, // center 331.5 -> guard_hi 331.0 (cand_hi capped at 329.5)
             }],
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
 
         let mut cfg = test_splice_cfg();
@@ -11566,6 +11577,7 @@ mod tests {
             valid_master_end_s: master_dur_s as f32,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let dubs = vec![ExtractedDub {
             donor_index: 0,
@@ -11898,6 +11910,7 @@ mod tests {
             valid_master_end_s: master_dur_s as f32,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
 
         let mut cfg = test_splice_cfg();
@@ -12029,6 +12042,7 @@ mod tests {
             valid_master_end_s: master_dur_s as f32,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
 
         let mut cfg = test_splice_cfg();
@@ -12142,6 +12156,7 @@ mod tests {
                 valid_master_end_s: master_dur_s as f32,
                 boundary_guards: Vec::new(),
                 donor_intro_end_master_s: None,
+                diagnostics: Default::default(),
             };
 
             let mut cfg = test_splice_cfg();
@@ -12228,6 +12243,7 @@ mod tests {
             valid_master_end_s: master_dur_s as f32,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
 
         let mut cfg = test_splice_cfg();
@@ -12395,6 +12411,7 @@ mod tests {
                     next_anchor_window_s: 8.0, // center = next_center_s
                 }],
                 donor_intro_end_master_s: None,
+                diagnostics: Default::default(),
             };
 
             let (lo, hi) = snap_search_bounds(&map, 0, 30.0);
@@ -12474,6 +12491,7 @@ mod tests {
                 next_anchor_window_s: 8.0, // center 21.0 -> hi = 20.5
             }],
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let (neg_lo, neg_hi) = snap_search_bounds(&neg_map, 0, 30.0);
         assert!((neg_lo - 16.5).abs() < 1e-6);
@@ -12543,6 +12561,7 @@ mod tests {
             valid_master_end_s: master_dur_s as f32,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
 
         let mut cfg = test_splice_cfg();
@@ -12664,6 +12683,7 @@ mod tests {
                 next_anchor_window_s: 25.0, // center 35.5
             }],
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
 
         let (lo, hi) = snap_search_bounds(&map, 0, 30.0);
@@ -12761,6 +12781,7 @@ mod tests {
             valid_master_end_s: master_dur_s as f32,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
 
         let mut cfg = test_splice_cfg();
@@ -12897,6 +12918,7 @@ mod tests {
             boundary_guards: vec![],
             donor_intro_end_master_s: None,
             suppressed_jumps: 0,
+            diagnostics: Default::default(),
         };
 
         let windows = extract_master_boundary_windows(&map, &samples, sr, &[], 5.0);
@@ -13781,6 +13803,7 @@ mod tests {
                 valid_master_end_s: valid_end,
                 boundary_guards: Vec::new(),
                 donor_intro_end_master_s: None,
+                diagnostics: Default::default(),
             }
         };
 
@@ -14407,6 +14430,7 @@ mod tests {
             valid_master_end_s: 10.5,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let master_silences = vec![
             SilenceInterval { start_s: 2.7, end_s: 3.3 },
@@ -14479,6 +14503,7 @@ mod tests {
             valid_master_end_s: 12.5,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let master_silences = vec![
             SilenceInterval { start_s: 3.2, end_s: 4.8 },
@@ -14590,6 +14615,7 @@ mod tests {
             valid_master_end_s: 13.0,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let empty_master_silences: Vec<SilenceInterval> = Vec::new();
         let mut cfg = test_splice_cfg();
@@ -14692,6 +14718,7 @@ mod tests {
             valid_master_end_s: 13.5,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let master_silences = vec![
             SilenceInterval { start_s: 11.0, end_s: 12.1 },
@@ -14789,6 +14816,7 @@ mod tests {
             valid_master_end_s: 9.0,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let master_silences = vec![
             SilenceInterval { start_s: 5.5, end_s: 6.5 },
@@ -14935,6 +14963,7 @@ mod tests {
             valid_master_end_s: 300.0,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let plan = assess_multi_segment_streaming(
             &reverse_map,
@@ -14981,6 +15010,7 @@ mod tests {
             valid_master_end_s: 8.0,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let mut back_cfg = cfg.clone();
         back_cfg.fill_recap_from_master = false;
@@ -15901,6 +15931,7 @@ mod tests {
             suppressed_jumps: 0,
             donor_intro_end_master_s: None,
             boundary_guards: Vec::new(),
+            diagnostics: Default::default(),
         };
 
         let test_cases: [(&str, u16, &str, Vec<&str>, u32); 2] = [

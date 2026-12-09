@@ -2,7 +2,7 @@ use super::gcc_phat::PhatEngine;
 use super::sliding::AnchorPoint;
 use crate::error::Result;
 use realfft::num_complex::Complex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
 
@@ -63,6 +63,110 @@ impl BoundaryAnchorGuard {
     }
 }
 
+/// Reason why a sliding correlation window did not survive into `anchors_kept`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RejectedReason {
+    Silent,
+    LowConf,
+    Outlier,
+}
+
+impl RejectedReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Silent => "silent",
+            Self::LowConf => "low-conf",
+            Self::Outlier => "outlier",
+        }
+    }
+
+    /// Display priority for terminal diagnostics: actionable anomalies
+    /// (`outlier`, `low-conf`) come first, benign `silent` windows last.
+    pub fn display_priority(self) -> u8 {
+        match self {
+            Self::Outlier => 0,
+            Self::LowConf => 1,
+            Self::Silent => 2,
+        }
+    }
+}
+
+/// Exact per-reason counts of rejected correlation windows.
+/// Always satisfies `silent + low_conf + outlier == OffsetMap::rejected_count`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedBreakdown {
+    pub silent: usize,
+    pub low_conf: usize,
+    pub outlier: usize,
+}
+
+impl RejectedBreakdown {
+    pub fn total(self) -> usize {
+        self.silent + self.low_conf + self.outlier
+    }
+}
+
+/// Lightweight per-rejected-window metadata (~16 bytes, zero heap allocations).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RejectedAnchorDiag {
+    pub master_s: f32,
+    pub reason: RejectedReason,
+    #[serde(default)]
+    pub measured_offset_s: Option<f32>,
+}
+
+/// Origin of a detected `--max-segment-jump-s` jump suppression event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuppressedJumpSource {
+    TransitionLimit,
+    OutlierCluster,
+}
+
+impl SuppressedJumpSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TransitionLimit => "transition_limit",
+            Self::OutlierCluster => "outlier_cluster",
+        }
+    }
+}
+
+/// Lightweight metadata for a candidate segment jump blocked by `--max-segment-jump-s`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SuppressedJumpDiag {
+    pub master_time_s: f32,
+    pub delta_s: f32,
+    pub proposed_offset_s: f32,
+    pub max_segment_jump_s: f32,
+    pub window_count: usize,
+    pub source: SuppressedJumpSource,
+}
+
+/// Lightweight `[5/7]` diagnostics attached to [`OffsetMap`] (< 4 KiB total).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AnchorDiagnostics {
+    #[serde(default)]
+    pub rejected_breakdown: RejectedBreakdown,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_windows: Vec<RejectedAnchorDiag>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressed_jumps: Vec<SuppressedJumpDiag>,
+    /// Direct transition suppressions captured during `OffsetMap::build`,
+    /// retained so post-refinement refresh merges cleanly without losing them.
+    #[serde(skip)]
+    direct_suppressed_jumps: Vec<SuppressedJumpDiag>,
+}
+
+impl AnchorDiagnostics {
+    pub fn is_empty(&self) -> bool {
+        self.rejected_breakdown.total() == 0
+            && self.rejected_windows.is_empty()
+            && self.suppressed_jumps.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct OffsetMap {
     pub segments: Vec<Segment>,
@@ -92,6 +196,9 @@ pub struct OffsetMap {
     /// `None` whenever uncertain (e.g. silent/musical opening) so dubbing plays from `donor_t = 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub donor_intro_end_master_s: Option<f32>,
+    /// Lightweight per-window rejection and suppressed-jump diagnostics from `[5/7]`.
+    #[serde(default, skip_serializing_if = "AnchorDiagnostics::is_empty")]
+    pub diagnostics: AnchorDiagnostics,
 }
 
 impl OffsetMap {
@@ -111,6 +218,29 @@ impl OffsetMap {
     ///   6. record the master-time range covered by kept anchors as the "valid" range
     pub fn build(
         anchors: &[AnchorPoint],
+        frame_rate: f32,
+        master_duration_s: f32,
+        correlation_window_s: f32,
+        min_confidence: f32,
+        max_jump_s: f32,
+    ) -> std::result::Result<Self, BuildError> {
+        Self::build_with_silent_flags(
+            anchors,
+            &[],
+            frame_rate,
+            master_duration_s,
+            correlation_window_s,
+            min_confidence,
+            max_jump_s,
+        )
+    }
+
+    /// Same as [`OffsetMap::build`], accepting per-window `silent_flags` from
+    /// [`super::sliding::correlate_sliding_with_silent_flags`] so silence-skipped
+    /// windows are distinguished cleanly from low-confidence peaks in diagnostics.
+    pub fn build_with_silent_flags(
+        anchors: &[AnchorPoint],
+        silent_flags: &[bool],
         frame_rate: f32,
         master_duration_s: f32,
         correlation_window_s: f32,
@@ -402,7 +532,9 @@ impl OffsetMap {
         let last_w = last_anchor.effective_window_s(correlation_window_s);
         let valid_master_end_s = (last_anchor.master_time_s + last_w).min(master_duration_s);
 
-        Ok(OffsetMap {
+        let direct_suppressed_jumps = coalesce_direct_suppressed_jumps(&suppressed_log, max_jump_s);
+
+        let mut map = OffsetMap {
             segments,
             master_duration_s,
             anchor_count: kept.len(),
@@ -412,7 +544,222 @@ impl OffsetMap {
             valid_master_end_s,
             boundary_guards,
             donor_intro_end_master_s: None,
-        })
+            diagnostics: AnchorDiagnostics {
+                rejected_breakdown: RejectedBreakdown::default(),
+                rejected_windows: Vec::new(),
+                suppressed_jumps: Vec::new(),
+                direct_suppressed_jumps,
+            },
+        };
+        map.refresh_anchor_diagnostics(
+            anchors,
+            silent_flags,
+            frame_rate,
+            correlation_window_s,
+            min_confidence,
+            max_jump_s,
+        );
+        Ok(map)
+    }
+
+    /// Read-only diagnostic pass classifying every window in `anchors` against
+    /// the current (possibly collapsed/refined) `segments` and detecting
+    /// `--max-segment-jump-s` suppressed transitions + coherent `>= 3`-window
+    /// outlier clusters above `max_jump_s`. Never alters `segments`, guards, or
+    /// valid bounds.
+    pub fn refresh_anchor_diagnostics(
+        &mut self,
+        anchors: &[AnchorPoint],
+        silent_flags: &[bool],
+        frame_rate: f32,
+        correlation_window_s: f32,
+        min_confidence: f32,
+        max_jump_s: f32,
+    ) {
+        let outlier_tol = (1.0 / frame_rate.max(1.0)).max(OUTLIER_CLUSTER_TOL_S);
+        let mut breakdown = RejectedBreakdown::default();
+        let mut rejected_windows: Vec<RejectedAnchorDiag> = Vec::new();
+        let mut kept_count = 0usize;
+
+        enum WindowClass {
+            Kept,
+            NonOutlierRejected,
+            Outlier {
+                master_s: f32,
+                measured_offset_s: f32,
+                active_seg_offset_s: f32,
+            },
+        }
+        let mut classes: Vec<WindowClass> = Vec::with_capacity(anchors.len());
+
+        for (i, &a) in anchors.iter().enumerate() {
+            let is_silent = silent_flags.get(i).copied().unwrap_or(false);
+            if is_silent {
+                breakdown.silent += 1;
+                rejected_windows.push(RejectedAnchorDiag {
+                    master_s: a.master_time_s,
+                    reason: RejectedReason::Silent,
+                    measured_offset_s: None,
+                });
+                classes.push(WindowClass::NonOutlierRejected);
+                continue;
+            }
+            if !a.master_time_s.is_finite()
+                || !a.offset_s.is_finite()
+                || !a.confidence.is_finite()
+                || a.confidence < min_confidence
+            {
+                breakdown.low_conf += 1;
+                rejected_windows.push(RejectedAnchorDiag {
+                    master_s: a.master_time_s,
+                    reason: RejectedReason::LowConf,
+                    measured_offset_s: None,
+                });
+                classes.push(WindowClass::NonOutlierRejected);
+                continue;
+            }
+
+            let win_w = a.effective_window_s(correlation_window_s);
+            let win_start = a.master_time_s;
+            let win_end = win_start + win_w;
+            if matches_any_overlapping_segment(
+                &self.segments,
+                win_start,
+                win_end,
+                a.offset_s,
+                outlier_tol,
+            ) {
+                kept_count += 1;
+                classes.push(WindowClass::Kept);
+            } else {
+                breakdown.outlier += 1;
+                rejected_windows.push(RejectedAnchorDiag {
+                    master_s: a.master_time_s,
+                    reason: RejectedReason::Outlier,
+                    measured_offset_s: Some(a.offset_s),
+                });
+                let active_off = active_segment_offset_at(&self.segments, win_start + 0.5 * win_w)
+                    .unwrap_or(0.0);
+                classes.push(WindowClass::Outlier {
+                    master_s: a.master_time_s,
+                    measured_offset_s: a.offset_s,
+                    active_seg_offset_s: active_off,
+                });
+            }
+        }
+
+        // Preserve direct transition-limit suppressions that were not subsequently
+        // adopted by lead-in staircase collapse.
+        let mut suppressed_jumps: Vec<SuppressedJumpDiag> = self
+            .diagnostics
+            .direct_suppressed_jumps
+            .iter()
+            .copied()
+            .filter(|ev| {
+                active_segment_offset_at(&self.segments, ev.master_time_s).map_or(true, |seg_off| {
+                    (seg_off - ev.proposed_offset_s).abs() > OUTLIER_CLUSTER_TOL_S
+                })
+            })
+            .collect();
+
+        // Detect coherent clusters of >= 3 consecutive `outlier` windows agreeing
+        // within <= 0.25s while diverging from the active segment by > max_jump_s.
+        let max_gap_s = 2.5 * correlation_window_s.max(10.0);
+        let mut run: Vec<(f32, f32, f32)> = Vec::new();
+        let flush_run = |run: &mut Vec<(f32, f32, f32)>,
+                         suppressed_jumps: &mut Vec<SuppressedJumpDiag>| {
+            let mut j = 0usize;
+            while j < run.len() {
+                if (run[j].1 - run[j].2).abs() <= max_jump_s {
+                    j += 1;
+                    continue;
+                }
+                let mut min_off = run[j].1;
+                let mut max_off = run[j].1;
+                let mut k = j + 1;
+                while k < run.len() {
+                    let (t_k, off_k, seg_off_k) = run[k];
+                    if t_k - run[k - 1].0 > max_gap_s {
+                        break;
+                    }
+                    if (off_k - seg_off_k).abs() <= max_jump_s {
+                        break;
+                    }
+                    let next_min = min_off.min(off_k);
+                    let next_max = max_off.max(off_k);
+                    if next_max - next_min > OUTLIER_CLUSTER_TOL_S {
+                        break;
+                    }
+                    min_off = next_min;
+                    max_off = next_max;
+                    k += 1;
+                }
+                let count = k - j;
+                if count >= OUTLIER_CLUSTER_MIN_WINDOWS {
+                    let master_time_s = run[j].0;
+                    let cluster_end_s = run[k - 1].0;
+                    let mut offs: Vec<f64> = run[j..k].iter().map(|&(_, o, _)| f64::from(o)).collect();
+                    let proposed_offset_s = median_f64(&mut offs).unwrap_or(f64::from(run[j].1)) as f32;
+                    let delta_s = proposed_offset_s - run[j].2;
+                    if delta_s.abs() > max_jump_s {
+                        let pad_s = 2.0 * correlation_window_s.max(10.0);
+                        if let Some(existing) = suppressed_jumps.iter_mut().find(|ev| {
+                            (ev.proposed_offset_s - proposed_offset_s).abs() <= OUTLIER_CLUSTER_TOL_S
+                                && ev.master_time_s >= master_time_s - pad_s
+                                && ev.master_time_s <= cluster_end_s + pad_s
+                        }) {
+                            existing.window_count = existing.window_count.max(count);
+                        } else {
+                            suppressed_jumps.push(SuppressedJumpDiag {
+                                master_time_s,
+                                delta_s,
+                                proposed_offset_s,
+                                max_segment_jump_s: max_jump_s,
+                                window_count: count,
+                                source: SuppressedJumpSource::OutlierCluster,
+                            });
+                        }
+                    }
+                    j = k;
+                } else {
+                    j += 1;
+                }
+            }
+            run.clear();
+        };
+
+        for cls in classes {
+            match cls {
+                WindowClass::Outlier {
+                    master_s,
+                    measured_offset_s,
+                    active_seg_offset_s,
+                } => {
+                    if let Some(&(prev_t, _, _)) = run.last() {
+                        if master_s - prev_t > max_gap_s {
+                            flush_run(&mut run, &mut suppressed_jumps);
+                        }
+                    }
+                    run.push((master_s, measured_offset_s, active_seg_offset_s));
+                }
+                WindowClass::Kept => {
+                    flush_run(&mut run, &mut suppressed_jumps);
+                }
+                WindowClass::NonOutlierRejected => {
+                    // Silent/low-conf windows do not confirm the active segment;
+                    // `max_gap_s` prevents distant outliers from being grouped.
+                }
+            }
+        }
+        flush_run(&mut run, &mut suppressed_jumps);
+
+        suppressed_jumps.sort_by(|a, b| a.master_time_s.total_cmp(&b.master_time_s));
+
+        self.anchor_count = kept_count;
+        self.rejected_count = breakdown.total();
+        self.diagnostics.rejected_breakdown = breakdown;
+        self.diagnostics.rejected_windows = rejected_windows;
+        self.diagnostics.suppressed_jumps = suppressed_jumps;
     }
 
     /// Refresh per-boundary confirmed anchor guards against the final (refined)
@@ -1664,6 +2011,97 @@ struct SuppressedJump {
     master_time_s: f32,
     proposed_offset_s: f32,
     jump_s: f32,
+}
+
+/// Mutual offset agreement tolerance (seconds) for coherent outlier clusters
+/// and suppressed-jump coalescing.
+const OUTLIER_CLUSTER_TOL_S: f32 = 0.25;
+
+/// Minimum consecutive agreeing outlier windows required to flag a coherent
+/// suppressed jump candidate above `--max-segment-jump-s`.
+const OUTLIER_CLUSTER_MIN_WINDOWS: usize = 3;
+
+fn active_segment_offset_at(segments: &[Segment], master_time_s: f32) -> Option<f32> {
+    if segments.is_empty() {
+        return None;
+    }
+    if let Some(seg) = segments
+        .iter()
+        .find(|s| master_time_s >= s.master_start_s && master_time_s <= s.master_end_s)
+    {
+        return Some(seg.donor_offset_s);
+    }
+    if master_time_s < segments[0].master_start_s {
+        Some(segments[0].donor_offset_s)
+    } else {
+        segments.last().map(|s| s.donor_offset_s)
+    }
+}
+
+fn matches_any_overlapping_segment(
+    segments: &[Segment],
+    win_start_s: f32,
+    win_end_s: f32,
+    offset_s: f32,
+    tol_s: f32,
+) -> bool {
+    let mut overlapped = false;
+    for seg in segments {
+        if seg.master_end_s >= win_start_s && seg.master_start_s <= win_end_s {
+            overlapped = true;
+            if (offset_s - seg.donor_offset_s).abs() <= tol_s {
+                return true;
+            }
+        }
+    }
+    if !overlapped {
+        if let Some(seg_off) = active_segment_offset_at(segments, win_start_s) {
+            return (offset_s - seg_off).abs() <= tol_s;
+        }
+    }
+    false
+}
+
+/// Coalesce consecutive raw `suppressed_log` entries belonging to the same
+/// blocked offset transition into compact [`SuppressedJumpDiag`] events.
+fn coalesce_direct_suppressed_jumps(
+    suppressed_log: &[SuppressedJump],
+    max_jump_s: f32,
+) -> Vec<SuppressedJumpDiag> {
+    let mut out: Vec<SuppressedJumpDiag> = Vec::new();
+    let mut cur: Option<(usize, SuppressedJumpDiag)> = None;
+    for &e in suppressed_log {
+        if let Some((last_idx, ref mut diag)) = cur {
+            let contiguous = e.idx <= last_idx + 2;
+            let same_plateau =
+                (e.proposed_offset_s - diag.proposed_offset_s).abs() <= OUTLIER_CLUSTER_TOL_S;
+            let same_dir = e.jump_s.signum() == diag.delta_s.signum();
+            if contiguous && same_plateau && same_dir {
+                diag.window_count += 1;
+                if e.jump_s.abs() > diag.delta_s.abs() {
+                    diag.delta_s = e.jump_s;
+                }
+                cur = Some((e.idx, *diag));
+                continue;
+            }
+            out.push(*diag);
+        }
+        cur = Some((
+            e.idx,
+            SuppressedJumpDiag {
+                master_time_s: e.master_time_s,
+                delta_s: e.jump_s,
+                proposed_offset_s: e.proposed_offset_s,
+                max_segment_jump_s: max_jump_s,
+                window_count: 1,
+                source: SuppressedJumpSource::TransitionLimit,
+            },
+        ));
+    }
+    if let Some((_, diag)) = cur {
+        out.push(diag);
+    }
+    out
 }
 
 /// Maximum index distance (in kept anchors) to consider a suppressed jump a
@@ -3947,6 +4385,7 @@ mod tests {
             valid_master_end_s: total_s,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics::default(),
         };
 
         // half_hop=2 → strict bracket [5, 9]. With the +/-FINE_WINDOW_MAX_S buffer the
@@ -4009,6 +4448,7 @@ mod tests {
             valid_master_end_s: total_s,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics::default(),
         };
 
         let traces = map.refine_transitions(&signal, &donor, sr, 2.0);
@@ -4084,6 +4524,7 @@ mod tests {
             valid_master_end_s: total_s,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics::default(),
         };
 
         let traces = map.refine_transitions(&signal, &donor, sr, 2.0);
@@ -4304,6 +4745,7 @@ mod tests {
             valid_master_end_s: total_s as f32,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics::default(),
         };
 
         let traces = map.refine_transitions_with_ratio(&master, &donor, sr, 2.5, ratio);
@@ -4479,6 +4921,7 @@ mod tests {
                 next_anchor_window_s: window_s,
             }],
             donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics::default(),
         };
 
         let _traces = map.refine_transitions(&master, &donor, sr, window_s * 0.25);
@@ -5235,6 +5678,7 @@ mod tests {
             valid_master_end_s: total_s,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics::default(),
         };
 
         let detected = map.detect_incompatible_donor_intro(&master, &donor, sr, -34.0, 1.0);
@@ -5247,6 +5691,178 @@ mod tests {
             (map.valid_master_start_s - pre_s).abs() < 0.05,
             "dubbing must be preserved starting at donor_time=0 (master={pre_s}s), got {}",
             map.valid_master_start_s
+        );
+    }
+
+    #[test]
+    fn rejected_breakdown_sum_matches_rejected_count_exactly() {
+        // 16 total windows:
+        // - 11 normal anchors at offset 0.0s (kept)
+        // - 2 silent windows (flagged by Silence Pre-Gate)
+        // - 2 low-conf windows (confidence < 6.0, not silent)
+        // - 1 isolated high-conf outlier smoothed away by the 5-wide median filter (+12.0s)
+        let mut anchors = Vec::new();
+        let mut silent_flags = Vec::new();
+        for i in 0..16 {
+            let t = i as f32 * 15.0;
+            let (off, conf, is_silent) = match i {
+                2 | 9 => (0.0, 0.0, true),
+                4 | 12 => (5.0, 2.5, false),
+                7 => (12.0, 45.0, false),
+                _ => (0.0, 40.0, false),
+            };
+            anchors.push(AnchorPoint {
+                master_time_s: t,
+                offset_s: off,
+                confidence: conf,
+                window_s: 25.0,
+            });
+            silent_flags.push(is_silent);
+        }
+
+        let map = OffsetMap::build_with_silent_flags(
+            &anchors,
+            &silent_flags,
+            24.0,
+            260.0,
+            25.0,
+            6.0,
+            15.0,
+        )
+        .expect("build");
+
+        let bd = map.diagnostics.rejected_breakdown;
+        assert_eq!(bd.silent, 2);
+        assert_eq!(bd.low_conf, 2);
+        assert_eq!(bd.outlier, 1);
+        assert_eq!(bd.silent + bd.low_conf + bd.outlier, map.rejected_count);
+        assert_eq!(map.anchor_count + map.rejected_count, anchors.len());
+        assert_eq!(map.diagnostics.rejected_windows.len(), map.rejected_count);
+
+        let outlier_diag = map
+            .diagnostics
+            .rejected_windows
+            .iter()
+            .find(|w| w.reason == RejectedReason::Outlier)
+            .expect("outlier window must be recorded");
+        assert!((outlier_diag.master_s - 105.0).abs() < 1e-3);
+        assert_eq!(outlier_diag.measured_offset_s, Some(12.0));
+        assert!(
+            map.diagnostics.suppressed_jumps.is_empty(),
+            "single isolated outlier below jump limit must not trigger suppressed_jumps"
+        );
+    }
+
+    #[test]
+    fn detects_suppressed_jump_and_coherent_outlier_cluster_above_limit() {
+        // Case A: Real +22.4s jump starting at 18:42 (1122s) across 6 windows,
+        // blocked by max_segment_jump_s = 15.0. Must coalesce into 1 suppressed
+        // jump event at 18:42 suggesting --max-segment-jump-s 28 without altering
+        // the generated single-segment map.
+        let mut anchors = Vec::new();
+        for i in 0..16 {
+            let t = 972.0 + i as f32 * 15.0; // i=10 => 1122.0s (18:42)
+            anchors.push(AnchorPoint {
+                master_time_s: t,
+                offset_s: if i < 10 { 0.0 } else { 22.4 },
+                confidence: 45.0,
+                window_s: 25.0,
+            });
+        }
+
+        let map = OffsetMap::build_with_silent_flags(
+            &anchors,
+            &vec![false; anchors.len()],
+            24.0,
+            1500.0,
+            25.0,
+            6.0,
+            15.0,
+        )
+        .expect("build");
+
+        assert_eq!(map.segments.len(), 1);
+        assert_eq!(map.anchor_count, 10);
+        assert_eq!(map.rejected_count, 6);
+        assert_eq!(map.diagnostics.rejected_breakdown.outlier, 6);
+        assert_eq!(
+            map.diagnostics.rejected_breakdown.total(),
+            map.rejected_count
+        );
+        assert_eq!(
+            map.diagnostics.suppressed_jumps.len(),
+            1,
+            "6 consecutive blocked windows at +22.4s must coalesce into 1 suppressed jump: {:?}",
+            map.diagnostics.suppressed_jumps
+        );
+        let ev = map.diagnostics.suppressed_jumps[0];
+        assert!((ev.master_time_s - 1122.0).abs() < 1e-3);
+        assert!((ev.delta_s - 22.4).abs() < 1e-3);
+        assert!((ev.max_segment_jump_s - 15.0).abs() < 1e-3);
+        assert_eq!(ev.window_count, 6);
+
+        let header = crate::report::format_splice_header_diagnostics(&map);
+        assert_eq!(header.len(), 2, "expected Anchors check + Jump limit lines: {header:?}");
+        assert!(
+            header[0].contains("10/16 kept — 6 rejected (0 silent, 0 low-conf, 6 outlier)"),
+            "unexpected header[0]: {}",
+            header[0]
+        );
+        assert!(
+            header[1]
+                == "! Jump limit: 1 jump suppressed (max +22.400s at 18:42 > --max-segment-jump-s 15.0 — consider --max-segment-jump-s 28)",
+            "unexpected header[1]: {}",
+            header[1]
+        );
+
+        // Case B: Pure OutlierCluster detection (>= 3 consecutive coherent outliers
+        // agreeing within <= 0.25s and diverging by |delta_s| > max_segment_jump_s)
+        // when direct_suppressed_jumps is empty (e.g. post-refinement diagnostic pass).
+        let mut synth_map = OffsetMap {
+            segments: vec![Segment {
+                master_start_s: 0.0,
+                master_end_s: 1500.0,
+                donor_offset_s: 0.0,
+            }],
+            master_duration_s: 1500.0,
+            anchor_count: 0,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 1500.0,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics::default(),
+        };
+        let cluster_anchors = vec![
+            AnchorPoint { master_time_s: 1092.0, offset_s: 0.0, confidence: 40.0, window_s: 25.0 },
+            AnchorPoint { master_time_s: 1107.0, offset_s: 0.0, confidence: 40.0, window_s: 25.0 },
+            AnchorPoint { master_time_s: 1122.0, offset_s: 22.35, confidence: 40.0, window_s: 25.0 },
+            AnchorPoint { master_time_s: 1137.0, offset_s: 22.40, confidence: 40.0, window_s: 25.0 },
+            AnchorPoint { master_time_s: 1152.0, offset_s: 22.50, confidence: 40.0, window_s: 25.0 },
+            AnchorPoint { master_time_s: 1167.0, offset_s: 0.0, confidence: 40.0, window_s: 25.0 },
+        ];
+        synth_map.refresh_anchor_diagnostics(
+            &cluster_anchors,
+            &vec![false; cluster_anchors.len()],
+            24.0,
+            25.0,
+            6.0,
+            15.0,
+        );
+        assert_eq!(synth_map.segments.len(), 1, "diagnostics must never alter segments");
+        assert_eq!(synth_map.diagnostics.rejected_breakdown.outlier, 3);
+        assert_eq!(synth_map.diagnostics.suppressed_jumps.len(), 1);
+        let cev = synth_map.diagnostics.suppressed_jumps[0];
+        assert_eq!(cev.source, SuppressedJumpSource::OutlierCluster);
+        assert!((cev.master_time_s - 1122.0).abs() < 1e-3);
+        assert!((cev.delta_s - 22.40).abs() < 1e-3);
+        assert_eq!(cev.window_count, 3);
+        let rows = crate::report::build_suppressed_jump_rows(&synth_map);
+        assert_eq!(rows[0].suggested_max_segment_jump_s, 28);
+        assert!(
+            crate::report::format_suppressed_jumps_summary_line(&rows)
+                .contains("try --max-segment-jump-s 28")
         );
     }
 }

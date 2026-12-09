@@ -77,6 +77,13 @@ pub enum PipelineEvent {
         id: PhaseId,
         error: String,
     },
+    /// Concise one-line diagnostic emitted at a phase opening (e.g. `[6-7/7]`
+    /// anchor/jump check before the `0%..100%` progress bar). Printed even
+    /// without verbose logging.
+    PhaseNote {
+        id: PhaseId,
+        line: String,
+    },
     /// Emitted exactly once at the end of a successful pipeline run with the full
     /// summary stats (anchor counts, jump magnitudes, splice strategy breakdown,
     /// elapsed time, output path). Reporters render this as a multi-line block /
@@ -203,6 +210,10 @@ impl ProgressReporter for StderrReporter {
                     "    [{}] FAILED: {error}",
                     id.badge()
                 );
+                state.last_fraction_pct = -1;
+            }
+            PipelineEvent::PhaseNote { line, .. } => {
+                let _ = writeln!(err, "  {line}");
                 state.last_fraction_pct = -1;
             }
             PipelineEvent::RunSummary(summary) => {

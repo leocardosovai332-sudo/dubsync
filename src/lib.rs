@@ -375,6 +375,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
 
     let total_duration_s = offset_map.master_duration_s as f64;
     let use_fused_mux = dubs.len() == 1 && !cfg.no_fused_mux;
+    let splice_diag_lines = report::format_splice_header_diagnostics(&offset_map);
 
     let synced = if use_fused_mux {
         reporter.emit(PipelineEvent::PhaseStarted {
@@ -386,6 +387,12 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
                 cfg.dub_codec.as_token().to_uppercase()
             )),
         });
+        for line in &splice_diag_lines {
+            reporter.emit(PipelineEvent::PhaseNote {
+                id: PhaseId::SpliceAndRemux,
+                line: line.clone(),
+            });
+        }
         let fused_res = run_fused_splice_and_remux(
             &cfg,
             &dubs,
@@ -436,6 +443,12 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             eta_hint: None,
             detail: Some(format!("{} track(s)", dubs.len())),
         });
+        for line in &splice_diag_lines {
+            reporter.emit(PipelineEvent::PhaseNote {
+                id: PhaseId::Splice,
+                line: line.clone(),
+            });
+        }
         let synced = match &dubs {
             PreparedDubs::CachedMka(cached) if offset_map.segments.len() == 1 => {
                 // Fast-Path (`Segments == 1`): decode local `$TMPDIR/donor_dub_<track>.mka`
@@ -734,6 +747,9 @@ fn build_run_summary(
         total_anchors,
         kept_anchors: map.anchor_count,
         rejected_anchors: map.rejected_count,
+        rejected_breakdown: map.diagnostics.rejected_breakdown,
+        rejected_windows: report::build_rejected_window_rows(map),
+        suppressed_jumps: report::build_suppressed_jump_rows(map),
         segments: map.segments.len(),
         low_confidence_pct,
         max_jump_s,
@@ -1511,7 +1527,7 @@ fn build_offset_map(
     };
 
     let hop_s = cfg.correlation_window_s * 0.5;
-    let mut raw = correlation::correlate_sliding(
+    let (mut raw, silent_flags) = correlation::correlate_sliding_with_silent_flags(
         &master_samples,
         &donor_samples,
         master_sr,
@@ -1563,8 +1579,9 @@ fn build_offset_map(
     };
 
     let master_duration_s = master_samples.len() as f32 / master_sr as f32;
-    let mut map = OffsetMap::build(
+    let mut map = OffsetMap::build_with_silent_flags(
         &raw,
+        &silent_flags,
         master_fps as f32,
         master_duration_s,
         cfg.correlation_window_s,
@@ -1604,6 +1621,15 @@ fn build_offset_map(
         None => map.refine_transitions(&master_samples, &donor_samples, master_sr, half_hop_s),
     };
     map.update_boundary_guards(&raw, master_fps as f32, cfg.correlation_window_s, 6.0);
+    map.refresh_anchor_diagnostics(
+        &raw,
+        &silent_flags,
+        master_fps as f32,
+        cfg.correlation_window_s,
+        6.0,
+        cfg.max_segment_jump_s,
+    );
+    drop(silent_flags);
     drop(raw);
     // Donor anchor PCM is no longer needed once transitions are refined.
     drop(donor_samples);
@@ -2689,6 +2715,7 @@ mod tests {
             valid_master_end_s: 3420.0,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         };
         let started = std::time::Instant::now();
 

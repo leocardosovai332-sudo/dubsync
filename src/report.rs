@@ -16,10 +16,217 @@
 //! synced from a given master/donor pair.
 
 use crate::audio::vad::SilenceInterval;
-use crate::correlation::OffsetMap;
+use crate::correlation::{OffsetMap, RejectedBreakdown, RejectedReason};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+/// Maximum number of rejected windows displayed inline in terminal diagnostics
+/// before collapsing the remainder into `+N more`.
+pub const MAX_DISPLAYED_REJECTED: usize = 8;
+
+/// One rejected correlation window serialized into `--report` JSON and
+/// formatted into `[6-7/7]` / `─── run summary ───` diagnostics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RejectedWindowRow {
+    pub master_s: f32,
+    pub timecode: String,
+    pub reason: RejectedReason,
+    #[serde(default)]
+    pub measured_offset_s: Option<f32>,
+}
+
+/// One candidate segment jump suppressed by `--max-segment-jump-s`, serialized
+/// into `--report` JSON and formatted into console warnings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuppressedJumpRow {
+    pub master_time_s: f32,
+    pub timecode: String,
+    pub delta_s: f32,
+    pub max_segment_jump_s: f32,
+    pub suggested_max_segment_jump_s: u32,
+    #[serde(default)]
+    pub window_count: usize,
+    #[serde(default)]
+    pub source: String,
+}
+
+/// Format a master-timeline timestamp as `MM:SS` for `< 3600s` (e.g. `14:22`)
+/// or `HH:MM:SS` for `>= 3600s` (e.g. `01:08:15`).
+pub fn format_master_timecode(seconds: f64) -> String {
+    let total_s = seconds.max(0.0).round() as u64;
+    let s = total_s % 60;
+    if total_s >= 3600 {
+        let h = total_s / 3600;
+        let m = (total_s % 3600) / 60;
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        let m = total_s / 60;
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Compute a practical suggested `--max-segment-jump-s` flag value from the
+/// largest suppressed jump magnitude (`ceil(|max_delta_s| + 5.0)`).
+pub fn suggested_max_segment_jump_s(max_abs_delta_s: f32) -> u32 {
+    (f64::from(max_abs_delta_s.abs()) + 5.0).ceil().max(1.0) as u32
+}
+
+/// Convert lightweight [`OffsetMap`] rejected-window diagnostics into
+/// report-ready rows with formatted timecodes.
+pub fn build_rejected_window_rows(map: &OffsetMap) -> Vec<RejectedWindowRow> {
+    map.diagnostics
+        .rejected_windows
+        .iter()
+        .map(|w| RejectedWindowRow {
+            master_s: w.master_s,
+            timecode: format_master_timecode(f64::from(w.master_s)),
+            reason: w.reason,
+            measured_offset_s: w.measured_offset_s,
+        })
+        .collect()
+}
+
+/// Convert lightweight [`OffsetMap`] suppressed-jump diagnostics into
+/// report-ready rows with formatted timecodes and suggested jump limits.
+pub fn build_suppressed_jump_rows(map: &OffsetMap) -> Vec<SuppressedJumpRow> {
+    map.diagnostics
+        .suppressed_jumps
+        .iter()
+        .map(|ev| SuppressedJumpRow {
+            master_time_s: ev.master_time_s,
+            timecode: format_master_timecode(f64::from(ev.master_time_s)),
+            delta_s: ev.delta_s,
+            max_segment_jump_s: ev.max_segment_jump_s,
+            suggested_max_segment_jump_s: suggested_max_segment_jump_s(ev.delta_s),
+            window_count: ev.window_count,
+            source: ev.source.as_str().to_string(),
+        })
+        .collect()
+}
+
+fn sort_rejected_for_display(windows: &[RejectedWindowRow]) -> Vec<&RejectedWindowRow> {
+    let mut refs: Vec<&RejectedWindowRow> = windows.iter().collect();
+    refs.sort_by(|a, b| {
+        a.reason
+            .display_priority()
+            .cmp(&b.reason.display_priority())
+            .then_with(|| a.master_s.total_cmp(&b.master_s))
+    });
+    refs
+}
+
+/// Format prioritized rejected windows for the `Rejected at:` summary line
+/// (`outlier` and `low-conf` first, `silent` last, capped at 8 items with `+N more`).
+pub fn format_rejected_summary_list(windows: &[RejectedWindowRow]) -> String {
+    let sorted = sort_rejected_for_display(windows);
+    let mut parts: Vec<String> = sorted
+        .iter()
+        .take(MAX_DISPLAYED_REJECTED)
+        .map(|w| match (w.reason, w.measured_offset_s) {
+            (RejectedReason::Outlier, Some(off)) => {
+                format!("{} (outlier {:+.1}s)", w.timecode, off)
+            }
+            (reason, _) => format!("{} ({})", w.timecode, reason.as_str()),
+        })
+        .collect();
+    if sorted.len() > MAX_DISPLAYED_REJECTED {
+        parts.push(format!("+{} more", sorted.len() - MAX_DISPLAYED_REJECTED));
+    }
+    parts.join(", ")
+}
+
+/// Format prioritized rejected windows for the `[6-7/7]` header bracket list
+/// (`outlier` and `low-conf` first, `silent` last, capped at 8 items with `+N more`).
+pub fn format_rejected_header_list(windows: &[RejectedWindowRow]) -> String {
+    let sorted = sort_rejected_for_display(windows);
+    let mut parts: Vec<String> = sorted
+        .iter()
+        .take(MAX_DISPLAYED_REJECTED)
+        .map(|w| match (w.reason, w.measured_offset_s) {
+            (RejectedReason::Outlier, Some(off)) => {
+                format!("{} outlier {:+.1}s", w.timecode, off)
+            }
+            (reason, _) => format!("{} {}", w.timecode, reason.as_str()),
+        })
+        .collect();
+    if sorted.len() > MAX_DISPLAYED_REJECTED {
+        parts.push(format!("+{} more", sorted.len() - MAX_DISPLAYED_REJECTED));
+    }
+    parts.join(", ")
+}
+
+/// Format the `! Jump limit:` alert line emitted at the opening of `[6-7/7]`
+/// when one or more candidate jumps were suppressed by `--max-segment-jump-s`.
+pub fn format_suppressed_jumps_alert(jumps: &[SuppressedJumpRow]) -> Option<String> {
+    let max_ev = jumps
+        .iter()
+        .max_by(|a, b| a.delta_s.abs().total_cmp(&b.delta_s.abs()))?;
+    let noun = if jumps.len() == 1 { "jump" } else { "jumps" };
+    let suggested = suggested_max_segment_jump_s(max_ev.delta_s);
+    Some(format!(
+        "! Jump limit: {} {} suppressed (max {:+.3}s at {} > --max-segment-jump-s {:.1} — consider --max-segment-jump-s {})",
+        jumps.len(),
+        noun,
+        max_ev.delta_s,
+        max_ev.timecode,
+        max_ev.max_segment_jump_s,
+        suggested
+    ))
+}
+
+/// Format the `Suppressed jumps:` line always emitted in `─── run summary ───`.
+pub fn format_suppressed_jumps_summary_line(jumps: &[SuppressedJumpRow]) -> String {
+    let Some(max_ev) = jumps
+        .iter()
+        .max_by(|a, b| a.delta_s.abs().total_cmp(&b.delta_s.abs()))
+    else {
+        return "Suppressed jumps: 0".to_string();
+    };
+    let suggested = suggested_max_segment_jump_s(max_ev.delta_s);
+    format!(
+        "Suppressed jumps: {} (max {:+.3}s at {} > --max-segment-jump-s {:.1} — try --max-segment-jump-s {})",
+        jumps.len(),
+        max_ev.delta_s,
+        max_ev.timecode,
+        max_ev.max_segment_jump_s,
+        suggested
+    )
+}
+
+/// Build the 0..2 concise diagnostic lines emitted once at the opening of
+/// `[6-7/7]` (or `[6/7]`), right after the phase header and before `0%..100%`.
+pub fn format_splice_header_diagnostics(map: &OffsetMap) -> Vec<String> {
+    let mut lines = Vec::new();
+    let total = map.anchor_count + map.rejected_count;
+    let bd = map.diagnostics.rejected_breakdown;
+    if map.rejected_count > 0 {
+        let rows = build_rejected_window_rows(map);
+        let list = format_rejected_header_list(&rows);
+        if list.is_empty() {
+            lines.push(format!(
+                "Anchors check: {}/{} kept — {} rejected ({} silent, {} low-conf, {} outlier)",
+                map.anchor_count, total, map.rejected_count, bd.silent, bd.low_conf, bd.outlier
+            ));
+        } else {
+            lines.push(format!(
+                "Anchors check: {}/{} kept — {} rejected ({} silent, {} low-conf, {} outlier) [{}]",
+                map.anchor_count,
+                total,
+                map.rejected_count,
+                bd.silent,
+                bd.low_conf,
+                bd.outlier,
+                list
+            ));
+        }
+    }
+    let jumps = build_suppressed_jump_rows(map);
+    if let Some(alert) = format_suppressed_jumps_alert(&jumps) {
+        lines.push(alert);
+    }
+    lines
+}
 
 /// One unmapped master footage region filled from the original master audio track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,6 +278,12 @@ pub struct RunSummary {
     pub total_anchors: usize,
     pub kept_anchors: usize,
     pub rejected_anchors: usize,
+    #[serde(default)]
+    pub rejected_breakdown: RejectedBreakdown,
+    #[serde(default, skip_serializing)]
+    pub rejected_windows: Vec<RejectedWindowRow>,
+    #[serde(default, skip_serializing)]
+    pub suppressed_jumps: Vec<SuppressedJumpRow>,
     pub segments: usize,
     pub low_confidence_pct: f32,
     pub max_jump_s: Option<f32>,
@@ -162,9 +375,22 @@ impl RunSummary {
             0.0
         };
         out.push(format!(
-            "Anchors: {}/{} kept ({:.1}%), {} rejected",
-            self.kept_anchors, self.total_anchors, kept_pct, self.rejected_anchors
+            "Anchors: {}/{} kept ({:.1}%), {} rejected ({} silent, {} low-conf, {} outlier)",
+            self.kept_anchors,
+            self.total_anchors,
+            kept_pct,
+            self.rejected_anchors,
+            self.rejected_breakdown.silent,
+            self.rejected_breakdown.low_conf,
+            self.rejected_breakdown.outlier,
         ));
+        if self.rejected_anchors > 0 && !self.rejected_windows.is_empty() {
+            out.push(format!(
+                "Rejected at: {}",
+                format_rejected_summary_list(&self.rejected_windows)
+            ));
+        }
+        out.push(format_suppressed_jumps_summary_line(&self.suppressed_jumps));
         out.push(format!("Segments: {}", self.segments));
         if let (Some(mag), Some(at)) = (self.max_jump_s, self.max_jump_at_master_s) {
             out.push(format!("Largest jump: {:+.3}s at master t={:.2}s", mag, at));
@@ -251,6 +477,12 @@ pub struct OffsetMapReport {
     pub boundaries: Vec<BoundaryRow>,
     #[serde(default)]
     pub master_filled_intervals: Vec<MasterFilledInterval>,
+    #[serde(default)]
+    pub rejected_breakdown: RejectedBreakdown,
+    #[serde(default)]
+    pub rejected_windows: Vec<RejectedWindowRow>,
+    #[serde(default)]
+    pub suppressed_jumps: Vec<SuppressedJumpRow>,
 }
 
 impl OffsetMapReport {
@@ -266,11 +498,29 @@ impl OffsetMapReport {
         let segments = build_segment_rows(map);
         let boundaries = build_boundary_rows(map, master_silences, f64::from(snap_radius_s));
         let master_filled_intervals = summary.master_filled_intervals.clone();
+        let rejected_breakdown = if summary.rejected_breakdown.total() > 0 {
+            summary.rejected_breakdown
+        } else {
+            map.diagnostics.rejected_breakdown
+        };
+        let rejected_windows = if !summary.rejected_windows.is_empty() {
+            summary.rejected_windows.clone()
+        } else {
+            build_rejected_window_rows(map)
+        };
+        let suppressed_jumps = if !summary.suppressed_jumps.is_empty() {
+            summary.suppressed_jumps.clone()
+        } else {
+            build_suppressed_jump_rows(map)
+        };
         Self {
             summary,
             segments,
             boundaries,
             master_filled_intervals,
+            rejected_breakdown,
+            rejected_windows,
+            suppressed_jumps,
         }
     }
 
@@ -533,6 +783,13 @@ mod tests {
             total_anchors: 122,
             kept_anchors: 119,
             rejected_anchors: 3,
+            rejected_breakdown: RejectedBreakdown {
+                silent: 3,
+                low_conf: 0,
+                outlier: 0,
+            },
+            rejected_windows: Vec::new(),
+            suppressed_jumps: Vec::new(),
             segments: 4,
             low_confidence_pct: 2.5,
             max_jump_s: Some(-1.250),
@@ -574,6 +831,7 @@ mod tests {
             valid_master_end_s: 1830.5,
             boundary_guards: Vec::new(),
             donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
         }
     }
 
@@ -836,5 +1094,164 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn master_timecode_formats_mm_ss_and_hh_mm_ss() {
+        assert_eq!(format_master_timecode(0.0), "00:00");
+        assert_eq!(format_master_timecode(375.0), "06:15");
+        assert_eq!(format_master_timecode(862.0), "14:22");
+        assert_eq!(format_master_timecode(1122.0), "18:42");
+        assert_eq!(format_master_timecode(3599.0), "59:59");
+        assert_eq!(format_master_timecode(3600.0), "01:00:00");
+        assert_eq!(format_master_timecode(4095.0), "01:08:15");
+    }
+
+    #[test]
+    fn rejected_list_prioritizes_outlier_and_low_conf_and_truncates_at_8() {
+        // 11 rejected windows: 9 silent (early timestamps), 1 low-conf, 1 outlier (late timestamp).
+        // Even though silent windows occur earlier, outlier and low-conf MUST sort first,
+        // and the terminal display must cap at 8 items + "+3 more".
+        let mut rows = Vec::new();
+        for i in 0..9 {
+            let t = (i as f32 + 1.0) * 60.0;
+            rows.push(RejectedWindowRow {
+                master_s: t,
+                timecode: format_master_timecode(f64::from(t)),
+                reason: RejectedReason::Silent,
+                measured_offset_s: None,
+            });
+        }
+        rows.push(RejectedWindowRow {
+            master_s: 1122.0,
+            timecode: format_master_timecode(1122.0),
+            reason: RejectedReason::Outlier,
+            measured_offset_s: Some(22.4),
+        });
+        rows.push(RejectedWindowRow {
+            master_s: 4095.0,
+            timecode: format_master_timecode(4095.0),
+            reason: RejectedReason::LowConf,
+            measured_offset_s: None,
+        });
+
+        let summary_list = format_rejected_summary_list(&rows);
+        assert_eq!(
+            summary_list,
+            "18:42 (outlier +22.4s), 01:08:15 (low-conf), 01:00 (silent), 02:00 (silent), 03:00 (silent), 04:00 (silent), 05:00 (silent), 06:00 (silent), +3 more"
+        );
+
+        let header_list = format_rejected_header_list(&rows);
+        assert_eq!(
+            header_list,
+            "18:42 outlier +22.4s, 01:08:15 low-conf, 01:00 silent, 02:00 silent, 03:00 silent, 04:00 silent, 05:00 silent, 06:00 silent, +3 more"
+        );
+    }
+
+    #[test]
+    fn summary_header_and_report_json_emit_rejected_and_suppressed_jumps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = fake_summary(PathBuf::from("/tmp/out.mkv"));
+        s.total_anchors = 207;
+        s.kept_anchors = 203;
+        s.rejected_anchors = 4;
+        s.rejected_breakdown = RejectedBreakdown {
+            silent: 4,
+            low_conf: 0,
+            outlier: 0,
+        };
+        s.rejected_windows = vec![
+            RejectedWindowRow {
+                master_s: 375.0,
+                timecode: "06:15".to_string(),
+                reason: RejectedReason::Silent,
+                measured_offset_s: None,
+            },
+            RejectedWindowRow {
+                master_s: 862.0,
+                timecode: "14:22".to_string(),
+                reason: RejectedReason::Silent,
+                measured_offset_s: None,
+            },
+            RejectedWindowRow {
+                master_s: 1750.0,
+                timecode: "29:10".to_string(),
+                reason: RejectedReason::Silent,
+                measured_offset_s: None,
+            },
+            RejectedWindowRow {
+                master_s: 2385.0,
+                timecode: "39:45".to_string(),
+                reason: RejectedReason::Silent,
+                measured_offset_s: None,
+            },
+        ];
+        s.suppressed_jumps = Vec::new();
+
+        let lines_zero = s.human_lines();
+        assert!(
+            lines_zero
+                .iter()
+                .any(|l| l == "Anchors: 203/207 kept (98.1%), 4 rejected (4 silent, 0 low-conf, 0 outlier)"),
+            "unexpected Anchors line: {lines_zero:?}"
+        );
+        assert!(
+            lines_zero
+                .iter()
+                .any(|l| l == "Rejected at: 06:15 (silent), 14:22 (silent), 29:10 (silent), 39:45 (silent)"),
+            "unexpected Rejected at line: {lines_zero:?}"
+        );
+        assert!(
+            lines_zero.iter().any(|l| l == "Suppressed jumps: 0"),
+            "expected 'Suppressed jumps: 0', got {lines_zero:?}"
+        );
+
+        // Now add a suppressed jump > 15.0s (+22.400s at 18:42 -> suggest 28).
+        s.suppressed_jumps = vec![SuppressedJumpRow {
+            master_time_s: 1122.0,
+            timecode: "18:42".to_string(),
+            delta_s: 22.4,
+            max_segment_jump_s: 15.0,
+            suggested_max_segment_jump_s: suggested_max_segment_jump_s(22.4),
+            window_count: 4,
+            source: "transition_limit".to_string(),
+        }];
+        let lines_jump = s.human_lines();
+        assert!(
+            lines_jump.iter().any(|l| {
+                l == "Suppressed jumps: 1 (max +22.400s at 18:42 > --max-segment-jump-s 15.0 — try --max-segment-jump-s 28)"
+            }),
+            "expected suppressed jumps suggestion line, got {lines_jump:?}"
+        );
+
+        let alert = format_suppressed_jumps_alert(&s.suppressed_jumps).unwrap();
+        assert_eq!(
+            alert,
+            "! Jump limit: 1 jump suppressed (max +22.400s at 18:42 > --max-segment-jump-s 15.0 — consider --max-segment-jump-s 28)"
+        );
+
+        // JSON report additive fields round-trip cleanly alongside existing fields.
+        let path = dir.path().join("diag_report.json");
+        let report = OffsetMapReport::build(s, &fake_map(), &[], 30.0);
+        write_report(&path, &report).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(parsed["rejected_breakdown"]["silent"], 4);
+        assert_eq!(parsed["rejected_breakdown"]["low_conf"], 0);
+        assert_eq!(parsed["rejected_breakdown"]["outlier"], 0);
+        assert_eq!(parsed["rejected_windows"].as_array().unwrap().len(), 4);
+        assert_eq!(parsed["rejected_windows"][0]["master_s"], 375.0);
+        assert_eq!(parsed["rejected_windows"][0]["timecode"], "06:15");
+        assert_eq!(parsed["rejected_windows"][0]["reason"], "silent");
+        assert!(parsed["rejected_windows"][0]["measured_offset_s"].is_null());
+        assert_eq!(parsed["suppressed_jumps"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["suppressed_jumps"][0]["timecode"], "18:42");
+        assert_eq!(
+            parsed["suppressed_jumps"][0]["suggested_max_segment_jump_s"],
+            28
+        );
+        // Existing top-level and summary keys stay intact.
+        assert_eq!(parsed["summary"]["segments"], 4);
+        assert_eq!(parsed["segments"].as_array().unwrap().len(), 2);
     }
 }

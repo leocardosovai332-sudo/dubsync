@@ -458,7 +458,31 @@ pub fn correlate_sliding(
     max_drift_s: f32,
     progress: &(dyn Fn(f32) + Sync),
 ) -> Vec<AnchorPoint> {
-    let (anchors, stats) = correlate_sliding_with_stats(
+    correlate_sliding_with_silent_flags(
+        master,
+        donor,
+        sample_rate,
+        window_s,
+        hop_s,
+        max_drift_s,
+        progress,
+    )
+    .0
+}
+
+/// Same as [`correlate_sliding`], also returning a lightweight per-window flag
+/// vector (`len == anchors.len()`) marking windows skipped by the Silence
+/// Pre-Gate (`< -55 dBFS RMS`).
+pub fn correlate_sliding_with_silent_flags(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    window_s: f32,
+    hop_s: f32,
+    max_drift_s: f32,
+    progress: &(dyn Fn(f32) + Sync),
+) -> (Vec<AnchorPoint>, Vec<bool>) {
+    let (anchors, stats, silent_flags) = correlate_sliding_full(
         master,
         donor,
         sample_rate,
@@ -481,7 +505,7 @@ pub fn correlate_sliding(
         wide_direct = stats.wide_direct,
         "sliding correlation complete"
     );
-    anchors
+    (anchors, silent_flags)
 }
 
 /// Boxcar-decimate `src` by `decim` (`>= 1`) into `dst` (reusing allocation).
@@ -753,6 +777,7 @@ fn opening_needs_global_probe(
 /// Core sliding-window correlation returning both anchors and search statistics.
 /// `enable_predictive` is exposed for unit tests to verify equivalence against
 /// full-wide-only correlation.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn correlate_sliding_with_stats(
     master: &[f32],
@@ -764,6 +789,30 @@ pub(crate) fn correlate_sliding_with_stats(
     enable_predictive: bool,
     progress: &(dyn Fn(f32) + Sync),
 ) -> (Vec<AnchorPoint>, SlidingStats) {
+    let (anchors, stats, _) = correlate_sliding_full(
+        master,
+        donor,
+        sample_rate,
+        window_s,
+        hop_s,
+        max_drift_s,
+        enable_predictive,
+        progress,
+    );
+    (anchors, stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn correlate_sliding_full(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    window_s: f32,
+    hop_s: f32,
+    max_drift_s: f32,
+    enable_predictive: bool,
+    progress: &(dyn Fn(f32) + Sync),
+) -> (Vec<AnchorPoint>, SlidingStats, Vec<bool>) {
     let sr = sample_rate as f32;
     let schedule = build_window_schedule(master.len(), sample_rate, window_s, hop_s);
     let total_windows = schedule.len();
@@ -771,7 +820,7 @@ pub(crate) fn correlate_sliding_with_stats(
     if total_windows == 0 {
         tracing::warn!("master shorter than correlation window; skipping correlation");
         progress(1.0);
-        return (Vec::new(), SlidingStats::default());
+        return (Vec::new(), SlidingStats::default(), Vec::new());
     }
 
     let opening_end = schedule.partition_point(|w| w.is_opening);
@@ -806,6 +855,7 @@ pub(crate) fn correlate_sliding_with_stats(
     let bootstrap_chunk_size = rayon::current_num_threads().clamp(2, 4);
 
     let mut anchors: Vec<AnchorPoint> = Vec::with_capacity(total_windows);
+    let mut silent_flags: Vec<bool> = Vec::with_capacity(total_windows);
     let mut seed_offset_samps: i64 = 0;
     let mut global_hint_samps: Option<i64> = None;
     let mut global_probe_attempted = false;
@@ -951,7 +1001,7 @@ pub(crate) fn correlate_sliding_with_stats(
             let slice = &group[idx..chunk_end];
             let active_global_hint = global_hint_samps;
 
-            let chunk: Vec<(AnchorPoint, bool)> = slice
+            let chunk: Vec<(AnchorPoint, bool, bool)> = slice
                 .par_iter()
                 .map_init(
                     || pool.checkout(),
@@ -973,6 +1023,7 @@ pub(crate) fn correlate_sliding_with_stats(
                                     window_s: spec.window_s,
                                 },
                                 false,
+                                true,
                             );
                         }
 
@@ -1036,6 +1087,7 @@ pub(crate) fn correlate_sliding_with_stats(
                                                     window_s: spec.window_s,
                                                 },
                                                 true,
+                                                false,
                                             );
                                         }
                                     }
@@ -1107,6 +1159,7 @@ pub(crate) fn correlate_sliding_with_stats(
                                                     window_s: spec.window_s,
                                                 },
                                                 true,
+                                                false,
                                             );
                                         }
                                         fast_probe_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -1154,7 +1207,7 @@ pub(crate) fn correlate_sliding_with_stats(
                                 {
                                     narrow_hits.fetch_add(1, Ordering::Relaxed);
                                     report(&done);
-                                    return (candidate, true);
+                                    return (candidate, true, false);
                                 }
                             }
                         }
@@ -1290,6 +1343,7 @@ pub(crate) fn correlate_sliding_with_stats(
                                     window_s: spec.window_s,
                                 },
                                 false,
+                                false,
                             );
                         };
                         let reliable_seed = res.confidence >= MIN_CONF_FOR_SEED
@@ -1302,13 +1356,13 @@ pub(crate) fn correlate_sliding_with_stats(
                             spec.window_s,
                         );
                         report(&done);
-                        (anchor, reliable_seed)
+                        (anchor, reliable_seed, false)
                     },
                 )
                 .collect();
 
-            let chunk_had_reliable = chunk.iter().any(|(_, r)| *r);
-            if let Some((last_good, _)) = chunk.iter().rev().find(|(_, reliable)| *reliable) {
+            let chunk_had_reliable = chunk.iter().any(|(_, r, _)| *r);
+            if let Some((last_good, _, _)) = chunk.iter().rev().find(|(_, reliable, _)| *reliable) {
                 let new_seed = (f64::from(last_good.offset_s) * f64::from(sr)).round() as i64;
                 // If a global dominant plateau hint was discovered and we are still in
                 // the pre-entry recap zone (`master_t + hint < 0`), do not let a stray
@@ -1329,7 +1383,10 @@ pub(crate) fn correlate_sliding_with_stats(
                     (f64::from(pair[1].0.offset_s) * f64::from(sr)).round() as i64;
             }
 
-            anchors.extend(chunk.into_iter().map(|(a, _)| a));
+            for (a, _, is_silent) in chunk {
+                anchors.push(a);
+                silent_flags.push(is_silent);
+            }
             idx = chunk_end;
 
             if is_opening_group {
@@ -1494,7 +1551,7 @@ pub(crate) fn correlate_sliding_with_stats(
         wide_fallbacks: wide_fallbacks.into_inner(),
         wide_direct: wide_direct.into_inner(),
     };
-    (anchors, stats)
+    (anchors, stats, silent_flags)
 }
 
 fn anchor_from_phat(

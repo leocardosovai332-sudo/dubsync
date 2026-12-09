@@ -126,6 +126,7 @@ impl ChatPanel {
                     card.finished = Some(Instant::now());
                 }
             }
+            PipelineEvent::PhaseNote { .. } => {}
             PipelineEvent::RunSummary(summary) => {
                 self.summary = Some(*summary);
             }
