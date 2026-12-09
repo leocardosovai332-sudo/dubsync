@@ -117,9 +117,19 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
 
     // Validate codec × donor channel count before doing any work. Catches
     // "ac3 + 7.1 source" upfront so a config typo fails in <1 s instead of
-    // after a 30-minute pipeline run. Reuse the probed stream list in [2/7].
+    // after a 30-minute pipeline run. Probe master audio streams in parallel
+    // so both anchor codecs are reused directly in [2/7] with zero added latency.
+    let (donor_audio_streams_res, master_audio_streams) = std::thread::scope(|scope| {
+        let d = scope.spawn(|| validate_codec_against_channels(&cfg));
+        let m = scope.spawn(|| ffprobe::list_audio_streams(&cfg.master_file).ok());
+        (
+            d.join()
+                .unwrap_or_else(|_| Err(anyhow!("donor stream validation panicked"))),
+            m.join().unwrap_or(None).unwrap_or_default(),
+        )
+    });
     let donor_audio_streams =
-        validate_codec_against_channels(&cfg).context("output codec validation failed")?;
+        donor_audio_streams_res.context("output codec validation failed")?;
     // Validate explicit donor subtitle picks (existence + non-image-based).
     validate_donor_subs(&cfg).context("donor subtitle validation failed")?;
 
@@ -163,10 +173,14 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             cfg.master_anchor_track, cfg.donor_anchor_track
         )),
     });
-    let (anchors, pre_extracted_dubs) =
-        match extract_anchors_and_maybe_dubs(&cfg, &workspace, &donor_audio_streams)
-            .context("anchor extraction failed")
-        {
+    let (anchors, pre_extracted_dubs) = match extract_anchors_and_maybe_dubs(
+        &cfg,
+        &workspace,
+        &master_audio_streams,
+        &donor_audio_streams,
+    )
+    .context("anchor extraction failed")
+    {
             Ok(pair) => pair,
             Err(e) => {
                 reporter.emit(PipelineEvent::PhaseFailed {
@@ -1163,6 +1177,11 @@ fn run_fused_splice_and_remux(
                 c.channels as u32,
                 donor_synced_subs,
             )?;
+            let encoder =
+                ffmpeg::PipeFusedMuxEncoder::spawn(&fused_cfg, c.sample_rate, c.channels)
+                    .context("spawn single-pass fused [6-7/7] encoder + MKV muxer")?;
+            let total_frames = (total_duration_s * c.sample_rate as f64).round().max(1.0) as u64;
+            let sink = FusedProgressSink::new(encoder, c.channels as usize, total_frames, reporter);
             let track = sync::DirectPipeDubTrack {
                 donor_index: c.donor_index,
                 source_path: c.mka_path.clone(),
@@ -1171,89 +1190,6 @@ fn run_fused_splice_and_remux(
                 channels: c.channels,
                 remove_source_after: !cfg.keep_temp,
             };
-
-            let direct_decision = sync::plan_direct_fused_mux(
-                &track,
-                offset_map,
-                master_silences,
-                splice_cfg,
-                dub_pcm,
-                fps_info.stretch_ratio,
-                cfg.keep_pitch,
-                decode_threads,
-                ffmpeg::DIRECT_FUSED_MUX_MAX_PIECES,
-            );
-            match direct_decision {
-                Ok(sync::DirectFusedMuxEligibility::UseDirect(plan)) => {
-                    tracing::info!(
-                        track = c.donor_index,
-                        pieces = plan.pieces.len(),
-                        segments = offset_map.segments.len(),
-                        master_fill = plan.has_master_fill,
-                        master_fill_s = format!("{:.3}", plan.master_recap_filled_s),
-                        fps_stretch = plan.fps_filter.is_some(),
-                        fps_filter = ?plan.fps_filter,
-                        "using direct single-process FFmpeg [6-7/7] fast-path (no PCM pipe)"
-                    );
-                    let dur_opt = (total_duration_s > 0.0).then_some(total_duration_s);
-                    let progress_cb = |fraction: f32| {
-                        reporter.emit(PipelineEvent::PhaseProgress {
-                            id: PhaseId::SpliceAndRemux,
-                            fraction,
-                            detail: None,
-                        });
-                    };
-                    ffmpeg::run_direct_fused_mux(&fused_cfg, &plan, dur_opt, &progress_cb)
-                        .context("direct single-process FFmpeg [6-7/7] splice + remux failed")?;
-
-                    if track.remove_source_after {
-                        match std::fs::remove_file(&track.source_path) {
-                            Ok(()) => tracing::info!(
-                                track = track.donor_index,
-                                path = %track.source_path.display(),
-                                "removed local .mka cache after direct fused [6-7/7] mux"
-                            ),
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(e) => tracing::warn!(
-                                track = track.donor_index,
-                                path = %track.source_path.display(),
-                                error = %e,
-                                "failed to remove local .mka cache after direct fused [6-7/7] mux"
-                            ),
-                        }
-                    }
-
-                    return Ok(SyncedDub {
-                        donor_index: c.donor_index,
-                        wav: PathBuf::new(),
-                        pre_encoded: true,
-                        effective_cuts_master_s: plan.effective_cuts_master_s,
-                        master_recap_filled_s: plan.master_recap_filled_s,
-                        master_filled_intervals: plan.master_filled_intervals,
-                    });
-                }
-                Ok(sync::DirectFusedMuxEligibility::Fallback { reason }) => {
-                    tracing::info!(
-                        track = c.donor_index,
-                        segments = offset_map.segments.len(),
-                        reason = %reason,
-                        "direct FFmpeg [6-7/7] fast-path skipped — falling back to streaming PCM pipe"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        track = c.donor_index,
-                        error = %e,
-                        "direct FFmpeg [6-7/7] pre-planning failed — falling back to streaming PCM pipe"
-                    );
-                }
-            }
-
-            let encoder =
-                ffmpeg::PipeFusedMuxEncoder::spawn(&fused_cfg, c.sample_rate, c.channels)
-                    .context("spawn single-pass fused [6-7/7] encoder + MKV muxer")?;
-            let total_frames = (total_duration_s * c.sample_rate as f64).round().max(1.0) as u64;
-            let sink = FusedProgressSink::new(encoder, c.channels as usize, total_frames, reporter);
             if offset_map.segments.len() == 1 {
                 sync::apply_to_dub_direct_pipe_to_sink(
                     &track,
@@ -1284,11 +1220,6 @@ fn run_fused_splice_and_remux(
         }
         PreparedDubs::ExtractedWav(wavs) => {
             let dub = &wavs[0];
-            tracing::info!(
-                track = dub.donor_index,
-                reason = "donor dub is WAV (local .mka cache unavailable)",
-                "direct FFmpeg [6-7/7] fast-path skipped — falling back to streaming PCM pipe"
-            );
             let info = audio::wav::probe_frames(&dub.wav)
                 .with_context(|| format!("probe dub WAV {}", dub.wav.display()))?;
             let fused_cfg = build_fused_mux_config(
@@ -1613,8 +1544,18 @@ fn resolve_cached_mka_track_meta(
 fn extract_anchors_and_maybe_dubs(
     cfg: &RunConfig,
     ws: &Workspace,
+    master_streams: &[ffprobe::AudioStream],
     donor_streams: &[ffprobe::AudioStream],
 ) -> Result<(AnchorPcm, Option<PreparedDubs>)> {
+    let master_anchor_codec = master_streams
+        .iter()
+        .find(|s| s.index == cfg.master_anchor_track)
+        .map(|s| s.codec_name.as_str());
+    let donor_anchor_codec = donor_streams
+        .iter()
+        .find(|s| s.index == cfg.donor_anchor_track)
+        .map(|s| s.codec_name.as_str());
+
     // Lightweight duration probes let each pipe reader pre-allocate Vec<f32> to its
     // final capacity in one shot, eliminating 2x doubling reallocations on 168 MiB buffers.
     let (master_est_dur_s, donor_est_dur_s) = std::thread::scope(|scope| {
@@ -1629,9 +1570,13 @@ fn extract_anchors_and_maybe_dubs(
     // and zero giant raw PCM dub WAVs written to disk.
     let (master_res, donor_res) = std::thread::scope(|scope| {
         let master_handle = scope.spawn(move || -> Result<Vec<f32>> {
+            let downmix_mono = ffmpeg::supports_native_mono_downmix(master_anchor_codec);
             tracing::info!(
                 track = cfg.master_anchor_track,
+                codec = master_anchor_codec.unwrap_or("unknown"),
                 rate = cfg.anchor_rate,
+                downmix_mono,
+                filter_size = ffmpeg::ANCHOR_RESAMPLE_FILTER_SIZE,
                 est_dur_s = ?master_est_dur_s,
                 "streaming master anchor via s16le pipe"
             );
@@ -1641,6 +1586,7 @@ fn extract_anchors_and_maybe_dubs(
                 cfg.anchor_rate,
                 Some(2),
                 master_est_dur_s,
+                master_anchor_codec,
             )
             .context("extract master anchor via s16le pipe")
         });
@@ -1667,6 +1613,7 @@ fn extract_anchors_and_maybe_dubs(
                     &mka_outputs,
                     Some(2),
                     donor_est_dur_s,
+                    donor_anchor_codec,
                 ) {
                     Ok(donor_samples) => {
                         let mut cached = Vec::with_capacity(mka_targets.len());
@@ -1741,6 +1688,7 @@ fn extract_anchors_and_maybe_dubs(
                     Some(2),
                     dub_pcm,
                     donor_est_dur_s,
+                    donor_anchor_codec,
                 ) {
                     Ok(donor_samples) => Ok((
                         donor_samples,
@@ -1759,9 +1707,14 @@ fn extract_anchors_and_maybe_dubs(
                         for (_, path) in &dub_targets {
                             let _ = std::fs::remove_file(path);
                         }
+                        let downmix_mono =
+                            ffmpeg::supports_native_mono_downmix(donor_anchor_codec);
                         tracing::info!(
                             track = cfg.donor_anchor_track,
+                            codec = donor_anchor_codec.unwrap_or("unknown"),
                             rate = cfg.anchor_rate,
+                            downmix_mono,
+                            filter_size = ffmpeg::ANCHOR_RESAMPLE_FILTER_SIZE,
                             "streaming donor anchor via s16le pipe (fallback)"
                         );
                         let donor_samples = ffmpeg::extract_anchor_s16le_pipe_with_threads(
@@ -1770,15 +1723,20 @@ fn extract_anchors_and_maybe_dubs(
                             cfg.anchor_rate,
                             Some(2),
                             donor_est_dur_s,
+                            donor_anchor_codec,
                         )
                         .context("extract donor anchor via s16le pipe")?;
                         Ok((donor_samples, None))
                     }
                 }
             } else {
+                let downmix_mono = ffmpeg::supports_native_mono_downmix(donor_anchor_codec);
                 tracing::info!(
                     track = cfg.donor_anchor_track,
+                    codec = donor_anchor_codec.unwrap_or("unknown"),
                     rate = cfg.anchor_rate,
+                    downmix_mono,
+                    filter_size = ffmpeg::ANCHOR_RESAMPLE_FILTER_SIZE,
                     est_dur_s = ?donor_est_dur_s,
                     "streaming donor anchor via s16le pipe"
                 );
@@ -1788,6 +1746,7 @@ fn extract_anchors_and_maybe_dubs(
                     cfg.anchor_rate,
                     Some(2),
                     donor_est_dur_s,
+                    donor_anchor_codec,
                 )
                 .context("extract donor anchor via s16le pipe")?;
                 Ok((donor_samples, None))
@@ -2192,16 +2151,21 @@ fn run_donor_stretch(
 
     // 1. Re-stream the donor anchor with FPS filter directly over s16le pipe.
     // Free the previous donor_samples buffer FIRST so peak RSS stays identical.
-    let anchor_in_sr = ffprobe::list_audio_streams(&cfg.donor_file)
+    let donor_anchor_stream = ffprobe::list_audio_streams(&cfg.donor_file)
         .ok()
         .and_then(|streams| {
             streams
                 .into_iter()
                 .find(|s| s.index == cfg.donor_anchor_track)
-                .and_then(|s| s.sample_rate.trim().parse::<u32>().ok())
-        })
+        });
+    let anchor_in_sr = donor_anchor_stream
+        .as_ref()
+        .and_then(|s| s.sample_rate.trim().parse::<u32>().ok())
         .filter(|&sr| sr > 0)
         .unwrap_or(48_000);
+    let donor_anchor_codec = donor_anchor_stream
+        .as_ref()
+        .map(|s| s.codec_name.as_str());
     let anchor_filter =
         ffmpeg::build_fps_audio_filter(anchor_in_sr, ratio, method, Some(cfg.anchor_rate));
     let est_stretched_dur_s = (anchor_in_dur_s * ratio).max(0.0);
@@ -2213,6 +2177,7 @@ fn run_donor_stretch(
         Some(4),
         &anchor_filter,
         (est_stretched_dur_s > 0.0).then_some(est_stretched_dur_s),
+        donor_anchor_codec,
     )
     .context("ffmpeg FPS adjust donor anchor via s16le pipe")?;
 
