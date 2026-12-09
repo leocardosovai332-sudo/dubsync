@@ -14,6 +14,7 @@
 //! cannot smoothly cross a hard donor edit, so it tended to glitch in exactly the
 //! cases this module tries to fix.
 
+use crate::audio::ogg_opus;
 use crate::audio::stretch;
 use crate::audio::vad::{self, SilenceInterval, Verdict};
 use crate::audio::wav::{PcmBlockSink, PcmFrameSource, WavStreamReader, WavStreamWriter};
@@ -21,13 +22,15 @@ use crate::cli::DubCodec;
 use crate::correlation::OffsetMap;
 use crate::error::{DubsyncError, Result};
 use crate::ffmpeg::{
-    DonorDubPipe, DubPcmFormat, ExtractedDub, MasterRecapPipe, PipeAudioEncoder, WindowedDonorPipe,
-    DONOR_DUB_PIPE_BUF_BYTES, MASTER_RECAP_PIPE_BUF_BYTES, MIN_DONOR_WINDOW_BYTES,
-    RESEEK_DONOR_WINDOW_BYTES, S16_TO_F32_SCALE,
+    probe_stream_pts_sample_offset, DonorDubPipe, DonorPipeSpec, DubPcmFormat, ExtractedDub,
+    MasterRecapPipe, PipeAudioEncoder, WindowedDonorPipe, DONOR_DUB_PIPE_BUF_BYTES,
+    MASTER_RECAP_PIPE_BUF_BYTES, MIN_DONOR_WINDOW_BYTES, RESEEK_DONOR_WINDOW_BYTES,
+    S16_TO_F32_SCALE,
 };
 use crate::progress::{PhaseId, PipelineEvent, ProgressReporter};
 use crate::report::MasterFilledInterval;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 /// Result of applying the OffsetMap to one dub. The output file lives in the
 /// temporary workspace — either a f32le WAV/RF64 (`pre_encoded == false`) or an
@@ -1867,13 +1870,13 @@ fn mean_sq_to_db(msq: f64, floor_db: f64) -> f64 {
 /// - A4: Local minimum-RMS splice placement within `±3.0 s` for `delta < 0`
 ///   (with `find_dub_mutual_silence` and `AtBoundary` fallbacks).
 #[allow(clippy::too_many_arguments)]
-fn classify_strategies_for_dub(
+fn classify_strategies_for_dub<R: PcmFrameSource>(
     map: &OffsetMap,
     segs: &[AdjSegment],
     master_decisions: &[Option<MasterSnap>],
     master_silences: &[SilenceInterval],
     dub_silences: &[SilenceInterval],
-    dub_reader: &mut WavStreamReader,
+    dub_reader: &mut R,
     mut master_reader: Option<&mut WavStreamReader>,
     cfg: &SpliceConfig,
     track_id: u32,
@@ -2695,10 +2698,10 @@ fn compute_boundary_fade_from_seams(
     }
 }
 
-fn compute_boundary_fades(
+fn compute_boundary_fades<R: PcmFrameSource>(
     segs: &[AdjSegment],
     strategies: &[SpliceStrategy],
-    reader: &mut WavStreamReader,
+    reader: &mut R,
     base_xfade_s: f64,
     cfg: &SpliceConfig,
 ) -> Result<Vec<BoundaryFade>> {
@@ -2844,6 +2847,7 @@ struct SegFrames {
 
 /// Lightweight geometry description of one candidate `--smooth-gaps` boundary.
 /// Holds zero sample buffers until the streaming cursor approaches `zone_start_frame`.
+#[derive(Debug, Clone)]
 struct GapDescriptor {
     boundary_idx: usize,
     gap_start_s: f64,
@@ -4487,6 +4491,7 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
 /// Master audio. Returns `Ok(None)` (without writing a single byte to `writer`) if spawning
 /// or pre-reading from FFmpeg fails, allowing an automatic fallback to digital silence.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn try_stream_master_recap_zone<R: PcmFrameSource, S: PcmBlockSink>(
     source: &MasterRecapSource,
     zone: &MasterRecapZone,
@@ -4496,6 +4501,31 @@ fn try_stream_master_recap_zone<R: PcmFrameSource, S: PcmBlockSink>(
     sr: f64,
     channels: usize,
     track_id: u32,
+) -> Result<Option<f64>> {
+    try_stream_master_recap_zone_with_threads(
+        source,
+        zone,
+        reader,
+        writer,
+        seg_frames,
+        sr,
+        channels,
+        track_id,
+        Some(2),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_stream_master_recap_zone_with_threads<R: PcmFrameSource, S: PcmBlockSink>(
+    source: &MasterRecapSource,
+    zone: &MasterRecapZone,
+    reader: &mut R,
+    writer: &mut S,
+    seg_frames: &[SegFrames],
+    sr: f64,
+    channels: usize,
+    track_id: u32,
+    decode_threads: Option<u32>,
 ) -> Result<Option<f64>> {
     let zone_start = zone.zone_start_frame();
     let zone_end = zone.zone_end_frame();
@@ -4507,13 +4537,14 @@ fn try_stream_master_recap_zone<R: PcmFrameSource, S: PcmBlockSink>(
 
     let start_s = zone_start as f64 / sr;
     let duration_s = total_zone_frames as f64 / sr;
-    let mut pipe = match MasterRecapPipe::spawn(
+    let mut pipe = match MasterRecapPipe::spawn_with_threads(
         &source.master_file,
         source.master_anchor_track,
         start_s,
         duration_s,
         reader.sample_rate(),
         channels as u16,
+        decode_threads,
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -4703,6 +4734,31 @@ fn try_stream_post_eof_master_tail<S: PcmBlockSink>(
     writer: &mut S,
     track_id: u32,
 ) -> Result<Option<f64>> {
+    try_stream_post_eof_master_tail_with_threads(
+        source,
+        start_frame,
+        end_frame,
+        sample_rate,
+        channels,
+        cfg,
+        writer,
+        track_id,
+        Some(2),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_stream_post_eof_master_tail_with_threads<S: PcmBlockSink>(
+    source: &MasterRecapSource,
+    start_frame: i64,
+    end_frame: i64,
+    sample_rate: u32,
+    channels: usize,
+    cfg: &SpliceConfig,
+    writer: &mut S,
+    track_id: u32,
+    decode_threads: Option<u32>,
+) -> Result<Option<f64>> {
     let sr = f64::from(sample_rate.max(1));
     let total_frames = (end_frame - start_frame).max(0) as usize;
     let duration_s = total_frames as f64 / sr;
@@ -4711,13 +4767,14 @@ fn try_stream_post_eof_master_tail<S: PcmBlockSink>(
     }
 
     let start_s = start_frame as f64 / sr;
-    let mut pipe = match MasterRecapPipe::spawn(
+    let mut pipe = match MasterRecapPipe::spawn_with_threads(
         &source.master_file,
         source.master_anchor_track,
         start_s,
         duration_s,
         sample_rate,
         channels as u16,
+        decode_threads,
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -8140,6 +8197,1825 @@ fn prepare_gap_patch<R: PcmFrameSource>(
         right_edge,
         mix,
     }))
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Parallel block-wise `libopus` encoding (`[6-7/7]` at 48 kHz)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// Required native sample rate for parallel block-wise Opus encoding.
+pub const OPUS_PARALLEL_SAMPLE_RATE: u32 = 48_000;
+/// Fixed 20 ms Opus packet size at 48 kHz (`960` samples).
+pub const OPUS_PARALLEL_FRAME_SAMPLES: u64 = 960;
+/// Preroll packets (`W = 10` = `9600` samples = `200 ms`) decoded/encoded before
+/// each internal cut `p_k` so MDCT/SILK/CELT state stabilizes identically.
+pub const OPUS_PARALLEL_PREROLL_PACKETS: u64 = 10;
+/// Extra safety guard margin (`24_000` samples = `500 ms`) on both sides of the
+/// cut/preroll/lookahead window inside a continuous stable dub segment.
+pub const OPUS_PARALLEL_CUT_MARGIN_FRAMES: u64 = 24_000;
+/// Minimum Master duration (`120.0 s` = `5_760_000` frames at 48 kHz) to enable
+/// parallel block-wise Opus encoding.
+pub const OPUS_PARALLEL_MIN_DURATION_FRAMES: u64 = 5_760_000;
+/// Duration threshold (`240.0 s` = `11_520_000` frames at 48 kHz) below which the
+/// target worker count is capped at `3` blocks.
+pub const OPUS_PARALLEL_THREE_BLOCK_MAX_FRAMES: u64 = 11_520_000;
+/// Search half-window (`±45 s` at 48 kHz) around each ideal cut `k * N_total / K`.
+pub const OPUS_PARALLEL_SEARCH_WINDOW_FRAMES: u64 = 45 * 48_000;
+/// Minimum packet spacing between consecutive cuts (`p_{k+1} - p_k > W + 50`).
+pub const OPUS_PARALLEL_MIN_CUT_SPACING_PACKETS: u64 = OPUS_PARALLEL_PREROLL_PACKETS + 51;
+/// Minimum cataloged silence duration (`200 ms`) preferred for split points.
+const OPUS_PARALLEL_MIN_SILENCE_S: f64 = 0.200;
+/// Maximum half-window (`±10 s`) scanned via streaming RMS fallback when no
+/// cataloged silence qualifies in `±45 s`.
+const OPUS_PARALLEL_RMS_SCAN_HALF_FRAMES: u64 = 10 * 48_000;
+/// Maximum per-worker `WindowedDonorPipe` ring buffer size (`1 MiB`) so 4
+/// parallel workers stay strictly low-RAM on Termux ARM64.
+const OPUS_PARALLEL_WORKER_WINDOW_BYTES: usize = 1024 * 1024;
+/// Progress bar ceiling (`82%`) allocated to parallel Opus chunk encoding before
+/// the final Matroska stream-copy remux (`82%..100%`).
+pub const OPUS_PARALLEL_ENCODE_PROGRESS_WEIGHT: f32 = 0.82;
+
+/// Eligibility verdict for parallel block-wise Opus encoding in `[6-7/7]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParallelOpusEligibility {
+    Eligible {
+        target_blocks: usize,
+        total_frames: u64,
+    },
+    Ineligible {
+        reason: String,
+    },
+}
+
+/// Choose the target number of parallel Opus blocks `K`:
+/// `K = clamp(available_parallelism / 2, 2, 4)`, capped at `3` for episodes
+/// strictly shorter than `240 s` (`11_520_000` frames at 48 kHz).
+pub fn choose_parallel_opus_blocks(available_parallelism: usize, total_frames: u64) -> usize {
+    let base = (available_parallelism / 2).clamp(2, 4);
+    if total_frames < OPUS_PARALLEL_THREE_BLOCK_MAX_FRAMES {
+        base.min(3)
+    } else {
+        base
+    }
+}
+
+/// Evaluate the static Section 1 eligibility criteria for parallel block-wise
+/// `libopus` encoding in `[6-7/7]`.
+pub fn check_parallel_opus_eligibility(
+    codec: DubCodec,
+    sample_rate: u32,
+    no_fused_mux: bool,
+    fps_filter: Option<&str>,
+    master_duration_s: f64,
+    available_parallelism: usize,
+) -> ParallelOpusEligibility {
+    if no_fused_mux {
+        return ParallelOpusEligibility::Ineligible {
+            reason: "--no-fused-mux is enabled".into(),
+        };
+    }
+    if codec != DubCodec::Opus {
+        return ParallelOpusEligibility::Ineligible {
+            reason: format!("dub codec is `{}` (parallel chunking requires libopus)", codec.as_token()),
+        };
+    }
+    if sample_rate != OPUS_PARALLEL_SAMPLE_RATE {
+        return ParallelOpusEligibility::Ineligible {
+            reason: format!(
+                "sample_rate is {sample_rate} Hz (parallel Opus requires {} Hz)",
+                OPUS_PARALLEL_SAMPLE_RATE
+            ),
+        };
+    }
+    if fps_filter.is_some() {
+        return ParallelOpusEligibility::Ineligible {
+            reason: "FPS audio filter is active (continuous filter state required from sample 0)"
+                .into(),
+        };
+    }
+    if !master_duration_s.is_finite() || master_duration_s <= 0.0 {
+        return ParallelOpusEligibility::Ineligible {
+            reason: "invalid master duration".into(),
+        };
+    }
+    let total_frames = (master_duration_s * f64::from(OPUS_PARALLEL_SAMPLE_RATE))
+        .round()
+        .max(0.0) as u64;
+    if total_frames < OPUS_PARALLEL_MIN_DURATION_FRAMES {
+        return ParallelOpusEligibility::Ineligible {
+            reason: format!(
+                "master duration {:.1}s < 120.0s ({total_frames} < {} frames)",
+                master_duration_s, OPUS_PARALLEL_MIN_DURATION_FRAMES
+            ),
+        };
+    }
+    let target_blocks = choose_parallel_opus_blocks(available_parallelism, total_frames);
+    ParallelOpusEligibility::Eligible {
+        target_blocks,
+        total_frames,
+    }
+}
+
+/// Compute the exact `[block_start_frame .. block_end_frame)` global Master frame
+/// ranges sent to each of the `K = split_packets.len() + 1` Opus workers:
+/// - Block `0`: `[0 .. min(N_total, 960 * (p_1 + 1)))`
+/// - Block `k` (`1 <= k < K - 1`): `[960 * (p_k - W) .. min(N_total, 960 * (p_{k+1} + 1)))`
+/// - Block `K - 1`: `[960 * (p_{K-1} - W) .. N_total)`
+pub fn compute_parallel_opus_block_ranges(
+    split_packets: &[u64],
+    total_frames: u64,
+) -> Vec<(u64, u64)> {
+    let k_count = split_packets.len() + 1;
+    let mut ranges = Vec::with_capacity(k_count);
+    for k in 0..k_count {
+        let start = if k == 0 {
+            0
+        } else {
+            OPUS_PARALLEL_FRAME_SAMPLES * (split_packets[k - 1] - OPUS_PARALLEL_PREROLL_PACKETS)
+        };
+        let end = if k + 1 < k_count {
+            total_frames.min(OPUS_PARALLEL_FRAME_SAMPLES * (split_packets[k] + 1))
+        } else {
+            total_frames
+        };
+        ranges.push((start, end));
+    }
+    ranges
+}
+
+/// One continuous, fade-free, unity-gain, single-segment dub interval on the
+/// Master timeline `[lo .. hi)` where a parallel Opus split neighborhood can safely land.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StableDubSpan {
+    lo: u64,
+    hi: u64,
+    seg_idx: usize,
+    m_start: i64,
+    donor_start: i64,
+}
+
+/// Subtract an excluded half-open interval `[ex_lo .. ex_hi)` from `spans`.
+fn subtract_interval_from_spans(spans: Vec<StableDubSpan>, ex_lo: u64, ex_hi: u64) -> Vec<StableDubSpan> {
+    if ex_hi <= ex_lo {
+        return spans;
+    }
+    let mut out = Vec::with_capacity(spans.len() + 1);
+    for s in spans {
+        if ex_hi <= s.lo || ex_lo >= s.hi {
+            out.push(s);
+        } else {
+            if ex_lo > s.lo {
+                out.push(StableDubSpan { hi: ex_lo, ..s });
+            }
+            if ex_hi < s.hi {
+                out.push(StableDubSpan { lo: ex_hi, ..s });
+            }
+        }
+    }
+    out
+}
+
+/// Compute all stable dub spans strictly outside segment fades, segment overlaps,
+/// Master fill (`recap`/`extra`/`tail`) zones, and `--smooth-gaps` (`rubberband`) zones.
+fn compute_stable_dub_spans(
+    seg_frames: &[SegFrames],
+    recap_zones: &[MasterRecapZone],
+    gap_descs: &[GapDescriptor],
+    valid_lo_frame: i64,
+    valid_hi_frame: i64,
+    total_frames: u64,
+    donor_safe_end_frame: Option<u64>,
+) -> Vec<StableDubSpan> {
+    let total_i64 = total_frames as i64;
+    let mut all_spans: Vec<StableDubSpan> = Vec::new();
+
+    for (seg_idx, seg) in seg_frames.iter().enumerate() {
+        let fade_in_end = seg.m_start.saturating_add(seg.fade_in_frames as i64);
+        let fade_out_start = if seg.fade_out_frames > 0 && seg.seg_len > seg.fade_out_frames {
+            seg.m_start
+                .saturating_add((seg.seg_len - seg.fade_out_frames) as i64)
+        } else {
+            seg.m_end
+        };
+        let lo_i64 = seg.m_start.max(valid_lo_frame).max(fade_in_end).max(0);
+        let mut hi_i64 = seg.m_end.min(valid_hi_frame).min(fade_out_start).min(total_i64);
+
+        if let Some(safe_end) = donor_safe_end_frame {
+            let max_m_from_donor = seg
+                .m_start
+                .saturating_add((safe_end as i64).saturating_sub(seg.donor_start));
+            hi_i64 = hi_i64.min(max_m_from_donor);
+        }
+        if hi_i64 <= lo_i64 {
+            continue;
+        }
+
+        let mut spans = vec![StableDubSpan {
+            lo: lo_i64 as u64,
+            hi: hi_i64 as u64,
+            seg_idx,
+            m_start: seg.m_start,
+            donor_start: seg.donor_start,
+        }];
+
+        // Exclude any overlapping region with another segment (crossfade overlaps).
+        for (other_idx, other) in seg_frames.iter().enumerate() {
+            if other_idx == seg_idx {
+                continue;
+            }
+            let o_lo = other.m_start.max(valid_lo_frame).max(0) as u64;
+            let o_hi = other.m_end.min(valid_hi_frame).min(total_i64).max(0) as u64;
+            spans = subtract_interval_from_spans(spans, o_lo, o_hi);
+        }
+
+        // Exclude Master-fill (`recap` / `extra`) zones.
+        for z in recap_zones {
+            let z_lo = z.zone_start_frame().max(0) as u64;
+            let z_hi = z.zone_end_frame().max(0).min(total_i64) as u64;
+            spans = subtract_interval_from_spans(spans, z_lo, z_hi);
+        }
+
+        // Exclude `--smooth-gaps` (`rubberband`) zones.
+        for d in gap_descs {
+            let d_lo = d.zone_start_frame.max(0) as u64;
+            let d_hi = (d.zone_start_frame + d.zone_n as i64).max(0).min(total_i64) as u64;
+            spans = subtract_interval_from_spans(spans, d_lo, d_hi);
+        }
+
+        all_spans.extend(spans);
+    }
+
+    all_spans.sort_by_key(|s| s.lo);
+    all_spans
+}
+
+/// Returns the containing [`StableDubSpan`] if the entire cut neighborhood
+/// `[960 * (p - W) - 24000 .. 960 * (p + 2) + 24000]` lies strictly within
+/// `[0 .. total_frames]` and inside a single continuous stable dub span.
+fn find_stable_span_for_packet(
+    p: u64,
+    total_frames: u64,
+    spans: &[StableDubSpan],
+) -> Option<StableDubSpan> {
+    if p <= OPUS_PARALLEL_PREROLL_PACKETS {
+        return None;
+    }
+    let preroll_start = OPUS_PARALLEL_FRAME_SAMPLES.checked_mul(p - OPUS_PARALLEL_PREROLL_PACKETS)?;
+    let neigh_lo = preroll_start.checked_sub(OPUS_PARALLEL_CUT_MARGIN_FRAMES)?;
+    let lookahead_end = OPUS_PARALLEL_FRAME_SAMPLES.checked_mul(p.checked_add(2)?)?;
+    let neigh_hi = lookahead_end.checked_add(OPUS_PARALLEL_CUT_MARGIN_FRAMES)?;
+    if neigh_hi > total_frames {
+        return None;
+    }
+    spans
+        .iter()
+        .copied()
+        .find(|s| s.lo <= neigh_lo && neigh_hi <= s.hi)
+}
+
+/// Valid global packet range `[p_min ..= p_max]` inside `span` (clamped to `[win_lo .. win_hi]`).
+fn valid_packet_range_in_span(
+    span: StableDubSpan,
+    win_lo: u64,
+    win_hi: u64,
+    total_frames: u64,
+) -> Option<(u64, u64)> {
+    // Require `960 * (p - W) - 24000 >= span.lo` -> `960 * p >= span.lo + 24000 + 960 * W`.
+    let min_split_from_span = span
+        .lo
+        .saturating_add(OPUS_PARALLEL_CUT_MARGIN_FRAMES)
+        .saturating_add(OPUS_PARALLEL_FRAME_SAMPLES * OPUS_PARALLEL_PREROLL_PACKETS);
+    let min_split = min_split_from_span.max(win_lo);
+    let p_min = min_split.div_ceil(OPUS_PARALLEL_FRAME_SAMPLES);
+
+    // Require `960 * (p + 2) + 24000 <= span.hi.min(total_frames)`.
+    let hi_bound = span.hi.min(total_frames);
+    let need_tail = OPUS_PARALLEL_CUT_MARGIN_FRAMES + 2 * OPUS_PARALLEL_FRAME_SAMPLES;
+    if hi_bound < need_tail {
+        return None;
+    }
+    let max_split = (hi_bound - need_tail).min(win_hi);
+    let p_max = max_split / OPUS_PARALLEL_FRAME_SAMPLES;
+
+    if p_min <= p_max && p_min > OPUS_PARALLEL_PREROLL_PACKETS {
+        Some((p_min, p_max))
+    } else {
+        None
+    }
+}
+
+/// Stream a compact donor audio slice over valid packet range `[p_lo ..= p_hi]`
+/// inside `span` and return the packet index `p` with the lowest local RMS energy
+/// (evaluated over a centered 60 ms = `3 * 960` sample window around `960 * p`).
+fn find_lowest_rms_packet_in_span(
+    span: StableDubSpan,
+    p_lo: u64,
+    p_hi: u64,
+    target_p: u64,
+    source: &mut dyn PcmFrameSource,
+) -> Result<Option<(u64, f64)>> {
+    if p_lo > p_hi {
+        return Ok(None);
+    }
+    // Cap streaming RMS scan to `±10 s` around the closest point to `target_p`
+    // so fallback selection finishes in a few milliseconds with O(1) RAM.
+    let center_p = target_p.clamp(p_lo, p_hi);
+    let half_pkts = OPUS_PARALLEL_RMS_SCAN_HALF_FRAMES / OPUS_PARALLEL_FRAME_SAMPLES;
+    let scan_lo = p_lo.max(center_p.saturating_sub(half_pkts));
+    let scan_hi = p_hi.min(center_p.saturating_add(half_pkts));
+
+    let pkt_f = OPUS_PARALLEL_FRAME_SAMPLES as usize;
+    let ch = source.channels().max(1);
+    let mut buf: Vec<f32> = Vec::new();
+    let mut pkt_energies: Vec<f64> = Vec::with_capacity((scan_hi - scan_lo + 3) as usize);
+
+    // Read `[scan_lo - 1 ..= scan_hi + 1]` packet-by-packet (3-packet centered RMS).
+    let read_p_lo = scan_lo.saturating_sub(1);
+    let read_p_hi = scan_hi + 1;
+    let total_pkts = (read_p_hi - read_p_lo + 1) as usize;
+    let batch_pkts = 16usize; // ~320 ms per read
+    let mut done_pkts = 0usize;
+    while done_pkts < total_pkts {
+        let take_pkts = (total_pkts - done_pkts).min(batch_pkts);
+        let m_frame = (read_p_lo + done_pkts as u64) * OPUS_PARALLEL_FRAME_SAMPLES;
+        let donor_frame = span.donor_start + (m_frame as i64 - span.m_start);
+        source.read_frames_into(donor_frame, take_pkts * pkt_f, &mut buf)?;
+        for j in 0..take_pkts {
+            let slice = &buf[j * pkt_f * ch..(j + 1) * pkt_f * ch];
+            let sum_sq: f64 = slice.iter().map(|&s| (s as f64) * (s as f64)).sum();
+            pkt_energies.push(sum_sq / (slice.len().max(1) as f64));
+        }
+        done_pkts += take_pkts;
+    }
+
+    let mut best: Option<(u64, f64)> = None;
+    for p in scan_lo..=scan_hi {
+        let idx = (p - read_p_lo) as usize;
+        // Centered 3-packet (60 ms) mean square energy around `960 * p`.
+        let e_prev = pkt_energies[idx.saturating_sub(1)];
+        let e_curr = pkt_energies[idx];
+        let e_next = pkt_energies[(idx + 1).min(pkt_energies.len() - 1)];
+        let mean_sq = (e_prev + e_curr + e_next) / 3.0;
+        let dist = p.abs_diff(target_p) as f64 / (half_pkts.max(1) as f64);
+        // Tiny distance tie-breaker (1e-9) prefers cuts closer to `target_p` on digital silence.
+        let score = mean_sq + dist * 1e-9;
+        let better = match best {
+            None => true,
+            Some((_, best_score)) => score < best_score,
+        };
+        if better {
+            best = Some((p, score));
+        }
+    }
+    Ok(best)
+}
+
+/// Select `K - 1` internal global packet cut indices `p_1 < p_2 < ... < p_{K-1}`
+/// for `target_blocks` (`K`) blocks (stepping down `K` to `2` if a higher `K`
+/// cannot find clean cuts in all `±45 s` windows).
+fn select_parallel_opus_split_points(
+    target_blocks: usize,
+    total_frames: u64,
+    spans: &[StableDubSpan],
+    master_silences: &[SilenceInterval],
+    mut rms_source: Option<&mut dyn PcmFrameSource>,
+) -> Result<Option<(usize, Vec<u64>, Vec<&'static str>)>> {
+    let sr = f64::from(OPUS_PARALLEL_SAMPLE_RATE);
+    let max_k = target_blocks.clamp(2, 4);
+
+    for k_try in (2..=max_k).rev() {
+        let mut cuts: Vec<u64> = Vec::with_capacity(k_try - 1);
+        let mut reasons: Vec<&'static str> = Vec::with_capacity(k_try - 1);
+        let mut all_ok = true;
+
+        for b in 1..k_try {
+            let target_frame = (b as u64).saturating_mul(total_frames) / (k_try as u64);
+            let target_p = (target_frame + OPUS_PARALLEL_FRAME_SAMPLES / 2)
+                / OPUS_PARALLEL_FRAME_SAMPLES;
+            let win_lo = target_frame.saturating_sub(OPUS_PARALLEL_SEARCH_WINDOW_FRAMES);
+            let win_hi = target_frame
+                .saturating_add(OPUS_PARALLEL_SEARCH_WINDOW_FRAMES)
+                .min(total_frames);
+            let min_p_from_prev = cuts
+                .last()
+                .map(|&prev| prev.saturating_add(OPUS_PARALLEL_MIN_CUT_SPACING_PACKETS))
+                .unwrap_or(OPUS_PARALLEL_MIN_CUT_SPACING_PACKETS);
+            let max_p_from_end = (total_frames / OPUS_PARALLEL_FRAME_SAMPLES)
+                .saturating_sub(OPUS_PARALLEL_MIN_CUT_SPACING_PACKETS);
+
+            // Priority 1: midpoint (snapped to nearest 960-sample multiple) of the
+            // best detected silence interval (`>= 200 ms`) in `[win_lo .. win_hi]`.
+            let mut best_silence: Option<(u64, f64)> = None;
+            for iv in master_silences {
+                let dur = f64::from(iv.end_s - iv.start_s);
+                if dur < OPUS_PARALLEL_MIN_SILENCE_S {
+                    continue;
+                }
+                let mid_s = 0.5 * f64::from(iv.start_s + iv.end_s);
+                let mid_frame = (mid_s * sr).round().max(0.0) as u64;
+                if mid_frame < win_lo || mid_frame > win_hi {
+                    continue;
+                }
+                let p_mid =
+                    (mid_frame + OPUS_PARALLEL_FRAME_SAMPLES / 2) / OPUS_PARALLEL_FRAME_SAMPLES;
+                if p_mid < min_p_from_prev || p_mid > max_p_from_end {
+                    continue;
+                }
+                if find_stable_span_for_packet(p_mid, total_frames, spans).is_none() {
+                    continue;
+                }
+                let split_s = (p_mid * OPUS_PARALLEL_FRAME_SAMPLES) as f64 / sr;
+                let clearance_s = (split_s - f64::from(iv.start_s))
+                    .min(f64::from(iv.end_s) - split_s)
+                    .clamp(0.0, 1.0);
+                let dist_frac = (p_mid * OPUS_PARALLEL_FRAME_SAMPLES).abs_diff(target_frame) as f64
+                    / (OPUS_PARALLEL_SEARCH_WINDOW_FRAMES as f64);
+                let score = clearance_s * 2.0 + dur.min(2.0) * 0.5 - dist_frac * 0.8;
+                if best_silence.map(|(_, bs)| score > bs).unwrap_or(true) {
+                    best_silence = Some((p_mid, score));
+                }
+            }
+
+            if let Some((p, _)) = best_silence {
+                cuts.push(p);
+                reasons.push("silence");
+                continue;
+            }
+
+            // Priority 2: lowest local RMS multiple of 960 inside any stable region in `±45 s`.
+            let mut best_rms: Option<(u64, f64)> = None;
+            for &span in spans {
+                let Some((s_lo, s_hi)) =
+                    valid_packet_range_in_span(span, win_lo, win_hi, total_frames)
+                else {
+                    continue;
+                };
+                let eff_lo = s_lo.max(min_p_from_prev);
+                let eff_hi = s_hi.min(max_p_from_end);
+                if eff_lo > eff_hi {
+                    continue;
+                }
+                if let Some(src) = rms_source.as_deref_mut() {
+                    if let Some((p, score)) =
+                        find_lowest_rms_packet_in_span(span, eff_lo, eff_hi, target_p, src)?
+                    {
+                        if best_rms.map(|(_, bs)| score < bs).unwrap_or(true) {
+                            best_rms = Some((p, score));
+                        }
+                    }
+                } else {
+                    // Unit-test path without a PCM reader: pick the closest stable packet to target.
+                    let p = target_p.clamp(eff_lo, eff_hi);
+                    let dist = p.abs_diff(target_p) as f64;
+                    if best_rms.map(|(_, bs)| dist < bs).unwrap_or(true) {
+                        best_rms = Some((p, dist));
+                    }
+                }
+            }
+
+            if let Some((p, _)) = best_rms {
+                cuts.push(p);
+                reasons.push("min-rms");
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+
+        if all_ok && cuts.len() == k_try - 1 {
+            // Final verification of strict minimum spacing across consecutive cuts.
+            let spacing_ok = cuts
+                .windows(2)
+                .all(|w| w[1].saturating_sub(w[0]) >= OPUS_PARALLEL_MIN_CUT_SPACING_PACKETS);
+            if spacing_ok {
+                return Ok(Some((k_try, cuts, reasons)));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Complete immutable timeline plan shared read-only across all `K` parallel
+/// Opus chunk worker threads.
+struct ParallelOpusTimelinePlan {
+    total_frames: u64,
+    valid_lo_frame: i64,
+    valid_hi_frame: i64,
+    seg_frames: Vec<SegFrames>,
+    recap_zones: Vec<MasterRecapZone>,
+    gap_descs: Vec<GapDescriptor>,
+    effective_cuts_master_s: Vec<f64>,
+    xfade_n: usize,
+    split_packets: Vec<u64>,
+    block_ranges: Vec<(u64, u64)>,
+    split_reasons: Vec<&'static str>,
+    pts_offset_frames: i64,
+}
+
+/// Verify that every non-trivial zone (`recap_zones` and `gap_descs`) is cleanly
+/// isolated inside ONE unique block's non-overlapping range (never straddling a
+/// split point or preroll/lookahead overlap).
+fn verify_zones_isolated_in_blocks(
+    block_ranges: &[(u64, u64)],
+    recap_zones: &[MasterRecapZone],
+    gap_descs: &[GapDescriptor],
+) -> std::result::Result<(), String> {
+    let check_zone = |label: &str, z_lo: i64, z_hi: i64| -> std::result::Result<(), String> {
+        let lo = z_lo.max(0) as u64;
+        let hi = z_hi.max(0) as u64;
+        if hi <= lo {
+            return Ok(());
+        }
+        let mut containing = 0usize;
+        for &(b_lo, b_hi) in block_ranges {
+            let overlaps = lo < b_hi && hi > b_lo;
+            if overlaps {
+                if lo < b_lo || hi > b_hi {
+                    return Err(format!(
+                        "{label} [{lo}..{hi}) straddles parallel block boundary [{b_lo}..{b_hi})"
+                    ));
+                }
+                containing += 1;
+            }
+        }
+        if containing != 1 {
+            return Err(format!(
+                "{label} [{lo}..{hi}) matched {containing} parallel blocks (expected exactly 1)"
+            ));
+        }
+        Ok(())
+    };
+
+    for z in recap_zones {
+        check_zone(
+            z.interval_kind(),
+            z.zone_start_frame(),
+            z.zone_end_frame(),
+        )?;
+    }
+    for d in gap_descs {
+        check_zone(
+            "smooth-gaps rubberband",
+            d.zone_start_frame,
+            d.zone_start_frame + d.zone_n as i64,
+        )?;
+    }
+    Ok(())
+}
+
+/// Donor source abstraction for parallel Opus workers (supports both compressed
+/// `.mka` caches via [`WindowedDonorPipe`] and fallback `.wav` files via
+/// [`WavStreamReader`]).
+#[derive(Debug, Clone)]
+pub enum ParallelOpusDonorInput {
+    CachedMka(DirectPipeDubTrack),
+    ExtractedWav {
+        donor_index: u32,
+        wav_path: PathBuf,
+        sample_rate: u32,
+        channels: u16,
+    },
+}
+
+impl ParallelOpusDonorInput {
+    pub fn donor_index(&self) -> u32 {
+        match self {
+            Self::CachedMka(t) => t.donor_index,
+            Self::ExtractedWav { donor_index, .. } => *donor_index,
+        }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        match self {
+            Self::CachedMka(t) => t.sample_rate,
+            Self::ExtractedWav { sample_rate, .. } => *sample_rate,
+        }
+    }
+
+    pub fn channels(&self) -> u16 {
+        match self {
+            Self::CachedMka(t) => t.channels,
+            Self::ExtractedWav { channels, .. } => *channels,
+        }
+    }
+}
+
+/// Outcome of attempting parallel block-wise Opus encoding + Ogg Opus stitching.
+pub enum ParallelOpusOutcome {
+    /// Parallel encode + Ogg Opus stitch succeeded. The caller must stream-copy
+    /// `stitched_opus_path` into the final MKV and delete it afterward.
+    Stitched {
+        stitched_opus_path: PathBuf,
+        synced_meta: SyncedDub,
+        blocks_used: usize,
+        stitch_stats: ogg_opus::StitchOpusStats,
+    },
+    /// Timeline or runtime constraints required transparent fallback to the
+    /// single-stream `[6-7/7]` pipeline.
+    Fallback { reason: String },
+}
+
+/// Atomic progress tracker coordinating monotonic `[6-7/7]` progress across `K`
+/// parallel Opus worker threads (`0%..82%`) and the subsequent final remux (`82%..100%`).
+pub struct ParallelOpusProgress<'a> {
+    written_frames: AtomicU64,
+    total_worker_frames: AtomicU64,
+    last_pct: AtomicI32,
+    reporter: &'a dyn ProgressReporter,
+}
+
+impl<'a> ParallelOpusProgress<'a> {
+    pub fn new(total_worker_frames: u64, reporter: &'a dyn ProgressReporter) -> Self {
+        Self {
+            written_frames: AtomicU64::new(0),
+            total_worker_frames: AtomicU64::new(total_worker_frames.max(1)),
+            last_pct: AtomicI32::new(-1),
+            reporter,
+        }
+    }
+
+    pub fn set_total_worker_frames(&self, total_worker_frames: u64) {
+        self.total_worker_frames
+            .store(total_worker_frames.max(1), Ordering::Relaxed);
+    }
+
+    fn emit_monotonic(&self, frac: f32) {
+        let clamped = frac.clamp(0.0, 1.0);
+        let pct = (clamped * 100.0) as i32;
+        loop {
+            let prev = self.last_pct.load(Ordering::Relaxed);
+            if pct <= prev {
+                return;
+            }
+            if self
+                .last_pct
+                .compare_exchange(prev, pct, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.reporter.emit(PipelineEvent::PhaseProgress {
+                    id: PhaseId::SpliceAndRemux,
+                    fraction: clamped,
+                    detail: None,
+                });
+                return;
+            }
+        }
+    }
+
+    pub fn add_worker_frames(&self, frames: usize) {
+        let done = self
+            .written_frames
+            .fetch_add(frames as u64, Ordering::Relaxed)
+            .saturating_add(frames as u64);
+        let total = self.total_worker_frames.load(Ordering::Relaxed).max(1);
+        let worker_frac = (done as f64 / total as f64).clamp(0.0, 1.0) as f32;
+        self.emit_monotonic(worker_frac * OPUS_PARALLEL_ENCODE_PROGRESS_WEIGHT);
+    }
+
+    pub fn update_remux_fraction(&self, remux_frac: f32) {
+        let clamped = remux_frac.clamp(0.0, 1.0);
+        let overall = OPUS_PARALLEL_ENCODE_PROGRESS_WEIGHT
+            + (1.0 - OPUS_PARALLEL_ENCODE_PROGRESS_WEIGHT) * clamped;
+        self.emit_monotonic(overall);
+    }
+}
+
+struct ParallelChunkProgressSink<'a, S: PcmBlockSink> {
+    inner: S,
+    channels: usize,
+    progress: &'a ParallelOpusProgress<'a>,
+}
+
+impl<S: PcmBlockSink> PcmBlockSink for ParallelChunkProgressSink<'_, S> {
+    fn write_raw_le_f32_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.inner.write_raw_le_f32_bytes(bytes)?;
+        self.progress
+            .add_worker_frames(bytes.len() / (4 * self.channels));
+        Ok(())
+    }
+
+    fn write_raw_s16le_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.inner.write_raw_s16le_bytes(bytes)?;
+        self.progress
+            .add_worker_frames(bytes.len() / (2 * self.channels));
+        Ok(())
+    }
+
+    fn write_samples(&mut self, samples: &[f32]) -> Result<()> {
+        self.inner.write_samples(samples)?;
+        self.progress.add_worker_frames(samples.len() / self.channels);
+        Ok(())
+    }
+
+    fn write_silence_frames(&mut self, frame_count: usize) -> Result<()> {
+        self.inner.write_silence_frames(frame_count)?;
+        self.progress.add_worker_frames(frame_count);
+        Ok(())
+    }
+
+    fn finalize(self) -> Result<()> {
+        self.inner.finalize()
+    }
+}
+
+/// Donor reader enum used inside each parallel worker thread.
+enum WorkerDonorReader {
+    Windowed(WindowedDonorPipe),
+    Wav(WavStreamReader),
+}
+
+impl WorkerDonorReader {
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Windowed(p) => p.sample_rate(),
+            Self::Wav(r) => r.sample_rate(),
+        }
+    }
+
+    fn eof_reached_at(&self, donor_frame: u64) -> bool {
+        match self {
+            Self::Windowed(p) => p
+                .eof_total_frames()
+                .map(|eof| donor_frame >= eof)
+                .unwrap_or(false),
+            Self::Wav(r) => donor_frame >= r.frames_u64(),
+        }
+    }
+
+    fn copy_raw_frames_to<S: PcmBlockSink>(
+        &mut self,
+        start_frame: u64,
+        frame_count: usize,
+        retain_from_frame: u64,
+        writer: &mut S,
+    ) -> Result<usize> {
+        match self {
+            Self::Windowed(p) => {
+                p.copy_raw_frames_to(start_frame, frame_count, retain_from_frame, writer)
+            }
+            Self::Wav(r) => {
+                let avail = r.frames_u64().saturating_sub(start_frame);
+                let take = (frame_count as u64).min(avail) as usize;
+                if take == 0 {
+                    return Ok(0);
+                }
+                r.copy_raw_frames_to(start_frame, take, writer)?;
+                Ok(take)
+            }
+        }
+    }
+
+    fn set_min_retain_frame(&mut self, frame: u64) {
+        if let Self::Windowed(p) = self {
+            let clamped = frame.min(p.buffered_end_frame());
+            p.set_min_retain_frame(clamped);
+        }
+    }
+
+    fn close(self, allow_early_stop: bool) -> Result<()> {
+        match self {
+            Self::Windowed(p) => p.close(allow_early_stop),
+            Self::Wav(_) => Ok(()),
+        }
+    }
+}
+
+impl PcmFrameSource for WorkerDonorReader {
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Windowed(p) => p.sample_rate(),
+            Self::Wav(r) => r.sample_rate(),
+        }
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Self::Windowed(p) => p.channels(),
+            Self::Wav(r) => r.channels(),
+        }
+    }
+
+    fn known_total_frames(&self) -> Option<u64> {
+        match self {
+            Self::Windowed(p) => p.known_total_frames(),
+            Self::Wav(r) => r.known_total_frames(),
+        }
+    }
+
+    fn read_frames_into(
+        &mut self,
+        start_frame: i64,
+        frame_count: usize,
+        dst: &mut Vec<f32>,
+    ) -> Result<()> {
+        match self {
+            Self::Windowed(p) => p.read_frames_into(start_frame, frame_count, dst),
+            Self::Wav(r) => r.read_frames_into(start_frame, frame_count, dst),
+        }
+    }
+}
+
+/// Build the complete [`ParallelOpusTimelinePlan`] for a single track (supporting
+/// both 1-segment and multi-segment / Master-fill timelines), returning `Ok(None)`
+/// with a human-readable fallback reason if clean parallel split points cannot be
+/// guaranteed.
+#[allow(clippy::too_many_arguments)]
+fn build_parallel_opus_timeline_plan(
+    input: &ParallelOpusDonorInput,
+    map: &OffsetMap,
+    master_silences: &[SilenceInterval],
+    cfg: &SpliceConfig,
+    target_blocks: usize,
+    total_frames: u64,
+) -> Result<std::result::Result<ParallelOpusTimelinePlan, String>> {
+    let sr = f64::from(OPUS_PARALLEL_SAMPLE_RATE);
+    let track_id = input.donor_index();
+    let xfade_s = crossfade_s(cfg);
+    let xfade_n = (xfade_s * sr).round() as usize;
+    let silence_min_s = cfg.silence_min_ms as f32 / 1000.0;
+    let radius = f64::from(cfg.snap_radius_s);
+    let valid_lo_frame = (f64::from(map.valid_master_start_s) * sr).round() as i64;
+    let valid_hi_frame = if cfg.keep_tail {
+        total_frames as i64
+    } else {
+        (f64::from(map.valid_master_end_s) * sr).round() as i64
+    };
+
+    // Probe `pts_offset_frames` and approximate donor duration ONCE up front.
+    let (pts_offset_frames, donor_est_frames, donor_safe_end_frame) = match input {
+        ParallelOpusDonorInput::CachedMka(track) => {
+            let pts_off = probe_stream_pts_sample_offset(
+                &track.source_path,
+                track.stream_index,
+                track.sample_rate,
+            );
+            let dur_s = crate::ffprobe::probe_duration_s(&track.source_path)
+                .ok()
+                .flatten();
+            let est = dur_s
+                .filter(|&d| d.is_finite() && d > 0.0)
+                .map(|d| (d * sr).floor() as u64);
+            let safe_end = dur_s
+                .filter(|&d| d.is_finite() && d > 0.0)
+                .map(|d| ((d - 2.0).max(0.0) * sr).floor() as u64);
+            (pts_off, est, safe_end)
+        }
+        ParallelOpusDonorInput::ExtractedWav { wav_path, .. } => {
+            let info = crate::audio::wav::probe_frames(wav_path)?;
+            let safe_end = Some(info.frames.saturating_sub(2 * u64::from(OPUS_PARALLEL_SAMPLE_RATE)));
+            (0i64, Some(info.frames), safe_end)
+        }
+    };
+
+    let mut master_reader = match cfg.master_anchor_wav.as_deref() {
+        Some(path) => WavStreamReader::open(path).ok(),
+        None => None,
+    };
+
+    // Lazily open a planning donor reader only if boundary/onset/valley/RMS reads need it.
+    let mut planning_reader: Option<WorkerDonorReader> = None;
+    fn ensure_planning_reader<'a>(
+        slot: &'a mut Option<WorkerDonorReader>,
+        input: &ParallelOpusDonorInput,
+        pts_offset_frames: i64,
+    ) -> Result<&'a mut WorkerDonorReader> {
+        if slot.is_none() {
+            let r = match input {
+                ParallelOpusDonorInput::CachedMka(track) => {
+                    let spec = DonorPipeSpec {
+                        source_path: track.source_path.clone(),
+                        stream_index: track.stream_index,
+                        sample_rate: track.sample_rate,
+                        channels: track.channels,
+                        pcm_format: DubPcmFormat::S16Le,
+                        audio_filter: None,
+                        threads: Some(2),
+                    };
+                    let win = WindowedDonorPipe::spawn_at_frame(
+                        &spec,
+                        RESEEK_DONOR_WINDOW_BYTES,
+                        0,
+                        Some(pts_offset_frames),
+                    )?;
+                    WorkerDonorReader::Windowed(win)
+                }
+                ParallelOpusDonorInput::ExtractedWav { wav_path, .. } => {
+                    WorkerDonorReader::Wav(WavStreamReader::open(wav_path)?)
+                }
+            };
+            *slot = Some(r);
+        }
+        Ok(slot.as_mut().unwrap())
+    }
+
+    let mut segments = build_segments(map);
+    let mut effective_cuts_master_s: Vec<f64> = Vec::new();
+    let boundary_fades: Vec<BoundaryFade>;
+
+    if segments.len() >= 2 {
+        let master_decisions = master_snap_per_boundary(map, master_silences, radius);
+        log_master_snaps(map, &master_decisions);
+
+        let local_ranges = collect_dub_silence_ranges(
+            map,
+            &segments,
+            &master_decisions,
+            radius,
+            f64::from(silence_min_s),
+        );
+        let reader = ensure_planning_reader(&mut planning_reader, input, pts_offset_frames)?;
+        let dub_silences = if local_ranges.is_empty() {
+            Vec::new()
+        } else {
+            vad::detect_silence_in_ranges_from_source(
+                reader,
+                &local_ranges,
+                cfg.silence_db,
+                silence_min_s,
+            )?
+        };
+        let strategies = classify_strategies_for_dub(
+            map,
+            &segments,
+            &master_decisions,
+            master_silences,
+            &dub_silences,
+            reader,
+            master_reader.as_mut(),
+            cfg,
+            track_id,
+        )?;
+        effective_cuts_master_s.reserve(strategies.len());
+        for (i, strat) in strategies.iter().enumerate() {
+            let boundary_s = segments[i].master_end_s;
+            let delta_s = segments[i + 1].donor_offset_s - segments[i].donor_offset_s;
+            let eff_cut = match *strat {
+                SpliceStrategy::InMasterSilence { snap_master_s, .. }
+                | SpliceStrategy::InDubSilence { snap_master_s, .. } => snap_master_s,
+                SpliceStrategy::AtBoundary { .. } => boundary_s,
+            };
+            effective_cuts_master_s.push(eff_cut);
+            tracing::info!(
+                track = track_id,
+                boundary = i,
+                boundary_master_s = format!("{:.3}", boundary_s),
+                effective_cut_master_s = format!("{:.3}", eff_cut),
+                shift_s = format!("{:+.3}", eff_cut - boundary_s),
+                delta_s = format!("{:+.3}", delta_s),
+                strategy = format!("{:?}", strat),
+                "splice strategy (parallel Opus plan)"
+            );
+        }
+        boundary_fades = compute_boundary_fades(&segments, &strategies, reader, xfade_s, cfg)?;
+        apply_segment_geometry_with_fades(&mut segments, &strategies, &boundary_fades, xfade_s);
+    } else {
+        boundary_fades = Vec::new();
+    }
+
+    // Build exact integer-frame `SegFrames` identically to `render_and_fill_streaming_to_sink_with_fades_and_intro`.
+    let mut seg_frames: Vec<SegFrames> = Vec::with_capacity(segments.len());
+    for (idx, seg) in segments.iter().enumerate() {
+        let mut m_start = (seg.master_start_s * sr).round() as i64;
+        let m_end = (seg.master_end_s * sr).round() as i64;
+        if m_end <= m_start {
+            continue;
+        }
+        let mut donor_start = ((seg.master_start_s + seg.donor_offset_s) * sr).round() as i64;
+        let mut has_negative_lead_in = false;
+        if donor_start < 0 {
+            let shift = -donor_start;
+            m_start = m_start.saturating_add(shift);
+            donor_start = 0;
+            has_negative_lead_in = true;
+            if m_end <= m_start {
+                continue;
+            }
+        }
+        let (fade_in_frames, fade_in_hann) = if idx > 0 {
+            match boundary_fades.get(idx - 1) {
+                Some(bf) => ((bf.xfade_s * sr).round() as usize, bf.use_hann),
+                None => (xfade_n, false),
+            }
+        } else if has_negative_lead_in || donor_start > 0 {
+            let probe_frames = (0.020 * sr).ceil().max(1.0) as usize;
+            let reader = ensure_planning_reader(&mut planning_reader, input, pts_offset_frames)?;
+            let onset_db = measure_window_db_frames(reader, donor_start, probe_frames)?;
+            if onset_db > ADAPTIVE_NON_SILENT_SEAM_DB {
+                (xfade_n, true)
+            } else {
+                (0, false)
+            }
+        } else {
+            (0, false)
+        };
+        let (fade_out_frames, fade_out_hann) = if idx + 1 < segments.len() {
+            match boundary_fades.get(idx) {
+                Some(bf) => ((bf.xfade_s * sr).round() as usize, bf.use_hann),
+                None => (xfade_n, false),
+            }
+        } else {
+            (0, false)
+        };
+        seg_frames.push(SegFrames {
+            m_start,
+            m_end,
+            donor_start,
+            seg_len: (m_end - m_start) as usize,
+            fade_in_frames,
+            fade_out_frames,
+            fade_in_hann,
+            fade_out_hann,
+        });
+    }
+    if cfg.keep_tail {
+        if let Some(last) = seg_frames.last_mut() {
+            let master_end_frame = total_frames as i64;
+            if last.m_end < master_end_frame {
+                last.m_end = master_end_frame;
+                last.seg_len = (last.m_end - last.m_start) as usize;
+                last.fade_out_frames = 0;
+                last.fade_out_hann = false;
+            }
+        }
+    }
+
+    let mut recap_zones = detect_authorized_master_fill_zones(
+        &segments,
+        &seg_frames,
+        total_frames as usize,
+        valid_lo_frame,
+        valid_hi_frame,
+        map.donor_intro_end_master_s,
+        sr,
+        cfg,
+    );
+    if !recap_zones.is_empty() {
+        if let Some(ref source) = cfg.master_recap_source {
+            let reader = ensure_planning_reader(&mut planning_reader, input, pts_offset_frames)?;
+            let mut prev_zone_end = 0i64;
+            for z in &mut recap_zones {
+                let _ = refine_master_fill_zone_with_source(
+                    z,
+                    source,
+                    reader,
+                    &seg_frames,
+                    total_frames as usize,
+                    valid_lo_frame,
+                    valid_hi_frame,
+                    prev_zone_end,
+                    sr,
+                    cfg,
+                    track_id,
+                );
+                prev_zone_end = prev_zone_end.max(z.zone_end_frame());
+            }
+        }
+    }
+    let skip_smooth_boundaries: Vec<usize> = recap_zones
+        .iter()
+        .filter_map(|z| z.boundary_idx)
+        .collect();
+
+    let gap_descs = if cfg.smooth_gaps && segments.len() >= 2 {
+        let total_donor_for_gaps = donor_est_frames.unwrap_or(u64::MAX) as usize;
+        build_gap_descriptors(
+            &segments,
+            total_donor_for_gaps,
+            sr,
+            xfade_s,
+            cfg,
+            track_id,
+            &skip_smooth_boundaries,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let stable_spans = compute_stable_dub_spans(
+        &seg_frames,
+        &recap_zones,
+        &gap_descs,
+        valid_lo_frame,
+        valid_hi_frame,
+        total_frames,
+        donor_safe_end_frame,
+    );
+
+    // Check if any boundary will need RMS fallback before spawning a planning reader.
+    let silences_only = select_parallel_opus_split_points(
+        target_blocks,
+        total_frames,
+        &stable_spans,
+        master_silences,
+        None,
+    )?;
+    let chosen = match silences_only {
+        Some((k, cuts, reasons)) if reasons.iter().all(|&r| r == "silence") && k == target_blocks => {
+            Some((k, cuts, reasons))
+        }
+        _ => {
+            let reader = ensure_planning_reader(&mut planning_reader, input, pts_offset_frames)?;
+            select_parallel_opus_split_points(
+                target_blocks,
+                total_frames,
+                &stable_spans,
+                master_silences,
+                Some(reader),
+            )?
+        }
+    };
+
+    // Always close the planning reader before launching parallel workers so no
+    // extra FFmpeg decoder process lingers in RAM.
+    if let Some(reader) = planning_reader.take() {
+        let _ = reader.close(true);
+    }
+
+    let Some((_k_actual, split_packets, split_reasons)) = chosen else {
+        return Ok(Err(
+            "no clean stable split points found within ±45s windows".into(),
+        ));
+    };
+
+    let block_ranges = compute_parallel_opus_block_ranges(&split_packets, total_frames);
+    if let Err(reason) = verify_zones_isolated_in_blocks(&block_ranges, &recap_zones, &gap_descs) {
+        return Ok(Err(reason));
+    }
+
+    Ok(Ok(ParallelOpusTimelinePlan {
+        total_frames,
+        valid_lo_frame,
+        valid_hi_frame,
+        seg_frames,
+        recap_zones,
+        gap_descs,
+        effective_cuts_master_s,
+        xfade_n,
+        split_packets,
+        block_ranges,
+        split_reasons,
+        pts_offset_frames,
+    }))
+}
+
+/// Render an exact global Master frame sub-range `[range_start .. range_end)` of
+/// `plan` directly into `writer` with `-threads 1` decoding and zero PCM files on disk.
+#[allow(clippy::too_many_arguments)]
+fn render_parallel_opus_block_range<S: PcmBlockSink>(
+    input: &ParallelOpusDonorInput,
+    plan: &ParallelOpusTimelinePlan,
+    range_start: u64,
+    range_end: u64,
+    cfg: &SpliceConfig,
+    workspace: &Path,
+    mut writer: S,
+) -> Result<(f64, Vec<MasterFilledInterval>)> {
+    let sr = f64::from(OPUS_PARALLEL_SAMPLE_RATE);
+    let channels = input.channels() as usize;
+    let track_id = input.donor_index();
+    let range_start_i64 = range_start as i64;
+    let range_end_i64 = range_end as i64;
+
+    // Determine the exact donor frame needed at `range_start` so we spawn a single
+    // `-threads 1` decoder directly at the target frame with 500 ms warmup + pts_offset.
+    let initial_donor_frame: u64 = if range_start == 0 {
+        0
+    } else {
+        let mut found = 0u64;
+        for seg in &plan.seg_frames {
+            let eff_lo = seg.m_start.max(plan.valid_lo_frame);
+            let eff_hi = seg.m_end.min(plan.valid_hi_frame);
+            if eff_hi > eff_lo && range_start_i64 >= eff_lo && range_start_i64 < eff_hi {
+                let d = seg.donor_start + (range_start_i64 - seg.m_start);
+                found = d.max(0) as u64;
+                break;
+            }
+        }
+        found
+    };
+
+    let mut donor_reader = match input {
+        ParallelOpusDonorInput::CachedMka(track) => {
+            let spec = DonorPipeSpec {
+                source_path: track.source_path.clone(),
+                stream_index: track.stream_index,
+                sample_rate: track.sample_rate,
+                channels: track.channels,
+                pcm_format: DubPcmFormat::S16Le,
+                audio_filter: None,
+                threads: Some(1),
+            };
+            let win_bytes = if plan.seg_frames.len() <= 1 {
+                MIN_DONOR_WINDOW_BYTES
+            } else {
+                OPUS_PARALLEL_WORKER_WINDOW_BYTES
+            };
+            WorkerDonorReader::Windowed(WindowedDonorPipe::spawn_at_frame(
+                &spec,
+                win_bytes,
+                initial_donor_frame,
+                Some(plan.pts_offset_frames),
+            )?)
+        }
+        ParallelOpusDonorInput::ExtractedWav { wav_path, .. } => {
+            WorkerDonorReader::Wav(WavStreamReader::open(wav_path)?)
+        }
+    };
+
+    // Filter recap zones and gap descriptors strictly contained inside `[range_start .. range_end)`.
+    let mut recap_zones: Vec<MasterRecapZone> = plan
+        .recap_zones
+        .iter()
+        .copied()
+        .filter(|z| {
+            z.zone_start_frame() >= range_start_i64 && z.zone_end_frame() <= range_end_i64
+        })
+        .collect();
+    let mut gap_descs: Vec<GapDescriptor> = plan
+        .gap_descs
+        .iter()
+        .cloned()
+        .filter(|d| {
+            d.zone_start_frame >= range_start_i64
+                && d.zone_start_frame + d.zone_n as i64 <= range_end_i64
+        })
+        .collect();
+
+    let mut active_patches: Vec<GapPatch> = Vec::new();
+    let mut block_out: Vec<f32> = Vec::new();
+    let mut donor_buf: Vec<f32> = Vec::new();
+
+    let mut cur = range_start_i64;
+    let mut master_recap_filled_s = 0.0_f64;
+    let mut master_filled_intervals: Vec<MasterFilledInterval> = Vec::new();
+
+    let render_res: Result<()> = (|| {
+        while cur < range_end_i64 {
+            // 1. Authorized Master-fill zone (`recap` / `extra`) starting at `cur`.
+            if let Some(z_idx) = recap_zones
+                .iter()
+                .position(|z| !z.handled && cur == z.zone_start_frame())
+            {
+                recap_zones[z_idx].handled = true;
+                let zone = recap_zones[z_idx];
+                if let Some(ref source) = cfg.master_recap_source {
+                    if let Some(filled_s) = try_stream_master_recap_zone_with_threads(
+                        source,
+                        &zone,
+                        &mut donor_reader,
+                        &mut writer,
+                        &plan.seg_frames,
+                        sr,
+                        channels,
+                        track_id,
+                        Some(1),
+                    )? {
+                        master_recap_filled_s += filled_s;
+                        master_filled_intervals.push(zone.to_filled_interval(sr, filled_s));
+                        let end_f = zone.zone_end_frame();
+                        active_patches.retain(|p| p.zone_end_frame() > end_f);
+                        cur = end_f;
+                        continue;
+                    }
+                }
+            }
+
+            // 2. Fast contiguous span paths (pure silence or unity-gain raw s16le passthrough).
+            let has_patch_at_cursor = active_patches
+                .iter()
+                .any(|p| p.zone_start_frame <= cur && p.zone_end_frame() > cur)
+                || gap_descs
+                    .iter()
+                    .any(|d| !d.prepared && d.zone_start_frame <= cur);
+
+            let mut single_fade_in_rem: Option<usize> = None;
+
+            if !has_patch_at_cursor {
+                let next_patch_start = active_patches
+                    .iter()
+                    .map(|p| p.zone_start_frame)
+                    .chain(
+                        gap_descs
+                            .iter()
+                            .filter(|d| !d.prepared)
+                            .map(|d| d.zone_start_frame),
+                    )
+                    .chain(
+                        recap_zones
+                            .iter()
+                            .filter(|z| !z.handled)
+                            .map(|z| z.zone_start_frame()),
+                    )
+                    .filter(|&z| z > cur)
+                    .min();
+
+                let mut single_seg: Option<(usize, SegFrames)> = None;
+                let mut overlap_count = 0usize;
+                for (seg_idx, &seg) in plan.seg_frames.iter().enumerate() {
+                    let eff_lo = seg.m_start.max(plan.valid_lo_frame);
+                    let eff_hi = seg.m_end.min(plan.valid_hi_frame);
+                    if eff_hi <= eff_lo || cur < eff_lo || cur >= eff_hi {
+                        continue;
+                    }
+                    overlap_count += 1;
+                    if overlap_count == 1 {
+                        single_seg = Some((seg_idx, seg));
+                    } else {
+                        break;
+                    }
+                }
+
+                if overlap_count == 0 {
+                    let mut silence_end = range_end_i64;
+                    if let Some(z) = next_patch_start {
+                        silence_end = silence_end.min(z);
+                    }
+                    for &seg in &plan.seg_frames {
+                        let eff_lo = seg.m_start.max(plan.valid_lo_frame);
+                        let eff_hi = seg.m_end.min(plan.valid_hi_frame);
+                        if eff_hi > eff_lo && eff_lo > cur {
+                            silence_end = silence_end.min(eff_lo);
+                        }
+                    }
+                    if silence_end > cur {
+                        let span_len = (silence_end - cur) as usize;
+                        writer.write_silence_frames(span_len)?;
+                        active_patches.retain(|p| p.zone_end_frame() > silence_end);
+                        cur = silence_end;
+                        continue;
+                    }
+                } else if overlap_count == 1 {
+                    let (seg_idx, seg) = single_seg.unwrap();
+                    let first_i = (cur - seg.m_start) as usize;
+                    let in_fade_in = seg.fade_in_frames > 0 && first_i < seg.fade_in_frames;
+                    let fade_out_start_i =
+                        if seg.fade_out_frames > 0 && seg.seg_len > seg.fade_out_frames {
+                            seg.seg_len - seg.fade_out_frames
+                        } else {
+                            seg.seg_len
+                        };
+                    let in_fade_out = first_i >= fade_out_start_i;
+                    let src_start = seg.donor_start + first_i as i64;
+
+                    if in_fade_in && !in_fade_out {
+                        let fade_end = range_end_i64
+                            .min(plan.valid_hi_frame)
+                            .min(seg.m_end)
+                            .min(seg.m_start + seg.fade_in_frames as i64);
+                        if fade_end > cur {
+                            single_fade_in_rem = Some((fade_end - cur) as usize);
+                        }
+                    } else if !in_fade_in && !in_fade_out && src_start >= 0 {
+                        let eof_reached = donor_reader.eof_reached_at(src_start as u64);
+                        if !eof_reached {
+                            let mut raw_end = range_end_i64
+                                .min(plan.valid_hi_frame)
+                                .min(seg.m_end)
+                                .min(seg.m_start + fade_out_start_i as i64);
+                            if let Some(z) = next_patch_start {
+                                raw_end = raw_end.min(z);
+                            }
+                            for (other_idx, &other) in plan.seg_frames.iter().enumerate() {
+                                if other_idx == seg_idx {
+                                    continue;
+                                }
+                                let eff_lo = other.m_start.max(plan.valid_lo_frame);
+                                let eff_hi = other.m_end.min(plan.valid_hi_frame);
+                                if eff_hi > eff_lo && eff_lo > cur {
+                                    raw_end = raw_end.min(eff_lo);
+                                }
+                            }
+                            if raw_end > cur {
+                                let span_len = (raw_end - cur) as usize;
+                                // Advance retention floor conservatively: only retain what's needed
+                                // for upcoming gap descriptors/recap zones in this block.
+                                let retain_floor = compute_worker_safe_retain_frame(
+                                    &plan.seg_frames,
+                                    &gap_descs,
+                                    &recap_zones,
+                                    raw_end,
+                                    plan.valid_hi_frame,
+                                );
+                                let got = donor_reader.copy_raw_frames_to(
+                                    src_start as u64,
+                                    span_len,
+                                    retain_floor,
+                                    &mut writer,
+                                )?;
+                                if got > 0 {
+                                    let new_end = cur + got as i64;
+                                    active_patches.retain(|p| p.zone_end_frame() > new_end);
+                                    cur = new_end;
+                                    continue;
+                                }
+                            }
+                        } else if seg_idx + 1 == plan.seg_frames.len()
+                            && cfg.fill_recap_from_master
+                            && cfg.master_recap_source.is_some()
+                        {
+                            // Rule 3b (post-EOF tail inside final block).
+                            let mut tail_end =
+                                range_end_i64.min(plan.valid_hi_frame).min(seg.m_end);
+                            if let Some(z) = next_patch_start {
+                                tail_end = tail_end.min(z);
+                            }
+                            if tail_end > cur {
+                                if let Some(ref source) = cfg.master_recap_source {
+                                    if let Some(filled_s) =
+                                        try_stream_post_eof_master_tail_with_threads(
+                                            source,
+                                            cur,
+                                            tail_end,
+                                            donor_reader.sample_rate(),
+                                            channels,
+                                            cfg,
+                                            &mut writer,
+                                            track_id,
+                                            Some(1),
+                                        )?
+                                    {
+                                        master_recap_filled_s += filled_s;
+                                        master_filled_intervals.push(MasterFilledInterval {
+                                            kind: "tail".to_string(),
+                                            start_s: cur as f64 / sr,
+                                            end_s: tail_end as f64 / sr,
+                                            duration_s: filled_s,
+                                        });
+                                        active_patches.retain(|p| p.zone_end_frame() > tail_end);
+                                        cur = tail_end;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. General `f32` block path (fades, segment crossfade overlaps, or `--smooth-gaps`).
+            let mut block_len = STREAM_BLOCK_FRAMES.min((range_end_i64 - cur) as usize);
+            if let Some(fade_rem) = single_fade_in_rem {
+                block_len = block_len.min(fade_rem);
+            }
+            if let Some(z_start) = recap_zones
+                .iter()
+                .filter(|z| !z.handled && z.zone_start_frame() > cur)
+                .map(|z| z.zone_start_frame())
+                .min()
+            {
+                block_len = block_len.min((z_start - cur) as usize);
+            }
+            let block_end = cur + block_len as i64;
+
+            for desc in &mut gap_descs {
+                if !desc.prepared && desc.zone_start_frame < block_end {
+                    desc.prepared = true;
+                    if let Some(patch) = prepare_gap_patch(
+                        desc,
+                        &mut donor_reader,
+                        plan.xfade_n,
+                        cfg,
+                        workspace,
+                        track_id,
+                    )? {
+                        if patch.zone_end_frame() > cur {
+                            active_patches.push(patch);
+                        }
+                    }
+                }
+            }
+            if active_patches.len() > 1 {
+                active_patches.sort_by_key(|p| p.boundary_idx);
+            }
+
+            let block_samples = block_len * channels;
+            block_out.resize(block_samples, 0.0_f32);
+            block_out.fill(0.0_f32);
+
+            for &seg in &plan.seg_frames {
+                if seg.m_end <= cur || seg.m_start >= block_end {
+                    continue;
+                }
+                let ov_lo = seg.m_start.max(cur).max(plan.valid_lo_frame);
+                let ov_hi = seg.m_end.min(block_end).min(plan.valid_hi_frame);
+                if ov_hi <= ov_lo {
+                    continue;
+                }
+
+                let count = (ov_hi - ov_lo) as usize;
+                let first_i = (ov_lo - seg.m_start) as usize;
+                let src_start = seg.donor_start + first_i as i64;
+                donor_reader.read_frames_into(src_start, count, &mut donor_buf)?;
+
+                let block_offset = (ov_lo - cur) as usize;
+                let has_fade_in = seg.fade_in_frames > 0 && first_i < seg.fade_in_frames;
+                let has_fade_out = seg.fade_out_frames > 0
+                    && seg.seg_len > seg.fade_out_frames
+                    && first_i + count > seg.seg_len - seg.fade_out_frames;
+
+                if !has_fade_in && !has_fade_out {
+                    let dst_slice =
+                        &mut block_out[block_offset * channels..(block_offset + count) * channels];
+                    let src_slice = &donor_buf[..count * channels];
+                    for (d, &s) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                        *d += s;
+                    }
+                } else {
+                    for k in 0..count {
+                        let i = first_i + k;
+                        let mut gain = 1.0_f32;
+                        if seg.fade_in_frames > 0 && i < seg.fade_in_frames {
+                            let t = (i as f32 + 0.5) / seg.fade_in_frames as f32;
+                            let g = if seg.fade_in_hann {
+                                0.5 * (1.0 - (t * std::f32::consts::PI).cos())
+                            } else {
+                                (t * std::f32::consts::FRAC_PI_2).sin()
+                            };
+                            gain *= g;
+                        }
+                        if seg.fade_out_frames > 0
+                            && seg.seg_len > seg.fade_out_frames
+                            && i >= seg.seg_len - seg.fade_out_frames
+                        {
+                            let pos = seg.seg_len - 1 - i;
+                            let t = (pos as f32 + 0.5) / seg.fade_out_frames as f32;
+                            let g = if seg.fade_out_hann {
+                                0.5 * (1.0 - (t * std::f32::consts::PI).cos())
+                            } else {
+                                (t * std::f32::consts::FRAC_PI_2).sin()
+                            };
+                            gain *= g;
+                        }
+                        let dst_base = (block_offset + k) * channels;
+                        let src_base = k * channels;
+                        for c in 0..channels {
+                            block_out[dst_base + c] += donor_buf[src_base + c] * gain;
+                        }
+                    }
+                }
+            }
+
+            for patch in &active_patches {
+                patch.apply_to_block(cur, block_end, channels, &mut block_out);
+            }
+            active_patches.retain(|p| p.zone_end_frame() > block_end);
+
+            writer.write_samples(&block_out)?;
+            cur = block_end;
+            let retain_floor = compute_worker_safe_retain_frame(
+                &plan.seg_frames,
+                &gap_descs,
+                &recap_zones,
+                cur,
+                plan.valid_hi_frame,
+            );
+            donor_reader.set_min_retain_frame(retain_floor);
+        }
+        writer.finalize()?;
+        Ok(())
+    })();
+
+    match render_res {
+        Ok(()) => {
+            let _ = donor_reader.close(true);
+            Ok((master_recap_filled_s, master_filled_intervals))
+        }
+        Err(e) => {
+            let _ = donor_reader.close(true);
+            Err(e)
+        }
+    }
+}
+
+fn compute_worker_safe_retain_frame(
+    seg_frames: &[SegFrames],
+    gap_descs: &[GapDescriptor],
+    recap_zones: &[MasterRecapZone],
+    cursor_m_frame: i64,
+    valid_hi_frame: i64,
+) -> u64 {
+    let mut min_frame: Option<u64> = None;
+    let mut consider = |f: i64| {
+        let u = f.max(0) as u64;
+        min_frame = Some(match min_frame {
+            Some(cur) => cur.min(u),
+            None => u,
+        });
+    };
+
+    for &sf in seg_frames {
+        let eff_hi = sf.m_end.min(valid_hi_frame);
+        if eff_hi <= cursor_m_frame {
+            continue;
+        }
+        let eff_m = cursor_m_frame.max(sf.m_start);
+        consider(sf.donor_start + (eff_m - sf.m_start));
+    }
+    for d in gap_descs {
+        if !d.prepared {
+            consider(d.pre_donor_lo as i64);
+            consider(d.post_donor_lo as i64);
+        }
+    }
+    for z in recap_zones {
+        if !z.handled {
+            if z.left_cf_frames > 0 {
+                if let Some(left_idx) = z.left_seg_idx {
+                    if let Some(&left_seg) = seg_frames.get(left_idx) {
+                        consider(
+                            left_seg.donor_start + (z.zone_start_frame() - left_seg.m_start),
+                        );
+                    }
+                }
+            }
+            if z.right_cf_frames > 0 {
+                if let Some(right_idx) = z.right_seg_idx {
+                    if let Some(&right_seg) = seg_frames.get(right_idx) {
+                        consider(right_seg.donor_start + (z.gap_end_frame - right_seg.m_start));
+                    }
+                }
+            }
+        }
+    }
+    min_frame.unwrap_or(u64::MAX)
+}
+
+/// Run the full parallel block-wise `libopus` encode + RFC 7845 Ogg Opus stitch
+/// stage for `[6-7/7]`, writing `<workspace>/dub_stitched_<track>.opus` with zero
+/// raw PCM files on disk, `K` concurrent Rust worker threads (`-threads 1` on both
+/// decoder and `libopus` encoder), and atomic `0%..82%` monotonic progress.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_dub_parallel_opus_stitched(
+    input: &ParallelOpusDonorInput,
+    map: &OffsetMap,
+    master_silences: &[SilenceInterval],
+    workspace: &Path,
+    cfg: &SpliceConfig,
+    bitrate_kbps: Option<u32>,
+    opus_complexity: u8,
+    target_blocks: usize,
+    total_frames: u64,
+    progress: &ParallelOpusProgress<'_>,
+) -> Result<ParallelOpusOutcome> {
+    if cfg.crossfade_ms != clamp_crossfade_ms(cfg) {
+        tracing::warn!(
+            requested = cfg.crossfade_ms,
+            applied = clamp_crossfade_ms(cfg),
+            "crossfade_ms clamped to allowed range [1, 50]"
+        );
+    }
+
+    let plan = match build_parallel_opus_timeline_plan(
+        input,
+        map,
+        master_silences,
+        cfg,
+        target_blocks,
+        total_frames,
+    )? {
+        Ok(p) => p,
+        Err(reason) => return Ok(ParallelOpusOutcome::Fallback { reason }),
+    };
+
+    let k_blocks = plan.block_ranges.len();
+    let track_id = input.donor_index();
+    let channels = input.channels();
+    let sample_rate = input.sample_rate();
+
+    let chunk_paths: Vec<PathBuf> = (0..k_blocks)
+        .map(|k| workspace.join(format!("opus_chunk_{track_id}_{k}.opus")))
+        .collect();
+    let stitched_path = workspace.join(format!("dub_stitched_{track_id}.opus"));
+
+    // RAII guard: remove chunk files on early error/panic.
+    struct ChunkCleanupGuard<'a>(&'a [PathBuf]);
+    impl Drop for ChunkCleanupGuard<'_> {
+        fn drop(&mut self) {
+            for p in self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let _chunk_cleanup = ChunkCleanupGuard(&chunk_paths);
+
+    let split_s_summary: Vec<String> = plan
+        .split_packets
+        .iter()
+        .zip(plan.split_reasons.iter())
+        .map(|(&p, &why)| {
+            format!(
+                "{:.2}s(p={p},{why})",
+                (p * OPUS_PARALLEL_FRAME_SAMPLES) as f64 / f64::from(OPUS_PARALLEL_SAMPLE_RATE)
+            )
+        })
+        .collect();
+    tracing::info!(
+        track = track_id,
+        blocks = k_blocks,
+        channels,
+        sample_rate,
+        total_frames,
+        pts_offset_frames = plan.pts_offset_frames,
+        splits = %split_s_summary.join(", "),
+        "starting parallel block-wise libopus [6-7/7] encode"
+    );
+
+    let total_worker_frames: u64 = plan
+        .block_ranges
+        .iter()
+        .map(|&(s, e)| e.saturating_sub(s))
+        .sum();
+    progress.set_total_worker_frames(total_worker_frames);
+
+    // Spawn `K` parallel worker threads (1 decoder `-threads 1` + 1 libopus `-threads 1` per block).
+    let worker_results: Vec<Result<(f64, Vec<MasterFilledInterval>)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..k_blocks)
+            .map(|k| {
+                let (b_start, b_end) = plan.block_ranges[k];
+                let chunk_path = &chunk_paths[k];
+                let plan_ref = &plan;
+                scope.spawn(move || -> Result<(f64, Vec<MasterFilledInterval>)> {
+                    let encoder = PipeAudioEncoder::spawn_opus_chunk(
+                        sample_rate,
+                        channels,
+                        bitrate_kbps,
+                        opus_complexity,
+                        chunk_path,
+                    )?;
+                    let sink = ParallelChunkProgressSink {
+                        inner: encoder,
+                        channels: channels as usize,
+                        progress,
+                    };
+                    render_parallel_opus_block_range(
+                        input,
+                        plan_ref,
+                        b_start,
+                        b_end,
+                        cfg,
+                        workspace,
+                        sink,
+                    )
+                })
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(k, h)| {
+                h.join().unwrap_or_else(|_| {
+                    Err(DubsyncError::FfmpegFailed {
+                        stderr: format!("parallel Opus worker thread #{k} panicked"),
+                    })
+                })
+            })
+            .collect()
+    });
+
+    let mut total_recap_filled_s = 0.0_f64;
+    let mut all_filled_intervals: Vec<MasterFilledInterval> = Vec::new();
+    for res in worker_results {
+        let (filled_s, intervals) = res?;
+        total_recap_filled_s += filled_s;
+        all_filled_intervals.extend(intervals);
+    }
+
+    // Stitch the `K` Ogg Opus chunks into `dub_stitched_<track>.opus` and immediately
+    // delete each chunk file.
+    let stitch_stats = ogg_opus::stitch_opus_chunks(
+        &chunk_paths,
+        &plan.split_packets,
+        OPUS_PARALLEL_PREROLL_PACKETS,
+        plan.total_frames,
+        &stitched_path,
+    )?;
+
+    tracing::info!(
+        track = track_id,
+        blocks = k_blocks,
+        pre_skip = stitch_stats.pre_skip,
+        kept_packets = stitch_stats.kept_packets,
+        cum_audio_samples = stitch_stats.cum_audio_samples,
+        final_granule = stitch_stats.final_granule,
+        stitched = %stitched_path.display(),
+        "stitched parallel Ogg Opus chunks cleanly"
+    );
+
+    Ok(ParallelOpusOutcome::Stitched {
+        stitched_opus_path: stitched_path,
+        synced_meta: SyncedDub {
+            donor_index: track_id,
+            wav: PathBuf::new(),
+            pre_encoded: true,
+            effective_cuts_master_s: plan.effective_cuts_master_s,
+            master_recap_filled_s: total_recap_filled_s,
+            master_filled_intervals: all_filled_intervals,
+        },
+        blocks_used: k_blocks,
+        stitch_stats,
+    })
 }
 
 #[cfg(test)]
@@ -13691,5 +15567,512 @@ mod tests {
             "equal-power 200ms crossfade must preserve center RMS (got {mid_rms:.5}, expected {expected_rms:.5}, ratio {:.3})",
             mid_rms / expected_rms
         );
+    }
+
+    #[test]
+    fn parallel_opus_eligibility_sizing_and_block_ranges() {
+        // 1. Ineligible cases: fps_filter, duration < 120s, non-Opus codec, --no-fused-mux, non-48kHz.
+        assert!(matches!(
+            check_parallel_opus_eligibility(DubCodec::Opus, 48_000, false, Some("atempo=1.0416"), 300.0, 8),
+            ParallelOpusEligibility::Ineligible { .. }
+        ));
+        assert!(matches!(
+            check_parallel_opus_eligibility(DubCodec::Opus, 48_000, false, None, 119.9, 8),
+            ParallelOpusEligibility::Ineligible { .. }
+        ));
+        for codec in [DubCodec::Eac3, DubCodec::Ac3, DubCodec::Aac, DubCodec::Flac] {
+            assert!(matches!(
+                check_parallel_opus_eligibility(codec, 48_000, false, None, 300.0, 8),
+                ParallelOpusEligibility::Ineligible { .. }
+            ));
+        }
+        assert!(matches!(
+            check_parallel_opus_eligibility(DubCodec::Opus, 48_000, true, None, 300.0, 8),
+            ParallelOpusEligibility::Ineligible { .. }
+        ));
+        assert!(matches!(
+            check_parallel_opus_eligibility(DubCodec::Opus, 44_100, false, None, 300.0, 8),
+            ParallelOpusEligibility::Ineligible { .. }
+        ));
+
+        // 2. Worker count sizing `K = clamp(avail / 2, 2, 4)`, capped at 3 for 120..240s.
+        assert_eq!(
+            check_parallel_opus_eligibility(DubCodec::Opus, 48_000, false, None, 120.0, 8),
+            ParallelOpusEligibility::Eligible {
+                target_blocks: 3,
+                total_frames: 5_760_000,
+            }
+        );
+        assert_eq!(
+            check_parallel_opus_eligibility(DubCodec::Opus, 48_000, false, None, 239.0, 8),
+            ParallelOpusEligibility::Eligible {
+                target_blocks: 3,
+                total_frames: 239 * 48_000,
+            }
+        );
+        assert_eq!(
+            check_parallel_opus_eligibility(DubCodec::Opus, 48_000, false, None, 240.0, 8),
+            ParallelOpusEligibility::Eligible {
+                target_blocks: 4,
+                total_frames: 11_520_000,
+            }
+        );
+        assert_eq!(choose_parallel_opus_blocks(2, 15_000_000), 2);
+        assert_eq!(choose_parallel_opus_blocks(4, 15_000_000), 2);
+        assert_eq!(choose_parallel_opus_blocks(6, 15_000_000), 3);
+        assert_eq!(choose_parallel_opus_blocks(8, 15_000_000), 4);
+        assert_eq!(choose_parallel_opus_blocks(16, 15_000_000), 4);
+
+        // 3. Exact block frame windows with W = 10 preroll and +1 lookahead packet.
+        let n_total = 11_520_123u64;
+        let splits = [3000u64, 6000, 9000];
+        let ranges = compute_parallel_opus_block_ranges(&splits, n_total);
+        assert_eq!(
+            ranges,
+            vec![
+                (0, 960 * 3001),
+                (960 * 2990, 960 * 6001),
+                (960 * 5990, 960 * 9001),
+                (960 * 8990, n_total),
+            ]
+        );
+    }
+
+    #[test]
+    fn parallel_opus_e2e_4blocks_vs_single_stream_stereo_and_51_side() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        if crate::binpath::ffmpeg_command()
+            .arg("-version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        // ~240.00256 s (non-960-multiple N_total, f32-exact with OffsetMap.master_duration_s)
+        // triggers K = 4 AND proves exact EOF DiscardPadding / granule_position = pre_skip + N_total!
+        let dur_s_f32: f32 = 240.00256_f32;
+        let dur_s: f64 = f64::from(dur_s_f32);
+        let n_total: u64 = (dur_s * sr as f64).round() as u64;
+        assert_ne!(n_total % 960, 0, "n_total should be non-960-multiple to test EOF DiscardPadding");
+        // Place clean 1.0 s silence intervals centered at 60 s, 120 s, 180 s (ideal K=4 cuts).
+        let silence_windows_s: [(f64, f64); 3] = [
+            (59.5, 60.5),
+            (119.5, 120.5),
+            (179.5, 180.5),
+        ];
+        let master_silences: Vec<SilenceInterval> = silence_windows_s
+            .iter()
+            .map(|&(s, e)| SilenceInterval {
+                start_s: s as f32,
+                end_s: e as f32,
+            })
+            .collect();
+
+        // Build a tiny 241 s 1fps black video master MKV (~60 KiB) once for both tests.
+        let master_mkv = dir.path().join("master_240s.mkv");
+        let st_master = crate::binpath::ffmpeg_command()
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:r=1:d=241",
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "31",
+                "-f",
+                "matroska",
+            ])
+            .arg(&master_mkv)
+            .status()
+            .expect("create tiny master mkv");
+        assert!(st_master.success());
+
+        // Helper: stream synthetic speech/FM-chirp + silence intervals directly into a donor `.mka`.
+        let generate_donor_mka = |mka_path: &Path, channels: u16, layout: &str, codec_args: &[&str]| {
+            let mut child = crate::binpath::ffmpeg_command()
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "s16le",
+                    "-ar",
+                    "48000",
+                    "-ch_layout",
+                    layout,
+                    "-i",
+                    "pipe:0",
+                ])
+                .args(codec_args)
+                .args(["-f", "matroska"])
+                .arg(mka_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn donor mka writer");
+            let mut stdin = std::io::BufWriter::with_capacity(256 * 1024, child.stdin.take().unwrap());
+            let ch = channels as usize;
+            let chunk_frames = 8192usize;
+            let mut raw = vec![0u8; chunk_frames * ch * 2];
+            let mut frame: u64 = 0;
+            while frame < n_total {
+                let take = (n_total - frame).min(chunk_frames as u64) as usize;
+                let mut pos = 0usize;
+                for i in 0..take {
+                    let g = frame + i as u64;
+                    let t = g as f64 / sr as f64;
+                    // Smooth fade into/out of each 1.0 s silence window so edges don't click.
+                    let mut env = 1.0_f64;
+                    for &(s0, s1) in &silence_windows_s {
+                        if t >= s0 && t <= s1 {
+                            env = 0.0;
+                            break;
+                        } else if t > s0 - 0.05 && t < s0 {
+                            env = (s0 - t) / 0.05;
+                        } else if t > s1 && t < s1 + 0.05 {
+                            env = (t - s1) / 0.05;
+                        }
+                    }
+                    // Non-periodic FM speech-like chirp: sharp autocorrelation peak at lag 0.
+                    let fm = 260.0 * t + 45.0 * (2.0 * std::f64::consts::PI * 1.7 * t).sin()
+                        + 18.0 * (2.0 * std::f64::consts::PI * 0.37 * t).cos();
+                    for c in 0..ch {
+                        let val = if env == 0.0 {
+                            0.0
+                        } else {
+                            let c_mult = 1.0 + 0.13 * (c as f64);
+                            let sig = 0.35 * (2.0 * std::f64::consts::PI * fm * c_mult).sin()
+                                + 0.18 * (2.0 * std::f64::consts::PI * (fm * 2.31 + 70.0 * t)).cos();
+                            sig * env
+                        };
+                        let sample_i16 = (val.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                        let b = sample_i16.to_le_bytes();
+                        raw[pos] = b[0];
+                        raw[pos + 1] = b[1];
+                        pos += 2;
+                    }
+                }
+                stdin.write_all(&raw[..pos]).expect("write donor pcm");
+                frame += take as u64;
+            }
+            drop(stdin);
+            let out = child.wait_with_output().expect("wait donor mka");
+            assert!(
+                out.status.success(),
+                "donor mka encode failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // Helper: decode MKV audio track 0 to raw s16le mono-averaged f32 + exact total frames + peak in windows.
+        let decode_mkv_audio_stats = |mkv_path: &Path, expected_ch: usize| -> (u64, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+            let mut child = crate::binpath::ffmpeg_command()
+                .args([
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                ])
+                .arg(mkv_path)
+                .args(["-map", "0:a:0", "-f", "s16le", "pipe:1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn mkv decode");
+            let mut stdout = std::io::BufReader::with_capacity(256 * 1024, child.stdout.take().unwrap());
+            let frame_bytes = expected_ch * 2;
+            let mut buf = vec![0u8; 64 * 1024 - (64 * 1024 % frame_bytes)];
+            let mut carry = 0usize;
+            let mut total_frames = 0u64;
+
+            // Capture 1-second mono slices at start (5s), mid1 (90s), mid2 (150s), end (234s)
+            // plus max abs amplitude in ±50 ms around the 3 silence cut junctions (60s, 120s, 180s).
+            let mut start_win = Vec::with_capacity(48_000);
+            let mut mid1_win = Vec::with_capacity(48_000);
+            let mut mid2_win = Vec::with_capacity(48_000);
+            let mut end_win = Vec::with_capacity(48_000);
+            let mut junction_peaks = vec![0.0_f32; 3];
+            let junction_centers: [u64; 3] = [60 * 48_000, 120 * 48_000, 180 * 48_000];
+            let junction_half: u64 = 2400; // ±50 ms
+
+            loop {
+                let n = std::io::Read::read(&mut stdout, &mut buf[carry..]).expect("read pcm");
+                if n == 0 {
+                    break;
+                }
+                let avail = carry + n;
+                let usable = avail - (avail % frame_bytes);
+                for f_bytes in buf[..usable].chunks_exact(frame_bytes) {
+                    let f_idx = total_frames;
+                    let mut mono = 0.0_f32;
+                    let mut max_abs = 0.0_f32;
+                    for c_bytes in f_bytes.chunks_exact(2) {
+                        let s = i16::from_le_bytes([c_bytes[0], c_bytes[1]]) as f32 * S16_TO_F32_SCALE;
+                        mono += s;
+                        let a = s.abs();
+                        if a > max_abs {
+                            max_abs = a;
+                        }
+                    }
+                    mono /= expected_ch as f32;
+
+                    if (5 * 48_000..6 * 48_000).contains(&f_idx) {
+                        start_win.push(mono);
+                    } else if (90 * 48_000..91 * 48_000).contains(&f_idx) {
+                        mid1_win.push(mono);
+                    } else if (150 * 48_000..151 * 48_000).contains(&f_idx) {
+                        mid2_win.push(mono);
+                    } else if (234 * 48_000..235 * 48_000).contains(&f_idx) {
+                        end_win.push(mono);
+                    }
+                    for (j, &center) in junction_centers.iter().enumerate() {
+                        if f_idx >= center - junction_half && f_idx <= center + junction_half {
+                            if max_abs > junction_peaks[j] {
+                                junction_peaks[j] = max_abs;
+                            }
+                        }
+                    }
+                    total_frames += 1;
+                }
+                carry = avail - usable;
+                if carry > 0 {
+                    buf.copy_within(usable..avail, 0);
+                }
+            }
+            assert_eq!(carry, 0, "decoded PCM byte stream must be frame-aligned");
+            let st = child.wait().expect("wait decode");
+            assert!(st.success());
+            (total_frames, start_win, mid1_win, mid2_win, end_win, junction_peaks)
+        };
+
+        let xcorr_best_lag = |a: &[f32], b: &[f32]| -> (isize, f64) {
+            assert_eq!(a.len(), b.len());
+            let margin = 64usize;
+            let len = a.len() - 2 * margin;
+            let mut best_lag = 0isize;
+            let mut best_corr = f64::NEG_INFINITY;
+            for lag in -(margin as isize)..=(margin as isize) {
+                let mut dot = 0.0_f64;
+                let mut na = 0.0_f64;
+                let mut nb = 0.0_f64;
+                for i in 0..len {
+                    let av = a[margin + i] as f64;
+                    let bv = b[(margin as isize + i as isize + lag) as usize] as f64;
+                    dot += av * bv;
+                    na += av * av;
+                    nb += bv * bv;
+                }
+                let corr = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+                if corr > best_corr {
+                    best_corr = corr;
+                    best_lag = lag;
+                }
+            }
+            (best_lag, best_corr)
+        };
+
+        let map = OffsetMap {
+            segments: vec![Segment {
+                master_start_s: 0.0,
+                master_end_s: dur_s as f32,
+                donor_offset_s: 0.0,
+            }],
+            master_duration_s: dur_s as f32,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: dur_s as f32,
+            anchor_count: 100,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            donor_intro_end_master_s: None,
+            boundary_guards: Vec::new(),
+        };
+
+        let test_cases: [(&str, u16, &str, Vec<&str>, u32); 2] = [
+            ("stereo", 2, "stereo", vec!["-c:a", "aac", "-b:a", "128k"], 128),
+            ("surround51", 6, "5.1(side)", vec!["-c:a", "eac3", "-b:a", "256k"], 256),
+        ];
+
+        for (label, channels, input_layout, donor_enc_args, opus_kbps) in test_cases {
+            let donor_mka = dir.path().join(format!("donor_{label}.mka"));
+            generate_donor_mka(&donor_mka, channels, input_layout, &donor_enc_args);
+
+            let splice_cfg = SpliceConfig {
+                silence_db: -45.0,
+                silence_min_ms: 200,
+                snap_radius_s: 30.0,
+                crossfade_ms: 10,
+                smooth_gaps: false,
+                fill_recap_from_master: false,
+                master_recap_source: None,
+                gap_fill_margin_s: 1.0,
+                speech_db: -25.0,
+                gap_fill_max_ratio: 1.2,
+                gap_fill_silence_fade_ms: 100,
+                keep_tail: true,
+                master_anchor_wav: None,
+                master_anchor_windows: Vec::new(),
+                direct_encode: Some(DirectEncodeConfig {
+                    codec: DubCodec::Opus,
+                    bitrate_override_kbps: Some(opus_kbps),
+                    opus_complexity: 0,
+                    audio_filter: None,
+                }),
+            };
+
+            let track = DirectPipeDubTrack {
+                donor_index: 1,
+                source_path: donor_mka.clone(),
+                stream_index: 0,
+                sample_rate: sr,
+                channels,
+                remove_source_after: false,
+            };
+
+            // 1. Single-stream fused libopus reference MKV.
+            let single_mkv = dir.path().join(format!("single_{label}.mkv"));
+            let single_cfg = crate::ffmpeg::FusedMuxConfig {
+                master_file: master_mkv.clone(),
+                master_anchor_track: None,
+                master_anchor_lang: None,
+                donor_index: 1,
+                dub_language: Some("por".into()),
+                dub_title: Some(format!("Single {label}")),
+                output_file: single_mkv.clone(),
+                dub_codec: DubCodec::Opus,
+                bitrate_kbps: Some(opus_kbps),
+                opus_complexity: 0,
+                audio_filter: None,
+                keep_master_subs: false,
+                donor_synced_subs: Vec::new(),
+            };
+            let single_enc =
+                crate::ffmpeg::PipeFusedMuxEncoder::spawn(&single_cfg, sr, channels).unwrap();
+            apply_to_dub_direct_pipe_to_sink(
+                &track,
+                &map,
+                &splice_cfg,
+                DubPcmFormat::S16Le,
+                None,
+                false,
+                Some(2),
+                single_enc,
+            )
+            .expect("single-stream fused encode");
+
+            // 2. Parallel 4-block libopus + Ogg Opus stitch + MKV remux.
+            let parallel_mkv = dir.path().join(format!("parallel_{label}.mkv"));
+            let parallel_cfg = crate::ffmpeg::FusedMuxConfig {
+                output_file: parallel_mkv.clone(),
+                dub_title: Some(format!("Parallel {label}")),
+                ..single_cfg
+            };
+            let progress = ParallelOpusProgress::new(n_total, &NullReporter);
+            let outcome = encode_dub_parallel_opus_stitched(
+                &ParallelOpusDonorInput::CachedMka(track),
+                &map,
+                &master_silences,
+                dir.path(),
+                &splice_cfg,
+                Some(opus_kbps),
+                0,
+                4,
+                n_total,
+                &progress,
+            )
+            .expect("parallel opus encode");
+
+            let (stitched_path, blocks_used) = match outcome {
+                ParallelOpusOutcome::Stitched {
+                    stitched_opus_path,
+                    blocks_used,
+                    ..
+                } => (stitched_opus_path, blocks_used),
+                ParallelOpusOutcome::Fallback { reason } => {
+                    panic!("{label}: unexpected fallback from parallel Opus: {reason}");
+                }
+            };
+            assert_eq!(blocks_used, 4, "{label}: expected 4 parallel Opus blocks");
+            // Verify all chunk files were deleted immediately after stitching.
+            for k in 0..4 {
+                assert!(
+                    !dir.path().join(format!("opus_chunk_1_{k}.opus")).exists(),
+                    "{label}: opus_chunk_1_{k}.opus should be deleted after stitch"
+                );
+            }
+
+            crate::ffmpeg::remux_fused_preencoded_dub(
+                &parallel_cfg,
+                &stitched_path,
+                Some(dur_s),
+                &|f| progress.update_remux_fraction(f),
+            )
+            .expect("remux parallel stitched opus");
+            let _ = std::fs::remove_file(&stitched_path);
+
+            // 3. Validate ffprobe stream metadata (`codec_name=opus`, `channels=2` / `channels=6`).
+            let streams = crate::ffprobe::list_audio_streams(&parallel_mkv).unwrap();
+            assert_eq!(streams.len(), 1);
+            assert_eq!(streams[0].codec_name, "opus", "{label}: codec_name must be opus");
+            assert_eq!(
+                streams[0].channels,
+                u32::from(channels),
+                "{label}: channels must be preserved"
+            );
+
+            // 4. Decode both MKVs to PCM and validate exact frame count, 0-sample lag, and clean junctions.
+            let (s_frames, s_start, s_mid1, s_mid2, s_end, _) =
+                decode_mkv_audio_stats(&single_mkv, channels as usize);
+            let (p_frames, p_start, p_mid1, p_mid2, p_end, p_peaks) =
+                decode_mkv_audio_stats(&parallel_mkv, channels as usize);
+
+            assert_eq!(
+                p_frames, n_total,
+                "{label}: parallel MKV decoded frames ({p_frames}) must match N_total ({n_total}) with 0 sample diff"
+            );
+            assert_eq!(
+                s_frames, n_total,
+                "{label}: single MKV decoded frames ({s_frames}) must match N_total ({n_total})"
+            );
+
+            for (pos_label, a, b) in [
+                ("start (5s)", &p_start, &s_start),
+                ("mid1 (90s)", &p_mid1, &s_mid1),
+                ("mid2 (150s)", &p_mid2, &s_mid2),
+                ("end (234s)", &p_end, &s_end),
+            ] {
+                let (lag, corr) = xcorr_best_lag(a, b);
+                assert_eq!(
+                    lag, 0,
+                    "{label} {pos_label}: expected 0-sample lag (0.000 ms drift), got lag={lag} (corr={corr:.4})"
+                );
+                assert!(
+                    corr > 0.95,
+                    "{label} {pos_label}: expected high waveform correlation (>0.95), got {corr:.4}"
+                );
+            }
+
+            for (j, &peak) in p_peaks.iter().enumerate() {
+                assert!(
+                    peak < 0.002,
+                    "{label}: spurious click/spike detected at silence junction #{j}: peak={peak:.6}"
+                );
+            }
+        }
     }
 }

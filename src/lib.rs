@@ -1146,7 +1146,9 @@ fn build_fused_mux_config(
 }
 
 /// Run the single-pass fused `[6-7/7]` splice + encode + MKV mux stage for a
-/// single dub track without producing any intermediate encoded audio file.
+/// single dub track. Automatically uses parallel block-wise `libopus` encoding
+/// + RFC 7845 Ogg Opus stitching + stream-copy Matroska remux when eligible,
+/// falling back transparently to the single-stream PCM pipe muxer otherwise.
 #[allow(clippy::too_many_arguments)]
 fn run_fused_splice_and_remux(
     cfg: &RunConfig,
@@ -1167,6 +1169,147 @@ fn run_fused_splice_and_remux(
         .threads
         .map(|n| (n as u32).clamp(1, 4))
         .or(Some(2));
+
+    // Resolve single dub descriptor once so both parallel Opus and single-stream
+    // fallback share the exact same metadata and cleanup behaviour.
+    let (donor_input, sample_rate, channels, donor_index, mka_to_remove) = match dubs {
+        PreparedDubs::CachedMka(cached) => {
+            let c = &cached[0];
+            let track = sync::DirectPipeDubTrack {
+                donor_index: c.donor_index,
+                source_path: c.mka_path.clone(),
+                stream_index: 0,
+                sample_rate: c.sample_rate,
+                channels: c.channels,
+                remove_source_after: !cfg.keep_temp,
+            };
+            (
+                sync::ParallelOpusDonorInput::CachedMka(track),
+                c.sample_rate,
+                c.channels,
+                c.donor_index,
+                (!cfg.keep_temp).then(|| c.mka_path.clone()),
+            )
+        }
+        PreparedDubs::ExtractedWav(wavs) => {
+            let dub = &wavs[0];
+            let info = audio::wav::probe_frames(&dub.wav)
+                .with_context(|| format!("probe dub WAV {}", dub.wav.display()))?;
+            (
+                sync::ParallelOpusDonorInput::ExtractedWav {
+                    donor_index: dub.donor_index,
+                    wav_path: dub.wav.clone(),
+                    sample_rate: info.sample_rate,
+                    channels: info.channels,
+                },
+                info.sample_rate,
+                info.channels,
+                dub.donor_index,
+                None,
+            )
+        }
+    };
+
+    let fps_filter_active: Option<&str> = if fps_info.stretch_ratio.is_some() {
+        Some("fps_stretch")
+    } else {
+        splice_cfg
+            .direct_encode
+            .as_ref()
+            .and_then(|e| e.audio_filter.as_deref())
+            .filter(|s| !s.is_empty())
+    };
+    let avail_par = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+
+    match sync::check_parallel_opus_eligibility(
+        cfg.dub_codec,
+        sample_rate,
+        cfg.no_fused_mux,
+        fps_filter_active,
+        total_duration_s,
+        avail_par,
+    ) {
+        sync::ParallelOpusEligibility::Eligible {
+            target_blocks,
+            total_frames,
+        } => {
+            let fused_cfg = build_fused_mux_config(
+                cfg,
+                donor_index,
+                channels as u32,
+                donor_synced_subs.clone(),
+            )?;
+            let progress = sync::ParallelOpusProgress::new(total_frames, reporter);
+            match sync::encode_dub_parallel_opus_stitched(
+                &donor_input,
+                offset_map,
+                master_silences,
+                workspace.path(),
+                splice_cfg,
+                fused_cfg.bitrate_kbps,
+                cfg.opus_complexity,
+                target_blocks,
+                total_frames,
+                &progress,
+            )
+            .context("parallel block-wise libopus [6-7/7] encode/stitch failed")?
+            {
+                sync::ParallelOpusOutcome::Stitched {
+                    stitched_opus_path,
+                    synced_meta,
+                    blocks_used,
+                    ..
+                } => {
+                    // Always delete `dub_stitched_<track>.opus` and `donor_dub_<track>.mka`
+                    // (when `!keep_temp`) on completion OR on error.
+                    struct TempFileCleanup(Vec<PathBuf>);
+                    impl Drop for TempFileCleanup {
+                        fn drop(&mut self) {
+                            for p in &self.0 {
+                                let _ = std::fs::remove_file(p);
+                            }
+                        }
+                    }
+                    let mut cleanup_paths = vec![stitched_opus_path.clone()];
+                    if let Some(mka) = mka_to_remove.clone() {
+                        // Free `.mka` cache immediately before final MKV remux.
+                        let _ = std::fs::remove_file(&mka);
+                        cleanup_paths.push(mka);
+                    }
+                    let _cleanup_guard = TempFileCleanup(cleanup_paths);
+
+                    ffmpeg::remux_fused_preencoded_dub(
+                        &fused_cfg,
+                        &stitched_opus_path,
+                        Some(total_duration_s),
+                        &|remux_frac| progress.update_remux_fraction(remux_frac),
+                    )
+                    .context("final MKV remux of parallel-encoded Opus failed")?;
+
+                    tracing::info!(
+                        out = %cfg.output_file.display(),
+                        blocks = blocks_used,
+                        "parallel block-wise libopus [6-7/7] encode + stitch + MKV remux complete"
+                    );
+                    return Ok(synced_meta);
+                }
+                sync::ParallelOpusOutcome::Fallback { reason } => {
+                    tracing::info!(
+                        reason = %reason,
+                        "parallel block-wise libopus [6-7/7] falling back to single-stream PCM pipe"
+                    );
+                }
+            }
+        }
+        sync::ParallelOpusEligibility::Ineligible { reason } => {
+            tracing::info!(
+                reason = %reason,
+                "parallel block-wise libopus [6-7/7] skipped — using single-stream PCM pipe"
+            );
+        }
+    }
 
     match dubs {
         PreparedDubs::CachedMka(cached) => {
@@ -1220,20 +1363,18 @@ fn run_fused_splice_and_remux(
         }
         PreparedDubs::ExtractedWav(wavs) => {
             let dub = &wavs[0];
-            let info = audio::wav::probe_frames(&dub.wav)
-                .with_context(|| format!("probe dub WAV {}", dub.wav.display()))?;
             let fused_cfg = build_fused_mux_config(
                 cfg,
                 dub.donor_index,
-                info.channels as u32,
+                channels as u32,
                 donor_synced_subs,
             )?;
             let encoder =
-                ffmpeg::PipeFusedMuxEncoder::spawn(&fused_cfg, info.sample_rate, info.channels)
+                ffmpeg::PipeFusedMuxEncoder::spawn(&fused_cfg, sample_rate, channels)
                     .context("spawn single-pass fused [6-7/7] encoder + MKV muxer")?;
-            let total_frames = (total_duration_s * info.sample_rate as f64).round().max(1.0) as u64;
+            let total_frames = (total_duration_s * sample_rate as f64).round().max(1.0) as u64;
             let sink =
-                FusedProgressSink::new(encoder, info.channels as usize, total_frames, reporter);
+                FusedProgressSink::new(encoder, channels as usize, total_frames, reporter);
             sync::apply_to_dub_wav_to_sink(
                 dub,
                 offset_map,

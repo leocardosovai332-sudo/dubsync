@@ -89,6 +89,9 @@ ico = "0.3"
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"], optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rand = "0.8"
 rustfft = "6.2"

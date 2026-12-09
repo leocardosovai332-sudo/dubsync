@@ -91,11 +91,34 @@ impl DubPcmFormat {
 /// (`hound` integer path) and `WavStreamReader`: `1.0 / 32768.0` (`2^-15`).
 pub const S16_TO_F32_SCALE: f32 = 1.0 / 32_768.0;
 
-/// Fixed chunk size (`64 KiB`) used when streaming raw `s16le` anchor PCM
-/// from FFmpeg stdout directly into a pre-allocated `Vec<f32>`.
-pub const ANCHOR_PIPE_CHUNK_BYTES: usize = 64 * 1024;
+/// Standard PCM pipe user-space buffer size (`256 KiB`) shared by `[2/7]` and `[6-7/7]`.
+pub const PCM_PIPE_BUF_BYTES: usize = 256 * 1024;
 
-/// Decode a raw little-endian 16-bit signed PCM stream (`s16le`) in fixed 64 KiB
+/// Target Linux/Android kernel pipe capacity (`512 KiB`) applied best-effort via `F_SETPIPE_SZ`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub const OS_PIPE_SZ_BYTES: libc::c_int = 524_288;
+
+/// Best-effort resize of a Linux/Android pipe file descriptor to `512 KiB` via
+/// `fcntl(fd, libc::F_SETPIPE_SZ, 524_288)`. Permission/limit errors (`EPERM`,
+/// `EINVAL`, `EBUSY`) are silently ignored so unprivileged Android builds never fail.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn try_enlarge_pipe_fd<T: std::os::unix::io::AsRawFd>(fd_owner: &T) {
+    let fd = fd_owner.as_raw_fd();
+    // SAFETY: `fcntl(fd, F_SETPIPE_SZ, size)` operates on a live pipe fd and
+    // returns `-1` on error without side effects; we intentionally ignore errors.
+    unsafe {
+        let _ = libc::fcntl(fd, libc::F_SETPIPE_SZ, OS_PIPE_SZ_BYTES);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn try_enlarge_pipe_fd<T>(_fd_owner: &T) {}
+
+/// Fixed chunk size (`256 KiB`) used when streaming raw `s16le` anchor PCM
+/// from FFmpeg stdout directly into a pre-allocated `Vec<f32>`.
+pub const ANCHOR_PIPE_CHUNK_BYTES: usize = PCM_PIPE_BUF_BYTES;
+
+/// Decode a raw little-endian 16-bit signed PCM stream (`s16le`) in fixed 256 KiB
 /// chunks into a pre-allocated `Vec<f32>` using [`S16_TO_F32_SCALE`] (bit-identical
 /// to `hound` / `WavStreamReader` `i16` WAV decoding).
 pub fn decode_s16le_stream<R: Read>(
@@ -103,7 +126,7 @@ pub fn decode_s16le_stream<R: Read>(
     estimated_samples: usize,
 ) -> std::io::Result<Vec<f32>> {
     let mut out = Vec::with_capacity(estimated_samples);
-    let mut buf = [0u8; ANCHOR_PIPE_CHUNK_BYTES];
+    let mut buf = vec![0u8; ANCHOR_PIPE_CHUNK_BYTES];
     let mut carry = 0usize;
 
     loop {
@@ -418,6 +441,8 @@ fn run_ffmpeg_s16le_pipe(args: &[OsString], estimated_samples: usize) -> Result<
         .ok_or_else(|| DubsyncError::FfmpegFailed {
             stderr: "failed to capture ffmpeg stdout pipe".into(),
         })?;
+    try_enlarge_pipe_fd(&stdout);
+    let stdout = BufReader::with_capacity(PCM_PIPE_BUF_BYTES, stdout);
     let stderr = child.stderr.take();
 
     let (decode_res, stderr_text) = std::thread::scope(|scope| {
@@ -1858,8 +1883,6 @@ pub fn adjust_fps_wav_with_pcm(
     Ok(method)
 }
 
-/// Pipe buffer size (`1 MiB`) for streaming raw PCM blocks directly into FFmpeg `stdin`.
-const PIPE_ENCODER_BUF_BYTES: usize = 1024 * 1024;
 /// Batch size (`64 KiB`, multiple of 4) for LE PCM conversion and silence writes.
 const PIPE_BATCH_BYTES: usize = 64 * 1024;
 const PIPE_BATCH_F32_SAMPLES: usize = PIPE_BATCH_BYTES / 4;
@@ -2015,6 +2038,74 @@ pub(crate) fn build_pipe_encoder_args(
     args
 }
 
+/// Build the FFmpeg argument list (everything before the output path) for a
+/// parallel `[6-7/7]` `libopus` chunk worker (`-threads 1`, `-frame_duration 20`,
+/// `-f opus`), preserving bitrate, `opus_complexity`, `vbr`, `application`,
+/// `mapping_family`, and `-ch_layout` identically to the single-stream encoder.
+pub(crate) fn build_opus_chunk_encoder_args(
+    sample_rate: u32,
+    channels: u16,
+    bitrate_kbps: Option<u32>,
+    opus_complexity: u8,
+) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-y".to_string(),
+        "-threads".to_string(),
+        "1".to_string(),
+        "-f".to_string(),
+        "s16le".to_string(),
+        "-ar".to_string(),
+        sample_rate.to_string(),
+    ];
+
+    if let Some(layout) = opus_input_channel_layout(channels) {
+        args.push("-ch_layout".to_string());
+        args.push(layout.to_string());
+    } else {
+        args.push("-ac".to_string());
+        args.push(channels.to_string());
+    }
+
+    let complexity = opus_complexity.min(10);
+    let mapping_family = if channels <= 2 { "0" } else { "1" };
+
+    args.extend([
+        "-i".to_string(),
+        "pipe:0".to_string(),
+        "-vn".to_string(),
+        "-sn".to_string(),
+        "-dn".to_string(),
+        "-threads".to_string(),
+        "1".to_string(),
+        "-c:a".to_string(),
+        "libopus".to_string(),
+    ]);
+
+    if let Some(kbps) = bitrate_kbps {
+        args.push("-b:a".to_string());
+        args.push(format!("{kbps}k"));
+    }
+
+    args.extend([
+        "-vbr".to_string(),
+        "on".to_string(),
+        "-compression_level".to_string(),
+        complexity.to_string(),
+        "-frame_duration".to_string(),
+        "20".to_string(),
+        "-application".to_string(),
+        "audio".to_string(),
+        "-mapping_family".to_string(),
+        mapping_family.to_string(),
+        "-f".to_string(),
+        "opus".to_string(),
+    ]);
+    args
+}
+
 /// Streaming FFmpeg audio encoder fed directly via `pipe:0` (`Stdio::piped()`),
 /// eliminating giant temporary WAV/RF64 files on disk for AC3/E-AC3/AAC/FLAC/Opus outputs.
 ///
@@ -2080,6 +2171,7 @@ impl PipeAudioEncoder {
         let child_stdin = child.stdin.take().ok_or_else(|| DubsyncError::FfmpegFailed {
             stderr: "failed to capture ffmpeg stdin pipe".into(),
         })?;
+        try_enlarge_pipe_fd(&child_stdin);
         let stderr_thread = child.stderr.take().map(|mut stderr| {
             std::thread::Builder::new()
                 .name("dubsync-ffmpeg-pipe-stderr".into())
@@ -2093,10 +2185,59 @@ impl PipeAudioEncoder {
 
         Ok(Self {
             child: Some(child),
-            stdin: Some(BufWriter::with_capacity(PIPE_ENCODER_BUF_BYTES, child_stdin)),
+            stdin: Some(BufWriter::with_capacity(PCM_PIPE_BUF_BYTES, child_stdin)),
             stderr_thread,
             channels: channels as u64,
             sample_format,
+            byte_buf: vec![0u8; PIPE_BATCH_BYTES],
+        })
+    }
+
+    /// Spawn a single-threaded (`-threads 1`) parallel `libopus` (`-frame_duration 20`,
+    /// `-f opus`) chunk encoder fed via `s16le` `pipe:0` with a `256 KiB` `BufWriter`
+    /// and best-effort `512 KiB` OS pipe buffer.
+    pub fn spawn_opus_chunk(
+        sample_rate: u32,
+        channels: u16,
+        bitrate_kbps: Option<u32>,
+        opus_complexity: u8,
+        out_path: &Path,
+    ) -> Result<Self> {
+        let args = build_opus_chunk_encoder_args(
+            sample_rate,
+            channels,
+            bitrate_kbps,
+            opus_complexity,
+        );
+        let mut cmd = crate::binpath::ffmpeg_command();
+        cmd.args(&args)
+            .arg(out_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn()?;
+        let child_stdin = child.stdin.take().ok_or_else(|| DubsyncError::FfmpegFailed {
+            stderr: "failed to capture ffmpeg opus chunk stdin pipe".into(),
+        })?;
+        try_enlarge_pipe_fd(&child_stdin);
+        let stderr_thread = child.stderr.take().map(|mut stderr| {
+            std::thread::Builder::new()
+                .name("dubsync-opus-chunk-stderr".into())
+                .spawn(move || {
+                    let mut buf = String::new();
+                    let _ = stderr.read_to_string(&mut buf);
+                    buf
+                })
+                .expect("spawn opus chunk stderr drain thread")
+        });
+
+        Ok(Self {
+            child: Some(child),
+            stdin: Some(BufWriter::with_capacity(PCM_PIPE_BUF_BYTES, child_stdin)),
+            stderr_thread,
+            channels: channels as u64,
+            sample_format: PipeSampleFormat::S16Le,
             byte_buf: vec![0u8; PIPE_BATCH_BYTES],
         })
     }
@@ -2612,6 +2753,7 @@ impl PipeFusedMuxEncoder {
         let child_stdin = child.stdin.take().ok_or_else(|| DubsyncError::FfmpegFailed {
             stderr: "failed to capture ffmpeg fused-mux stdin pipe".into(),
         })?;
+        try_enlarge_pipe_fd(&child_stdin);
         let stderr_thread = child.stderr.take().map(|mut stderr| {
             std::thread::Builder::new()
                 .name("dubsync-ffmpeg-fused-stderr".into())
@@ -2625,7 +2767,7 @@ impl PipeFusedMuxEncoder {
 
         Ok(Self {
             child: Some(child),
-            stdin: Some(BufWriter::with_capacity(PIPE_ENCODER_BUF_BYTES, child_stdin)),
+            stdin: Some(BufWriter::with_capacity(PCM_PIPE_BUF_BYTES, child_stdin)),
             stderr_thread,
             staging: Some(staging),
             output_file: cfg.output_file.clone(),
@@ -2861,9 +3003,297 @@ impl Drop for PipeFusedMuxEncoder {
     }
 }
 
-/// Chunk size (64 KiB) used when streaming initial Master recap `s16le` audio
+/// Build the FFmpeg argument vector for final `[6-7/7]` Matroska remux combining
+/// master streams (`-c copy`) with a pre-encoded/stitched dub audio file (`-c:a copy`),
+/// keeping all Matroska fast-seek flags, `-max_interleave_delta 2000000`, metadata,
+/// dispositions, and `-progress pipe:1`.
+pub(crate) fn build_fused_preencoded_remux_args(
+    cfg: &FusedMuxConfig,
+    stitched_dub_path: &Path,
+    total_duration_s: Option<f64>,
+    master_sub_count: usize,
+    output_target: &Path,
+    tq: ThreadQueueSupport,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+
+    for a in ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"] {
+        push(&mut args, a);
+    }
+    if total_duration_s.is_some() {
+        push(&mut args, "-progress");
+        push(&mut args, "pipe:1");
+    }
+
+    if tq.input {
+        push(&mut args, "-thread_queue_size");
+        push(&mut args, "4096");
+    }
+    push(&mut args, "-i");
+    args.push(cfg.master_file.as_os_str().to_os_string());
+
+    push(&mut args, "-probesize");
+    push(&mut args, "256k");
+    push(&mut args, "-analyzeduration");
+    push(&mut args, "500000");
+    if tq.input {
+        push(&mut args, "-thread_queue_size");
+        push(&mut args, "1024");
+    }
+    push(&mut args, "-i");
+    args.push(stitched_dub_path.as_os_str().to_os_string());
+
+    for sub in &cfg.donor_synced_subs {
+        push(&mut args, "-i");
+        args.push(sub.srt_path.as_os_str().to_os_string());
+    }
+    let donor_subs_first_input = 2usize;
+
+    push(&mut args, "-map");
+    push(&mut args, "0:v");
+    let master_anchor_present = cfg.master_anchor_track.is_some();
+    if let Some(t) = cfg.master_anchor_track {
+        push(&mut args, "-map");
+        push(&mut args, &format!("0:{t}"));
+    }
+    push(&mut args, "-map");
+    push(&mut args, "1:a");
+    if cfg.keep_master_subs && master_sub_count > 0 {
+        push(&mut args, "-map");
+        push(&mut args, "0:s");
+    }
+    for i in 0..cfg.donor_synced_subs.len() {
+        push(&mut args, "-map");
+        push(&mut args, &format!("{}:0", donor_subs_first_input + i));
+    }
+    push(&mut args, "-map");
+    push(&mut args, "0:t?");
+    push(&mut args, "-map_metadata");
+    push(&mut args, "0");
+    push(&mut args, "-map_chapters");
+    push(&mut args, "0");
+
+    push(&mut args, "-c:v");
+    push(&mut args, "copy");
+    let synced_idx = if master_anchor_present {
+        push(&mut args, "-c:a:0");
+        push(&mut args, "copy");
+        1usize
+    } else {
+        0usize
+    };
+    push(&mut args, &format!("-c:a:{synced_idx}"));
+    push(&mut args, "copy");
+
+    let total_subs = master_sub_count + cfg.donor_synced_subs.len();
+    for n in 0..total_subs {
+        push(&mut args, &format!("-c:s:{n}"));
+        push(&mut args, "copy");
+    }
+    push(&mut args, "-c:t");
+    push(&mut args, "copy");
+
+    if master_anchor_present {
+        if let Some(lang) = cfg.master_anchor_lang.as_deref() {
+            push(&mut args, "-metadata:s:a:0");
+            push(&mut args, &format!("language={lang}"));
+        }
+        push(&mut args, "-disposition:a:0");
+        push(&mut args, "default");
+    }
+
+    if let Some(lang) = cfg.dub_language.as_deref() {
+        push(&mut args, &format!("-metadata:s:a:{synced_idx}"));
+        push(&mut args, &format!("language={lang}"));
+    }
+    let title = cfg
+        .dub_title
+        .clone()
+        .unwrap_or_else(|| format!("dubsync (track #{})", cfg.donor_index));
+    push(&mut args, &format!("-metadata:s:a:{synced_idx}"));
+    push(&mut args, &format!("title={title}"));
+    let dub_disposition = if !master_anchor_present {
+        "default"
+    } else {
+        "0"
+    };
+    push(&mut args, &format!("-disposition:a:{synced_idx}"));
+    push(&mut args, dub_disposition);
+
+    for (i, sub) in cfg.donor_synced_subs.iter().enumerate() {
+        let n = master_sub_count + i;
+        if let Some(lang) = &sub.language {
+            push(&mut args, &format!("-metadata:s:s:{n}"));
+            push(&mut args, &format!("language={lang}"));
+        }
+        if let Some(title) = &sub.title {
+            push(&mut args, &format!("-metadata:s:s:{n}"));
+            push(&mut args, &format!("title={title}"));
+        }
+        let mut flags: Vec<&str> = Vec::new();
+        if sub.forced {
+            flags.push("forced");
+        }
+        if sub.default {
+            flags.push("default");
+        }
+        let disposition = if flags.is_empty() {
+            "0".to_string()
+        } else {
+            flags.join("+")
+        };
+        push(&mut args, &format!("-disposition:s:{n}"));
+        push(&mut args, &disposition);
+    }
+
+    push(&mut args, "-max_interleave_delta");
+    push(&mut args, &FUSED_MUX_MAX_INTERLEAVE_DELTA_US.to_string());
+    if tq.output {
+        push(&mut args, "-thread_queue_size");
+        push(&mut args, "4096");
+    }
+
+    let output_format = final_mux_container_format(output_target);
+    push_final_mux_output_args(&mut args, output_target, output_format);
+    args
+}
+
+/// Final Matroska stream-copy remux for the parallel block-wise Opus `[6-7/7]`
+/// path: copies master streams + `stitched_dub_path` (`-c:a copy`) into an atomic
+/// `.part.mkv` staging file while forwarding `-progress pipe:1` fractions `[0..1]`.
+pub fn remux_fused_preencoded_dub(
+    cfg: &FusedMuxConfig,
+    stitched_dub_path: &Path,
+    total_duration_s: Option<f64>,
+    progress: &(dyn Fn(f32) + Sync),
+) -> Result<()> {
+    if let Some(parent) = cfg.output_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let master_sub_count = if cfg.keep_master_subs {
+        crate::ffprobe::list_subtitle_streams(&cfg.master_file)?.len()
+    } else {
+        0
+    };
+
+    let staging = StagingFileGuard::new(remux_staging_path(&cfg.output_file));
+    let tq = thread_queue_support();
+    let args = build_fused_preencoded_remux_args(
+        cfg,
+        stitched_dub_path,
+        total_duration_s,
+        master_sub_count,
+        staging.path(),
+        tq,
+    );
+
+    let mut cmd = crate::binpath::ffmpeg_command();
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    tracing::info!(
+        stitched = %stitched_dub_path.display(),
+        out = %cfg.output_file.display(),
+        "remuxing stitched Opus into final MKV (-c copy)"
+    );
+    let mut child = cmd.spawn()?;
+
+    let stderr_thread = child.stderr.take().and_then(|mut stderr| {
+        std::thread::Builder::new()
+            .name("dubsync-opus-remux-stderr".into())
+            .spawn(move || {
+                let mut buf = String::new();
+                let _ = stderr.read_to_string(&mut buf);
+                buf
+            })
+            .ok()
+    });
+
+    let (progress_rx, progress_thread) = match (child.stdout.take(), total_duration_s) {
+        (Some(stdout), Some(total)) if total > 0.0 => {
+            let (tx, rx) = std::sync::mpsc::channel::<f32>();
+            let handle = std::thread::Builder::new()
+                .name("dubsync-opus-remux-progress".into())
+                .spawn(move || {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().map_while(std::result::Result::ok) {
+                        if let Some(rest) = line.strip_prefix("out_time_us=") {
+                            if let Ok(us) = rest.trim().parse::<u64>() {
+                                let frac = (us as f64 / 1_000_000.0 / total).clamp(0.0, 1.0) as f32;
+                                let _ = tx.send(frac);
+                            }
+                        } else if line.trim() == "progress=end" {
+                            let _ = tx.send(1.0);
+                        }
+                    }
+                })
+                .ok();
+            (Some(rx), handle)
+        }
+        (Some(mut stdout), _) => {
+            let handle = std::thread::Builder::new()
+                .name("dubsync-opus-remux-stdout".into())
+                .spawn(move || {
+                    let mut sink = [0u8; 4096];
+                    while let Ok(n) = stdout.read(&mut sink) {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                })
+                .ok();
+            (None, handle)
+        }
+        _ => (None, None),
+    };
+
+    if let Some(rx) = &progress_rx {
+        loop {
+            for frac in rx.try_iter() {
+                progress(frac);
+            }
+            match child.try_wait()? {
+                Some(_) => break,
+                None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+        for frac in rx.try_iter() {
+            progress(frac);
+        }
+    }
+
+    let status = child.wait()?;
+    if let Some(handle) = progress_thread {
+        let _ = handle.join();
+    }
+    let stderr_buf = stderr_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        return Err(DubsyncError::FfmpegFailed {
+            stderr: if stderr_buf.trim().is_empty() {
+                format!("ffmpeg parallel-opus remux exited with status {status}")
+            } else {
+                stderr_buf
+            },
+        });
+    }
+
+    staging.commit(&cfg.output_file)?;
+    progress(1.0);
+    Ok(())
+}
+
+/// Chunk size (256 KiB) used when streaming initial Master recap `s16le` audio
 /// directly from FFmpeg `pipe:1` into the output `PcmBlockSink`.
-pub const MASTER_RECAP_PIPE_BUF_BYTES: usize = 64 * 1024;
+pub const MASTER_RECAP_PIPE_BUF_BYTES: usize = PCM_PIPE_BUF_BYTES;
 
 /// Build the FFmpeg argument vector to stream an exact `[start_s, start_s + duration_s]`
 /// window of `master_anchor_track` as interleaved `s16le` matching the target dub's
@@ -2954,6 +3384,26 @@ impl MasterRecapPipe {
         sample_rate: u32,
         channels: u16,
     ) -> Result<Self> {
+        Self::spawn_with_threads(
+            master_file,
+            master_anchor_track,
+            start_s,
+            duration_s,
+            sample_rate,
+            channels,
+            Some(2),
+        )
+    }
+
+    pub fn spawn_with_threads(
+        master_file: &Path,
+        master_anchor_track: u32,
+        start_s: f64,
+        duration_s: f64,
+        sample_rate: u32,
+        channels: u16,
+        threads: Option<u32>,
+    ) -> Result<Self> {
         let ch = channels as usize;
         let frame_bytes = ch.saturating_mul(2);
         if frame_bytes == 0 || sample_rate == 0 {
@@ -2968,7 +3418,7 @@ impl MasterRecapPipe {
             duration_s,
             sample_rate,
             channels,
-            Some(2),
+            threads,
         );
         let mut child = crate::binpath::ffmpeg_command()
             .args(&args)
@@ -2983,6 +3433,7 @@ impl MasterRecapPipe {
             .ok_or_else(|| DubsyncError::FfmpegFailed {
                 stderr: "failed to capture ffmpeg stdout for master recap pipe".into(),
             })?;
+        try_enlarge_pipe_fd(&stdout);
         let stderr = child.stderr.take();
         let stderr_thread = std::thread::spawn(move || -> String {
             let mut buf = String::new();
@@ -3084,9 +3535,9 @@ impl Drop for MasterRecapPipe {
     }
 }
 
-/// Fixed chunk size (`64 KiB`) used by [`DonorDubPipe`] when streaming raw donor
+/// Fixed chunk size (`256 KiB`) used by [`DonorDubPipe`] when streaming raw donor
 /// dub PCM directly from FFmpeg `pipe:1` into `[6/7]` with `O(1)` RAM.
-pub const DONOR_DUB_PIPE_BUF_BYTES: usize = 64 * 1024;
+pub const DONOR_DUB_PIPE_BUF_BYTES: usize = PCM_PIPE_BUF_BYTES;
 
 /// Descriptor retained by [`DonorDubPipe`] so [`WindowedDonorPipe`] can close
 /// and re-open FFmpeg directly on `$TMPDIR/donor_dub_<track>.mka` with `-ss`
@@ -3140,7 +3591,15 @@ pub(crate) fn build_donor_dub_pipe_args_with_seek(
     for a in ["-vn", "-sn", "-dn"] {
         push(&mut args, a);
     }
-    if let Some(ms) = seek_ms.filter(|&m| m > 0) {
+    // Hybrid fast+accurate seek: seek 1.0 s earlier before `-i` (avoiding Matroska
+    // cluster-boundary overshoots on EAC3/AC3) and trim the remaining `fine_ms`
+    // accurately on the output side before handing off to Rust's 500 ms warmup discard.
+    let (fast_ms, fine_ms) = match seek_ms.filter(|&m| m > 0) {
+        Some(ms) if ms > 1000 => (Some(ms - 1000), Some(1000u64)),
+        Some(ms) => (None, Some(ms)),
+        None => (None, None),
+    };
+    if let Some(ms) = fast_ms {
         push(&mut args, "-ss");
         push(&mut args, &format!("{:.3}", ms as f64 / 1000.0));
     }
@@ -3148,6 +3607,10 @@ pub(crate) fn build_donor_dub_pipe_args_with_seek(
     args.push(src.as_os_str().to_os_string());
     for a in ["-map", &format!("0:{stream_index}"), "-vn", "-sn", "-dn"] {
         push(&mut args, a);
+    }
+    if let Some(ms) = fine_ms {
+        push(&mut args, "-ss");
+        push(&mut args, &format!("{:.3}", ms as f64 / 1000.0));
     }
     if let Some(af) = audio_filter {
         if !af.is_empty() {
@@ -3260,6 +3723,7 @@ impl DonorDubPipe {
             .ok_or_else(|| DubsyncError::FfmpegFailed {
                 stderr: "failed to capture ffmpeg stdout for donor dub pipe".into(),
             })?;
+        try_enlarge_pipe_fd(&stdout);
         let stderr = child.stderr.take();
         let stderr_thread = std::thread::Builder::new()
             .name("dubsync-donor-pipe-stderr".into())
@@ -3607,11 +4071,15 @@ pub struct WindowedDonorPipe {
     reseek_pts_offset_frames: Option<i64>,
 }
 
-/// Probe the first 5 decoded audio frames of `src` (only invoked lazily on the
-/// first `.mka` re-seek) to measure the exact sample delta between container
-/// PTS (`-ss`) and sequential frame 0, giving 0-sample-lag accuracy across
-/// EAC3 / AC3 / AAC / PCM containers.
-fn probe_stream_pts_sample_offset(src: &Path, stream_index: u32, sample_rate: u32) -> i64 {
+/// Probe the first decoded audio frames of `src` (only invoked lazily on the
+/// first `.mka` re-seek or once before spawning parallel Opus workers) to measure
+/// the exact sample delta between container PTS (`-ss`) and sequential frame 0,
+/// giving 0-sample-lag accuracy across EAC3 / AC3 / AAC / Opus / FLAC / PCM containers.
+pub(crate) fn probe_stream_pts_sample_offset(
+    src: &Path,
+    stream_index: u32,
+    sample_rate: u32,
+) -> i64 {
     if sample_rate == 0 {
         return 0;
     }
@@ -3622,7 +4090,7 @@ fn probe_stream_pts_sample_offset(src: &Path, stream_index: u32, sample_rate: u3
             "-select_streams",
             &stream_index.to_string(),
             "-read_intervals",
-            "%+#5",
+            "%+#6",
             "-show_frames",
             "-show_entries",
             "frame=pts_time,nb_samples",
@@ -3641,8 +4109,6 @@ fn probe_stream_pts_sample_offset(src: &Path, stream_index: u32, sample_rate: u3
         let mut parts = line.trim().split(',');
         let Some(p0) = parts.next() else { continue };
         let Some(p1) = parts.next() else { continue };
-        // `pts_time` always contains a decimal point (e.g. `0.027000`) while
-        // `nb_samples` is an integer (e.g. `1536`), so try integer-first on each side.
         let p0 = p0.trim();
         let p1 = p1.trim();
         if let (Ok(n), Ok(pts)) = (p0.parse::<u64>(), p1.parse::<f64>()) {
@@ -3658,9 +4124,33 @@ fn probe_stream_pts_sample_offset(src: &Path, stream_index: u32, sample_rate: u3
     if frames.len() < 2 {
         return 0;
     }
-    let cum_samples: u64 = frames[..frames.len() - 1].iter().map(|&(_, n)| n).sum();
-    let last_pts = frames.last().unwrap().0;
-    let delta = (last_pts * f64::from(sample_rate)).round() as i64 - cum_samples as i64;
+
+    // Use the median per-frame delta across frames `1..` so non-integer-ms codecs
+    // (e.g. FLAC 85.333 ms, AAC 21.333 ms) don't inherit a single frame's 1 ms rounding.
+    let mut deltas: Vec<i64> = Vec::with_capacity(frames.len() - 1);
+    let mut cum_samples: u64 = frames[0].1;
+    for &(pts, nb) in &frames[1..] {
+        let d = (pts * f64::from(sample_rate)).round() as i64 - cum_samples as i64;
+        deltas.push(d);
+        cum_samples = cum_samples.saturating_add(nb);
+    }
+    deltas.sort_unstable();
+    let mut delta = deltas[deltas.len() / 2];
+
+    // Special case for negative-origin priming (e.g. Matroska Opus where packet 0
+    // has `pts_time = -0.007 s` = `-336` samples and `initial_padding = 312`, so
+    // `pkt0_pts + initial_padding = -24 < 0`): FFmpeg's `-ss` clock shifts by
+    // `-first_frame_origin` (`+24` additional samples, total `+48`).
+    if let (Some(pkt0_pts), Some(init_pad)) = (
+        probe_first_packet_pts_s(src, stream_index),
+        probe_stream_initial_padding(src, stream_index),
+    ) {
+        let origin_samples = (pkt0_pts * f64::from(sample_rate)).round() as i64 + init_pad as i64;
+        if origin_samples < 0 && origin_samples.abs() <= i64::from(sample_rate) / 20 {
+            delta -= origin_samples;
+        }
+    }
+
     let max_reasonable = i64::from(sample_rate) / 4;
     if delta.abs() <= max_reasonable {
         delta
@@ -3669,7 +4159,135 @@ fn probe_stream_pts_sample_offset(src: &Path, stream_index: u32, sample_rate: u3
     }
 }
 
+fn probe_first_packet_pts_s(src: &Path, stream_index: u32) -> Option<f64> {
+    let out = crate::binpath::ffprobe_command()
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            &stream_index.to_string(),
+            "-read_intervals",
+            "%+#1",
+            "-show_packets",
+            "-show_entries",
+            "packet=pts_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(src)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first_field = text.lines().next()?.split(',').next()?.trim();
+    first_field.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn probe_stream_initial_padding(src: &Path, stream_index: u32) -> Option<u64> {
+    let out = crate::binpath::ffprobe_command()
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            &stream_index.to_string(),
+            "-show_streams",
+            "-show_entries",
+            "stream=initial_padding",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(src)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first_field = text.lines().next()?.split(',').next()?.trim();
+    first_field.parse::<u64>().ok()
+}
+
 impl WindowedDonorPipe {
+    /// Spawn a [`WindowedDonorPipe`] positioned directly at `start_frame` using
+    /// a single FFmpeg decoder invocation (no throwaway `t=0` spawn), reusing a
+    /// pre-probed `pts_offset_frames` across parallel workers.
+    pub fn spawn_at_frame(
+        spec: &DonorPipeSpec,
+        window_bytes: usize,
+        start_frame: u64,
+        cached_pts_offset: Option<i64>,
+    ) -> Result<Self> {
+        if start_frame == 0 {
+            let pipe = DonorDubPipe::spawn(
+                &spec.source_path,
+                spec.stream_index,
+                spec.sample_rate,
+                spec.channels,
+                spec.pcm_format,
+                spec.audio_filter.as_deref(),
+                spec.threads,
+            )?;
+            let mut win = Self::new(pipe, window_bytes);
+            win.reseek_pts_offset_frames = cached_pts_offset;
+            return Ok(win);
+        }
+
+        let (seek_ms_opt, seek_frame, base_discard_frames) = compute_reseek_plan(
+            start_frame,
+            spec.sample_rate,
+            spec.audio_filter.is_some(),
+        );
+        let pts_offset = if seek_ms_opt.is_some() {
+            cached_pts_offset.unwrap_or_else(|| {
+                probe_stream_pts_sample_offset(
+                    &spec.source_path,
+                    spec.stream_index,
+                    spec.sample_rate,
+                )
+            })
+        } else {
+            0
+        };
+        let effective_seek_seq_frame = (seek_frame as i64 - pts_offset).max(0) as u64;
+        let discard_frames = if seek_ms_opt.is_some() {
+            (base_discard_frames as i64 + pts_offset).max(0) as u64
+        } else {
+            base_discard_frames
+        };
+
+        let pipe = DonorDubPipe::spawn_with_seek(
+            &spec.source_path,
+            spec.stream_index,
+            spec.sample_rate,
+            spec.channels,
+            spec.pcm_format,
+            spec.audio_filter.as_deref(),
+            spec.threads,
+            seek_ms_opt,
+        )?;
+        let mut win = Self::new(pipe, window_bytes);
+        win.reseek_pts_offset_frames = Some(pts_offset);
+
+        let skipped = if discard_frames > 0 {
+            win.pipe.skip_frames(discard_frames, &mut win.scratch)?
+        } else {
+            0
+        };
+        let landed_frame = effective_seek_seq_frame.saturating_add(skipped);
+        win.head_slot = 0;
+        win.len_frames = 0;
+        win.pipe_pos_frame = landed_frame;
+        win.buf_start_frame = landed_frame;
+        win.min_retain_frame = landed_frame;
+        win.eof_total_frames = if skipped < discard_frames || win.pipe.hit_eof() {
+            Some(landed_frame)
+        } else {
+            None
+        };
+        Ok(win)
+    }
     /// Wrap a newly spawned [`DonorDubPipe`] (positioned at frame `0`) in a
     /// frame-aligned sliding ring buffer of `window_bytes` (clamped to
     /// `[MIN_DONOR_WINDOW_BYTES, MAX_DONOR_WINDOW_BYTES]`).
@@ -6388,6 +7006,185 @@ mod tests {
                 want.to_bits(),
                 "5.1 eac3 .mka sample {i} diverged from direct decode"
             );
+        }
+    }
+
+    #[test]
+    fn parallel_opus_chunk_encoder_remux_args_and_256k_pipe_buffers() {
+        assert_eq!(PCM_PIPE_BUF_BYTES, 256 * 1024);
+        assert_eq!(ANCHOR_PIPE_CHUNK_BYTES, 256 * 1024);
+        assert_eq!(DONOR_DUB_PIPE_BUF_BYTES, 256 * 1024);
+        assert_eq!(MASTER_RECAP_PIPE_BUF_BYTES, 256 * 1024);
+
+        let args_20 = build_opus_chunk_encoder_args(48_000, 2, Some(128), 0);
+        assert!(args_20.windows(2).any(|w| w == ["-threads", "1"]));
+        assert!(args_20.windows(2).any(|w| w == ["-frame_duration", "20"]));
+        assert!(args_20.windows(2).any(|w| w == ["-mapping_family", "0"]));
+        assert!(args_20.windows(2).any(|w| w == ["-ch_layout", "stereo"]));
+        assert!(args_20.windows(2).any(|w| w == ["-f", "opus"]));
+
+        let args_51 = build_opus_chunk_encoder_args(48_000, 6, Some(256), 5);
+        assert!(args_51.windows(2).any(|w| w == ["-mapping_family", "1"]));
+        assert!(args_51.windows(2).any(|w| w == ["-ch_layout", "5.1"]));
+        assert!(args_51.windows(2).any(|w| w == ["-compression_level", "5"]));
+        assert!(args_51.windows(2).any(|w| w == ["-b:a", "256k"]));
+
+        let fused_cfg = FusedMuxConfig {
+            master_file: PathBuf::from("/tmp/master.mkv"),
+            master_anchor_track: Some(1),
+            master_anchor_lang: Some("eng".into()),
+            donor_index: 2,
+            dub_language: Some("por".into()),
+            dub_title: Some("PT-BR 5.1".into()),
+            output_file: PathBuf::from("/tmp/out.mkv"),
+            dub_codec: DubCodec::Opus,
+            bitrate_kbps: Some(256),
+            opus_complexity: 0,
+            audio_filter: None,
+            keep_master_subs: true,
+            donor_synced_subs: Vec::new(),
+        };
+        let remux_args: Vec<String> = build_fused_preencoded_remux_args(
+            &fused_cfg,
+            Path::new("/tmp/dub_stitched_2.opus"),
+            Some(300.0),
+            1,
+            Path::new("/tmp/.out.part.mkv"),
+            ThreadQueueSupport {
+                input: true,
+                output: true,
+            },
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        for pair in [
+            ["-progress", "pipe:1"],
+            ["-c:v", "copy"],
+            ["-c:a:0", "copy"],
+            ["-c:a:1", "copy"],
+            ["-write_crc32", "0"],
+            ["-cues_to_front", "1"],
+            ["-reserve_index_space", "256k"],
+            ["-cluster_size_limit", "2M"],
+            ["-cluster_time_limit", "3000"],
+            ["-avoid_negative_ts", "make_zero"],
+            ["-max_interleave_delta", "2000000"],
+        ] {
+            assert!(
+                remux_args.windows(2).any(|w| w == pair),
+                "missing expected remux flag pair {pair:?} in {remux_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hybrid_seek_is_sample_exact_at_cluster_boundaries_for_eac3_and_opus() {
+        if !has_ffmpeg() {
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let channels = 2u16;
+        let wav_path = dir.path().join("chirp12.wav");
+        let total_frames = (12 * sr) as usize;
+        let mut samples = Vec::with_capacity(total_frames * 2);
+        for f in 0..total_frames {
+            let t = f as f64 / sr as f64;
+            let ph = 2.0 * std::f64::consts::PI * (180.0 * t + 25.0 * t * t);
+            samples.push((ph.sin() * 0.45) as f32);
+            samples.push(((ph * 1.19).cos() * 0.40) as f32);
+        }
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate: sr,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        crate::audio::wav::write_interleaved_f32(&wav_path, &samples, &spec).unwrap();
+
+        for (name, enc_args) in [
+            ("eac3", vec!["-c:a", "eac3", "-b:a", "192k"]),
+            ("opus", vec!["-c:a", "libopus", "-b:a", "128k"]),
+        ] {
+            let mka = dir.path().join(format!("{name}_12s.mka"));
+            let st = crate::binpath::ffmpeg_command()
+                .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+                .arg(&wav_path)
+                .args(&enc_args)
+                .args(["-f", "matroska"])
+                .arg(&mka)
+                .status()
+                .unwrap();
+            assert!(st.success());
+
+            let mut ref_pipe = DonorDubPipe::spawn(
+                &mka,
+                0,
+                sr,
+                channels,
+                DubPcmFormat::S16Le,
+                None,
+                Some(1),
+            )
+            .unwrap();
+            let mut ref_all = Vec::new();
+            let mut scratch = vec![0u8; DONOR_DUB_PIPE_BUF_BYTES];
+            loop {
+                let mut chunk = Vec::new();
+                let n = ref_pipe.read_frames_f32(&mut chunk, 48_000, &mut scratch).unwrap();
+                if n == 0 {
+                    break;
+                }
+                ref_all.extend_from_slice(&chunk);
+            }
+            ref_pipe.close(false).unwrap();
+
+            let pts_off = probe_stream_pts_sample_offset(&mka, 0, sr);
+            let pipe_spec = DonorPipeSpec {
+                source_path: mka.clone(),
+                stream_index: 0,
+                sample_rate: sr,
+                channels,
+                pcm_format: DubPcmFormat::S16Le,
+                audio_filter: None,
+                threads: Some(1),
+            };
+            // Check 5.500s (seek_ms = 5000ms right on Matroska cluster boundary!) and 8.000s.
+            for &target_frame in &[5_500u64 * 48, 8_000u64 * 48] {
+                let mut win = WindowedDonorPipe::spawn_at_frame(
+                    &pipe_spec,
+                    MIN_DONOR_WINDOW_BYTES,
+                    target_frame,
+                    Some(pts_off),
+                )
+                .unwrap();
+                let mut got = Vec::new();
+                win.read_frames_into(target_frame as i64, 2048, &mut got)
+                    .unwrap();
+                win.close(true).unwrap();
+                let ref_slice = &ref_all
+                    [(target_frame as usize) * 2..(target_frame as usize + 2048) * 2];
+                let mae_at = |lag: isize| -> f64 {
+                    let mut sum = 0.0_f64;
+                    let mut cnt = 0usize;
+                    for f_i in 4..(2048 - 4) {
+                        let g_i = (f_i as isize + lag) as usize;
+                        for c in 0..2 {
+                            sum += (got[f_i * 2 + c] - ref_slice[g_i * 2 + c]).abs() as f64;
+                            cnt += 1;
+                        }
+                    }
+                    sum / cnt.max(1) as f64
+                };
+                let mae0 = mae_at(0);
+                let mae_m1 = mae_at(-1);
+                let mae_p1 = mae_at(1);
+                assert!(
+                    mae0 < 0.01 && mae0 < mae_m1 * 0.25 && mae0 < mae_p1 * 0.25,
+                    "{name} @ frame {target_frame}: expected 0-sample lag (pts_off={pts_off}, mae0={mae0:.6}, mae-1={mae_m1:.6}, mae+1={mae_p1:.6})"
+                );
+            }
         }
     }
 }

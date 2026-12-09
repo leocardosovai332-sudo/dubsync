@@ -908,6 +908,7 @@ dependencies = [
  "image",
  "indicatif",
  "inquire",
+ "libc",
  "rand 0.8.6",
  "raw-window-handle",
  "rayon",
