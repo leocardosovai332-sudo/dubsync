@@ -1038,7 +1038,8 @@ pub(crate) fn push_final_mux_output_args(
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv")));
 
-    // Matroska fast-seek and streaming optimizations (Cues at front + bounded clusters).
+    // Matroska fast-seek and streaming optimizations (Cues at front, bounded clusters,
+    // and skipping per-cluster CRC32 hashing for faster final mux I/O).
     if is_matroska {
         for a in [
             "-cues_to_front",
@@ -1049,6 +1050,8 @@ pub(crate) fn push_final_mux_output_args(
             "2M",
             "-cluster_time_limit",
             "3000",
+            "-write_crc32",
+            "0",
         ] {
             push(args, a);
         }
@@ -1790,10 +1793,12 @@ pub fn opus_is_native_sample_rate(sample_rate: u32) -> bool {
     matches!(sample_rate, 8_000 | 12_000 | 16_000 | 24_000 | 48_000)
 }
 
-/// Clean FFmpeg channel layout token for raw PCM pipe input to `libopus`.
+/// Clean FFmpeg channel layout token for raw PCM pipe input to `libopus` and
+/// for normalizing Master/Donor branches in the direct `[6-7/7]` filtergraph.
 /// Explicitly declaring `5.1` (rather than letting FFmpeg guess `5.1(side)`)
-/// guarantees mapping family 1 compatibility with zero `libavfilter` overhead.
-fn opus_input_channel_layout(channels: u16) -> Option<&'static str> {
+/// guarantees mapping family 1 compatibility and prevents Master/Donor layout
+/// mismatches (e.g. AAC `5.1` vs EAC3 `5.1(side)`).
+pub fn canonical_channel_layout(channels: u16) -> Option<&'static str> {
     match channels {
         1 => Some("mono"),
         2 => Some("stereo"),
@@ -1805,6 +1810,10 @@ fn opus_input_channel_layout(channels: u16) -> Option<&'static str> {
         8 => Some("7.1"),
         _ => None,
     }
+}
+
+fn opus_input_channel_layout(channels: u16) -> Option<&'static str> {
+    canonical_channel_layout(channels)
 }
 
 /// Sample format streamed into FFmpeg `pipe:0` by [`PipeAudioEncoder`].
@@ -2780,6 +2789,743 @@ impl Drop for PipeFusedMuxEncoder {
     }
 }
 
+/// Maximum number of timeline pieces (donor slices + master fill slices +
+/// silence blocks) allowed for the single-process direct FFmpeg `[6-7/7]`
+/// fast-path before falling back transparently to the streaming Rust PCM pipe.
+/// Keeps concurrent demuxer/filtergraph RAM strictly bounded on Termux ARM64.
+pub const DIRECT_FUSED_MUX_MAX_PIECES: usize = 16;
+
+/// Fade/crossfade curve used by the direct FFmpeg `[6-7/7]` filtergraph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectFadeCurve {
+    /// Equal-power quarter-sine (`cos` fade-out / `sin` fade-in) -> FFmpeg `qsin`.
+    /// Matches Rust's `angle.cos()` / `angle.sin()` equal-power crossfade used on
+    /// `Master <-> Dub` (`200 ms`) transitions and silent `Dub <-> Dub` splices.
+    EqualPowerQsin,
+    /// Zero-DC-step Hann/raised-cosine (`0.5 * (1 ± cos(pi*t))`) -> FFmpeg `hsin`.
+    /// Matches Rust's adaptive non-silent seam crossfade (`> -48 dBFS`).
+    HannHsin,
+}
+
+impl DirectFadeCurve {
+    pub fn ffmpeg_token(self) -> &'static str {
+        match self {
+            Self::EqualPowerQsin => "qsin",
+            Self::HannHsin => "hsin",
+        }
+    }
+}
+
+/// Source of one contiguous audio piece in a [`DirectFusedMuxPlan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectPieceSource {
+    /// Slice from local `$TMPDIR/donor_dub_<idx>.mka` (stream `0`).
+    /// Sample bounds are in POST-FPS-STRETCHED coordinates at `plan.sample_rate`.
+    Donor {
+        src_start_frame: u64,
+        src_end_frame: u64,
+    },
+    /// Slice from Master MKV anchor audio stream (`stream_index`).
+    /// Sample bounds are in master timeline coordinates at `plan.sample_rate`.
+    Master {
+        stream_index: u32,
+        src_start_frame: u64,
+        src_end_frame: u64,
+    },
+    /// Exact digital silence block generated via `anullsrc` trimmed to `frames`.
+    Silence { frames: u64 },
+}
+
+impl DirectPieceSource {
+    pub fn frame_len(&self) -> u64 {
+        match *self {
+            Self::Donor {
+                src_start_frame,
+                src_end_frame,
+            }
+            | Self::Master {
+                src_start_frame,
+                src_end_frame,
+                ..
+            } => src_end_frame.saturating_sub(src_start_frame),
+            Self::Silence { frames } => frames,
+        }
+    }
+}
+
+/// How a [`DirectTimelinePiece`] joins onto the preceding timeline chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectJoin {
+    /// First piece on the timeline (no predecessor).
+    First,
+    /// Exact hard concatenation (`concat=n=2:v=0:a=1`) with 0 sample overlap.
+    Concat,
+    /// Overlapping crossfade (`acrossfade`) of `frames` samples.
+    Crossfade {
+        frames: usize,
+        curve: DirectFadeCurve,
+    },
+}
+
+/// One contiguous piece of the single-process direct FFmpeg `[6-7/7]` audio timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectTimelinePiece {
+    pub source: DirectPieceSource,
+    /// Optional non-overlapping fade-in at the start of this piece.
+    pub fade_in: Option<(usize, DirectFadeCurve)>,
+    /// Optional non-overlapping fade-out at the end of this piece.
+    pub fade_out: Option<(usize, DirectFadeCurve)>,
+    /// Transition joining the previous piece to this piece.
+    pub join: DirectJoin,
+}
+
+/// Complete, sample-exact plan for single-process direct FFmpeg `[6-7/7]`
+/// splicing, encoding, and Matroska muxing (eliminating the Rust PCM pipe).
+#[derive(Debug, Clone)]
+pub struct DirectFusedMuxPlan {
+    pub donor_mka_path: PathBuf,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub total_frames: u64,
+    pub fps_stretch_ratio: Option<f64>,
+    pub fps_filter: Option<String>,
+    pub pieces: Vec<DirectTimelinePiece>,
+    /// Optional leading silence delay in samples applied via `adelay=<N>S:all=1`
+    /// (used for single-piece negative-offset lead-in without an extra `anullsrc`).
+    pub leading_delay_frames: u64,
+    pub effective_cuts_master_s: Vec<f64>,
+    pub master_recap_filled_s: f64,
+    pub master_filled_intervals: Vec<crate::report::MasterFilledInterval>,
+    pub has_master_fill: bool,
+    /// Optional container PTS sample offset for `donor_mka_path` (from
+    /// [`probe_stream_pts_sample_offset`]) applied when `-ss > 0` is used.
+    pub donor_pts_offset_frames: i64,
+    /// Optional container PTS sample offset for `master_file` anchor stream
+    /// applied when a Master fill slice uses `-ss > 0`.
+    pub master_pts_offset_frames: i64,
+}
+
+/// Compute the effective stretch ratio actually applied by FFmpeg's `fps_filter`.
+/// For `PureResample` (`asetrate=sr*factor,aresample=sr`), FFmpeg rounds the
+/// intermediate rate to the nearest integer Hz, so using `sr / round(sr / ratio)`
+/// keeps fast input `-ss` seeks aligned to sub-millisecond precision.
+pub fn effective_fps_stretch_ratio(
+    sample_rate: u32,
+    fps_stretch_ratio: Option<f64>,
+    fps_filter: Option<&str>,
+) -> f64 {
+    match fps_stretch_ratio {
+        Some(ratio) if ratio.is_finite() && ratio > 0.0 => {
+            if fps_filter.is_some_and(|f| f.contains("asetrate=")) {
+                let eff_sr = (f64::from(sample_rate.max(1)) / ratio).round().max(1.0);
+                f64::from(sample_rate.max(1)) / eff_sr
+            } else {
+                ratio
+            }
+        }
+        _ => 1.0,
+    }
+}
+
+/// Format an `acrossfade` length parameter: emits `d=0.200` (etc.) whenever
+/// `cf_frames` corresponds to an exact integer millisecond multiple at `sr`,
+/// and falls back to exact `ns=<cf_frames>` otherwise to guarantee zero sample drift.
+fn format_acrossfade_len(cf_frames: usize, sr: u32) -> String {
+    let sr_u64 = u64::from(sr.max(1));
+    let cf_u64 = cf_frames as u64;
+    let ms = (cf_u64.saturating_mul(1000) + sr_u64 / 2) / sr_u64;
+    let prod = ms.saturating_mul(sr_u64);
+    if prod % 1000 == 0 && prod / 1000 == cf_u64 {
+        format!("d={:.3}", ms as f64 / 1000.0)
+    } else {
+        format!("ns={cf_frames}")
+    }
+}
+
+/// Compute low-RAM fast-seek (`-ss <start - 2.0s>`, `-t <dur + 4.0s>`) and exact
+/// post-seek sample trim coordinates `[trim_start, trim_end)` for one audio slice.
+fn compute_direct_slice_seek(
+    src_start_frame: u64,
+    src_end_frame: u64,
+    sample_rate: u32,
+    effective_ratio: f64,
+    has_fps_filter: bool,
+    pts_offset_frames: i64,
+) -> (Option<u64>, f64, u64, u64) {
+    const PREROLL_S: f64 = 2.0;
+    let sr_u64 = u64::from(sample_rate.max(1));
+    let sr = sr_u64 as f64;
+    let slice_frames = src_end_frame.saturating_sub(src_start_frame);
+    let src_start_s = src_start_frame as f64 / sr;
+    let slice_dur_s = slice_frames as f64 / sr;
+    let raw_start_s = src_start_s / effective_ratio;
+    let raw_dur_s = slice_dur_s / effective_ratio;
+
+    let seek_ms = if raw_start_s > PREROLL_S {
+        let unit_ms: u64 = if sr_u64 % 1000 == 0 {
+            1
+        } else if sr_u64 % 100 == 0 {
+            10
+        } else if sr_u64 % 10 == 0 {
+            100
+        } else {
+            1000
+        };
+        let raw_seek_s = (raw_start_s - PREROLL_S).max(0.0);
+        let units = ((raw_seek_s * 1000.0) / unit_ms as f64).floor().max(0.0) as u64;
+        units.saturating_mul(unit_ms)
+    } else {
+        0
+    };
+
+    let raw_seek_s = seek_ms as f64 / 1000.0;
+    let stretched_seek_frame = if has_fps_filter {
+        (raw_seek_s * effective_ratio * sr).round().max(0.0) as u64
+    } else {
+        seek_ms.saturating_mul(sr_u64) / 1000
+    };
+    let base_trim_start = src_start_frame.saturating_sub(stretched_seek_frame);
+    let trim_start = if seek_ms > 0 {
+        let scaled_pts_offset = if has_fps_filter {
+            (pts_offset_frames as f64 * effective_ratio).round() as i64
+        } else {
+            pts_offset_frames
+        };
+        (base_trim_start as i64 + scaled_pts_offset).max(0) as u64
+    } else {
+        base_trim_start
+    };
+    let trim_end = trim_start.saturating_add(slice_frames);
+    let input_dur_s = ((raw_start_s - raw_seek_s).max(0.0) + raw_dur_s + 2.0).max(raw_dur_s + 4.0);
+    let seek_opt = (seek_ms > 0).then_some(seek_ms);
+    (seek_opt, input_dur_s, trim_start, trim_end)
+}
+
+/// Build the full FFmpeg argument vector for the single-process direct `[6-7/7]`
+/// splice + encode + Matroska mux fast-path (zero Rust PCM pipe, zero `asplit`).
+pub(crate) fn build_direct_fused_mux_args(
+    cfg: &FusedMuxConfig,
+    plan: &DirectFusedMuxPlan,
+    master_sub_count: usize,
+    output_target: &Path,
+    total_duration_s: Option<f64>,
+    tq: ThreadQueueSupport,
+) -> Result<Vec<OsString>> {
+    let layout = canonical_channel_layout(plan.channels).ok_or_else(|| DubsyncError::FfmpegFailed {
+        stderr: format!(
+            "unsupported channel count {} for direct fused mux filtergraph",
+            plan.channels
+        ),
+    })?;
+    if plan.pieces.is_empty() || plan.total_frames == 0 || plan.sample_rate == 0 {
+        return Err(DubsyncError::FfmpegFailed {
+            stderr: "direct fused mux plan must have >= 1 piece and positive duration".into(),
+        });
+    }
+
+    let mut args: Vec<OsString> = Vec::new();
+    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    let tq_str = FUSED_MUX_THREAD_QUEUE_SIZE.to_string();
+
+    for a in ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"] {
+        push(&mut args, a);
+    }
+    if total_duration_s.is_some() {
+        push(&mut args, "-progress");
+        push(&mut args, "pipe:1");
+    }
+
+    // Input 0: Master MKV for stream-copying video, optional original anchor,
+    // subtitles, attachments, chapters, and metadata.
+    if tq.input {
+        push(&mut args, "-thread_queue_size");
+        push(&mut args, &tq_str);
+    }
+    push(&mut args, "-i");
+    args.push(cfg.master_file.as_os_str().to_os_string());
+
+    // Inputs 1..: one dedicated fast-seeked audio input per Donor/Master piece
+    // (never `asplit` over a long stream, keeping RAM strictly bounded).
+    let eff_ratio = effective_fps_stretch_ratio(
+        plan.sample_rate,
+        plan.fps_stretch_ratio,
+        plan.fps_filter.as_deref(),
+    );
+    let has_fps = plan.fps_filter.as_deref().is_some_and(|f| !f.is_empty());
+    let single_piece = plan.pieces.len() == 1;
+    let sr = plan.sample_rate;
+
+    let mut next_input_idx = 1usize;
+    let mut filter_parts: Vec<String> = Vec::with_capacity(plan.pieces.len() * 2);
+
+    let mut tail_filters = String::new();
+    if plan.leading_delay_frames > 0 {
+        tail_filters.push_str(&format!("adelay={}S:all=1,", plan.leading_delay_frames));
+    }
+    tail_filters.push_str(&format!(
+        "apad,atrim=end_sample={},asetpts=PTS-STARTPTS",
+        plan.total_frames
+    ));
+    if let Some(af) = cfg.audio_filter.as_deref() {
+        if !af.is_empty() {
+            tail_filters.push(',');
+            tail_filters.push_str(af);
+        }
+    }
+
+    for (idx, piece) in plan.pieces.iter().enumerate() {
+        let out_label = if single_piece {
+            "[aout]".to_string()
+        } else {
+            format!("[p{idx}]")
+        };
+        let mut chain = match &piece.source {
+            DirectPieceSource::Donor {
+                src_start_frame,
+                src_end_frame,
+            } => {
+                let slice_frames = src_end_frame.saturating_sub(*src_start_frame);
+                let (seek_ms, dur_s, trim_start, trim_end) = compute_direct_slice_seek(
+                    *src_start_frame,
+                    *src_end_frame,
+                    sr,
+                    eff_ratio,
+                    has_fps,
+                    plan.donor_pts_offset_frames,
+                );
+                let inp = next_input_idx;
+                next_input_idx += 1;
+
+                for a in ["-vn", "-sn", "-dn"] {
+                    push(&mut args, a);
+                }
+                if let Some(ms) = seek_ms {
+                    push(&mut args, "-ss");
+                    push(&mut args, &format!("{:.3}", ms as f64 / 1000.0));
+                }
+                push(&mut args, "-t");
+                push(&mut args, &format!("{dur_s:.6}"));
+                if tq.input {
+                    push(&mut args, "-thread_queue_size");
+                    push(&mut args, &tq_str);
+                }
+                push(&mut args, "-i");
+                args.push(plan.donor_mka_path.as_os_str().to_os_string());
+
+                let mut s = format!("[{inp}:0]");
+                if let Some(af) = plan.fps_filter.as_deref().filter(|f| !f.is_empty()) {
+                    s.push_str(af);
+                    s.push_str(",asetpts=PTS-STARTPTS,");
+                }
+                s.push_str(&format!(
+                    "aformat=sample_rates={sr}:channel_layouts={layout},\
+                     atrim=start_sample={trim_start}:end_sample={trim_end},asetpts=PTS-STARTPTS"
+                ));
+                if !single_piece {
+                    s.push_str(&format!(
+                        ",apad,atrim=end_sample={slice_frames},asetpts=PTS-STARTPTS"
+                    ));
+                }
+                s
+            }
+            DirectPieceSource::Master {
+                stream_index,
+                src_start_frame,
+                src_end_frame,
+            } => {
+                let slice_frames = src_end_frame.saturating_sub(*src_start_frame);
+                let (seek_ms, dur_s, trim_start, trim_end) = compute_direct_slice_seek(
+                    *src_start_frame,
+                    *src_end_frame,
+                    sr,
+                    1.0,
+                    false,
+                    plan.master_pts_offset_frames,
+                );
+                let inp = next_input_idx;
+                next_input_idx += 1;
+
+                for a in ["-vn", "-sn", "-dn"] {
+                    push(&mut args, a);
+                }
+                if let Some(ms) = seek_ms {
+                    push(&mut args, "-ss");
+                    push(&mut args, &format!("{:.3}", ms as f64 / 1000.0));
+                }
+                push(&mut args, "-t");
+                push(&mut args, &format!("{dur_s:.6}"));
+                if tq.input {
+                    push(&mut args, "-thread_queue_size");
+                    push(&mut args, &tq_str);
+                }
+                push(&mut args, "-i");
+                args.push(cfg.master_file.as_os_str().to_os_string());
+
+                let mut s = format!(
+                    "[{inp}:{stream_index}]aresample={sr}:rematrix_maxval=1.0,\
+                     aformat=sample_rates={sr}:channel_layouts={layout},\
+                     atrim=start_sample={trim_start}:end_sample={trim_end},asetpts=PTS-STARTPTS"
+                );
+                if !single_piece {
+                    s.push_str(&format!(
+                        ",apad,atrim=end_sample={slice_frames},asetpts=PTS-STARTPTS"
+                    ));
+                }
+                s
+            }
+            DirectPieceSource::Silence { frames } => {
+                format!(
+                    "anullsrc=r={sr}:cl={layout},atrim=end_sample={frames},asetpts=PTS-STARTPTS"
+                )
+            }
+        };
+
+        let piece_len = piece.source.frame_len();
+        if let Some((n, curve)) = piece.fade_in {
+            if n > 0 && (n as u64) <= piece_len {
+                chain.push_str(&format!(
+                    ",afade=t=in:ss=0:ns={n}:curve={}",
+                    curve.ffmpeg_token()
+                ));
+            }
+        }
+        if let Some((n, curve)) = piece.fade_out {
+            if n > 0 && (n as u64) <= piece_len {
+                let start_s = piece_len - n as u64;
+                chain.push_str(&format!(
+                    ",afade=t=out:ss={start_s}:ns={n}:curve={}",
+                    curve.ffmpeg_token()
+                ));
+            }
+        }
+
+        if single_piece {
+            chain.push(',');
+            chain.push_str(&tail_filters);
+        }
+        chain.push_str(&out_label);
+        filter_parts.push(chain);
+    }
+
+    if !single_piece {
+        let mut cur_label = "[p0]".to_string();
+        for (idx, piece) in plan.pieces.iter().enumerate().skip(1) {
+            let is_last = idx + 1 == plan.pieces.len();
+            let next_label = if is_last {
+                "[aout]".to_string()
+            } else {
+                format!("[j{idx}]")
+            };
+            let tail_suffix = if is_last {
+                format!(",{tail_filters}")
+            } else {
+                String::new()
+            };
+            let step = match piece.join {
+                DirectJoin::First | DirectJoin::Concat => {
+                    format!("{cur_label}[p{idx}]concat=n=2:v=0:a=1{tail_suffix}{next_label}")
+                }
+                DirectJoin::Crossfade { frames, curve } => {
+                    let len_arg = format_acrossfade_len(frames, sr);
+                    let c = curve.ffmpeg_token();
+                    format!(
+                        "{cur_label}[p{idx}]acrossfade={len_arg}:c1={c}:c2={c}{tail_suffix}{next_label}"
+                    )
+                }
+            };
+            filter_parts.push(step);
+            cur_label = next_label;
+        }
+    }
+
+    // Shifted donor subtitles (SRT) appended AFTER all audio slice inputs.
+    let donor_subs_first_input = next_input_idx;
+    for sub in &cfg.donor_synced_subs {
+        push(&mut args, "-i");
+        args.push(sub.srt_path.as_os_str().to_os_string());
+    }
+
+    let filter_complex = filter_parts.join(";");
+    push(&mut args, "-filter_complex");
+    push(&mut args, &filter_complex);
+
+    // Stream layout: master video, optional master anchor, synced dub `[aout]`,
+    // master subtitles, donor synced subtitles, attachments, metadata, chapters.
+    push(&mut args, "-map");
+    push(&mut args, "0:v");
+    let master_anchor_present = cfg.master_anchor_track.is_some();
+    if let Some(t) = cfg.master_anchor_track {
+        push(&mut args, "-map");
+        push(&mut args, &format!("0:{t}"));
+    }
+    push(&mut args, "-map");
+    push(&mut args, "[aout]");
+    if cfg.keep_master_subs && master_sub_count > 0 {
+        push(&mut args, "-map");
+        push(&mut args, "0:s");
+    }
+    for i in 0..cfg.donor_synced_subs.len() {
+        push(&mut args, "-map");
+        push(&mut args, &format!("{}:0", donor_subs_first_input + i));
+    }
+    push(&mut args, "-map");
+    push(&mut args, "0:t?");
+    push(&mut args, "-map_metadata");
+    push(&mut args, "0");
+    push(&mut args, "-map_chapters");
+    push(&mut args, "0");
+
+    // Codecs (bit-exact parity with build_fused_mux_args).
+    push(&mut args, "-c:v");
+    push(&mut args, "copy");
+    let synced_idx = if master_anchor_present {
+        push(&mut args, "-c:a:0");
+        push(&mut args, "copy");
+        1usize
+    } else {
+        0usize
+    };
+
+    push(&mut args, &format!("-c:a:{synced_idx}"));
+    push(&mut args, cfg.dub_codec.ffmpeg_name());
+    if let Some(kbps) = cfg.bitrate_kbps {
+        push(&mut args, &format!("-b:a:{synced_idx}"));
+        push(&mut args, &format!("{kbps}k"));
+    }
+    if cfg.dub_codec == DubCodec::Opus {
+        let complexity = cfg.opus_complexity.min(10).to_string();
+        let mapping_family = if plan.channels <= 2 { "0" } else { "1" };
+        push(&mut args, &format!("-vbr:a:{synced_idx}"));
+        push(&mut args, "on");
+        push(&mut args, &format!("-compression_level:a:{synced_idx}"));
+        push(&mut args, &complexity);
+        push(&mut args, &format!("-frame_duration:a:{synced_idx}"));
+        push(&mut args, "60");
+        push(&mut args, &format!("-application:a:{synced_idx}"));
+        push(&mut args, "audio");
+        push(&mut args, &format!("-mapping_family:a:{synced_idx}"));
+        push(&mut args, mapping_family);
+        if !opus_is_native_sample_rate(plan.sample_rate) {
+            push(&mut args, &format!("-ar:a:{synced_idx}"));
+            push(&mut args, "48000");
+        }
+    }
+
+    let total_subs = master_sub_count + cfg.donor_synced_subs.len();
+    for n in 0..total_subs {
+        push(&mut args, &format!("-c:s:{n}"));
+        push(&mut args, "copy");
+    }
+    push(&mut args, "-c:t");
+    push(&mut args, "copy");
+
+    // Metadata & dispositions (bit-exact parity with build_fused_mux_args / build_remux_args).
+    if master_anchor_present {
+        if let Some(lang) = cfg.master_anchor_lang.as_deref() {
+            push(&mut args, "-metadata:s:a:0");
+            push(&mut args, &format!("language={lang}"));
+        }
+        push(&mut args, "-disposition:a:0");
+        push(&mut args, "default");
+    }
+
+    if let Some(lang) = cfg.dub_language.as_deref() {
+        push(&mut args, &format!("-metadata:s:a:{synced_idx}"));
+        push(&mut args, &format!("language={lang}"));
+    }
+    let title = cfg
+        .dub_title
+        .clone()
+        .unwrap_or_else(|| format!("dubsync (track #{})", cfg.donor_index));
+    push(&mut args, &format!("-metadata:s:a:{synced_idx}"));
+    push(&mut args, &format!("title={title}"));
+    let dub_disposition = if !master_anchor_present {
+        "default"
+    } else {
+        "0"
+    };
+    push(&mut args, &format!("-disposition:a:{synced_idx}"));
+    push(&mut args, dub_disposition);
+
+    for (i, sub) in cfg.donor_synced_subs.iter().enumerate() {
+        let n = master_sub_count + i;
+        if let Some(lang) = &sub.language {
+            push(&mut args, &format!("-metadata:s:s:{n}"));
+            push(&mut args, &format!("language={lang}"));
+        }
+        if let Some(title) = &sub.title {
+            push(&mut args, &format!("-metadata:s:s:{n}"));
+            push(&mut args, &format!("title={title}"));
+        }
+        let mut flags: Vec<&str> = Vec::new();
+        if sub.forced {
+            flags.push("forced");
+        }
+        if sub.default {
+            flags.push("default");
+        }
+        let disposition = if flags.is_empty() {
+            "0".to_string()
+        } else {
+            flags.join("+")
+        };
+        push(&mut args, &format!("-disposition:s:{n}"));
+        push(&mut args, &disposition);
+    }
+
+    // Strict muxer RAM controls: bound interleave queue and output thread queue.
+    push(&mut args, "-max_interleave_delta");
+    push(&mut args, &FUSED_MUX_MAX_INTERLEAVE_DELTA_US.to_string());
+    if tq.output {
+        push(&mut args, "-thread_queue_size");
+        push(&mut args, &tq_str);
+    }
+
+    let output_format = final_mux_container_format(output_target);
+    push_final_mux_output_args(&mut args, output_target, output_format);
+    Ok(args)
+}
+
+/// Execute the single-process direct FFmpeg `[6-7/7]` splice + encode + MKV mux
+/// fast-path with real-time `-progress pipe:1` reporting and atomic `.part.mkv`
+/// staging cleanup on error.
+pub fn run_direct_fused_mux(
+    cfg: &FusedMuxConfig,
+    plan: &DirectFusedMuxPlan,
+    total_duration_s: Option<f64>,
+    progress: &(dyn Fn(f32) + Sync),
+) -> Result<()> {
+    if let Some(parent) = cfg.output_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let master_sub_count = if cfg.keep_master_subs {
+        crate::ffprobe::list_subtitle_streams(&cfg.master_file)?.len()
+    } else {
+        0
+    };
+
+    let staging = StagingFileGuard::new(remux_staging_path(&cfg.output_file));
+    let tq = thread_queue_support();
+    let args = build_direct_fused_mux_args(
+        cfg,
+        plan,
+        master_sub_count,
+        staging.path(),
+        total_duration_s,
+        tq,
+    )?;
+
+    let mut cmd = crate::binpath::ffmpeg_command();
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    tracing::info!(
+        pieces = plan.pieces.len(),
+        master_fill = plan.has_master_fill,
+        fps_stretch = plan.fps_filter.is_some(),
+        fps_filter = ?plan.fps_filter,
+        codec = cfg.dub_codec.ffmpeg_name(),
+        bitrate_kbps = ?cfg.bitrate_kbps,
+        sample_rate = plan.sample_rate,
+        channels = plan.channels,
+        out = %cfg.output_file.display(),
+        "running direct single-process FFmpeg [6-7/7] splice + encode + MKV mux (no PCM pipe)"
+    );
+
+    let mut child = cmd.spawn()?;
+
+    let stderr_thread = child.stderr.take().and_then(|mut stderr| {
+        std::thread::Builder::new()
+            .name("dubsync-ffmpeg-direct-fused-stderr".into())
+            .spawn(move || {
+                let mut buf = String::new();
+                let _ = stderr.read_to_string(&mut buf);
+                buf
+            })
+            .ok()
+    });
+
+    let (progress_rx, progress_thread) = match (child.stdout.take(), total_duration_s) {
+        (Some(stdout), Some(total)) if total > 0.0 => {
+            let (tx, rx) = std::sync::mpsc::channel::<f32>();
+            let handle = std::thread::Builder::new()
+                .name("dubsync-ffmpeg-direct-fused-progress".into())
+                .spawn(move || {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().map_while(std::result::Result::ok) {
+                        if let Some(rest) = line.strip_prefix("out_time_us=") {
+                            if let Ok(us) = rest.trim().parse::<u64>() {
+                                let frac = (us as f64 / 1_000_000.0 / total).clamp(0.0, 1.0) as f32;
+                                let _ = tx.send(frac);
+                            }
+                        } else if line.trim() == "progress=end" {
+                            let _ = tx.send(1.0);
+                        }
+                    }
+                })
+                .ok();
+            (Some(rx), handle)
+        }
+        (Some(mut stdout), _) => {
+            let handle = std::thread::Builder::new()
+                .name("dubsync-ffmpeg-direct-fused-stdout-sink".into())
+                .spawn(move || {
+                    let mut sink = [0u8; 4096];
+                    while let Ok(n) = stdout.read(&mut sink) {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                })
+                .ok();
+            (None, handle)
+        }
+        _ => (None, None),
+    };
+
+    if let Some(rx) = &progress_rx {
+        loop {
+            for frac in rx.try_iter() {
+                progress(frac);
+            }
+            match child.try_wait()? {
+                Some(_) => break,
+                None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+        for frac in rx.try_iter() {
+            progress(frac);
+        }
+    }
+
+    let status = child.wait()?;
+    if let Some(handle) = progress_thread {
+        let _ = handle.join();
+    }
+    let stderr_buf = stderr_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        return Err(DubsyncError::FfmpegFailed {
+            stderr: if stderr_buf.trim().is_empty() {
+                format!("ffmpeg direct fused mux exited with status {status}")
+            } else {
+                stderr_buf
+            },
+        });
+    }
+
+    staging.commit(&cfg.output_file)?;
+    progress(1.0);
+    Ok(())
+}
+
 /// Chunk size (64 KiB) used when streaming initial Master recap `s16le` audio
 /// directly from FFmpeg `pipe:1` into the output `PcmBlockSink`.
 pub const MASTER_RECAP_PIPE_BUF_BYTES: usize = 64 * 1024;
@@ -3530,7 +4276,7 @@ pub struct WindowedDonorPipe {
 /// first `.mka` re-seek) to measure the exact sample delta between container
 /// PTS (`-ss`) and sequential frame 0, giving 0-sample-lag accuracy across
 /// EAC3 / AC3 / AAC / PCM containers.
-fn probe_stream_pts_sample_offset(src: &Path, stream_index: u32, sample_rate: u32) -> i64 {
+pub(crate) fn probe_stream_pts_sample_offset(src: &Path, stream_index: u32, sample_rate: u32) -> i64 {
     if sample_rate == 0 {
         return 0;
     }
@@ -4702,7 +5448,7 @@ mod tests {
         assert!(args_both.windows(2).any(|w| w == ["-c:t", "copy"]));
 
         // Output queue + timestamp/Matroska fast-seek flags + matroska muxer directly before staging output path.
-        let tail = &args_both[args_both.len() - 17..];
+        let tail = &args_both[args_both.len() - 19..];
         assert_eq!(
             tail,
             [
@@ -4720,6 +5466,8 @@ mod tests {
                 "2M",
                 "-cluster_time_limit",
                 "3000",
+                "-write_crc32",
+                "0",
                 "-f",
                 "matroska",
                 out_part.to_str().unwrap()
@@ -4762,7 +5510,7 @@ mod tests {
             .windows(2)
             .any(|w| w == ["-analyzeduration", "500000"]));
         assert_eq!(
-            &args_out_only[args_out_only.len() - 15..],
+            &args_out_only[args_out_only.len() - 17..],
             [
                 "-thread_queue_size",
                 "4096",
@@ -4776,6 +5524,8 @@ mod tests {
                 "2M",
                 "-cluster_time_limit",
                 "3000",
+                "-write_crc32",
+                "0",
                 "-f",
                 "matroska",
                 out_part.to_str().unwrap()
@@ -5705,7 +6455,7 @@ mod tests {
             "48 kHz native Opus must NOT emit redundant output -ar:a:1"
         );
         assert_eq!(
-            &args_48k[args_48k.len() - 17..],
+            &args_48k[args_48k.len() - 19..],
             [
                 "-max_interleave_delta",
                 "2000000",
@@ -5721,6 +6471,8 @@ mod tests {
                 "2M",
                 "-cluster_time_limit",
                 "3000",
+                "-write_crc32",
+                "0",
                 "-f",
                 "matroska",
                 "/tmp/.out.part.mkv",
@@ -5779,6 +6531,7 @@ mod tests {
             "-reserve_index_space",
             "-cluster_size_limit",
             "-cluster_time_limit",
+            "-write_crc32",
         ];
         let expected_mkv_tail_flags = [
             "-avoid_negative_ts",
@@ -5791,6 +6544,8 @@ mod tests {
             "2M",
             "-cluster_time_limit",
             "3000",
+            "-write_crc32",
+            "0",
             "-f",
             "matroska",
         ];
@@ -5833,9 +6588,9 @@ mod tests {
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
-        let classic_tail = &classic_mkv[classic_mkv.len() - 13..];
-        assert_eq!(&classic_tail[..12], expected_mkv_tail_flags);
-        assert_eq!(classic_tail[12], "/tmp/final.mkv");
+        let classic_tail = &classic_mkv[classic_mkv.len() - 15..];
+        assert_eq!(&classic_tail[..14], expected_mkv_tail_flags);
+        assert_eq!(classic_tail[14], "/tmp/final.mkv");
 
         // 2. Classic [7/7] remux targeting non-MKV (.mp4) keeps -avoid_negative_ts make_zero
         //    and omits Matroska-only muxer flags.
@@ -5900,9 +6655,9 @@ mod tests {
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
-        let fused_tail = &fused_mkv[fused_mkv.len() - 13..];
-        assert_eq!(&fused_tail[..12], expected_mkv_tail_flags);
-        assert_eq!(fused_tail[12], "/tmp/final.mkv");
+        let fused_tail = &fused_mkv[fused_mkv.len() - 15..];
+        assert_eq!(&fused_tail[..14], expected_mkv_tail_flags);
+        assert_eq!(fused_tail[14], "/tmp/final.mkv");
 
         let fused_mp4: Vec<String> = build_fused_mux_args(
             &cfg,
@@ -5967,6 +6722,7 @@ mod tests {
                 "-reserve_index_space",
                 "-cluster_size_limit",
                 "-cluster_time_limit",
+                "-write_crc32",
             ] {
                 assert!(
                     !args.iter().any(|a| a == flag),
@@ -5974,5 +6730,427 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn direct_fused_mux_args_offsets_master_fill_fps_no_asplit_and_matroska_isolation() {
+        let master = PathBuf::from("/tmp/master.mkv");
+        let donor_mka = PathBuf::from("/tmp/donor_dub_1.mka");
+        let cfg = FusedMuxConfig {
+            master_file: master.clone(),
+            master_anchor_track: Some(1),
+            master_anchor_lang: Some("eng".into()),
+            donor_index: 1,
+            dub_language: Some("por".into()),
+            dub_title: Some("PT-BR".into()),
+            output_file: PathBuf::from("/tmp/final.mkv"),
+            dub_codec: DubCodec::Opus,
+            bitrate_kbps: Some(256),
+            opus_complexity: 0,
+            audio_filter: None,
+            keep_master_subs: true,
+            donor_synced_subs: vec![DonorSyncedSub {
+                srt_path: PathBuf::from("/tmp/sub.srt"),
+                language: Some("por".into()),
+                title: Some("Forced".into()),
+                forced: true,
+                default: false,
+            }],
+        };
+        let tq = ThreadQueueSupport {
+            input: false,
+            output: true,
+        };
+        let sr = 48_000u32;
+        let total_frames = 100 * u64::from(sr); // 100 s
+
+        // 1. Offset == 0 (single continuous segment, no -ss, exact final alignment).
+        let plan_zero = DirectFusedMuxPlan {
+            donor_mka_path: donor_mka.clone(),
+            sample_rate: sr,
+            channels: 6,
+            total_frames,
+            fps_stretch_ratio: None,
+            fps_filter: None,
+            pieces: vec![DirectTimelinePiece {
+                source: DirectPieceSource::Donor {
+                    src_start_frame: 0,
+                    src_end_frame: total_frames,
+                },
+                fade_in: None,
+                fade_out: None,
+                join: DirectJoin::First,
+            }],
+            leading_delay_frames: 0,
+            effective_cuts_master_s: Vec::new(),
+            master_recap_filled_s: 0.0,
+            master_filled_intervals: Vec::new(),
+            has_master_fill: false,
+            donor_pts_offset_frames: 0,
+            master_pts_offset_frames: 0,
+        };
+        let args_zero: Vec<String> = build_direct_fused_mux_args(
+            &cfg,
+            &plan_zero,
+            1,
+            Path::new("/tmp/.final.part.mkv"),
+            Some(100.0),
+            tq,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let fc_idx = args_zero.iter().position(|a| a == "-filter_complex").unwrap();
+        let fc_zero = &args_zero[fc_idx + 1];
+        assert!(!fc_zero.contains("asplit"), "must NEVER use asplit: {fc_zero}");
+        assert!(
+            fc_zero.contains("aformat=sample_rates=48000:channel_layouts=5.1"),
+            "must normalize rate and 5.1 layout: {fc_zero}"
+        );
+        assert!(
+            fc_zero.contains(&format!("atrim=start_sample=0:end_sample={total_frames}")),
+            "offset=0 must trim from sample 0: {fc_zero}"
+        );
+        assert!(
+            fc_zero.contains(&format!("apad,atrim=end_sample={total_frames},asetpts=PTS-STARTPTS[aout]")),
+            "must enforce exact final duration: {fc_zero}"
+        );
+        assert!(!args_zero.iter().any(|a| a == "-ss"), "offset=0 must not emit -ss");
+        assert!(args_zero.windows(2).any(|w| w == ["-progress", "pipe:1"]));
+        assert!(args_zero.windows(2).any(|w| w == ["-map", "[aout]"]));
+        assert!(args_zero.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(args_zero.windows(2).any(|w| w == ["-max_interleave_delta", "2000000"]));
+        assert!(args_zero.windows(2).any(|w| w == ["-write_crc32", "0"]));
+        assert!(args_zero.windows(2).any(|w| w == ["-cues_to_front", "1"]));
+        assert!(args_zero.windows(2).any(|w| w == ["-map", "2:0"]));
+
+        // 2. Positive offset (+10.0 s): fast input seek -ss 8.000, -t 104.0, trim from 2.0 s (96000).
+        let pos_start = 10 * u64::from(sr);
+        let plan_pos = DirectFusedMuxPlan {
+            pieces: vec![DirectTimelinePiece {
+                source: DirectPieceSource::Donor {
+                    src_start_frame: pos_start,
+                    src_end_frame: pos_start + total_frames,
+                },
+                fade_in: None,
+                fade_out: None,
+                join: DirectJoin::First,
+            }],
+            ..plan_zero.clone()
+        };
+        let args_pos: Vec<String> = build_direct_fused_mux_args(
+            &cfg,
+            &plan_pos,
+            0,
+            Path::new("/tmp/.final.part.mkv"),
+            Some(100.0),
+            tq,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(
+            args_pos.windows(2).any(|w| w == ["-ss", "8.000"]),
+            "positive offset +10s must fast-seek to 8.000s (-2.0s preroll): {args_pos:?}"
+        );
+        assert!(
+            args_pos.windows(2).any(|w| w == ["-t", "104.000000"]),
+            "slice input must pass -t dur+4.0s: {args_pos:?}"
+        );
+        let fc_pos = &args_pos[args_pos.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert!(
+            fc_pos.contains(&format!(
+                "atrim=start_sample=96000:end_sample={}",
+                96_000 + total_frames
+            )),
+            "positive offset must exact-trim the 2.0s preroll: {fc_pos}"
+        );
+        assert!(!fc_pos.contains("asplit"));
+
+        // 3. Negative offset (-1.5 s, no Master fill): adelay=72000S:all=1.
+        let delay_frames = 72_000u64;
+        let plan_neg = DirectFusedMuxPlan {
+            pieces: vec![DirectTimelinePiece {
+                source: DirectPieceSource::Donor {
+                    src_start_frame: 0,
+                    src_end_frame: total_frames - delay_frames,
+                },
+                fade_in: Some((480, DirectFadeCurve::HannHsin)),
+                fade_out: None,
+                join: DirectJoin::First,
+            }],
+            leading_delay_frames: delay_frames,
+            ..plan_zero.clone()
+        };
+        let args_neg: Vec<String> = build_direct_fused_mux_args(
+            &cfg,
+            &plan_neg,
+            0,
+            Path::new("/tmp/.final.part.mkv"),
+            Some(100.0),
+            tq,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let fc_neg = &args_neg[args_neg.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert!(
+            fc_neg.contains("adelay=72000S:all=1"),
+            "negative offset must insert exact sample delay: {fc_neg}"
+        );
+        assert!(
+            fc_neg.contains("afade=t=in:ss=0:ns=480:curve=hsin"),
+            "onset fade-in must be preserved: {fc_neg}"
+        );
+        assert!(!fc_neg.contains("asplit"));
+
+        // 4. Multi-segment + Master recap (`200 ms` equal-power qsin acrossfade) +
+        //    Dub <-> Dub (`10 ms` qsin acrossfade) + FPS stretch filter + non-MKV isolation.
+        let fps_ratio = 25.0 / (24_000.0 / 1001.0);
+        let fps_filter = build_fps_audio_filter(sr, fps_ratio, FpsAdjustMethod::PureResample, None);
+        let plan_multi = DirectFusedMuxPlan {
+            donor_mka_path: donor_mka,
+            sample_rate: sr,
+            channels: 6,
+            total_frames,
+            fps_stretch_ratio: Some(fps_ratio),
+            fps_filter: Some(fps_filter.clone()),
+            pieces: vec![
+                DirectTimelinePiece {
+                    source: DirectPieceSource::Master {
+                        stream_index: 1,
+                        src_start_frame: 0,
+                        src_end_frame: 10 * u64::from(sr) + 9600,
+                    },
+                    fade_in: None,
+                    fade_out: None,
+                    join: DirectJoin::First,
+                },
+                DirectTimelinePiece {
+                    source: DirectPieceSource::Donor {
+                        src_start_frame: 0,
+                        src_end_frame: 40 * u64::from(sr) + 240,
+                    },
+                    fade_in: None,
+                    fade_out: None,
+                    join: DirectJoin::Crossfade {
+                        frames: 9600,
+                        curve: DirectFadeCurve::EqualPowerQsin,
+                    },
+                },
+                DirectTimelinePiece {
+                    source: DirectPieceSource::Donor {
+                        src_start_frame: 45 * u64::from(sr) - 240,
+                        src_end_frame: 95 * u64::from(sr),
+                    },
+                    fade_in: None,
+                    fade_out: None,
+                    join: DirectJoin::Crossfade {
+                        frames: 480,
+                        curve: DirectFadeCurve::EqualPowerQsin,
+                    },
+                },
+            ],
+            leading_delay_frames: 0,
+            effective_cuts_master_s: vec![50.0],
+            master_recap_filled_s: 10.0,
+            master_filled_intervals: Vec::new(),
+            has_master_fill: true,
+            donor_pts_offset_frames: 0,
+            master_pts_offset_frames: 0,
+        };
+        let args_multi: Vec<String> = build_direct_fused_mux_args(
+            &cfg,
+            &plan_multi,
+            0,
+            Path::new("/tmp/.final.part.mkv"),
+            Some(100.0),
+            tq,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let fc_multi = &args_multi[args_multi.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert!(!fc_multi.contains("asplit"), "multi-segment graph must NEVER use asplit: {fc_multi}");
+        assert!(
+            fc_multi.contains("acrossfade=d=0.200:c1=qsin:c2=qsin"),
+            "Master <-> Dub must emit 200ms equal-power qsin acrossfade: {fc_multi}"
+        );
+        assert!(
+            fc_multi.contains("acrossfade=d=0.010:c1=qsin:c2=qsin"),
+            "Dub <-> Dub must emit 10ms qsin acrossfade: {fc_multi}"
+        );
+        assert!(
+            fc_multi.contains(&fps_filter),
+            "FPS stretch filter must be injected directly on Donor branches: {fc_multi}"
+        );
+        assert!(
+            fc_multi.contains("[1:1]aresample=48000:rematrix_maxval=1.0,aformat=sample_rates=48000:channel_layouts=5.1"),
+            "Master branch must normalize rate and channel layout: {fc_multi}"
+        );
+        assert!(
+            fc_multi.contains(&format!("apad,atrim=end_sample={total_frames},asetpts=PTS-STARTPTS[aout]")),
+            "final alignment must clamp to exact total_frames: {fc_multi}"
+        );
+
+        // Non-MKV output (.mp4) must NOT emit -write_crc32 or Matroska-only flags.
+        let args_mp4: Vec<String> = build_direct_fused_mux_args(
+            &cfg,
+            &plan_zero,
+            0,
+            Path::new("/tmp/final.mp4"),
+            Some(100.0),
+            tq,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(!args_mp4.iter().any(|a| a == "-write_crc32"));
+        assert!(!args_mp4.iter().any(|a| a == "-cues_to_front"));
+        assert!(!args_mp4.windows(2).any(|w| w == ["-f", "matroska"]));
+    }
+
+    #[test]
+    fn run_direct_fused_mux_end_to_end_cross_layout_master_fill_fps_and_partial_cleanup() {
+        if !has_ffmpeg() {
+            return;
+        }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        let dir = tempdir().expect("tempdir");
+        let master_mkv = dir.path().join("master.mkv");
+        let donor_mka = dir.path().join("donor_dub_1.mka");
+        let out_mkv = dir.path().join("synced.mkv");
+
+        // Master: 6 s video + mono 44.1 kHz AAC audio (intentionally different format from Donor!).
+        let st_m = crate::binpath::ffmpeg_command()
+            .args([
+                "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=24:duration=6",
+                "-f", "lavfi", "-i", "sine=f=440:r=44100:d=6",
+                "-map", "0:v", "-map", "1:a",
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-c:a", "aac", "-b:a", "96k",
+                "-f", "matroska",
+            ])
+            .arg(&master_mkv)
+            .status()
+            .expect("create master.mkv");
+        assert!(st_m.success());
+
+        // Donor: 6 s 5.1(side) 48 kHz AAC in MKA.
+        let st_d = crate::binpath::ffmpeg_command()
+            .args([
+                "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "anoisesrc=r=48000:d=6,aformat=channel_layouts=5.1(side)",
+                "-c:a", "aac", "-b:a", "256k",
+                "-f", "matroska",
+            ])
+            .arg(&donor_mka)
+            .status()
+            .expect("create donor.mka");
+        assert!(st_d.success());
+
+        let sr = 48_000u32;
+        let total_frames = 6 * u64::from(sr);
+        let ratio = 25.0 / (24_000.0 / 1001.0);
+        let fps_filter = build_fps_audio_filter(sr, ratio, FpsAdjustMethod::PureResample, None);
+        let plan = DirectFusedMuxPlan {
+            donor_mka_path: donor_mka,
+            sample_rate: sr,
+            channels: 6,
+            total_frames,
+            fps_stretch_ratio: Some(ratio),
+            fps_filter: Some(fps_filter),
+            pieces: vec![
+                DirectTimelinePiece {
+                    source: DirectPieceSource::Master {
+                        stream_index: 1,
+                        src_start_frame: 0,
+                        src_end_frame: 2 * u64::from(sr) + 9600,
+                    },
+                    fade_in: None,
+                    fade_out: None,
+                    join: DirectJoin::First,
+                },
+                DirectTimelinePiece {
+                    source: DirectPieceSource::Donor {
+                        src_start_frame: 0,
+                        src_end_frame: 4 * u64::from(sr),
+                    },
+                    fade_in: None,
+                    fade_out: None,
+                    join: DirectJoin::Crossfade {
+                        frames: 9600,
+                        curve: DirectFadeCurve::EqualPowerQsin,
+                    },
+                },
+            ],
+            leading_delay_frames: 0,
+            effective_cuts_master_s: Vec::new(),
+            master_recap_filled_s: 2.0,
+            master_filled_intervals: Vec::new(),
+            has_master_fill: true,
+            donor_pts_offset_frames: 0,
+            master_pts_offset_frames: 0,
+        };
+        let cfg = FusedMuxConfig {
+            master_file: master_mkv,
+            master_anchor_track: Some(1),
+            master_anchor_lang: Some("eng".into()),
+            donor_index: 1,
+            dub_language: Some("por".into()),
+            dub_title: Some("PT-BR 5.1".into()),
+            output_file: out_mkv.clone(),
+            dub_codec: DubCodec::Opus,
+            bitrate_kbps: Some(256),
+            opus_complexity: 0,
+            audio_filter: None,
+            keep_master_subs: false,
+            donor_synced_subs: Vec::new(),
+        };
+
+        let calls = AtomicUsize::new(0);
+        let last_frac = Mutex::new(0.0_f32);
+        run_direct_fused_mux(&cfg, &plan, Some(6.0), &|f| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            *last_frac.lock().unwrap() = f;
+        })
+        .expect("run_direct_fused_mux should succeed across mono 44.1k Master + 5.1(side) 48k Donor");
+
+        assert!(out_mkv.exists());
+        assert!(calls.load(Ordering::Relaxed) >= 1);
+        assert!((*last_frac.lock().unwrap() - 1.0).abs() < 1e-6);
+
+        let streams = crate::ffprobe::list_audio_streams(&out_mkv).expect("probe output audio");
+        assert_eq!(streams.len(), 2, "expected master anchor + synced Opus dub");
+        assert_eq!(streams[1].codec_name, "opus");
+        assert_eq!(streams[1].channels, 6);
+        assert_eq!(streams[1].language(), Some("por"));
+        assert_eq!(streams[1].title(), Some("PT-BR 5.1"));
+        let dur_s = crate::ffprobe::probe_duration_s(&out_mkv)
+            .expect("probe dur")
+            .expect("duration present");
+        assert!(
+            (dur_s - 6.0).abs() < 0.15,
+            "expected ~6.0s output duration, got {dur_s:.3}s"
+        );
+
+        // Failure case: non-existent master must fail and delete partial `.part.mkv`.
+        let bad_out = dir.path().join("bad_out.mkv");
+        let bad_part = remux_staging_path(&bad_out);
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.master_file = dir.path().join("does_not_exist.mkv");
+        bad_cfg.output_file = bad_out.clone();
+        let err = run_direct_fused_mux(&bad_cfg, &plan, Some(6.0), &|_| {});
+        assert!(err.is_err());
+        assert!(!bad_out.exists());
+        assert!(!bad_part.exists(), "partial .part.mkv must be cleaned up on error");
     }
 }

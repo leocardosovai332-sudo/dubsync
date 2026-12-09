@@ -1163,11 +1163,6 @@ fn run_fused_splice_and_remux(
                 c.channels as u32,
                 donor_synced_subs,
             )?;
-            let encoder =
-                ffmpeg::PipeFusedMuxEncoder::spawn(&fused_cfg, c.sample_rate, c.channels)
-                    .context("spawn single-pass fused [6-7/7] encoder + MKV muxer")?;
-            let total_frames = (total_duration_s * c.sample_rate as f64).round().max(1.0) as u64;
-            let sink = FusedProgressSink::new(encoder, c.channels as usize, total_frames, reporter);
             let track = sync::DirectPipeDubTrack {
                 donor_index: c.donor_index,
                 source_path: c.mka_path.clone(),
@@ -1176,6 +1171,89 @@ fn run_fused_splice_and_remux(
                 channels: c.channels,
                 remove_source_after: !cfg.keep_temp,
             };
+
+            let direct_decision = sync::plan_direct_fused_mux(
+                &track,
+                offset_map,
+                master_silences,
+                splice_cfg,
+                dub_pcm,
+                fps_info.stretch_ratio,
+                cfg.keep_pitch,
+                decode_threads,
+                ffmpeg::DIRECT_FUSED_MUX_MAX_PIECES,
+            );
+            match direct_decision {
+                Ok(sync::DirectFusedMuxEligibility::UseDirect(plan)) => {
+                    tracing::info!(
+                        track = c.donor_index,
+                        pieces = plan.pieces.len(),
+                        segments = offset_map.segments.len(),
+                        master_fill = plan.has_master_fill,
+                        master_fill_s = format!("{:.3}", plan.master_recap_filled_s),
+                        fps_stretch = plan.fps_filter.is_some(),
+                        fps_filter = ?plan.fps_filter,
+                        "using direct single-process FFmpeg [6-7/7] fast-path (no PCM pipe)"
+                    );
+                    let dur_opt = (total_duration_s > 0.0).then_some(total_duration_s);
+                    let progress_cb = |fraction: f32| {
+                        reporter.emit(PipelineEvent::PhaseProgress {
+                            id: PhaseId::SpliceAndRemux,
+                            fraction,
+                            detail: None,
+                        });
+                    };
+                    ffmpeg::run_direct_fused_mux(&fused_cfg, &plan, dur_opt, &progress_cb)
+                        .context("direct single-process FFmpeg [6-7/7] splice + remux failed")?;
+
+                    if track.remove_source_after {
+                        match std::fs::remove_file(&track.source_path) {
+                            Ok(()) => tracing::info!(
+                                track = track.donor_index,
+                                path = %track.source_path.display(),
+                                "removed local .mka cache after direct fused [6-7/7] mux"
+                            ),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => tracing::warn!(
+                                track = track.donor_index,
+                                path = %track.source_path.display(),
+                                error = %e,
+                                "failed to remove local .mka cache after direct fused [6-7/7] mux"
+                            ),
+                        }
+                    }
+
+                    return Ok(SyncedDub {
+                        donor_index: c.donor_index,
+                        wav: PathBuf::new(),
+                        pre_encoded: true,
+                        effective_cuts_master_s: plan.effective_cuts_master_s,
+                        master_recap_filled_s: plan.master_recap_filled_s,
+                        master_filled_intervals: plan.master_filled_intervals,
+                    });
+                }
+                Ok(sync::DirectFusedMuxEligibility::Fallback { reason }) => {
+                    tracing::info!(
+                        track = c.donor_index,
+                        segments = offset_map.segments.len(),
+                        reason = %reason,
+                        "direct FFmpeg [6-7/7] fast-path skipped — falling back to streaming PCM pipe"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        track = c.donor_index,
+                        error = %e,
+                        "direct FFmpeg [6-7/7] pre-planning failed — falling back to streaming PCM pipe"
+                    );
+                }
+            }
+
+            let encoder =
+                ffmpeg::PipeFusedMuxEncoder::spawn(&fused_cfg, c.sample_rate, c.channels)
+                    .context("spawn single-pass fused [6-7/7] encoder + MKV muxer")?;
+            let total_frames = (total_duration_s * c.sample_rate as f64).round().max(1.0) as u64;
+            let sink = FusedProgressSink::new(encoder, c.channels as usize, total_frames, reporter);
             if offset_map.segments.len() == 1 {
                 sync::apply_to_dub_direct_pipe_to_sink(
                     &track,
@@ -1206,6 +1284,11 @@ fn run_fused_splice_and_remux(
         }
         PreparedDubs::ExtractedWav(wavs) => {
             let dub = &wavs[0];
+            tracing::info!(
+                track = dub.donor_index,
+                reason = "donor dub is WAV (local .mka cache unavailable)",
+                "direct FFmpeg [6-7/7] fast-path skipped — falling back to streaming PCM pipe"
+            );
             let info = audio::wav::probe_frames(&dub.wav)
                 .with_context(|| format!("probe dub WAV {}", dub.wav.display()))?;
             let fused_cfg = build_fused_mux_config(
