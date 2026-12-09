@@ -1,11 +1,17 @@
 pub mod gcc_phat;
+pub mod global_map;
 pub mod offset_map;
 pub mod sliding;
 
+pub use global_map::{
+    build_hybrid_non_linear_map, detect_reordered_scenes, heal_same_offset_bridges,
+    sliding_non_silent_match_rate, GlobalMapConfig, GlobalMapOutcome,
+    HYBRID_FAST_PATH_MATCH_RATE,
+};
 pub use offset_map::{
     AcceptedExtendedJumpDiag, AnchorDiagnostics, BoundaryAnchorGuard, OffsetMap,
-    RejectedAnchorDiag, RejectedBreakdown, RejectedReason, Segment, SuppressedJumpDiag,
-    SuppressedJumpSource,
+    RejectedAnchorDiag, RejectedBreakdown, RejectedReason, ReorderedSceneDiag, Segment,
+    SuppressedJumpDiag, SuppressedJumpSource,
 };
 pub use sliding::{
     correlate_sliding, correlate_sliding_with_options, correlate_sliding_with_silent_flags,

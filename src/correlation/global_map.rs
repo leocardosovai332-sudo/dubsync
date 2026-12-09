@@ -1,0 +1,1829 @@
+//! Two-stage Global Non-Linear Scene Mapper, Reordered Scene Rescue, and
+//! Same-Offset Bridge Healing (`[5/7]`).
+//!
+//! Activated when `--fill-extended-scenes` or `--allow-reordered-scenes` is enabled:
+//! - **Fast-Path**: when `>= 90%` of non-silent sliding windows match within
+//!   `--max-drift-s`, preserves linear segments and runs global search only on
+//!   orphan (`low-conf` / `outlier` / uncovered edge) spans.
+//! - **Full Global Scan**: when `> 10%` of non-silent windows fail (e.g. initial
+//!   or cumulative offset exceeds `--max-drift-s`), maps the full Master timeline
+//!   against the entire Donor duration (`0 .. donor_dur`).
+//!
+//! ### Stage A (Global Spectral Candidates, `< 16 MiB` RAM)
+//! Extracts 8 log-spaced vocal sub-band envelopes (`150..1800 Hz`, `20 ms` / `50 Hz`
+//! hop, normalized by `~2.0 s` local sliding mean) from the in-memory mono anchor
+//! buffers and evaluates multi-band normalized cross-correlation (NCC) across the
+//! entire Donor duration via block-segmented overlap-save FFT (`B = 4096`).
+//!
+//! ### Stage B (Full-Rate GCC-PHAT Confirmation & Sub-Window Refinement)
+//! Validates Stage-A candidates at the original anchor sample rate with local
+//! `PhatEngine` (`±0.6 s` search) over `4.0 s` sub-windows at `2.0 s` hop,
+//! requiring either neighbor coherence or `>= 3` agreeing `4.0 s` sub-windows
+//! within `<= 0.20 s` for isolated/reordered blocks (blocking music/credits
+//! false positives and yielding sub-ms lag accuracy).
+
+use super::gcc_phat::{PhatEngine, PhatWorkspace};
+use super::offset_map::{
+    AnchorDiagnostics, BuildError, OffsetMap, RejectedAnchorDiag, RejectedBreakdown,
+    RejectedReason, ReorderedSceneDiag, Segment,
+};
+use super::sliding::AnchorPoint;
+use rayon::prelude::*;
+use realfft::num_complex::Complex;
+use realfft::RealFftPlanner;
+use std::sync::Arc;
+
+/// Feature hop rate for Stage-A spectral envelopes (`20 ms` hop = `50 Hz`).
+const FEAT_HOP_S: f32 = 0.020;
+/// STFT frame duration for Stage-A spectral envelopes (`40 ms`).
+const FEAT_WIN_S: f32 = 0.040;
+/// Number of log-spaced vocal sub-bands in `150..1800 Hz`.
+const NUM_BANDS: usize = 8;
+/// Local mean normalization half-window in feature frames (`±50` frames = `2.02 s`).
+const LOCAL_MEAN_HALF: usize = 50;
+/// Stage-A query window length in seconds (`8.5 s`, within `8.0..10.0 s`).
+const QUERY_WIN_S: f32 = 8.5;
+/// Stage-A query hop in seconds (`2.5 s`, within `2.5..4.0 s`).
+const QUERY_HOP_S: f32 = 2.5;
+/// Block-segmented overlap-save FFT size (power of 2, `4096` frames ≈ `81.9 s`).
+const BLOCK_FFT_LEN: usize = 4096;
+/// Minimum Master query RMS (dBFS) to attempt global matching.
+const QUERY_SILENCE_FLOOR_DB: f32 = -52.0;
+/// Minimum spacing between distinct Stage-A candidate peaks (seconds).
+const PEAK_MIN_SEPARATION_S: f32 = 8.0;
+/// Number of top Stage-A candidate peaks evaluated in Stage B per query window.
+const TOP_K_CANDIDATES: usize = 4;
+/// Stage-B local GCC-PHAT search radius around each Stage-A candidate (`±0.6 s`).
+const STAGE_B_SEARCH_RADIUS_S: f32 = 0.6;
+/// Stage-B sub-window duration (`4.0 s`) and hop (`2.0 s`).
+const SUBWIN_DUR_S: f32 = 4.0;
+const SUBWIN_HOP_S: f32 = 2.0;
+/// Maximum offset spread among agreeing sub-windows / clustered windows (`0.20 s`).
+const SUBWIN_AGREE_TOL_S: f32 = 0.20;
+/// Maximum offset difference for Same-Offset Bridge Healing (`0.35 s`).
+const BRIDGE_MAX_OFFSET_DIFF_S: f32 = 0.35;
+/// Maximum gap duration for Same-Offset Bridge Healing (`45.0 s`).
+const BRIDGE_MAX_GAP_S: f32 = 45.0;
+/// Minimum matched block duration (`8.0 s`) after clustering.
+const MIN_BLOCK_DUR_S: f32 = 7.5;
+/// Threshold for Hybrid Fast-Path vs Full Global Scan (`90%` non-silent match rate).
+pub const HYBRID_FAST_PATH_MATCH_RATE: f32 = 0.90;
+
+/// Configuration for the hybrid global non-linear mapper.
+#[derive(Debug, Clone, Copy)]
+pub struct GlobalMapConfig {
+    pub sample_rate: u32,
+    pub frame_rate: f32,
+    pub correlation_window_s: f32,
+    pub max_drift_s: f32,
+    pub max_segment_jump_s: f32,
+    pub min_confidence: f32,
+    pub silence_db: f32,
+    pub speech_db: f32,
+    pub donor_scale_ratio: f64,
+    pub allow_extended_scenes: bool,
+}
+
+/// Output of the hybrid global mapping stage.
+#[derive(Debug)]
+pub struct GlobalMapOutcome {
+    pub map: OffsetMap,
+    pub used_full_global_scan: bool,
+    pub orphan_blocks_rescued: usize,
+    pub bridges_healed: usize,
+    pub sliding_match_rate: f32,
+}
+
+/// Compact 8-band vocal log-spectral envelope representation (`50 Hz`).
+struct SpectralEnvelope {
+    bands: [Vec<f32>; NUM_BANDS],
+    frame_rms_db: Vec<f32>,
+    n_frames: usize,
+    feat_sr: f32,
+}
+
+/// Precomputed overlap-save donor FFT blocks + sliding window energy prefix sum.
+struct DonorSearchIndex {
+    block_specs: Vec<[Vec<Complex<f32>>; NUM_BANDS]>,
+    energy_prefix: Vec<f64>,
+    n_donor_frames: usize,
+    step: usize,
+    q_frames: usize,
+    feat_sr: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StageACandidate {
+    offset_s: f32,
+    ncc: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StageBMatch {
+    master_start_s: f32,
+    master_end_s: f32,
+    offset_s: f32,
+    confidence: f32,
+    subwin_hits: usize,
+    ncc: f32,
+}
+
+#[derive(Debug, Clone)]
+struct CandidateCluster {
+    master_start_s: f32,
+    master_end_s: f32,
+    offset_s: f32,
+    weight_sum: f32,
+    window_count: usize,
+    max_confidence: f32,
+    subwin_confirmed: usize,
+}
+
+/// Compute the fraction of non-silent sliding windows that matched with
+/// confidence `>= min_confidence`.
+pub fn sliding_non_silent_match_rate(
+    raw: &[AnchorPoint],
+    silent_flags: &[bool],
+    min_confidence: f32,
+) -> (f32, usize, usize) {
+    let mut non_silent = 0usize;
+    let mut matched = 0usize;
+    for (idx, a) in raw.iter().enumerate() {
+        let is_silent = silent_flags.get(idx).copied().unwrap_or(false);
+        if is_silent {
+            continue;
+        }
+        non_silent += 1;
+        if a.confidence >= min_confidence {
+            matched += 1;
+        }
+    }
+    if non_silent == 0 {
+        return (0.0, 0, 0);
+    }
+    (matched as f32 / non_silent as f32, matched, non_silent)
+}
+
+/// Build an [`OffsetMap`] using the hybrid non-linear global strategy:
+/// 1. Check whether the standard sliding correlation (`raw`) already achieved
+///    `>= 90%` match rate across non-silent windows and produced a valid map.
+/// 2. **Fast-Path** (`>= 90%`): keep the linear map and run global 2-stage search
+///    only on orphan spans (`low-conf` / `outlier` / uncovered edges >= 8 s),
+///    splicing rescued blocks cleanly into the timeline.
+/// 3. **Full Global Scan** (`< 90%` or `NoUsableAnchors`): map the entire Master
+///    timeline against `0 .. donor_dur` via Stage A + Stage B, then apply
+///    Same-Offset Bridge Healing and weighted-LIS reordered-scene detection.
+pub fn build_hybrid_non_linear_map(
+    master: &[f32],
+    donor: &[f32],
+    raw_sliding: &[AnchorPoint],
+    silent_flags: &[bool],
+    cfg: GlobalMapConfig,
+) -> std::result::Result<GlobalMapOutcome, BuildError> {
+    let master_dur_s = master.len() as f32 / cfg.sample_rate as f32;
+    let (match_rate, matched_cnt, non_silent_cnt) =
+        sliding_non_silent_match_rate(raw_sliding, silent_flags, cfg.min_confidence);
+
+    // Try standard linear build first so Fast-Path can preserve exact linear segments.
+    let linear_attempt = OffsetMap::build_with_options(
+        raw_sliding,
+        silent_flags,
+        cfg.frame_rate,
+        master_dur_s,
+        cfg.correlation_window_s,
+        cfg.min_confidence,
+        cfg.max_segment_jump_s,
+        cfg.allow_extended_scenes,
+    );
+
+    // Check effective coverage of linear map (accounting for outlier rejection too).
+    let linear_effective_rate = match &linear_attempt {
+        Ok(map) if non_silent_cnt > 0 => {
+            (map.anchor_count as f32 / non_silent_cnt as f32).min(match_rate)
+        }
+        _ => 0.0,
+    };
+
+    if linear_effective_rate >= HYBRID_FAST_PATH_MATCH_RATE {
+        if let Ok(mut map) = linear_attempt {
+            let orphan_spans = find_orphan_master_spans(
+                &map,
+                raw_sliding,
+                silent_flags,
+                cfg.correlation_window_s,
+                master_dur_s,
+            );
+            if orphan_spans.is_empty() {
+                tracing::info!(
+                    sliding_match_pct = format!("{:.1}%", linear_effective_rate * 100.0),
+                    matched = matched_cnt,
+                    non_silent = non_silent_cnt,
+                    "global non-linear fast-path: >= 90% matched and zero orphan spans — keeping linear map"
+                );
+                return Ok(GlobalMapOutcome {
+                    map,
+                    used_full_global_scan: false,
+                    orphan_blocks_rescued: 0,
+                    bridges_healed: 0,
+                    sliding_match_rate: linear_effective_rate,
+                });
+            }
+
+            tracing::info!(
+                sliding_match_pct = format!("{:.1}%", linear_effective_rate * 100.0),
+                orphan_spans = orphan_spans.len(),
+                "global non-linear fast-path: scanning orphan spans globally"
+            );
+
+            let rescued_clusters = run_two_stage_global_search(
+                master,
+                donor,
+                &orphan_spans,
+                cfg,
+            );
+
+            if rescued_clusters.is_empty() {
+                return Ok(GlobalMapOutcome {
+                    map,
+                    used_full_global_scan: false,
+                    orphan_blocks_rescued: 0,
+                    bridges_healed: 0,
+                    sliding_match_rate: linear_effective_rate,
+                });
+            }
+
+            let (spliced_segments, orphan_rescued) =
+                splice_rescued_clusters_into_linear(&map.segments, &rescued_clusters, master_dur_s);
+            if orphan_rescued == 0 {
+                return Ok(GlobalMapOutcome {
+                    map,
+                    used_full_global_scan: false,
+                    orphan_blocks_rescued: 0,
+                    bridges_healed: 0,
+                    sliding_match_rate: linear_effective_rate,
+                });
+            }
+
+            let (healed_segments, bridges_healed) = heal_same_offset_bridges(
+                &spliced_segments,
+                master,
+                donor,
+                cfg.sample_rate,
+                cfg.donor_scale_ratio,
+                cfg.silence_db,
+                cfg.speech_db,
+            );
+            let reordered = detect_reordered_scenes(&healed_segments, cfg.donor_scale_ratio);
+            map.segments = healed_segments;
+            map.boundary_guards.clear();
+            map.diagnostics.non_linear_active_intervals = true;
+            map.diagnostics.reordered_scenes = reordered;
+            if let Some(first) = map.segments.first() {
+                map.valid_master_start_s = map.valid_master_start_s.min(first.master_start_s);
+            }
+            if let Some(last) = map.segments.last() {
+                map.valid_master_end_s = map.valid_master_end_s.max(last.master_end_s);
+            }
+
+            return Ok(GlobalMapOutcome {
+                map,
+                used_full_global_scan: false,
+                orphan_blocks_rescued: orphan_rescued,
+                bridges_healed,
+                sliding_match_rate: linear_effective_rate,
+            });
+        }
+    }
+
+    // Full Global Scan: > 10% of non-silent windows failed (or linear build failed).
+    tracing::info!(
+        sliding_match_pct = format!("{:.1}%", linear_effective_rate * 100.0),
+        matched = matched_cnt,
+        non_silent = non_silent_cnt,
+        master_dur_s = format!("{:.1}", master_dur_s),
+        donor_dur_s = format!("{:.1}", donor.len() as f32 / cfg.sample_rate as f32),
+        "global non-linear full scan activated (< 90% sliding match rate)"
+    );
+
+    let full_span = vec![(0.0_f32, master_dur_s)];
+    let clusters = run_two_stage_global_search(master, donor, &full_span, cfg);
+
+    if clusters.is_empty() {
+        // Fall back to linear result if it existed; otherwise surface NoUsableAnchors.
+        if let Ok(map) = linear_attempt {
+            return Ok(GlobalMapOutcome {
+                map,
+                used_full_global_scan: true,
+                orphan_blocks_rescued: 0,
+                bridges_healed: 0,
+                sliding_match_rate: linear_effective_rate,
+            });
+        }
+        return Err(BuildError::NoUsableAnchors {
+            total: raw_sliding.len(),
+            min_confidence: cfg.min_confidence,
+        });
+    }
+
+    let raw_segments: Vec<Segment> = clusters
+        .iter()
+        .map(|c| Segment {
+            master_start_s: c.master_start_s.clamp(0.0, master_dur_s),
+            master_end_s: c.master_end_s.clamp(0.0, master_dur_s),
+            donor_offset_s: c.offset_s,
+        })
+        .collect();
+
+    let (healed_segments, bridges_healed) = heal_same_offset_bridges(
+        &raw_segments,
+        master,
+        donor,
+        cfg.sample_rate,
+        cfg.donor_scale_ratio,
+        cfg.silence_db,
+        cfg.speech_db,
+    );
+
+    let reordered = detect_reordered_scenes(&healed_segments, cfg.donor_scale_ratio);
+    let valid_start = healed_segments
+        .first()
+        .map(|s| s.master_start_s)
+        .unwrap_or(0.0);
+    let valid_end = healed_segments
+        .last()
+        .map(|s| s.master_end_s)
+        .unwrap_or(master_dur_s);
+
+    let total_query_windows = ((master_dur_s - QUERY_WIN_S).max(0.0) / QUERY_HOP_S).floor() as usize + 1;
+    let kept_windows: usize = clusters.iter().map(|c| c.window_count).sum();
+    let kept_capped = kept_windows.min(total_query_windows.max(kept_windows));
+    let rejected_cnt = total_query_windows.saturating_sub(kept_capped);
+
+    // Build concise rejected diagnostics for uncovered gaps > QUERY_WIN_S.
+    let mut rejected_windows = Vec::new();
+    let mut prev_end = 0.0_f32;
+    for seg in &healed_segments {
+        if seg.master_start_s - prev_end >= QUERY_WIN_S {
+            let mid = 0.5 * (prev_end + seg.master_start_s);
+            rejected_windows.push(RejectedAnchorDiag {
+                master_s: mid,
+                reason: RejectedReason::LowConf,
+                measured_offset_s: None,
+            });
+        }
+        prev_end = seg.master_end_s;
+    }
+    if master_dur_s - prev_end >= QUERY_WIN_S {
+        rejected_windows.push(RejectedAnchorDiag {
+            master_s: 0.5 * (prev_end + master_dur_s),
+            reason: RejectedReason::LowConf,
+            measured_offset_s: None,
+        });
+    }
+
+    let mut diagnostics = AnchorDiagnostics::default();
+    diagnostics.rejected_breakdown = RejectedBreakdown {
+        silent: 0,
+        low_conf: rejected_cnt,
+        outlier: 0,
+    };
+    diagnostics.rejected_windows = rejected_windows;
+    diagnostics.correlation_window_s = cfg.correlation_window_s;
+    diagnostics.reordered_scenes = reordered;
+    diagnostics.non_linear_active_intervals = true;
+
+    let map = OffsetMap {
+        segments: healed_segments,
+        master_duration_s: master_dur_s,
+        anchor_count: kept_capped.max(1),
+        rejected_count: rejected_cnt,
+        suppressed_jumps: 0,
+        valid_master_start_s: valid_start,
+        valid_master_end_s: valid_end,
+        boundary_guards: Vec::new(),
+        donor_intro_end_master_s: None,
+        diagnostics,
+    };
+
+    tracing::info!(
+        segments = map.segments.len(),
+        reordered = map.diagnostics.reordered_scenes.len(),
+        bridges_healed,
+        valid_start_s = format!("{:.1}", valid_start),
+        valid_end_s = format!("{:.1}", valid_end),
+        "global non-linear full scan complete"
+    );
+
+    Ok(GlobalMapOutcome {
+        map,
+        used_full_global_scan: true,
+        orphan_blocks_rescued: clusters.len(),
+        bridges_healed,
+        sliding_match_rate: linear_effective_rate,
+    })
+}
+
+/// Extract 8-band log-spectral vocal envelopes (`150..1800 Hz`, `20 ms` hop,
+/// `40 ms` Hann window, normalized by `~2.0 s` local boxcar mean).
+fn extract_spectral_envelope(
+    samples: &[f32],
+    sample_rate: u32,
+    time_scale: f64,
+) -> SpectralEnvelope {
+    let sr = sample_rate as f64;
+    let hop_s = f64::from(FEAT_HOP_S);
+    let win_len = ((f64::from(FEAT_WIN_S) * sr).round() as usize).max(64);
+    let n_fft = win_len.next_power_of_two();
+    let inv_scale = 1.0 / time_scale.max(0.5);
+    let total_logical_dur_s = (samples.len() as f64 / sr) * time_scale.max(0.5);
+    let n_frames = if total_logical_dur_s >= f64::from(FEAT_WIN_S) {
+        ((total_logical_dur_s - f64::from(FEAT_WIN_S)) / hop_s).floor() as usize + 1
+    } else {
+        0
+    };
+
+    let mut bands: [Vec<f32>; NUM_BANDS] = std::array::from_fn(|_| vec![0.0_f32; n_frames]);
+    let mut frame_rms_db = vec![-120.0_f32; n_frames];
+    if n_frames == 0 {
+        return SpectralEnvelope {
+            bands,
+            frame_rms_db,
+            n_frames: 0,
+            feat_sr: 1.0 / FEAT_HOP_S,
+        };
+    }
+
+    // 8 log-spaced vocal sub-band edges spanning 150..1800 Hz.
+    let f_min = 150.0_f64;
+    let f_max = 1800.0_f64.min(sr * 0.48);
+    let bin_hz = sr / n_fft as f64;
+    let max_bin = n_fft / 2;
+    let mut band_bins = [(0usize, 0usize); NUM_BANDS];
+    for b in 0..NUM_BANDS {
+        let f0 = f_min * (f_max / f_min).powf(b as f64 / NUM_BANDS as f64);
+        let f1 = f_min * (f_max / f_min).powf((b + 1) as f64 / NUM_BANDS as f64);
+        let lo = ((f0 / bin_hz).floor() as usize).clamp(1, max_bin);
+        let hi = ((f1 / bin_hz).ceil() as usize).clamp(lo + 1, max_bin + 1);
+        band_bins[b] = (lo, hi);
+    }
+
+    let hann: Vec<f32> = (0..win_len)
+        .map(|i| {
+            let phase = std::f32::consts::TAU * i as f32 / win_len as f32;
+            0.5 - 0.5 * phase.cos()
+        })
+        .collect();
+
+    let mut planner = RealFftPlanner::<f32>::new();
+    let r2c = planner.plan_fft_forward(n_fft);
+    let mut time_buf = vec![0.0_f32; n_fft];
+    let mut spec_buf = r2c.make_output_vec();
+    let mut scratch = r2c.make_scratch_vec();
+
+    for f_idx in 0..n_frames {
+        let start_f = (f_idx as f64 * hop_s * inv_scale * sr).round() as usize;
+        if start_f + win_len > samples.len() {
+            break;
+        }
+        let slice = &samples[start_f..start_f + win_len];
+        let mut sq_sum = 0.0_f64;
+        for i in 0..win_len {
+            let s = slice[i];
+            sq_sum += f64::from(s) * f64::from(s);
+            time_buf[i] = s * hann[i];
+        }
+        time_buf[win_len..n_fft].fill(0.0);
+        let rms = (sq_sum / win_len as f64).sqrt();
+        frame_rms_db[f_idx] = if rms > 1e-6 {
+            20.0 * (rms as f32).log10()
+        } else {
+            -120.0
+        };
+
+        let _ = r2c.process_with_scratch(&mut time_buf, &mut spec_buf, &mut scratch);
+        for (b, &(lo, hi)) in band_bins.iter().enumerate() {
+            let mut pow_sum = 0.0_f32;
+            for c in &spec_buf[lo..hi] {
+                pow_sum += c.re * c.re + c.im * c.im;
+            }
+            let mean_pow = pow_sum / (hi - lo) as f32;
+            bands[b][f_idx] = (mean_pow + 1e-9_f32).ln();
+        }
+    }
+
+    // Subtract centered ~2.0 s local boxcar mean per band in O(N) via prefix sums.
+    let mut prefix = vec![0.0_f64; n_frames + 1];
+    for band in &mut bands {
+        prefix[0] = 0.0;
+        for i in 0..n_frames {
+            prefix[i + 1] = prefix[i] + f64::from(band[i]);
+        }
+        for i in 0..n_frames {
+            let lo = i.saturating_sub(LOCAL_MEAN_HALF);
+            let hi = (i + LOCAL_MEAN_HALF + 1).min(n_frames);
+            let local_mean = (prefix[hi] - prefix[lo]) / (hi - lo) as f64;
+            band[i] -= local_mean as f32;
+        }
+    }
+
+    SpectralEnvelope {
+        bands,
+        frame_rms_db,
+        n_frames,
+        feat_sr: 1.0 / FEAT_HOP_S,
+    }
+}
+
+/// Build the block-segmented overlap-save FFT index over the Donor spectral
+/// envelope, consuming `donor_env` immediately so total RAM stays `< 16 MiB`.
+fn build_donor_search_index(donor_env: SpectralEnvelope, q_frames: usize) -> DonorSearchIndex {
+    let n_donor = donor_env.n_frames;
+    let step = BLOCK_FFT_LEN.saturating_sub(q_frames.saturating_sub(1)).max(1);
+
+    // Precompute per-frame total squared energy prefix sum across all 8 bands.
+    let mut energy_prefix = vec![0.0_f64; n_donor + 1];
+    for i in 0..n_donor {
+        let mut sq = 0.0_f64;
+        for b in 0..NUM_BANDS {
+            let v = f64::from(donor_env.bands[b][i]);
+            sq += v * v;
+        }
+        energy_prefix[i + 1] = energy_prefix[i] + sq;
+    }
+
+    let n_blocks = if n_donor >= q_frames {
+        let valid_positions = n_donor - q_frames + 1;
+        valid_positions.div_ceil(step)
+    } else {
+        0
+    };
+
+    let mut planner = RealFftPlanner::<f32>::new();
+    let r2c = planner.plan_fft_forward(BLOCK_FFT_LEN);
+    let mut time_buf = vec![0.0_f32; BLOCK_FFT_LEN];
+    let mut scratch = r2c.make_scratch_vec();
+
+    let mut block_specs = Vec::with_capacity(n_blocks);
+    for blk in 0..n_blocks {
+        let j0 = blk * step;
+        let copy_len = BLOCK_FFT_LEN.min(n_donor.saturating_sub(j0));
+        let specs: [Vec<Complex<f32>>; NUM_BANDS] = std::array::from_fn(|b| {
+            time_buf[..copy_len].copy_from_slice(&donor_env.bands[b][j0..j0 + copy_len]);
+            time_buf[copy_len..BLOCK_FFT_LEN].fill(0.0);
+            let mut out = r2c.make_output_vec();
+            let _ = r2c.process_with_scratch(&mut time_buf, &mut out, &mut scratch);
+            out
+        });
+        block_specs.push(specs);
+    }
+
+    DonorSearchIndex {
+        block_specs,
+        energy_prefix,
+        n_donor_frames: n_donor,
+        step,
+        q_frames,
+        feat_sr: donor_env.feat_sr,
+    }
+}
+
+/// Evaluate one Master query window across the entire Donor timeline using the
+/// overlap-save FFT index, returning up to `TOP_K_CANDIDATES` distinct peaks.
+fn query_donor_index(
+    master_env: &SpectralEnvelope,
+    donor_idx: &DonorSearchIndex,
+    q_start: usize,
+    r2c: &Arc<dyn realfft::RealToComplex<f32>>,
+    c2r: &Arc<dyn realfft::ComplexToReal<f32>>,
+    scratch_fwd: &mut [Complex<f32>],
+    scratch_inv: &mut [Complex<f32>],
+    time_buf: &mut [f32],
+    acc_spec: &mut [Complex<f32>],
+    q_specs: &mut [Vec<Complex<f32>>; NUM_BANDS],
+    ncc_buf: &mut Vec<f32>,
+) -> Vec<StageACandidate> {
+    let q_frames = donor_idx.q_frames;
+    if q_start + q_frames > master_env.n_frames || donor_idx.n_donor_frames < q_frames {
+        return Vec::new();
+    }
+
+    // Skip silent / near-silent query windows.
+    let mut active_frames = 0usize;
+    let mut max_db = -120.0_f32;
+    for &db in &master_env.frame_rms_db[q_start..q_start + q_frames] {
+        if db > max_db {
+            max_db = db;
+        }
+        if db >= QUERY_SILENCE_FLOOR_DB {
+            active_frames += 1;
+        }
+    }
+    if max_db < QUERY_SILENCE_FLOOR_DB || active_frames < (q_frames / 10).max(5) {
+        return Vec::new();
+    }
+
+    // Compute per-band query spectra and total query energy.
+    let mut e_q = 0.0_f64;
+    for b in 0..NUM_BANDS {
+        let src = &master_env.bands[b][q_start..q_start + q_frames];
+        // Remove residual window mean for exact zero-mean NCC.
+        let mean = src.iter().map(|&v| f64::from(v)).sum::<f64>() / q_frames as f64;
+        for i in 0..q_frames {
+            let v = src[i] - mean as f32;
+            time_buf[i] = v;
+            e_q += f64::from(v) * f64::from(v);
+        }
+        time_buf[q_frames..BLOCK_FFT_LEN].fill(0.0);
+        let _ = r2c.process_with_scratch(time_buf, &mut q_specs[b], scratch_fwd);
+    }
+    if e_q < 1e-6 {
+        return Vec::new();
+    }
+
+    let valid_positions = donor_idx.n_donor_frames - q_frames + 1;
+    ncc_buf.clear();
+    ncc_buf.resize(valid_positions, 0.0);
+    let inv_b = 1.0_f64 / BLOCK_FFT_LEN as f64;
+    let spec_len = BLOCK_FFT_LEN / 2 + 1;
+
+    let mut sum_ncc = 0.0_f64;
+    let mut sum_ncc_sq = 0.0_f64;
+    let mut valid_count = 0usize;
+
+    for (blk_idx, d_blk) in donor_idx.block_specs.iter().enumerate() {
+        acc_spec.fill(Complex::new(0.0, 0.0));
+        for b in 0..NUM_BANDS {
+            let d_s = &d_blk[b];
+            let q_s = &q_specs[b];
+            for k in 0..spec_len {
+                // D * conj(Q)
+                acc_spec[k] += d_s[k] * q_s[k].conj();
+            }
+        }
+        // Force real DC & Nyquist for realfft c2r invariant.
+        acc_spec[0].im = 0.0;
+        acc_spec[spec_len - 1].im = 0.0;
+        let _ = c2r.process_with_scratch(acc_spec, time_buf, scratch_inv);
+
+        let j0 = blk_idx * donor_idx.step;
+        let out_len = donor_idx.step.min(valid_positions.saturating_sub(j0));
+        for k in 0..out_len {
+            let j = j0 + k;
+            let e_d = donor_idx.energy_prefix[j + q_frames] - donor_idx.energy_prefix[j];
+            if e_d > 1e-4 {
+                let dot = f64::from(time_buf[k]) * inv_b;
+                let denom = (e_q * e_d).sqrt();
+                let ncc = (dot / denom).clamp(-1.0, 1.0) as f32;
+                ncc_buf[j] = ncc;
+                sum_ncc += f64::from(ncc);
+                sum_ncc_sq += f64::from(ncc) * f64::from(ncc);
+                valid_count += 1;
+            }
+        }
+    }
+
+    if valid_count < 16 {
+        return Vec::new();
+    }
+    let mean_ncc = sum_ncc / valid_count as f64;
+    let var_ncc = (sum_ncc_sq / valid_count as f64 - mean_ncc * mean_ncc).max(1e-8);
+    let std_ncc = var_ncc.sqrt();
+
+    let min_sep_frames = (PEAK_MIN_SEPARATION_S * donor_idx.feat_sr).round() as usize;
+    let master_start_s = q_start as f32 / master_env.feat_sr;
+
+    // Extract top-K peaks via coarse 1-second bin scan + local refinement (O(N), zero sort).
+    let bin_w = (donor_idx.feat_sr as usize).max(1);
+    let mut bin_peaks: Vec<(usize, f32)> = Vec::with_capacity(valid_positions / bin_w + 1);
+    let mut pos = 0usize;
+    while pos < valid_positions {
+        let end = (pos + bin_w).min(valid_positions);
+        let mut best_i = pos;
+        let mut best_v = ncc_buf[pos];
+        for i in (pos + 1)..end {
+            if ncc_buf[i] > best_v {
+                best_v = ncc_buf[i];
+                best_i = i;
+            }
+        }
+        if best_v >= 0.16 {
+            bin_peaks.push((best_i, best_v));
+        }
+        pos = end;
+    }
+    bin_peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let mut chosen: Vec<(usize, f32)> = Vec::with_capacity(TOP_K_CANDIDATES);
+    for (idx, val) in bin_peaks {
+        if chosen
+            .iter()
+            .any(|&(c_idx, _)| c_idx.abs_diff(idx) < min_sep_frames)
+        {
+            continue;
+        }
+        let z = ((f64::from(val) - mean_ncc) / std_ncc) as f32;
+        if z < 3.8 && val < 0.28 {
+            break;
+        }
+        chosen.push((idx, val));
+        if chosen.len() >= TOP_K_CANDIDATES {
+            break;
+        }
+    }
+
+    // Anti-loop guard: if all 4 distinct peaks are nearly tied (repetitive music/credits
+    // loop where 4+ unrelated offsets have >= 90% of the top peak's NCC), drop weak loops.
+    if chosen.len() >= 4 && chosen[0].1 < 0.45 && chosen[3].1 >= chosen[0].1 * 0.92 {
+        return Vec::new();
+    }
+
+    chosen
+        .into_iter()
+        .map(|(j, ncc)| {
+            let donor_start_s = j as f32 / donor_idx.feat_sr;
+            StageACandidate {
+                offset_s: donor_start_s - master_start_s,
+                ncc,
+            }
+        })
+        .collect()
+}
+
+/// Stage B: validate a Stage-A candidate at the original anchor sample rate
+/// using bounded local GCC-PHAT (`±0.6 s`) on both the full query window and
+/// overlapping `4.0 s` sub-windows (`2.0 s` hop).
+#[allow(clippy::too_many_arguments)]
+fn validate_candidate_stage_b(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    donor_scale_ratio: f64,
+    master_start_s: f32,
+    win_dur_s: f32,
+    cand: StageACandidate,
+    phat_full: &PhatEngine,
+    ws_full: &mut PhatWorkspace,
+    phat_sub: &PhatEngine,
+    ws_sub: &mut PhatWorkspace,
+    donor_buf_full: &mut Vec<f32>,
+    donor_buf_sub: &mut Vec<f32>,
+) -> Option<StageBMatch> {
+    let sr = sample_rate as f64;
+    let m_len = (f64::from(win_dur_s) * sr).round() as usize;
+    let m_idx = (f64::from(master_start_s) * sr).round() as usize;
+    if m_idx + m_len > master.len() {
+        return None;
+    }
+
+    // 1. Full query window local PHAT (±0.6 s around candidate offset).
+    let full_res = local_phat_at_offset(
+        master,
+        donor,
+        sample_rate,
+        donor_scale_ratio,
+        master_start_s,
+        win_dur_s,
+        cand.offset_s,
+        STAGE_B_SEARCH_RADIUS_S,
+        phat_full,
+        ws_full,
+        donor_buf_full,
+    );
+
+    let (seed_offset_s, full_conf, full_psr) = match full_res {
+        Some((off, conf, psr)) if conf >= 5.2 && psr >= 1.25 => (off, conf, psr),
+        _ => return None,
+    };
+
+    // 2. Sub-window verification (`4.0 s` windows at `2.0 s` hop across the query window).
+    let mut sub_hits: Vec<(f32, f32)> = Vec::new();
+    let mut sub_off = 0.0_f32;
+    while sub_off + SUBWIN_DUR_S <= win_dur_s + 0.05 {
+        let sub_m_start = master_start_s + sub_off;
+        if let Some((off, conf, psr)) = local_phat_at_offset(
+            master,
+            donor,
+            sample_rate,
+            donor_scale_ratio,
+            sub_m_start,
+            SUBWIN_DUR_S,
+            seed_offset_s,
+            0.35,
+            phat_sub,
+            ws_sub,
+            donor_buf_sub,
+        ) {
+            if conf >= 5.5 && psr >= 1.25 {
+                sub_hits.push((off, conf));
+            }
+        }
+        sub_off += SUBWIN_HOP_S;
+    }
+
+    // Find the largest agreeing subset of sub-windows within SUBWIN_AGREE_TOL_S.
+    let mut best_group_offsets: Vec<f32> = Vec::new();
+    let mut best_group_conf = 0.0_f32;
+    for &(anchor_off, _) in &sub_hits {
+        let mut grp = Vec::new();
+        let mut max_c = 0.0_f32;
+        for &(o, c) in &sub_hits {
+            if (o - anchor_off).abs() <= SUBWIN_AGREE_TOL_S {
+                grp.push(o);
+                if c > max_c {
+                    max_c = c;
+                }
+            }
+        }
+        if grp.len() > best_group_offsets.len()
+            || (grp.len() == best_group_offsets.len() && max_c > best_group_conf)
+        {
+            best_group_offsets = grp;
+            best_group_conf = max_c;
+        }
+    }
+
+    // Acceptance rule for a single query window:
+    // Require agreeing 4.0 s sub-windows (no zero-subwindow bypass!) AND strong PSR.
+    let confirmed = if best_group_offsets.len() >= 2 && best_group_conf >= 6.0 && full_psr >= 1.30 {
+        true
+    } else if !best_group_offsets.is_empty() && full_conf >= 8.5 && full_psr >= 1.50 {
+        let med = median_f32(&mut best_group_offsets.clone());
+        (med - seed_offset_s).abs() <= SUBWIN_AGREE_TOL_S
+    } else {
+        false
+    };
+
+    if !confirmed {
+        return None;
+    }
+
+    let final_offset_s = if !best_group_offsets.is_empty() {
+        median_f32(&mut best_group_offsets)
+    } else {
+        seed_offset_s
+    };
+
+    // Envelope correlation verification: blocks tonal hum / periodic chord false positives
+    // whose whitened PHAT spectrum spikes even though the temporal amplitude envelope disagrees.
+    let env_corr = window_10ms_env_corr(
+        master,
+        donor,
+        sample_rate,
+        donor_scale_ratio,
+        master_start_s,
+        win_dur_s,
+        final_offset_s,
+    );
+    if env_corr < 0.22 && !(full_conf >= 14.0 && full_psr >= 2.0 && best_group_offsets.len() >= 2) {
+        return None;
+    }
+
+    let effective_conf = full_conf.max(best_group_conf);
+
+    Some(StageBMatch {
+        master_start_s,
+        master_end_s: master_start_s + win_dur_s,
+        offset_s: final_offset_s,
+        confidence: effective_conf,
+        subwin_hits: best_group_offsets.len(),
+        ncc: cand.ncc,
+    })
+}
+
+/// Evaluate local GCC-PHAT centered at `approx_offset_s` with bounded lag
+/// search `±search_radius_s`. Handles `donor_scale_ratio != 1.0` cleanly via
+/// linear interpolation when needed.
+#[allow(clippy::too_many_arguments)]
+fn local_phat_at_offset(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    donor_scale_ratio: f64,
+    master_start_s: f32,
+    win_dur_s: f32,
+    approx_offset_s: f32,
+    search_radius_s: f32,
+    engine: &PhatEngine,
+    ws: &mut PhatWorkspace,
+    donor_scratch: &mut Vec<f32>,
+) -> Option<(f32, f32, f32)> {
+    let sr = sample_rate as f64;
+    let win_len = (f64::from(win_dur_s) * sr).round() as usize;
+    let m_idx = (f64::from(master_start_s) * sr).round() as usize;
+    if win_len < 512 || m_idx + win_len > master.len() {
+        return None;
+    }
+    let m_slice = &master[m_idx..m_idx + win_len];
+
+    // Check Master energy so pure silence never produces spurious PHAT peaks.
+    let m_sq: f64 = m_slice.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    if (m_sq / win_len as f64).sqrt() < 1e-4 {
+        return None;
+    }
+
+    let donor_logical_dur_s = (donor.len() as f64 / sr) * donor_scale_ratio.max(0.5);
+    let donor_nominal_s = f64::from(master_start_s) + f64::from(approx_offset_s);
+    let search_lo_s = (donor_nominal_s - f64::from(search_radius_s)).max(0.0);
+    let search_hi_s =
+        (donor_nominal_s + f64::from(win_dur_s) + f64::from(search_radius_s)).min(donor_logical_dur_s);
+    let search_len = ((search_hi_s - search_lo_s) * sr).floor().max(0.0) as usize;
+    if search_len < win_len {
+        return None;
+    }
+
+    // Extract donor search window `[search_lo_s .. search_hi_s]` (length `>= win_len`).
+    let d_slice: &[f32] = if (donor_scale_ratio - 1.0).abs() < 1e-5 {
+        let d_idx = (search_lo_s * sr).round().max(0.0) as usize;
+        let max_len = donor.len().saturating_sub(d_idx).min(search_len);
+        if max_len < win_len {
+            return None;
+        }
+        &donor[d_idx..d_idx + max_len]
+    } else {
+        let inv_ratio = 1.0 / donor_scale_ratio;
+        let start_phys = search_lo_s * inv_ratio * sr;
+        let end_phys = (search_lo_s + search_len as f64 / sr) * inv_ratio * sr;
+        if start_phys < 0.0 || end_phys >= (donor.len() as f64 - 1.0) {
+            return None;
+        }
+        donor_scratch.clear();
+        donor_scratch.reserve(search_len);
+        for i in 0..search_len {
+            let pos = start_phys + (i as f64) * inv_ratio;
+            let idx = pos as usize;
+            let frac = (pos - idx as f64) as f32;
+            donor_scratch.push(donor[idx] * (1.0 - frac) + donor[idx + 1] * frac);
+        }
+        donor_scratch.as_slice()
+    };
+
+    let d_sq: f64 = d_slice.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    if (d_sq / d_slice.len() as f64).sqrt() < 1e-4 {
+        return None;
+    }
+
+    let res = engine.locate(m_slice, d_slice, ws);
+    if !res.confidence.is_finite() {
+        return None;
+    }
+    let matched_donor_s = search_lo_s + f64::from(res.donor_offset_exact) / sr;
+    let refined_offset_s = (matched_donor_s - f64::from(master_start_s)) as f32;
+    if matched_donor_s < -0.5
+        || matched_donor_s + f64::from(win_dur_s) * 0.5 > donor_logical_dur_s + 0.5
+    {
+        return None;
+    }
+    Some((refined_offset_s, res.confidence, res.peak_to_second_ratio))
+}
+
+/// Compute 10 ms RMS envelope Pearson correlation between `master[master_start_s..+win_dur_s]`
+/// and `donor` at `offset_s` (guards against tonal hum / periodic chord PHAT false positives).
+fn window_10ms_env_corr(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    donor_scale_ratio: f64,
+    master_start_s: f32,
+    win_dur_s: f32,
+    offset_s: f32,
+) -> f32 {
+    let sr = f64::from(sample_rate);
+    let win_len = (f64::from(win_dur_s) * sr).round() as usize;
+    let m_idx = (f64::from(master_start_s) * sr).round() as usize;
+    let hop = (0.010 * sr).round().max(16.0) as usize;
+    let nb = win_len / hop;
+    if nb < 10 || m_idx + win_len > master.len() || donor.len() < 2 {
+        return 0.0;
+    }
+    let inv_ratio = 1.0 / donor_scale_ratio.max(0.5);
+    let off_samps = f64::from(offset_s) * sr;
+    let mut m_env = Vec::with_capacity(nb);
+    let mut d_env = Vec::with_capacity(nb);
+    let step = (sample_rate / 4_000).max(1) as usize;
+    for b in 0..nb {
+        let s0 = m_idx + b * hop;
+        let mut ms = 0.0_f64;
+        let mut ds = 0.0_f64;
+        let mut cnt = 0usize;
+        let mut j = 0usize;
+        while j < hop {
+            let a = f64::from(master[s0 + j]);
+            ms += a * a;
+            let d_pos = ((s0 + j) as f64 + off_samps) * inv_ratio;
+            if d_pos < 0.0 || (d_pos as usize) + 1 >= donor.len() {
+                return 0.0;
+            }
+            let d_i = d_pos as usize;
+            let frac = d_pos - d_i as f64;
+            let dv = f64::from(donor[d_i]) * (1.0 - frac) + f64::from(donor[d_i + 1]) * frac;
+            ds += dv * dv;
+            cnt += 1;
+            j += step;
+        }
+        m_env.push((ms / cnt.max(1) as f64).sqrt() as f32);
+        d_env.push((ds / cnt.max(1) as f64).sqrt() as f32);
+    }
+    pearson_corr(&m_env, &d_env)
+}
+
+/// Run the full 2-stage global search (Stage A spectral NCC + Stage B local
+/// GCC-PHAT confirmation + clustering + isolated-block anti-FP gate) over the
+/// requested Master spans `query_spans`.
+fn run_two_stage_global_search(
+    master: &[f32],
+    donor: &[f32],
+    query_spans: &[(f32, f32)],
+    cfg: GlobalMapConfig,
+) -> Vec<CandidateCluster> {
+    let master_env = extract_spectral_envelope(master, cfg.sample_rate, 1.0);
+    let donor_env = extract_spectral_envelope(donor, cfg.sample_rate, cfg.donor_scale_ratio);
+    let q_frames = (QUERY_WIN_S * master_env.feat_sr).round() as usize;
+    let hop_frames = (QUERY_HOP_S * master_env.feat_sr).round().max(1.0) as usize;
+
+    if master_env.n_frames < q_frames || donor_env.n_frames < q_frames {
+        return Vec::new();
+    }
+
+    // Consume `donor_env` right here so its 8-band Vecs are freed immediately
+    // after `block_specs` is built (< 16 MiB total RAM).
+    let donor_idx = build_donor_search_index(donor_env, q_frames);
+
+    // Collect all query frame start indices inside the requested Master spans.
+    let mut query_starts: Vec<usize> = Vec::new();
+    for &(span_start_s, span_end_s) in query_spans {
+        if span_end_s - span_start_s < QUERY_WIN_S * 0.85 {
+            continue;
+        }
+        let f_lo = (span_start_s.max(0.0) * master_env.feat_sr).floor() as usize;
+        let f_hi = (span_end_s * master_env.feat_sr)
+            .ceil()
+            .min(master_env.n_frames as f32) as usize;
+        let mut f = f_lo;
+        while f + q_frames <= f_hi {
+            query_starts.push(f);
+            f += hop_frames;
+        }
+        // Include final aligned window touching span_end_s if missed by hop.
+        if f_hi >= q_frames {
+            let last_f = f_hi - q_frames;
+            if last_f >= f_lo
+                && query_starts
+                    .last()
+                    .is_none_or(|&prev| last_f.saturating_sub(prev) >= hop_frames / 2)
+            {
+                query_starts.push(last_f);
+            }
+        }
+    }
+    query_starts.sort_unstable();
+    query_starts.dedup();
+    if query_starts.is_empty() {
+        return Vec::new();
+    }
+
+    let mut planner = RealFftPlanner::<f32>::new();
+    let r2c = planner.plan_fft_forward(BLOCK_FFT_LEN);
+    let c2r = planner.plan_fft_inverse(BLOCK_FFT_LEN);
+    let full_win_samples = (f64::from(QUERY_WIN_S) * f64::from(cfg.sample_rate)).round() as usize;
+    let full_donor_samples =
+        full_win_samples + 2 * (f64::from(STAGE_B_SEARCH_RADIUS_S) * f64::from(cfg.sample_rate)).ceil() as usize + 64;
+    let sub_win_samples = (f64::from(SUBWIN_DUR_S) * f64::from(cfg.sample_rate)).round() as usize;
+    let sub_donor_samples =
+        sub_win_samples + 2 * (0.35 * f64::from(cfg.sample_rate)).ceil() as usize + 64;
+    let phat_full_shared = PhatEngine::new(full_win_samples, full_donor_samples, cfg.sample_rate);
+    let phat_sub_shared = PhatEngine::new(sub_win_samples, sub_donor_samples, cfg.sample_rate);
+
+    // Limit concurrent Stage-A/B worker scratch memory by chunking across at most
+    // 2 Rayon tasks on Termux ARM64 while keeping full speed.
+    let chunk_size = query_starts.len().div_ceil(2).max(1);
+    let matches_nested: Vec<Vec<StageBMatch>> = query_starts
+        .par_chunks(chunk_size)
+        .map(|chunk| {
+            let mut scratch_fwd = r2c.make_scratch_vec();
+            let mut scratch_inv = c2r.make_scratch_vec();
+            let mut time_buf = vec![0.0_f32; BLOCK_FFT_LEN];
+            let mut acc_spec = vec![Complex::new(0.0, 0.0); BLOCK_FFT_LEN / 2 + 1];
+            let mut q_specs: [Vec<Complex<f32>>; NUM_BANDS] =
+                std::array::from_fn(|_| r2c.make_output_vec());
+            let mut ncc_buf = Vec::new();
+            let mut ws_full = phat_full_shared.make_workspace();
+            let mut ws_sub = phat_sub_shared.make_workspace();
+            let mut donor_buf_full = Vec::new();
+            let mut donor_buf_sub = Vec::new();
+
+            let mut local_matches = Vec::new();
+            for &q_start in chunk {
+                let cands = query_donor_index(
+                    &master_env,
+                    &donor_idx,
+                    q_start,
+                    &r2c,
+                    &c2r,
+                    &mut scratch_fwd,
+                    &mut scratch_inv,
+                    &mut time_buf,
+                    &mut acc_spec,
+                    &mut q_specs,
+                    &mut ncc_buf,
+                );
+                let master_start_s = q_start as f32 / master_env.feat_sr;
+                let mut best_match: Option<StageBMatch> = None;
+                for cand in cands {
+                    if let Some(m) = validate_candidate_stage_b(
+                        master,
+                        donor,
+                        cfg.sample_rate,
+                        cfg.donor_scale_ratio,
+                        master_start_s,
+                        QUERY_WIN_S,
+                        cand,
+                        &phat_full_shared,
+                        &mut ws_full,
+                        &phat_sub_shared,
+                        &mut ws_sub,
+                        &mut donor_buf_full,
+                        &mut donor_buf_sub,
+                    ) {
+                        let replace = best_match.is_none_or(|prev| {
+                            m.subwin_hits > prev.subwin_hits
+                                || (m.subwin_hits == prev.subwin_hits
+                                    && m.confidence > prev.confidence)
+                        });
+                        if replace {
+                            best_match = Some(m);
+                        }
+                        // Early exit when we already hit an unmistakable match.
+                        if m.confidence >= 14.0 && m.subwin_hits >= 3 {
+                            break;
+                        }
+                    }
+                }
+                if let Some(m) = best_match {
+                    local_matches.push(m);
+                }
+            }
+            local_matches
+        })
+        .collect();
+
+    let mut all_matches: Vec<StageBMatch> = matches_nested.into_iter().flatten().collect();
+    all_matches.sort_by(|a, b| a.master_start_s.total_cmp(&b.master_start_s));
+
+    if all_matches.is_empty() {
+        return Vec::new();
+    }
+
+    cluster_and_validate_matches(&all_matches, master, donor, cfg)
+}
+
+/// Group Stage-B verified windows into coherent non-overlapping clusters,
+/// enforcing the anti-false-positive gate (`>= 2` agreeing query windows OR
+/// `>= 3` agreeing `4.0 s` sub-windows within `<= 0.20 s` for isolated blocks).
+fn cluster_and_validate_matches(
+    matches: &[StageBMatch],
+    master: &[f32],
+    donor: &[f32],
+    cfg: GlobalMapConfig,
+) -> Vec<CandidateCluster> {
+    // 1. Cluster consecutive compatible matches (allowing up to 1 missed hop = 2*QUERY_HOP_S).
+    let max_hop_gap_s = QUERY_HOP_S * 2.5 + QUERY_WIN_S * 0.25;
+    let mut raw_clusters: Vec<Vec<StageBMatch>> = Vec::new();
+
+    for &m in matches {
+        // Prefer attaching to the most recent cluster whose offset matches within 0.25s
+        // and whose end is within max_hop_gap_s.
+        let mut attached = false;
+        for cl in raw_clusters.iter_mut().rev() {
+            let last = cl.last().unwrap();
+            if m.master_start_s - last.master_end_s > max_hop_gap_s {
+                break;
+            }
+            let cl_med = cluster_median_offset(cl);
+            if (m.offset_s - cl_med).abs() <= 0.25 {
+                cl.push(m);
+                attached = true;
+                break;
+            }
+        }
+        if !attached {
+            raw_clusters.push(vec![m]);
+        }
+    }
+
+    // 2. Apply anti-false-positive gate & compute robust median offsets.
+    let sr = f64::from(cfg.sample_rate);
+    let sub_win_samples = (f64::from(SUBWIN_DUR_S) * sr).round() as usize;
+    let sub_donor_samples = sub_win_samples + 2 * (0.35 * sr).ceil() as usize + 64;
+    let phat_sub = PhatEngine::new(sub_win_samples, sub_donor_samples, cfg.sample_rate);
+    let mut ws_sub = phat_sub.make_workspace();
+    let mut donor_buf = Vec::new();
+
+    let mut validated: Vec<CandidateCluster> = Vec::new();
+    for cl in raw_clusters {
+        let mut offsets: Vec<f32> = cl.iter().map(|m| m.offset_s).collect();
+        let med_off = median_f32(&mut offsets);
+        let m_start = cl.first().unwrap().master_start_s;
+        let m_end = cl.last().unwrap().master_end_s;
+        let max_conf = cl
+            .iter()
+            .map(|m| m.confidence)
+            .fold(0.0_f32, f32::max);
+        let max_ncc = cl.iter().map(|m| m.ncc).fold(0.0_f32, f32::max);
+        let weight_sum: f32 = cl
+            .iter()
+            .map(|m| m.confidence * (m.subwin_hits.max(1) as f32))
+            .sum();
+
+        // Dense 4s sub-window verification for short / isolated blocks (< 3 query windows).
+        let subwin_confirmed = if cl.len() >= 3 {
+            cl.iter().map(|m| m.subwin_hits).sum::<usize>().max(cl.len())
+        } else {
+            count_dense_agreeing_subwindows(
+                master,
+                donor,
+                cfg.sample_rate,
+                cfg.donor_scale_ratio,
+                m_start,
+                m_end,
+                med_off,
+                &phat_sub,
+                &mut ws_sub,
+                &mut donor_buf,
+            )
+        };
+
+        let passes_gate = if cl.len() >= 2 {
+            // 2+ agreeing query windows: require >= 3 agreeing 4s sub-windows and solid PHAT.
+            (subwin_confirmed >= 3 && max_conf >= 6.5) || (cl.len() >= 3 && max_conf >= 6.0)
+        } else {
+            // Isolated single window: MUST have >= 3 agreeing 4s sub-windows within 0.20s,
+            // strong peak confidence (>= 7.5), and positive 10 ms envelope correlation (>= 0.28).
+            if subwin_confirmed >= 3 && max_conf >= 7.5 && max_ncc >= 0.25 {
+                let env_c = window_10ms_env_corr(
+                    master,
+                    donor,
+                    cfg.sample_rate,
+                    cfg.donor_scale_ratio,
+                    m_start,
+                    (m_end - m_start).min(QUERY_WIN_S),
+                    med_off,
+                );
+                env_c >= 0.28
+            } else {
+                false
+            }
+        };
+
+        if !passes_gate || (m_end - m_start) < MIN_BLOCK_DUR_S {
+            continue;
+        }
+
+        // Refine block edges slightly inward if a single edge query window had low sub-hits,
+        // and ensure donor range is physically valid.
+        let donor_start = m_start + med_off;
+        let donor_dur_logical =
+            (donor.len() as f32 / cfg.sample_rate as f32) * cfg.donor_scale_ratio.max(0.5) as f32;
+        let clamped_start = if donor_start < 0.0 {
+            (m_start - donor_start).min(m_end)
+        } else {
+            m_start
+        };
+        let clamped_end = if m_end + med_off > donor_dur_logical {
+            (donor_dur_logical - med_off).max(clamped_start)
+        } else {
+            m_end
+        };
+        if clamped_end - clamped_start < MIN_BLOCK_DUR_S {
+            continue;
+        }
+
+        validated.push(CandidateCluster {
+            master_start_s: clamped_start,
+            master_end_s: clamped_end,
+            offset_s: med_off,
+            weight_sum,
+            window_count: cl.len(),
+            max_confidence: max_conf,
+            subwin_confirmed,
+        });
+    }
+
+    // 3. Resolve overlapping Master intervals by keeping higher-evidence clusters
+    //    and trimming weaker overlaps cleanly.
+    resolve_overlapping_clusters(validated)
+}
+
+/// Sweep dense `4.0 s` sub-windows at `2.0 s` hop across `[m_start, m_end]`
+/// around `expected_offset_s` and count how many agree within `<= 0.20 s`.
+#[allow(clippy::too_many_arguments)]
+fn count_dense_agreeing_subwindows(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    donor_scale_ratio: f64,
+    m_start: f32,
+    m_end: f32,
+    expected_offset_s: f32,
+    phat_sub: &PhatEngine,
+    ws_sub: &mut PhatWorkspace,
+    donor_buf: &mut Vec<f32>,
+) -> usize {
+    let mut hits = 0usize;
+    let mut t = m_start;
+    while t + SUBWIN_DUR_S <= m_end + 0.05 {
+        if let Some((off, conf, psr)) = local_phat_at_offset(
+            master,
+            donor,
+            sample_rate,
+            donor_scale_ratio,
+            t,
+            SUBWIN_DUR_S,
+            expected_offset_s,
+            0.35,
+            phat_sub,
+            ws_sub,
+            donor_buf,
+        ) {
+            if conf >= 5.5 && psr >= 1.25 && (off - expected_offset_s).abs() <= SUBWIN_AGREE_TOL_S {
+                hits += 1;
+            }
+        }
+        t += SUBWIN_HOP_S;
+    }
+    hits
+}
+
+/// Resolve any overlapping Master spans between validated clusters, preserving
+/// the higher-evidence cluster in the overlap region and sorting by `master_start_s`.
+fn resolve_overlapping_clusters(mut clusters: Vec<CandidateCluster>) -> Vec<CandidateCluster> {
+    if clusters.len() <= 1 {
+        return clusters;
+    }
+    clusters.sort_by(|a, b| a.master_start_s.total_cmp(&b.master_start_s));
+
+    let mut out: Vec<CandidateCluster> = Vec::with_capacity(clusters.len());
+    for mut cur in clusters {
+        while let Some(prev) = out.last_mut() {
+            if cur.master_start_s >= prev.master_end_s {
+                break;
+            }
+            // Same offset overlap -> merge directly.
+            if (cur.offset_s - prev.offset_s).abs() <= 0.30 {
+                let total_w = prev.weight_sum + cur.weight_sum;
+                prev.offset_s =
+                    (prev.offset_s * prev.weight_sum + cur.offset_s * cur.weight_sum)
+                        / total_w.max(1e-6);
+                prev.master_end_s = prev.master_end_s.max(cur.master_end_s);
+                prev.weight_sum = total_w;
+                prev.window_count += cur.window_count;
+                prev.max_confidence = prev.max_confidence.max(cur.max_confidence);
+                prev.subwin_confirmed += cur.subwin_confirmed;
+                cur.master_start_s = cur.master_end_s;
+                break;
+            }
+
+            // Different offset overlap: trim boundary between them at the midpoint
+            // if both extend well beyond the overlap, or keep the stronger cluster.
+            let prev_extends_before = cur.master_start_s - prev.master_start_s >= 4.0;
+            let cur_extends_after = cur.master_end_s - prev.master_end_s >= 4.0;
+            if prev_extends_before && cur_extends_after {
+                let mid = 0.5 * (cur.master_start_s + prev.master_end_s);
+                prev.master_end_s = mid;
+                cur.master_start_s = mid;
+                break;
+            } else if cur.weight_sum > prev.weight_sum {
+                if cur.master_start_s - prev.master_start_s >= MIN_BLOCK_DUR_S {
+                    prev.master_end_s = cur.master_start_s;
+                    break;
+                } else {
+                    out.pop();
+                }
+            } else {
+                cur.master_start_s = prev.master_end_s;
+                break;
+            }
+        }
+        if cur.master_end_s - cur.master_start_s >= MIN_BLOCK_DUR_S {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+/// **Same-Offset Bridge Healing**: merge consecutive matched segments `k` and
+/// `k+1` whose offsets agree within `<= 0.35 s` and whose Master gap is
+/// `<= 45.0 s`, provided the gap does not contain `>= 2.0 s` of loud active
+/// audio (`>= speech_db`) that clearly diverges from the Donor at `mid_offset`.
+pub fn heal_same_offset_bridges(
+    segments: &[Segment],
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    donor_scale_ratio: f64,
+    silence_db: f32,
+    speech_db: f32,
+) -> (Vec<Segment>, usize) {
+    if segments.len() <= 1 {
+        return (segments.to_vec(), 0);
+    }
+
+    let mut out: Vec<Segment> = Vec::with_capacity(segments.len());
+    out.push(segments[0]);
+    let mut healed = 0usize;
+
+    for &next in &segments[1..] {
+        let prev = out.last_mut().unwrap();
+        let off_diff = (next.donor_offset_s - prev.donor_offset_s).abs();
+        let gap_s = next.master_start_s - prev.master_end_s;
+        if off_diff <= BRIDGE_MAX_OFFSET_DIFF_S && gap_s >= -0.05 && gap_s <= BRIDGE_MAX_GAP_S {
+            let prev_dur = (prev.master_end_s - prev.master_start_s).max(1.0);
+            let next_dur = (next.master_end_s - next.master_start_s).max(1.0);
+            let mid_offset =
+                (prev.donor_offset_s * prev_dur + next.donor_offset_s * next_dur)
+                    / (prev_dur + next_dur);
+
+            let can_bridge = if gap_s <= 0.5 {
+                true
+            } else {
+                !gap_has_active_divergent_audio(
+                    master,
+                    donor,
+                    sample_rate,
+                    donor_scale_ratio,
+                    prev.master_end_s,
+                    next.master_start_s,
+                    mid_offset,
+                    silence_db,
+                    speech_db,
+                )
+            };
+
+            if can_bridge {
+                prev.master_end_s = prev.master_end_s.max(next.master_end_s);
+                prev.donor_offset_s = mid_offset;
+                healed += 1;
+                continue;
+            }
+        }
+        out.push(next);
+    }
+
+    (out, healed)
+}
+
+/// Returns `true` if `[gap_start_s, gap_end_s]` contains `>= 2.0 s` of loud
+/// Master audio (`>= speech_db`) that clearly disagrees with Donor at `offset_s`
+/// (either Donor is silent there, or 10 ms RMS envelope correlation is very low).
+#[allow(clippy::too_many_arguments)]
+fn gap_has_active_divergent_audio(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    donor_scale_ratio: f64,
+    gap_start_s: f32,
+    gap_end_s: f32,
+    offset_s: f32,
+    silence_db: f32,
+    speech_db: f32,
+) -> bool {
+    let sr = f64::from(sample_rate);
+    let step_s = 1.0_f32;
+    let env_hop = (0.010 * sr).round() as usize;
+    let slice_len = sr.round() as usize;
+    let mut divergent_s = 0.0_f32;
+    let mut t = gap_start_s;
+    let mut m_env = Vec::with_capacity(100);
+    let mut d_env = Vec::with_capacity(100);
+
+    while t + step_s <= gap_end_s + 0.05 {
+        let m_idx = (f64::from(t) * sr).round() as usize;
+        if m_idx + slice_len > master.len() {
+            break;
+        }
+        let m_slice = &master[m_idx..m_idx + slice_len];
+        let m_db = rms_dbfs(m_slice);
+
+        // Only inspect blocks with clear active speech/audio above speech_db.
+        if m_db >= speech_db {
+            let d_phys_s = (f64::from(t) + f64::from(offset_s)) / donor_scale_ratio.max(0.5);
+            let d_idx_signed = (d_phys_s * sr).round() as isize;
+            if d_idx_signed < 0 || (d_idx_signed as usize) + slice_len > donor.len() {
+                divergent_s += step_s;
+            } else {
+                let d_idx = d_idx_signed as usize;
+                let d_slice = &donor[d_idx..d_idx + slice_len];
+                let d_db = rms_dbfs(d_slice);
+                if d_db < silence_db - 6.0 {
+                    // Loud Master speech where Donor is dead silent -> real extra audio!
+                    divergent_s += step_s;
+                } else {
+                    // Compare 10 ms RMS envelopes to distinguish matched dialogue/foley
+                    // from a genuinely substituted/different scene.
+                    fill_10ms_env(m_slice, env_hop, &mut m_env);
+                    fill_10ms_env(d_slice, env_hop, &mut d_env);
+                    let corr = pearson_corr(&m_env, &d_env);
+                    if corr < 0.15 {
+                        divergent_s += step_s;
+                    }
+                }
+            }
+        }
+        if divergent_s >= 2.0 {
+            return true;
+        }
+        t += step_s;
+    }
+    false
+}
+
+/// Identify reordered (non-monotonic donor-time) segments using maximum-duration
+/// weighted Longest Increasing Subsequence (LIS) on `donor_start_s`.
+///
+/// Any segment outside the maximum-duration monotonic donor backbone is flagged
+/// as a [`ReorderedSceneDiag`].
+pub fn detect_reordered_scenes(
+    segments: &[Segment],
+    donor_scale_ratio: f64,
+) -> Vec<ReorderedSceneDiag> {
+    let n = segments.len();
+    if n <= 1 {
+        return Vec::new();
+    }
+
+    let inv_scale = 1.0 / donor_scale_ratio.max(0.5);
+    let donor_starts: Vec<f32> = segments
+        .iter()
+        .map(|s| ((f64::from(s.master_start_s) + f64::from(s.donor_offset_s)) * inv_scale) as f32)
+        .collect();
+    let weights: Vec<f32> = segments
+        .iter()
+        .map(|s| (s.master_end_s - s.master_start_s).max(0.1))
+        .collect();
+
+    // Quick monotonicity check: if every consecutive segment moves forward in donor
+    // time (allowing 0.5 s tolerance for seam jitter), nothing is reordered.
+    let mut strictly_monotonic = true;
+    for i in 0..n - 1 {
+        let prev_d_end =
+            ((f64::from(segments[i].master_end_s) + f64::from(segments[i].donor_offset_s))
+                * inv_scale) as f32;
+        if donor_starts[i + 1] < prev_d_end - 0.5 {
+            strictly_monotonic = false;
+            break;
+        }
+    }
+    if strictly_monotonic {
+        return Vec::new();
+    }
+
+    // Weighted LIS by donor_start_s (requiring donor_starts[j] <= donor_starts[i] + 0.5
+    // AND donor_end[j] <= donor_starts[i] + 1.0 for clean chronological order).
+    let mut dp = vec![0.0_f32; n];
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+    for i in 0..n {
+        dp[i] = weights[i];
+        for j in 0..i {
+            let prev_d_end =
+                ((f64::from(segments[j].master_end_s) + f64::from(segments[j].donor_offset_s))
+                    * inv_scale) as f32;
+            if donor_starts[j] <= donor_starts[i] + 0.5 && prev_d_end <= donor_starts[i] + 1.0 {
+                let cand = dp[j] + weights[i];
+                if cand > dp[i] {
+                    dp[i] = cand;
+                    parent[i] = Some(j);
+                }
+            }
+        }
+    }
+
+    let mut best_end = 0usize;
+    for i in 1..n {
+        if dp[i] > dp[best_end] {
+            best_end = i;
+        }
+    }
+    let mut in_backbone = vec![false; n];
+    let mut cur = Some(best_end);
+    while let Some(idx) = cur {
+        in_backbone[idx] = true;
+        cur = parent[idx];
+    }
+
+    let mut out = Vec::new();
+    for (idx, seg) in segments.iter().enumerate() {
+        if !in_backbone[idx] {
+            let d_start =
+                ((f64::from(seg.master_start_s) + f64::from(seg.donor_offset_s)) * inv_scale)
+                    .max(0.0) as f32;
+            let d_end =
+                ((f64::from(seg.master_end_s) + f64::from(seg.donor_offset_s)) * inv_scale)
+                    .max(f64::from(d_start)) as f32;
+            out.push(ReorderedSceneDiag {
+                segment_index: idx,
+                master_start_s: seg.master_start_s,
+                master_end_s: seg.master_end_s,
+                donor_start_s: d_start,
+                donor_end_s: d_end,
+                offset_s: seg.donor_offset_s,
+            });
+        }
+    }
+    out
+}
+
+/// Find orphan Master spans (`>= 8.0 s`) that failed sliding correlation
+/// (`low-conf` / `outlier` / uncovered edges) for the Hybrid Fast-Path.
+fn find_orphan_master_spans(
+    map: &OffsetMap,
+    raw_sliding: &[AnchorPoint],
+    silent_flags: &[bool],
+    correlation_window_s: f32,
+    master_dur_s: f32,
+) -> Vec<(f32, f32)> {
+    let mut spans: Vec<(f32, f32)> = Vec::new();
+
+    // 1. Uncovered opening or tail >= QUERY_WIN_S.
+    if map.valid_master_start_s >= QUERY_WIN_S {
+        spans.push((0.0, (map.valid_master_start_s + 2.0).min(master_dur_s)));
+    }
+    if master_dur_s - map.valid_master_end_s >= QUERY_WIN_S {
+        spans.push(((map.valid_master_end_s - 2.0).max(0.0), master_dur_s));
+    }
+
+    // 2. Runs of non-silent rejected windows (`low-conf` or `outlier`).
+    let half_w = correlation_window_s * 0.5;
+    for w in &map.diagnostics.rejected_windows {
+        if matches!(w.reason, RejectedReason::LowConf | RejectedReason::Outlier) {
+            let lo = (w.master_s - half_w).max(0.0);
+            let hi = (w.master_s + correlation_window_s + half_w).min(master_dur_s);
+            spans.push((lo, hi));
+        }
+    }
+
+    // Also include any raw non-silent window that had low confidence.
+    for (i, a) in raw_sliding.iter().enumerate() {
+        if silent_flags.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        if a.confidence < 6.0 {
+            let lo = a.master_time_s.max(0.0);
+            let hi = (a.master_time_s + correlation_window_s).min(master_dur_s);
+            spans.push((lo, hi));
+        }
+    }
+
+    if spans.is_empty() {
+        return spans;
+    }
+
+    // Merge overlapping/adjacent orphan spans.
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f32, f32)> = Vec::new();
+    for (lo, hi) in spans {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1 + 2.0 {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+    merged.retain(|&(lo, hi)| hi - lo >= QUERY_WIN_S * 0.85);
+    merged
+}
+
+/// Splice rescued orphan global blocks into an existing linear segment list
+/// when a rescued block disagrees with the enclosing linear offset by `> 0.5 s`.
+fn splice_rescued_clusters_into_linear(
+    linear: &[Segment],
+    rescued: &[CandidateCluster],
+    master_dur_s: f32,
+) -> (Vec<Segment>, usize) {
+    let mut segs = linear.to_vec();
+    let mut rescued_count = 0usize;
+
+    for cl in rescued {
+        // Check whether this rescued cluster introduces a genuinely new offset
+        // (> 0.5 s away from what `segs` currently maps over [cl.start, cl.end]).
+        let mid = 0.5 * (cl.master_start_s + cl.master_end_s);
+        let existing_off = segs
+            .iter()
+            .find(|s| mid >= s.master_start_s && mid <= s.master_end_s)
+            .map(|s| s.donor_offset_s);
+        if existing_off.is_some_and(|off| (off - cl.offset_s).abs() <= 0.5) {
+            continue;
+        }
+
+        let mut next_segs = Vec::with_capacity(segs.len() + 2);
+        let mut inserted = false;
+        let new_seg = Segment {
+            master_start_s: cl.master_start_s.clamp(0.0, master_dur_s),
+            master_end_s: cl.master_end_s.clamp(0.0, master_dur_s),
+            donor_offset_s: cl.offset_s,
+        };
+
+        for s in segs {
+            if s.master_end_s <= new_seg.master_start_s {
+                next_segs.push(s);
+            } else if s.master_start_s >= new_seg.master_end_s {
+                if !inserted {
+                    next_segs.push(new_seg);
+                    inserted = true;
+                }
+                next_segs.push(s);
+            } else {
+                // Overlaps `new_seg`: keep left piece if >= 1.0 s, insert `new_seg`,
+                // keep right piece if >= 1.0 s.
+                if new_seg.master_start_s - s.master_start_s >= 1.0 {
+                    next_segs.push(Segment {
+                        master_start_s: s.master_start_s,
+                        master_end_s: new_seg.master_start_s,
+                        donor_offset_s: s.donor_offset_s,
+                    });
+                }
+                if !inserted {
+                    next_segs.push(new_seg);
+                    inserted = true;
+                }
+                if s.master_end_s - new_seg.master_end_s >= 1.0 {
+                    next_segs.push(Segment {
+                        master_start_s: new_seg.master_end_s,
+                        master_end_s: s.master_end_s,
+                        donor_offset_s: s.donor_offset_s,
+                    });
+                }
+            }
+        }
+        if !inserted {
+            next_segs.push(new_seg);
+        }
+        segs = next_segs;
+        rescued_count += 1;
+    }
+
+    (segs, rescued_count)
+}
+
+fn cluster_median_offset(cl: &[StageBMatch]) -> f32 {
+    let mut vals: Vec<f32> = cl.iter().map(|m| m.offset_s).collect();
+    median_f32(&mut vals)
+}
+
+fn median_f32(vals: &mut [f32]) -> f32 {
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let n = vals.len();
+    if n == 0 {
+        0.0
+    } else if n % 2 == 1 {
+        vals[n / 2]
+    } else {
+        0.5 * (vals[n / 2 - 1] + vals[n / 2])
+    }
+}
+
+fn rms_dbfs(slice: &[f32]) -> f32 {
+    if slice.is_empty() {
+        return -120.0;
+    }
+    let sq: f64 = slice.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    let rms = (sq / slice.len() as f64).sqrt();
+    if rms > 1e-6 {
+        20.0 * (rms as f32).log10()
+    } else {
+        -120.0
+    }
+}
+
+fn fill_10ms_env(slice: &[f32], hop: usize, out: &mut Vec<f32>) {
+    out.clear();
+    let hop = hop.max(1);
+    for chunk in slice.chunks_exact(hop) {
+        let sq: f32 = chunk.iter().map(|&s| s * s).sum();
+        out.push((sq / hop as f32).sqrt());
+    }
+}
+
+fn pearson_corr(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    if n < 4 {
+        return 0.0;
+    }
+    let mean_a = a[..n].iter().map(|&v| f64::from(v)).sum::<f64>() / n as f64;
+    let mean_b = b[..n].iter().map(|&v| f64::from(v)).sum::<f64>() / n as f64;
+    let mut num = 0.0_f64;
+    let mut den_a = 0.0_f64;
+    let mut den_b = 0.0_f64;
+    for i in 0..n {
+        let da = f64::from(a[i]) - mean_a;
+        let db = f64::from(b[i]) - mean_b;
+        num += da * db;
+        den_a += da * da;
+        den_b += db * db;
+    }
+    let denom = (den_a * den_b).sqrt();
+    if denom < 1e-12 {
+        0.0
+    } else {
+        (num / denom) as f32
+    }
+}

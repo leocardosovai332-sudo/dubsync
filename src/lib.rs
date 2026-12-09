@@ -377,6 +377,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         smooth_gaps: cfg.smooth_gaps,
         fill_recap_from_master: cfg.fill_recap_from_master,
         fill_extended_scenes: cfg.fill_extended_scenes,
+        allow_reordered_scenes: cfg.allow_reordered_scenes,
         master_recap_source: Some(sync::applier::MasterRecapSource {
             master_file: cfg.master_file.clone(),
             master_anchor_track: cfg.master_anchor_track,
@@ -709,13 +710,26 @@ fn build_run_summary(
     let mut fallback_boundaries_master_s = Vec::new();
     let mut lead_in_silence_s = 0.0_f32;
     let mut interior_silence_s = 0.0_f32;
+    let mut tail_silence_s = 0.0_f32;
+    let is_non_linear = map.is_non_linear();
     if let Some(first) = map.segments.first() {
         let mut lead_in_silence = (-first.donor_offset_s).max(0.0);
+        if is_non_linear && first.master_start_s > 0.05 {
+            lead_in_silence = lead_in_silence.max(first.master_start_s);
+        }
         if let Some(intro_end) = map.donor_intro_end_master_s {
             lead_in_silence = lead_in_silence.max(intro_end);
         }
         if lead_in_silence > 0.0 {
             lead_in_silence_s = lead_in_silence.min(map.master_duration_s);
+        }
+    }
+    if is_non_linear && !cfg.keep_tail {
+        if let Some(last) = map.segments.last() {
+            let tail_gap = (map.master_duration_s - last.master_end_s).max(0.0);
+            if tail_gap >= 0.20 {
+                tail_silence_s = tail_gap;
+            }
         }
     }
     if map.segments.len() >= 2 {
@@ -724,9 +738,14 @@ fn build_run_summary(
             let delta = f64::from(map.segments[i + 1].donor_offset_s)
                 - f64::from(map.segments[i].donor_offset_s);
             let needed = delta.abs();
-            // Silence inserted only when donor falls behind master (Δ < 0); for Δ ≥ 0
-            // the splicer hard-cuts and the donor jumps forward, no gap.
-            if delta < 0.0 {
+            if is_non_linear || map.boundary_has_independent_edges(i) {
+                let w_gap = (map.segments[i + 1].master_start_s - map.segments[i].master_end_s)
+                    .max(0.0);
+                if w_gap >= 0.20 {
+                    interior_silence_s += w_gap;
+                }
+            } else if delta < 0.0 {
+                // Legacy linear mode: silence inserted only when donor falls behind master (Δ < 0).
                 interior_silence_s += needed as f32;
             }
             if sync::applier::best_master_silence_for_boundary(map, i, master_silences, radius)
@@ -751,10 +770,17 @@ fn build_run_summary(
             .filter(|iv| iv.kind == "extra")
             .map(|iv| iv.duration_s as f32)
             .sum();
+        let tail_filled: f32 = master_filled_intervals
+            .iter()
+            .filter(|iv| iv.kind == "tail")
+            .map(|iv| iv.duration_s as f32)
+            .sum();
         (lead_in_silence_s - recap_filled).max(0.0)
             + (interior_silence_s - extra_filled).max(0.0)
+            + (tail_silence_s - tail_filled).max(0.0)
     } else {
-        (lead_in_silence_s + interior_silence_s - master_recap_filled_s as f32).max(0.0)
+        (lead_in_silence_s + interior_silence_s + tail_silence_s - master_recap_filled_s as f32)
+            .max(0.0)
     };
     if total_silence_inserted_s < 0.0005 {
         total_silence_inserted_s = 0.0;
@@ -777,6 +803,7 @@ fn build_run_summary(
         rejected_windows: report::build_rejected_window_rows(map),
         suppressed_jumps: report::build_suppressed_jump_rows(map),
         segments: map.segments.len(),
+        reordered_segments: map.reordered_scenes().len(),
         low_confidence_pct,
         max_jump_s,
         max_jump_at_master_s,
@@ -1607,29 +1634,77 @@ fn build_offset_map(
     };
 
     let master_duration_s = master_samples.len() as f32 / master_sr as f32;
-    let mut map = OffsetMap::build_with_options(
-        &raw,
-        &silent_flags,
-        master_fps as f32,
-        master_duration_s,
-        cfg.correlation_window_s,
-        6.0,
-        cfg.max_segment_jump_s,
-        cfg.fill_extended_scenes,
-    )
-    .context("offset-map construction failed")?;
-
     let donor_scale_ratio = detected_drift.map(|d| d.ratio).unwrap_or(1.0);
-    map.collapse_spurious_lead_in_staircase(
-        &master_samples,
-        &donor_samples,
-        master_sr,
-        &raw,
-        master_fps as f32,
-        cfg.correlation_window_s,
-        6.0,
-        donor_scale_ratio,
-    );
+    let non_linear_enabled = cfg.fill_extended_scenes || cfg.allow_reordered_scenes;
+
+    let (mut map, used_full_global_scan) = if non_linear_enabled {
+        let outcome = correlation::build_hybrid_non_linear_map(
+            &master_samples,
+            &donor_samples,
+            &raw,
+            &silent_flags,
+            correlation::GlobalMapConfig {
+                sample_rate: master_sr,
+                frame_rate: master_fps as f32,
+                correlation_window_s: cfg.correlation_window_s,
+                max_drift_s: cfg.max_drift_s,
+                max_segment_jump_s: cfg.max_segment_jump_s,
+                min_confidence: 6.0,
+                silence_db: cfg.silence_db,
+                speech_db: cfg.speech_db,
+                donor_scale_ratio,
+                allow_extended_scenes: cfg.fill_extended_scenes,
+            },
+        )
+        .context("offset-map construction failed")?;
+        if outcome.used_full_global_scan {
+            reporter.emit(PipelineEvent::PhaseNote {
+                id: PhaseId::Correlate,
+                line: format!(
+                    "Global non-linear scan: {} segments mapped ({} reordered, {} bridges healed)",
+                    outcome.map.segments.len(),
+                    outcome.map.reordered_scenes().len(),
+                    outcome.bridges_healed
+                ),
+            });
+        } else if outcome.orphan_blocks_rescued > 0 {
+            reporter.emit(PipelineEvent::PhaseNote {
+                id: PhaseId::Correlate,
+                line: format!(
+                    "Global orphan rescue: {} block(s) rescued ({} reordered)",
+                    outcome.orphan_blocks_rescued,
+                    outcome.map.reordered_scenes().len()
+                ),
+            });
+        }
+        (outcome.map, outcome.used_full_global_scan)
+    } else {
+        let map = OffsetMap::build_with_options(
+            &raw,
+            &silent_flags,
+            master_fps as f32,
+            master_duration_s,
+            cfg.correlation_window_s,
+            6.0,
+            cfg.max_segment_jump_s,
+            cfg.fill_extended_scenes,
+        )
+        .context("offset-map construction failed")?;
+        (map, false)
+    };
+
+    if !used_full_global_scan && !map.is_non_linear() {
+        map.collapse_spurious_lead_in_staircase(
+            &master_samples,
+            &donor_samples,
+            master_sr,
+            &raw,
+            master_fps as f32,
+            cfg.correlation_window_s,
+            6.0,
+            donor_scale_ratio,
+        );
+    }
     map.detect_incompatible_donor_intro(
         &master_samples,
         &donor_samples,
@@ -1659,17 +1734,39 @@ fn build_offset_map(
         cfg.silence_db,
         cfg.speech_db,
         &master_silences,
-        cfg.fill_extended_scenes,
+        non_linear_enabled,
     );
-    map.update_boundary_guards(&raw, master_fps as f32, cfg.correlation_window_s, 6.0);
-    map.refresh_anchor_diagnostics(
-        &raw,
-        &silent_flags,
-        master_fps as f32,
-        cfg.correlation_window_s,
-        6.0,
-        cfg.max_segment_jump_s,
-    );
+    if !used_full_global_scan && !map.is_non_linear() {
+        map.update_boundary_guards(&raw, master_fps as f32, cfg.correlation_window_s, 6.0);
+        map.refresh_anchor_diagnostics(
+            &raw,
+            &silent_flags,
+            master_fps as f32,
+            cfg.correlation_window_s,
+            6.0,
+            cfg.max_segment_jump_s,
+        );
+    } else {
+        // Refresh reordered scene coordinates after edge refinement so reported
+        // timestamps match the refined segment bounds exactly.
+        map.diagnostics.reordered_scenes =
+            correlation::detect_reordered_scenes(&map.segments, donor_scale_ratio);
+    }
+    for r in map.reordered_scenes() {
+        let note = format!(
+            "Reordered scene rescued: master {}..{} <- donor {}..{} (offset {:+.2}s)",
+            report::format_master_timecode(f64::from(r.master_start_s)),
+            report::format_master_timecode(f64::from(r.master_end_s)),
+            report::format_master_timecode(f64::from(r.donor_start_s)),
+            report::format_master_timecode(f64::from(r.donor_end_s)),
+            r.offset_s
+        );
+        tracing::info!("{}", note);
+        reporter.emit(PipelineEvent::PhaseNote {
+            id: PhaseId::Correlate,
+            line: note,
+        });
+    }
     drop(silent_flags);
     drop(raw);
     // Donor anchor PCM is no longer needed once transitions are refined.
@@ -2709,6 +2806,7 @@ mod tests {
             smooth_gaps: true,
             fill_recap_from_master: true,
             fill_extended_scenes: false,
+            allow_reordered_scenes: false,
             gap_fill_margin_s: 1.0,
             speech_db: -35.0,
             gap_fill_max_ratio: 1.2,
@@ -2997,6 +3095,7 @@ mod tests {
                 smooth_gaps: true,
                 fill_recap_from_master: true,
             fill_extended_scenes: false,
+            allow_reordered_scenes: false,
                 gap_fill_margin_s: 0.5,
                 speech_db: -34.0,
                 gap_fill_max_ratio: 1.1,

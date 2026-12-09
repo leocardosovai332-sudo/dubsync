@@ -51,6 +51,45 @@ pub struct SuppressedJumpRow {
     pub source: String,
 }
 
+/// One rescued reordered (non-monotonic donor order) scene serialized into
+/// `--report` JSON and summarized in `[6-7/7]` / `─── run summary ───`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReorderedSceneRow {
+    pub segment_index: usize,
+    pub master_start_s: f32,
+    pub master_end_s: f32,
+    pub donor_start_s: f32,
+    pub donor_end_s: f32,
+    pub offset_s: f32,
+    pub master_range: String,
+    pub donor_range: String,
+}
+
+/// Build report rows for any rescued reordered scenes recorded on `map`.
+pub fn build_reordered_scene_rows(map: &OffsetMap) -> Vec<ReorderedSceneRow> {
+    map.reordered_scenes()
+        .iter()
+        .map(|s| ReorderedSceneRow {
+            segment_index: s.segment_index,
+            master_start_s: s.master_start_s,
+            master_end_s: s.master_end_s,
+            donor_start_s: s.donor_start_s,
+            donor_end_s: s.donor_end_s,
+            offset_s: s.offset_s,
+            master_range: format!(
+                "{}..{}",
+                format_master_timecode(f64::from(s.master_start_s)),
+                format_master_timecode(f64::from(s.master_end_s))
+            ),
+            donor_range: format!(
+                "{}..{}",
+                format_master_timecode(f64::from(s.donor_start_s)),
+                format_master_timecode(f64::from(s.donor_end_s))
+            ),
+        })
+        .collect()
+}
+
 /// Format a master-timeline timestamp as `MM:SS` for `< 3600s` (e.g. `14:22`)
 /// or `HH:MM:SS` for `>= 3600s` (e.g. `01:08:15`).
 pub fn format_master_timecode(seconds: f64) -> String {
@@ -225,6 +264,16 @@ pub fn format_splice_header_diagnostics(map: &OffsetMap) -> Vec<String> {
     if let Some(alert) = format_suppressed_jumps_alert(&jumps) {
         lines.push(alert);
     }
+    let reordered = build_reordered_scene_rows(map);
+    if !reordered.is_empty() {
+        lines.push(format!("Reordered segments: {}", reordered.len()));
+        for r in &reordered {
+            lines.push(format!(
+                "Reordered scene rescued: master {} <- donor {} (offset {:+.2}s)",
+                r.master_range, r.donor_range, r.offset_s
+            ));
+        }
+    }
     lines
 }
 
@@ -281,6 +330,10 @@ pub fn format_timestamp_ms(seconds: f64) -> String {
     }
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSummary {
     pub master_duration_s: f32,
@@ -311,6 +364,8 @@ pub struct RunSummary {
     #[serde(default, skip_serializing)]
     pub suppressed_jumps: Vec<SuppressedJumpRow>,
     pub segments: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub reordered_segments: usize,
     pub low_confidence_pct: f32,
     pub max_jump_s: Option<f32>,
     pub max_jump_at_master_s: Option<f32>,
@@ -420,6 +475,9 @@ impl RunSummary {
         }
         out.push(format_suppressed_jumps_summary_line(&self.suppressed_jumps));
         out.push(format!("Segments: {}", self.segments));
+        if self.reordered_segments > 0 {
+            out.push(format!("Reordered segments: {}", self.reordered_segments));
+        }
         if let (Some(mag), Some(at)) = (self.max_jump_s, self.max_jump_at_master_s) {
             out.push(format!("Largest jump: {:+.3}s at master t={:.2}s", mag, at));
         }
@@ -477,8 +535,11 @@ impl RunSummary {
                         }
                     } else if let Some(g) = iv.gain_db {
                         match (iv.left_xfade_ms, iv.right_xfade_ms) {
-                            (Some(lx), Some(rx)) if lx > 0.0 => {
+                            (Some(lx), Some(rx)) if lx > 0.0 && rx > 0.0 => {
                                 format!("{base} ({g:+.1} dB, xfade {lx:.0}/{rx:.0} ms)")
+                            }
+                            (Some(lx), _) if lx > 0.0 => {
+                                format!("{base} ({g:+.1} dB, xfade {lx:.0} ms)")
                             }
                             (_, Some(rx)) if rx > 0.0 => {
                                 format!("{base} ({g:+.1} dB, xfade {rx:.0} ms)")
@@ -546,6 +607,8 @@ pub struct OffsetMapReport {
     pub rejected_windows: Vec<RejectedWindowRow>,
     #[serde(default)]
     pub suppressed_jumps: Vec<SuppressedJumpRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reordered_scenes: Vec<ReorderedSceneRow>,
 }
 
 impl OffsetMapReport {
@@ -576,6 +639,7 @@ impl OffsetMapReport {
         } else {
             build_suppressed_jump_rows(map)
         };
+        let reordered_scenes = build_reordered_scene_rows(map);
         Self {
             summary,
             segments,
@@ -584,6 +648,7 @@ impl OffsetMapReport {
             rejected_breakdown,
             rejected_windows,
             suppressed_jumps,
+            reordered_scenes,
         }
     }
 
@@ -854,6 +919,7 @@ mod tests {
             rejected_windows: Vec::new(),
             suppressed_jumps: Vec::new(),
             segments: 4,
+            reordered_segments: 0,
             low_confidence_pct: 2.5,
             max_jump_s: Some(-1.250),
             max_jump_at_master_s: Some(305.4),

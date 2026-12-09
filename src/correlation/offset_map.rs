@@ -158,6 +158,24 @@ pub struct BoundaryTransitionZone {
     /// Master silence (act break) without active speech across the seam.
     #[serde(default)]
     pub seam_in_master_silence: bool,
+    /// True when Donor is discontinuous across this boundary (reordered scene
+    /// or simultaneous scene substitution), so `segments[i].master_end_s` and
+    /// `segments[i + 1].master_start_s` were refined independently and their
+    /// real unmapped gap `W_gap = m_start_{i+1} - m_end_i` must be preserved
+    /// instead of synthesizing a gap from `delta_s`.
+    #[serde(default)]
+    pub independent_edges: bool,
+}
+
+/// Metadata for a rescued reordered (non-monotonic donor order) scene.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ReorderedSceneDiag {
+    pub segment_index: usize,
+    pub master_start_s: f32,
+    pub master_end_s: f32,
+    pub donor_start_s: f32,
+    pub donor_end_s: f32,
+    pub offset_s: f32,
 }
 
 /// Record of a large (`> --max-segment-jump-s`, `<= 180 s`) coherent extended-cut
@@ -194,6 +212,13 @@ pub struct AnchorDiagnostics {
     /// Large coherent extended-scene jumps accepted under `--fill-extended-scenes`.
     #[serde(skip)]
     pub(crate) accepted_extended_jumps: Vec<AcceptedExtendedJumpDiag>,
+    /// Rescued reordered (non-monotonic donor-time) scenes from the global mapper.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reordered_scenes: Vec<ReorderedSceneDiag>,
+    /// True when this map was produced or augmented by the global non-linear
+    /// active-interval mapper (`--fill-extended-scenes` / `--allow-reordered-scenes`).
+    #[serde(default)]
+    pub non_linear_active_intervals: bool,
 }
 
 impl AnchorDiagnostics {
@@ -201,6 +226,8 @@ impl AnchorDiagnostics {
         self.rejected_breakdown.total() == 0
             && self.rejected_windows.is_empty()
             && self.suppressed_jumps.is_empty()
+            && self.reordered_scenes.is_empty()
+            && !self.non_linear_active_intervals
     }
 }
 
@@ -648,6 +675,8 @@ impl OffsetMap {
                 correlation_window_s,
                 transition_zones: Vec::new(),
                 accepted_extended_jumps,
+                reordered_scenes: Vec::new(),
+                non_linear_active_intervals: false,
             },
         };
         map.refresh_anchor_diagnostics(
@@ -1006,6 +1035,41 @@ impl OffsetMap {
             .is_some_and(|z| z.seam_in_master_silence)
     }
 
+    /// Returns `true` when interior boundary `boundary_idx` has independently
+    /// refined edges (discontinuous Donor: reordered or substituted scene) so
+    /// its true Master gap is `W_gap = segments[i+1].master_start_s - segments[i].master_end_s`.
+    pub fn boundary_has_independent_edges(&self, boundary_idx: usize) -> bool {
+        self.diagnostics
+            .transition_zones
+            .get(boundary_idx)
+            .is_some_and(|z| z.independent_edges)
+    }
+
+    /// Returns `true` when this map uses non-linear active intervals `[m_start_k, m_end_k, offset_k]`.
+    pub fn is_non_linear(&self) -> bool {
+        self.diagnostics.non_linear_active_intervals
+            || !self.diagnostics.reordered_scenes.is_empty()
+            || self
+                .segments
+                .windows(2)
+                .any(|w| w[1].master_start_s - w[0].master_end_s > 0.05)
+    }
+
+    /// Real unmapped Master gap duration `W_gap = max(0, segments[i+1].master_start_s - segments[i].master_end_s)`
+    /// at interior boundary `boundary_idx`.
+    pub fn active_interval_gap_s(&self, boundary_idx: usize) -> f32 {
+        if boundary_idx + 1 >= self.segments.len() {
+            return 0.0;
+        }
+        (self.segments[boundary_idx + 1].master_start_s - self.segments[boundary_idx].master_end_s)
+            .max(0.0)
+    }
+
+    /// Rescued reordered (non-monotonic donor order) scenes recorded on this map.
+    pub fn reordered_scenes(&self) -> &[ReorderedSceneDiag] {
+        &self.diagnostics.reordered_scenes
+    }
+
     /// Explicitly record confirmed transition edges `(last_a_s, first_b_s)` for
     /// interior boundary `boundary_idx`.
     pub fn set_transition_zone(
@@ -1025,6 +1089,7 @@ impl OffsetMap {
             first_b_s,
             dual_edge_seam_s: prev.dual_edge_seam_s,
             seam_in_master_silence: prev.seam_in_master_silence,
+            independent_edges: prev.independent_edges,
         };
     }
 
@@ -1047,6 +1112,29 @@ impl OffsetMap {
             first_b_s: Some(t_out_s),
             dual_edge_seam_s: Some((t_in_s, t_out_s)),
             seam_in_master_silence,
+            independent_edges: false,
+        };
+    }
+
+    /// Mark interior boundary `boundary_idx` as having independently refined
+    /// discontinuous edges `[m_end_a .. m_start_b]`.
+    pub fn set_independent_edge_boundary(
+        &mut self,
+        boundary_idx: usize,
+        last_a_s: f32,
+        first_b_s: f32,
+    ) {
+        if self.diagnostics.transition_zones.len() <= boundary_idx {
+            self.diagnostics
+                .transition_zones
+                .resize(boundary_idx + 1, BoundaryTransitionZone::default());
+        }
+        self.diagnostics.transition_zones[boundary_idx] = BoundaryTransitionZone {
+            last_a_s: Some(last_a_s),
+            first_b_s: Some(first_b_s),
+            dual_edge_seam_s: None,
+            seam_in_master_silence: false,
+            independent_edges: true,
         };
     }
 
@@ -1149,6 +1237,18 @@ impl OffsetMap {
         master_silences: &[crate::audio::vad::SilenceInterval],
         fill_extended_scenes: bool,
     ) -> Vec<BoundaryTrace> {
+        if self.is_non_linear() {
+            return self.refine_non_linear_active_intervals(
+                master,
+                donor,
+                sample_rate,
+                donor_scale_ratio,
+                silence_db,
+                speech_db,
+                master_silences,
+                fill_extended_scenes,
+            );
+        }
         if self.segments.len() < 2 {
             self.diagnostics.transition_zones.clear();
             return Vec::new();
@@ -1570,6 +1670,7 @@ impl OffsetMap {
                 first_b_s: zone_first_b,
                 dual_edge_seam_s,
                 seam_in_master_silence,
+                independent_edges: false,
             };
 
             match chosen_boundary {
@@ -1647,6 +1748,399 @@ impl OffsetMap {
                 trace: coarse.trace,
                 subframe_trace,
             });
+        }
+        traces
+    }
+
+    /// Selective Dual-Edge Seam Lock + Independent Edge Refinement for non-linear
+    /// active intervals `[m_start_k, m_end_k, offset_k]`:
+    /// - Tightens outer opening/closing edges (`seg[0].master_start_s` and
+    ///   `seg.last().master_end_s`) so exclusive opening recap and exclusive final
+    ///   Master tails start/end accurately.
+    /// - For each interior boundary `k` (`seg[k] -> seg[k+1]`):
+    ///   - Refines `m_end_k` and `m_start_{k+1}` independently using local waveform +
+    ///     `10 ms` envelope correlation step-change detection (`20 ms` final precision).
+    ///   - When Donor is continuous across an extended insertion
+    ///     (`|(m_start_{k+1} + off_b) - (m_end_k + off_a)| <= 0.35 s`, or `<= 1.0 s`
+    ///     with `delta_s < -1.0`), invokes [`dual_edge_seam_lock`] (`f7c2754`) to
+    ///     lock `(t_in, t_out)` to `5 ms` precision.
+    ///   - When Donor is discontinuous (reordered scene or substituted scene), keeps
+    ///     independently refined edges with local `±200 ms` RMS-valley micro-snap
+    ///     and marks `BoundaryTransitionZone::independent_edges = true`, collapsing
+    ///     `W_gap < 0.20 s` into a clean direct `Dub -> Dub` cut (`W_gap = 0.0`).
+    #[allow(clippy::too_many_arguments)]
+    fn refine_non_linear_active_intervals(
+        &mut self,
+        master: &[f32],
+        donor: &[f32],
+        sample_rate: u32,
+        donor_scale_ratio: f64,
+        silence_db: f32,
+        speech_db: f32,
+        master_silences: &[crate::audio::vad::SilenceInterval],
+        fill_extended_scenes: bool,
+    ) -> Vec<BoundaryTrace> {
+        if self.segments.is_empty() || sample_rate == 0 {
+            self.diagnostics.transition_zones.clear();
+            return Vec::new();
+        }
+        let master_dur_s = master.len() as f32 / sample_rate as f32;
+        let donor_dur_logical_s =
+            (donor.len() as f32 / sample_rate as f32) * donor_scale_ratio.max(0.5) as f32;
+        let quiet_floor_db = (silence_db - 10.0).min(QUIET_FOLEY_FLOOR_MAX_DB);
+
+        // 1. Tighten outer opening edge (segments[0].master_start_s).
+        {
+            let seg0 = self.segments[0];
+            let min_phys_start = (-seg0.donor_offset_s).max(0.0);
+            let search_lo = (seg0.master_start_s - 10.0).max(min_phys_start);
+            let search_hi = (seg0.master_start_s + 8.0).min(seg0.master_end_s - 2.0);
+            if search_hi - search_lo >= 1.0 {
+                if let Some(refined_start) = refine_single_segment_edge(
+                    master,
+                    donor,
+                    sample_rate,
+                    seg0.donor_offset_s,
+                    donor_scale_ratio,
+                    quiet_floor_db,
+                    search_lo,
+                    search_hi,
+                    false,
+                ) {
+                    let snapped = if refined_start <= 0.35 && min_phys_start <= 0.05 {
+                        0.0
+                    } else {
+                        local_rms_valley_micro_snap(
+                            master,
+                            sample_rate,
+                            refined_start,
+                            0.20,
+                            min_phys_start,
+                            seg0.master_end_s - 1.0,
+                        )
+                    };
+                    self.segments[0].master_start_s = snapped;
+                }
+            }
+        }
+
+        // 2. Tighten outer closing edge (segments.last().master_end_s).
+        {
+            let last_idx = self.segments.len() - 1;
+            let seg_last = self.segments[last_idx];
+            let max_phys_end = (donor_dur_logical_s - seg_last.donor_offset_s).min(master_dur_s);
+            let search_lo = (seg_last.master_end_s - 8.0).max(seg_last.master_start_s + 2.0);
+            let search_hi = (seg_last.master_end_s + 10.0).min(max_phys_end);
+            if search_hi - search_lo >= 1.0 {
+                if let Some(refined_end) = refine_single_segment_edge(
+                    master,
+                    donor,
+                    sample_rate,
+                    seg_last.donor_offset_s,
+                    donor_scale_ratio,
+                    quiet_floor_db,
+                    search_lo,
+                    search_hi,
+                    true,
+                ) {
+                    let snapped = if master_dur_s - refined_end <= 0.35
+                        && master_dur_s - max_phys_end <= 0.05
+                    {
+                        master_dur_s
+                    } else {
+                        local_rms_valley_micro_snap(
+                            master,
+                            sample_rate,
+                            refined_end,
+                            0.20,
+                            seg_last.master_start_s + 1.0,
+                            max_phys_end,
+                        )
+                    };
+                    self.segments[last_idx].master_end_s = snapped;
+                }
+            }
+        }
+
+        let num_boundaries = self.segments.len().saturating_sub(1);
+        self.diagnostics.transition_zones = vec![BoundaryTransitionZone::default(); num_boundaries];
+        let mut traces = Vec::with_capacity(num_boundaries);
+
+        for i in 0..num_boundaries {
+            let seg_a = self.segments[i];
+            let seg_b = self.segments[i + 1];
+            let off_a = seg_a.donor_offset_s;
+            let off_b = seg_b.donor_offset_s;
+            let delta_s = off_b - off_a;
+            let orig_end_a = seg_a.master_end_s;
+            let orig_start_b = seg_b.master_start_s;
+            let max_a_phys = (donor_dur_logical_s - off_a).min(master_dur_s);
+            let min_b_phys = (-off_b).max(0.0);
+
+            // Independently refine m_end_k (where seg_a stops matching) and
+            // m_start_{k+1} (where seg_b starts matching). Use a wide search radius
+            // (>= 25 s) so Fast-Path spliced linear segments that initially swallowed
+            // an adjacent exclusive gap (e.g. 12..25 s) always reach the true onset.
+            let edge_radius = 25.0_f32.max(self.correlation_window_s() * 1.1);
+            let a_lo = (orig_end_a - edge_radius).max(seg_a.master_start_s + 1.5);
+            let a_hi = (orig_end_a + edge_radius)
+                .min(orig_start_b + edge_radius)
+                .min(seg_b.master_end_s - 1.5)
+                .min(max_a_phys);
+            let mut m_end_a = if a_hi - a_lo >= 1.0 {
+                refine_single_segment_edge(
+                    master,
+                    donor,
+                    sample_rate,
+                    off_a,
+                    donor_scale_ratio,
+                    quiet_floor_db,
+                    a_lo,
+                    a_hi,
+                    true,
+                )
+                .unwrap_or(orig_end_a)
+            } else {
+                orig_end_a
+            };
+
+            let b_lo = (orig_start_b - edge_radius)
+                .max(orig_end_a - edge_radius)
+                .max(seg_a.master_start_s + 1.5)
+                .max(min_b_phys);
+            let b_hi = (orig_start_b + edge_radius).min(seg_b.master_end_s - 1.5);
+            let mut m_start_b = if b_hi - b_lo >= 1.0 {
+                refine_single_segment_edge(
+                    master,
+                    donor,
+                    sample_rate,
+                    off_b,
+                    donor_scale_ratio,
+                    quiet_floor_db,
+                    b_lo,
+                    b_hi,
+                    false,
+                )
+                .unwrap_or(orig_start_b)
+            } else {
+                orig_start_b
+            };
+
+            // If independent edges crossed (direct cut), solve the exact crossing
+            // via 2-hypothesis A-vs-B discrimination so `m_end_a == m_start_b`.
+            if m_end_a > m_start_b {
+                let cross_lo = (m_start_b - 2.0).max(seg_a.master_start_s + 1.0).max(min_b_phys);
+                let cross_hi = (m_end_a + 2.0).min(seg_b.master_end_s - 1.0).min(max_a_phys);
+                let cut = refine_crossing_two_hypothesis(
+                    master,
+                    donor,
+                    sample_rate,
+                    off_a,
+                    off_b,
+                    donor_scale_ratio,
+                    quiet_floor_db,
+                    cross_lo,
+                    cross_hi,
+                )
+                .unwrap_or(0.5 * (m_end_a + m_start_b));
+                let snapped = local_rms_valley_micro_snap(
+                    master,
+                    sample_rate,
+                    cut,
+                    0.20,
+                    cross_lo,
+                    cross_hi,
+                );
+                m_end_a = snapped;
+                m_start_b = snapped;
+            }
+
+            // Check Donor continuity across the boundary:
+            // `donor_gap_s = |(m_start_b + off_b) - (m_end_a + off_a)|`.
+            let donor_gap_s = ((m_start_b + off_b) - (m_end_a + off_a)).abs();
+            let mut dual_edge_seam_s: Option<(f32, f32)> = None;
+            let mut seam_in_master_silence = false;
+            let mut independent_edges = true;
+
+            if fill_extended_scenes && delta_s < -1.0 && donor_gap_s <= 1.0 {
+                let l_s = -delta_s;
+                let t_in_lo = (m_end_a - 6.0).max(seg_a.master_start_s + 1.0);
+                let t_in_hi = (m_end_a + 6.0).min(seg_b.master_end_s - l_s - 1.0);
+                if t_in_hi > t_in_lo + 0.1 {
+                    if let Some(de) = dual_edge_seam_lock(
+                        master,
+                        donor,
+                        sample_rate,
+                        t_in_lo,
+                        t_in_hi,
+                        off_a,
+                        off_b,
+                        donor_scale_ratio,
+                        quiet_floor_db,
+                        speech_db,
+                        master_silences,
+                    ) {
+                        dual_edge_seam_s = Some((de.t_in_s, de.t_out_s));
+                        seam_in_master_silence = de.in_master_silence;
+                        independent_edges = false;
+                        m_end_a = de.t_in_s;
+                        m_start_b = de.t_out_s;
+                        tracing::info!(
+                            boundary = i,
+                            t_in_s = format!("{:.3}", de.t_in_s),
+                            t_out_s = format!("{:.3}", de.t_out_s),
+                            extra_dur_s = format!("{:.3}", l_s),
+                            score = format!("{:.3}", de.score),
+                            in_master_silence = de.in_master_silence,
+                            "non-linear continuous-donor boundary locked via dual-edge seam lock"
+                        );
+                    }
+                }
+            }
+
+            if independent_edges {
+                let w_gap = (m_start_b - m_end_a).max(0.0);
+                if w_gap < 0.20 {
+                    // Direct Dub -> Dub cut (linear or reordered): collapse micro-gap
+                    // onto the local ±200 ms RMS valley so syllables aren't cut.
+                    let mid = 0.5 * (m_end_a + m_start_b);
+                    let cut = local_rms_valley_micro_snap(
+                        master,
+                        sample_rate,
+                        mid,
+                        0.20,
+                        seg_a.master_start_s + 0.5,
+                        seg_b.master_end_s - 0.5,
+                    );
+                    m_end_a = cut;
+                    m_start_b = cut;
+                } else {
+                    // Genuine unmapped Master gap [m_end_a .. m_start_b]: micro-snap each
+                    // edge independently within ±200 ms to the local RMS valley.
+                    m_end_a = local_rms_valley_micro_snap(
+                        master,
+                        sample_rate,
+                        m_end_a,
+                        0.20,
+                        seg_a.master_start_s + 0.5,
+                        m_start_b - 0.05,
+                    );
+                    m_start_b = local_rms_valley_micro_snap(
+                        master,
+                        sample_rate,
+                        m_start_b,
+                        0.20,
+                        m_end_a + 0.05,
+                        seg_b.master_end_s - 0.5,
+                    );
+                }
+                tracing::info!(
+                    boundary = i,
+                    m_end_a = format!("{:.3}", m_end_a),
+                    m_start_b = format!("{:.3}", m_start_b),
+                    w_gap_s = format!("{:.3}", (m_start_b - m_end_a).max(0.0)),
+                    delta_s = format!("{:+.3}", delta_s),
+                    donor_gap_s = format!("{:.3}", donor_gap_s),
+                    "non-linear discontinuous-donor edges refined independently"
+                );
+            }
+
+            self.segments[i].master_end_s = m_end_a;
+            self.segments[i + 1].master_start_s = m_start_b;
+            self.diagnostics.transition_zones[i] = BoundaryTransitionZone {
+                last_a_s: Some(m_end_a),
+                first_b_s: Some(m_start_b),
+                dual_edge_seam_s,
+                seam_in_master_silence,
+                independent_edges,
+            };
+
+            let mid_ref = 0.5 * (m_end_a + m_start_b);
+            traces.push(BoundaryTrace {
+                boundary_idx: i,
+                coarse_boundary_s: 0.5 * (orig_end_a + orig_start_b),
+                bracket_s: (a_lo.min(b_lo), a_hi.max(b_hi)),
+                refined_local_phat_s: None,
+                refined_coarse_s: Some(mid_ref),
+                refined_subframe_s: Some(mid_ref),
+                last_a_center_s: Some(m_end_a),
+                first_b_center_s: Some(m_start_b),
+                trace: Vec::new(),
+                subframe_trace: Vec::new(),
+            });
+        }
+
+        // Prune any residual spurious micro-segment (< 3.5 s after independent edge
+        // tightening) whose core fails waveform+envelope verification, then re-heal
+        // same-offset bridges exposed by pruning so exclusive scenes stay unbroken.
+        let quiet_msq = 10.0_f64.powf(f64::from(quiet_floor_db) / 10.0);
+        let before_prune = self.segments.len();
+        if before_prune > 1 {
+            let mut pruned = Vec::with_capacity(before_prune);
+            for seg in &self.segments {
+                let dur = seg.master_end_s - seg.master_start_s;
+                if dur < 3.5 {
+                    let probe_w = dur.min(1.5).max(0.5);
+                    let probe_t = seg.master_start_s + 0.5 * (dur - probe_w).max(0.0);
+                    let ok = eval_edge_match_score(
+                        master,
+                        donor,
+                        sample_rate,
+                        probe_t,
+                        probe_w,
+                        seg.donor_offset_s,
+                        donor_scale_ratio,
+                        quiet_msq,
+                    )
+                    .is_some_and(|s| s >= 0.35);
+                    if !ok {
+                        continue;
+                    }
+                }
+                pruned.push(*seg);
+            }
+            if !pruned.is_empty() && pruned.len() < before_prune {
+                let (healed, _) = super::global_map::heal_same_offset_bridges(
+                    &pruned,
+                    master,
+                    donor,
+                    sample_rate,
+                    donor_scale_ratio,
+                    silence_db,
+                    speech_db,
+                );
+                let old_zones = std::mem::take(&mut self.diagnostics.transition_zones);
+                self.segments = healed;
+                let nb = self.segments.len().saturating_sub(1);
+                self.diagnostics.transition_zones = (0..nb)
+                    .map(|idx| {
+                        let a_end = self.segments[idx].master_end_s;
+                        let b_start = self.segments[idx + 1].master_start_s;
+                        if let Some(prev) = old_zones.iter().find(|z| {
+                            z.last_a_s.is_some_and(|la| (la - a_end).abs() < 0.05)
+                                && z.first_b_s.is_some_and(|fb| (fb - b_start).abs() < 0.05)
+                        }) {
+                            *prev
+                        } else {
+                            BoundaryTransitionZone {
+                                last_a_s: Some(a_end),
+                                first_b_s: Some(b_start),
+                                dual_edge_seam_s: None,
+                                seam_in_master_silence: false,
+                                independent_edges: true,
+                            }
+                        }
+                    })
+                    .collect();
+            }
+        }
+
+        // Keep valid_master_start_s / valid_master_end_s aligned with refined outer edges.
+        if let Some(first) = self.segments.first() {
+            self.valid_master_start_s = first.master_start_s;
+        }
+        if let Some(last) = self.segments.last() {
+            self.valid_master_end_s = last.master_end_s;
         }
         traces
     }
@@ -4922,6 +5416,356 @@ fn dual_edge_seam_lock(
         covered_by_silence && !edge_has_speech(chosen.t_in_s) && !edge_has_speech(chosen.t_out_s);
 
     Some(chosen)
+}
+
+/// Evaluate combined local waveform + `10 ms` RMS envelope correlation at
+/// `(master_t_s, offset_s)` over a `win_s` window. Robust to phase jitter across
+/// lossy codecs (e.g. EAC3 5.1 vs AC3 2.0) while returning `None` on silence.
+#[allow(clippy::too_many_arguments)]
+fn eval_edge_match_score(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    t_s: f32,
+    win_s: f32,
+    offset_s: f32,
+    donor_scale_ratio: f64,
+    quiet_msq: f64,
+) -> Option<f32> {
+    let sr = sample_rate as f64;
+    let win_samps = (f64::from(win_s) * sr).round() as usize;
+    let m0 = (f64::from(t_s) * sr).round() as usize;
+    if win_samps < 160 || m0 + win_samps > master.len() || donor.len() < 2 {
+        return None;
+    }
+    let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
+    let step = (sample_rate / 8_000).max(1) as usize;
+    let (r_wave, m_msq) = corr_at_lag_with_energy(
+        master,
+        donor,
+        m0,
+        offset_s,
+        sample_rate,
+        is_scaled,
+        donor_scale_ratio,
+        win_samps,
+        step,
+    );
+    if m_msq < quiet_msq {
+        return None;
+    }
+    let wave_score = if r_wave.is_finite() {
+        r_wave.abs().min(1.0)
+    } else {
+        0.0
+    };
+    if wave_score >= 0.45 {
+        return Some(wave_score);
+    }
+
+    // 10 ms RMS envelope Pearson fallback (guards against sub-ms codec phase jitter).
+    let bin_samps = (0.010 * sr).round().max(16.0) as usize;
+    let nb = win_samps / bin_samps;
+    if nb < 8 {
+        return Some(wave_score);
+    }
+    let inv_ratio = 1.0 / donor_scale_ratio;
+    let off_samps = f64::from(offset_s) * sr;
+    let mut sum_m = 0.0_f64;
+    let mut sum_d = 0.0_f64;
+    let mut m_e = Vec::with_capacity(nb);
+    let mut d_e = Vec::with_capacity(nb);
+    for b in 0..nb {
+        let s0 = m0 + b * bin_samps;
+        let mut ms = 0.0_f64;
+        let mut ds = 0.0_f64;
+        let mut cnt = 0usize;
+        let mut j = 0usize;
+        while j < bin_samps {
+            let a = f64::from(master[s0 + j]);
+            ms += a * a;
+            let d_pos = ((s0 + j) as f64 + off_samps) * inv_ratio;
+            if d_pos < 0.0 || (d_pos as usize) + 1 >= donor.len() {
+                return Some(wave_score);
+            }
+            let d_idx = d_pos as usize;
+            let frac = d_pos - d_idx as f64;
+            let dv = f64::from(donor[d_idx]) * (1.0 - frac) + f64::from(donor[d_idx + 1]) * frac;
+            ds += dv * dv;
+            cnt += 1;
+            j += step;
+        }
+        let me = (ms / cnt.max(1) as f64).sqrt();
+        let de = (ds / cnt.max(1) as f64).sqrt();
+        sum_m += me;
+        sum_d += de;
+        m_e.push(me);
+        d_e.push(de);
+    }
+    let mean_m = sum_m / nb as f64;
+    let mean_d = sum_d / nb as f64;
+    let mut num = 0.0_f64;
+    let mut dm = 0.0_f64;
+    let mut dd = 0.0_f64;
+    for b in 0..nb {
+        let x = m_e[b] - mean_m;
+        let y = d_e[b] - mean_d;
+        num += x * y;
+        dm += x * x;
+        dd += y * y;
+    }
+    let denom = (dm * dd).sqrt();
+    let env_score = if denom > 1e-12 {
+        (num / denom).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    // Calibrate envelope fallback so short-window chance correlation (<= 0.35)
+    // never masquerades as a match while real codec-jittered audio (>= 0.65)
+    // scores cleanly above the edge threshold.
+    let env_calibrated = ((env_score - 0.30).max(0.0) * 1.15).min(1.0);
+    Some(wave_score.max(env_calibrated))
+}
+
+/// Independently locate where a single segment's correlation drops (`is_end = true`)
+/// or rises (`is_end = false`) within `[search_lo, search_hi]`, using a global
+/// cumulative step-change objective at `0.10 s` resolution followed by a `0.02 s`
+/// local refinement pass.
+#[allow(clippy::too_many_arguments)]
+fn refine_single_segment_edge(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    offset_s: f32,
+    donor_scale_ratio: f64,
+    quiet_floor_db: f32,
+    search_lo: f32,
+    search_hi: f32,
+    is_end: bool,
+) -> Option<f32> {
+    if search_hi - search_lo < 0.5 || sample_rate == 0 {
+        return None;
+    }
+    let quiet_msq = 10.0_f64.powf(f64::from(quiet_floor_db) / 10.0);
+    let step_s = 0.10_f32;
+    let win_s = 0.60_f32;
+    let n_bins = ((search_hi - search_lo) / step_s).floor() as usize;
+    if n_bins < 4 {
+        return None;
+    }
+
+    let thr = 0.28_f32;
+    let mut weights = vec![0.0_f32; n_bins];
+    let mut matched_bins = 0usize;
+    let mut unmatched_bins = 0usize;
+    for b in 0..n_bins {
+        let center_t = search_lo + (b as f32 + 0.5) * step_s;
+        let t_win = (center_t - 0.5 * win_s).max(0.0);
+        if let Some(score) = eval_edge_match_score(
+            master,
+            donor,
+            sample_rate,
+            t_win,
+            win_s,
+            offset_s,
+            donor_scale_ratio,
+            quiet_msq,
+        ) {
+            weights[b] = score - thr;
+            if score >= thr {
+                matched_bins += 1;
+            } else {
+                unmatched_bins += 1;
+            }
+        } else {
+            // Silent bin: tiny negative bias so silence falls outside the dubbed active
+            // region rather than clipping into active dialogue.
+            weights[b] = -0.02;
+        }
+    }
+    if matched_bins == 0 {
+        return None;
+    }
+    if unmatched_bins == 0 {
+        // Entire search bracket still matches -> edge is at the outer limit.
+        return Some(if is_end { search_hi } else { search_lo });
+    }
+
+    // Prefix sum maximization:
+    // - is_end: maximize sum_{b < k} weights[b] (MATCH on left, NO_MATCH on right)
+    // - !is_end: minimize sum_{b < k} weights[b] (NO_MATCH on left, MATCH on right)
+    let mut pref = 0.0_f32;
+    let mut best_k = 0usize;
+    let mut best_val = 0.0_f32;
+    for k in 0..=n_bins {
+        if k > 0 {
+            pref += weights[k - 1];
+        }
+        let better = if is_end {
+            pref > best_val
+        } else {
+            pref < best_val
+        };
+        if better {
+            best_val = pref;
+            best_k = k;
+        }
+    }
+    let coarse_edge_s = (search_lo + best_k as f32 * step_s).clamp(search_lo, search_hi);
+
+    // Fine 20 ms pass within ±0.40 s around `coarse_edge_s` using a 0.30 s window.
+    let f_lo = (coarse_edge_s - 0.40).max(search_lo);
+    let f_hi = (coarse_edge_s + 0.40).min(search_hi);
+    let f_step = 0.02_f32;
+    let f_win = 0.30_f32;
+    let fn_bins = ((f_hi - f_lo) / f_step).floor() as usize;
+    if fn_bins < 4 {
+        return Some(coarse_edge_s);
+    }
+    let mut f_pref = 0.0_f32;
+    let mut f_best_k = 0usize;
+    let mut f_best_val = 0.0_f32;
+    for k in 0..=fn_bins {
+        if k > 0 {
+            let center_t = f_lo + ((k - 1) as f32 + 0.5) * f_step;
+            let t_win = (center_t - 0.5 * f_win).max(0.0);
+            let w = eval_edge_match_score(
+                master,
+                donor,
+                sample_rate,
+                t_win,
+                f_win,
+                offset_s,
+                donor_scale_ratio,
+                quiet_msq,
+            )
+            .map(|s| s - thr)
+            .unwrap_or(-0.02);
+            f_pref += w;
+        }
+        let better = if is_end {
+            f_pref > f_best_val
+        } else {
+            f_pref < f_best_val
+        };
+        if better {
+            f_best_val = f_pref;
+            f_best_k = k;
+        }
+    }
+    Some((f_lo + f_best_k as f32 * f_step).clamp(search_lo, search_hi))
+}
+
+/// Resolve an overlapping direct cut between `off_a` (left) and `off_b` (right)
+/// by maximizing `sum_{b < k} (score_a - score_b)` over `0.05 s` bins.
+#[allow(clippy::too_many_arguments)]
+fn refine_crossing_two_hypothesis(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    off_a: f32,
+    off_b: f32,
+    donor_scale_ratio: f64,
+    quiet_floor_db: f32,
+    lo_s: f32,
+    hi_s: f32,
+) -> Option<f32> {
+    if hi_s - lo_s < 0.25 || sample_rate == 0 {
+        return None;
+    }
+    let quiet_msq = 10.0_f64.powf(f64::from(quiet_floor_db) / 10.0);
+    let step_s = 0.05_f32;
+    let win_s = 0.40_f32;
+    let n_bins = ((hi_s - lo_s) / step_s).floor() as usize;
+    if n_bins < 3 {
+        return None;
+    }
+    let mut pref = 0.0_f32;
+    let mut best_k = n_bins / 2;
+    let mut best_val = f32::NEG_INFINITY;
+    for k in 0..=n_bins {
+        if k > 0 {
+            let center_t = lo_s + ((k - 1) as f32 + 0.5) * step_s;
+            let t_win = (center_t - 0.5 * win_s).max(0.0);
+            let sa = eval_edge_match_score(
+                master,
+                donor,
+                sample_rate,
+                t_win,
+                win_s,
+                off_a,
+                donor_scale_ratio,
+                quiet_msq,
+            )
+            .unwrap_or(0.0);
+            let sb = eval_edge_match_score(
+                master,
+                donor,
+                sample_rate,
+                t_win,
+                win_s,
+                off_b,
+                donor_scale_ratio,
+                quiet_msq,
+            )
+            .unwrap_or(0.0);
+            pref += sa - sb;
+        }
+        if pref > best_val {
+            best_val = pref;
+            best_k = k;
+        }
+    }
+    Some((lo_s + best_k as f32 * step_s).clamp(lo_s, hi_s))
+}
+
+/// Micro-snap `center_s` within `±radius_s` (e.g. `±200 ms`) onto the local
+/// `20 ms` minimum-RMS valley so direct or independent edges land between
+/// syllables instead of cutting mid-phoneme.
+fn local_rms_valley_micro_snap(
+    samples: &[f32],
+    sample_rate: u32,
+    center_s: f32,
+    radius_s: f32,
+    clamp_lo_s: f32,
+    clamp_hi_s: f32,
+) -> f32 {
+    if sample_rate == 0 || samples.is_empty() || clamp_hi_s <= clamp_lo_s {
+        return center_s;
+    }
+    let lo_s = (center_s - radius_s).max(clamp_lo_s).max(0.0);
+    let hi_s = (center_s + radius_s).min(clamp_hi_s);
+    if hi_s <= lo_s + 0.02 {
+        return center_s.clamp(clamp_lo_s, clamp_hi_s);
+    }
+    let sr = f64::from(sample_rate);
+    let win_samps = (0.020 * sr).round().max(16.0) as usize;
+    let step_samps = (0.005 * sr).round().max(8.0) as usize;
+    let lo_idx = (f64::from(lo_s) * sr).round() as usize;
+    let hi_idx = ((f64::from(hi_s) * sr).round() as usize).min(samples.len());
+    if hi_idx <= lo_idx + win_samps {
+        return center_s.clamp(clamp_lo_s, clamp_hi_s);
+    }
+    let mut best_t = center_s.clamp(clamp_lo_s, clamp_hi_s);
+    let mut best_msq = f64::INFINITY;
+    let mut idx = lo_idx;
+    while idx + win_samps <= hi_idx {
+        let mut sq = 0.0_f64;
+        for &s in &samples[idx..idx + win_samps] {
+            sq += f64::from(s) * f64::from(s);
+        }
+        let msq = sq / win_samps as f64;
+        // Slight quadratic preference for staying close to `center_s` on flat ties.
+        let t = (idx + win_samps / 2) as f64 / sr;
+        let dist = (t - f64::from(center_s)).abs();
+        let penalized = msq * (1.0 + 0.05 * dist / f64::from(radius_s.max(0.05)));
+        if penalized < best_msq {
+            best_msq = penalized;
+            best_t = t as f32;
+        }
+        idx += step_samps;
+    }
+    best_t.clamp(clamp_lo_s, clamp_hi_s)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -97,6 +97,7 @@ fn resolve_from_cli(args: Cli) -> Result<RunConfig> {
         smooth_gaps: args.smooth_gaps,
         fill_recap_from_master: args.fill_recap_from_master,
         fill_extended_scenes: args.fill_extended_scenes,
+        allow_reordered_scenes: args.allow_reordered_scenes,
         gap_fill_margin_s: args.gap_fill_margin_s,
         speech_db: args.speech_db,
         gap_fill_max_ratio: args.gap_fill_max_ratio,

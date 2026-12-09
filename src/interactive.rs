@@ -140,6 +140,7 @@ pub fn run_interactive(defaults: &Cli) -> Result<RunConfig> {
         smooth_gaps: defaults.smooth_gaps,
         fill_recap_from_master: defaults.fill_recap_from_master,
         fill_extended_scenes: defaults.fill_extended_scenes,
+        allow_reordered_scenes: defaults.allow_reordered_scenes,
         gap_fill_margin_s: defaults.gap_fill_margin_s,
         speech_db: defaults.speech_db,
         gap_fill_max_ratio: defaults.gap_fill_max_ratio,
