@@ -329,6 +329,23 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         }
     }
     log_offset_map(&offset_map, cfg.keep_tail);
+    for ext in offset_map.accepted_extended_jumps() {
+        let note = format!(
+            "Extended cut jump accepted: {:+.3}s at {} (--fill-extended-scenes)",
+            ext.delta_s,
+            report::format_timestamp_tenths(f64::from(ext.master_time_s))
+        );
+        tracing::info!(
+            delta_s = format!("{:+.3}", ext.delta_s),
+            master_time_s = format!("{:.3}", ext.master_time_s),
+            coherent_windows = ext.window_count,
+            "{note}"
+        );
+        reporter.emit(PipelineEvent::PhaseNote {
+            id: PhaseId::Correlate,
+            line: note,
+        });
+    }
     let correlate_summary = match detected_drift {
         Some(est) => format!(
             "{} segment(s), {} anchors kept (auto drift ratio {:.6})",
@@ -347,6 +364,11 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         summary: Some(correlate_summary),
     });
 
+    let master_anchor_channels = master_audio_streams
+        .iter()
+        .find(|s| s.index == cfg.master_anchor_track)
+        .map(|s| s.channels)
+        .filter(|&c| c > 0);
     let splice_cfg = sync::SpliceConfig {
         silence_db: cfg.silence_db,
         silence_min_ms: cfg.silence_min_ms,
@@ -358,6 +380,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         master_recap_source: Some(sync::applier::MasterRecapSource {
             master_file: cfg.master_file.clone(),
             master_anchor_track: cfg.master_anchor_track,
+            master_channels: master_anchor_channels,
         }),
         gap_fill_margin_s: cfg.gap_fill_margin_s,
         speech_db: cfg.speech_db,
@@ -1531,13 +1554,14 @@ fn build_offset_map(
     };
 
     let hop_s = cfg.correlation_window_s * 0.5;
-    let (mut raw, silent_flags) = correlation::correlate_sliding_with_silent_flags(
+    let (mut raw, silent_flags) = correlation::correlate_sliding_with_options(
         &master_samples,
         &donor_samples,
         master_sr,
         cfg.correlation_window_s,
         hop_s,
         cfg.max_drift_s,
+        cfg.fill_extended_scenes,
         &progress_cb,
     );
 
@@ -1583,7 +1607,7 @@ fn build_offset_map(
     };
 
     let master_duration_s = master_samples.len() as f32 / master_sr as f32;
-    let mut map = OffsetMap::build_with_silent_flags(
+    let mut map = OffsetMap::build_with_options(
         &raw,
         &silent_flags,
         master_fps as f32,
@@ -1591,6 +1615,7 @@ fn build_offset_map(
         cfg.correlation_window_s,
         6.0,
         cfg.max_segment_jump_s,
+        cfg.fill_extended_scenes,
     )
     .context("offset-map construction failed")?;
 
@@ -1625,14 +1650,16 @@ fn build_offset_map(
     );
 
     let half_hop_s = cfg.correlation_window_s * 0.25;
-    let traces = map.refine_transitions_with_context(
+    let traces = map.refine_transitions_with_options(
         &master_samples,
         &donor_samples,
         master_sr,
         half_hop_s,
         donor_scale_ratio,
         cfg.silence_db,
+        cfg.speech_db,
         &master_silences,
+        cfg.fill_extended_scenes,
     );
     map.update_boundary_guards(&raw, master_fps as f32, cfg.correlation_window_s, 6.0);
     map.refresh_anchor_diagnostics(
@@ -2731,6 +2758,9 @@ mod tests {
             start_s: 0.0,
             end_s: recap_s,
             duration_s: recap_s,
+            gain_db: None,
+            left_xfade_ms: None,
+            right_xfade_ms: None,
         }];
         let summary_filled = super::build_run_summary(
             &cfg,
@@ -2814,6 +2844,9 @@ mod tests {
                 start_s: 0.0,
                 end_s: recap_s,
                 duration_s: recap_s,
+                gain_db: None,
+                left_xfade_ms: None,
+                right_xfade_ms: None,
             }],
             started,
         );

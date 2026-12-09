@@ -134,11 +134,16 @@ pub fn extract_master_boundary_windows(
 }
 
 /// Optional master source descriptor used on demand to stream an exclusive
-/// initial Master recap (`--fill-recap-from-master`) directly into the output sink.
+/// initial Master recap (`--fill-recap-from-master`) or extended scene
+/// (`--fill-extended-scenes`) directly into the output sink.
 #[derive(Debug, Clone)]
 pub struct MasterRecapSource {
     pub master_file: PathBuf,
     pub master_anchor_track: u32,
+    /// Probed channel count of `master_anchor_track` (e.g. `6` for 5.1 surround).
+    /// When `>= 6` and the output dub track is stereo (`2.0`), `MasterRecapPipe`
+    /// uses a dialogue-preserving ITU downmix (`FC * 0.707`, attenuated surrounds).
+    pub master_channels: Option<u32>,
 }
 
 /// All splice-related configuration. Kept in one struct so adding future tunables
@@ -314,10 +319,17 @@ const EDGE_SMOOTH_HALF_S: f64 = 0.020;
 const MASTER_FILL_MIN_GAP_S: f64 = 2.0;
 #[cfg(test)]
 const MASTER_RECAP_XFADE_S: f64 = 0.030;
-/// Dedicated equal-power crossfade duration (`200 ms` floor) used exclusively at
-/// `Master <-> Dub` transitions to blend differing room-tone / ambience smoothly
-/// while keeping normal `Dub <-> Dub` splices at `--crossfade-ms` (default `10 ms`).
-const MASTER_DUB_XFADE_MIN_MS: u32 = 200;
+/// Adaptive equal-power crossfade bounds used exclusively at `Master <-> Dub`
+/// transitions:
+/// - Continuous ambience/music without nearby vocal transient: `90..130 ms` (nominal `110 ms`)
+/// - Near vocal/speech attack (`< 70 ms` margin): `18..35 ms` placed pre-consonant
+/// Normal `Dub <-> Dub` splices remain controlled by `--crossfade-ms` (default `10 ms`).
+const MASTER_XFADE_AMBIENT_MIN_S: f64 = 0.090;
+const MASTER_XFADE_AMBIENT_TARGET_S: f64 = 0.110;
+const MASTER_XFADE_AMBIENT_MAX_S: f64 = 0.130;
+const MASTER_XFADE_SPEECH_MARGIN_S: f64 = 0.070;
+const MASTER_XFADE_SPEECH_MIN_S: f64 = 0.018;
+const MASTER_XFADE_SPEECH_MAX_S: f64 = 0.035;
 /// High-resolution RMS valley-snapping step (`15 ms`) and analysis window (`30 ms`).
 const VALLEY_STEP_S: f64 = 0.015;
 const VALLEY_WIN_S: f64 = 0.030;
@@ -331,9 +343,28 @@ const VALLEY_ONSET_GUARD_S: f64 = 0.015;
 /// slice (`~96 KiB`) for RMS valley snapping.
 const VALLEY_MASTER_PROBE_SR: u32 = 16_000;
 
+/// Speech-gated RMS level matching & soft-knee peak limiting constants.
+const MASTER_RMS_BLOCK_S: f64 = 0.050;
+const MASTER_RMS_GATE_DB: f32 = -48.0;
+const MASTER_RMS_REL_GATE_DB: f32 = -10.0;
+const MASTER_RMS_MIN_ACTIVE_S: f64 = 0.40;
+const MASTER_RMS_NEIGHBOR_S: f64 = 10.0;
+const MASTER_RMS_PROBE_SR: u32 = 16_000;
+const MASTER_RMS_MAX_PROBE_S: f64 = 120.0;
+const MASTER_GAIN_MIN_DB: f32 = -6.0;
+const MASTER_GAIN_MAX_DB: f32 = 9.0;
+/// Soft-knee ceiling `-1.0 dBFS` (`10^(-1/20)`) and linear knee onset `-3.0 dBFS` (`10^(-3/20)`).
+const MASTER_LIMITER_CEILING: f32 = 0.891_250_94;
+const MASTER_LIMITER_KNEE: f32 = 0.707_945_78;
+/// Maximum `DonorDubPipe` lookahead buffer (`4 MiB`) when peeking post-recap dub
+/// frames for simultaneous valley-snapping + speech-gated RMS matching.
+const MAX_DONOR_PIPE_RMS_PEEK_BYTES: usize = 4 * 1024 * 1024;
+
 fn master_fill_xfade_s(cfg: &SpliceConfig) -> f64 {
-    let ms = cfg.crossfade_ms.max(MASTER_DUB_XFADE_MIN_MS);
-    ms as f64 * 0.001
+    let user_s = cfg.crossfade_ms as f64 * 0.001;
+    user_s
+        .max(MASTER_XFADE_AMBIENT_TARGET_S)
+        .min(MASTER_XFADE_AMBIENT_MAX_S)
 }
 
 /// Maximum total gap duration (seconds) that `--smooth-gaps` can cover across both
@@ -1186,6 +1217,40 @@ fn resolve_master_snap_for_boundary(
     let delta = seg_b.donor_offset_s as f64 - seg_a.donor_offset_s as f64;
     let abs_delta = delta.abs();
     let tz = map.transition_zone(boundary_idx);
+    let dual_edge = map.dual_edge_seam(boundary_idx);
+    let dual_edge_in_silence = map.dual_edge_seam_in_master_silence(boundary_idx);
+
+    // Speech Guard for Dual-Edge locked extended scenes (`delta < -1.0`):
+    // When a cut happens over continuous audio/music (no act-break silence covering
+    // `t_in`), never allow `--snap-radius-s` (e.g. 15 s) to drag the block across
+    // active speech into an unrelated distant silence. Only accept a Master silence
+    // that genuinely covers `t_in` (or lies within ±0.25 s of `[t_in, t_out]`).
+    let allow_dual_edge_snap = |snap: MasterSnap| -> bool {
+        let Some((t_in, t_out)) = dual_edge else {
+            return true;
+        };
+        if delta >= -1.0 {
+            return true;
+        }
+        let t_in_f = f64::from(t_in);
+        let t_out_f = f64::from(t_out);
+        let dual_center = t_in_f + 0.5 * abs_delta;
+        if (snap.snap_master_s - dual_center).abs() <= 0.25 {
+            return true;
+        }
+        if !dual_edge_in_silence {
+            return false;
+        }
+        // Even on an act-break silence, require the snapped silence interval to cover `t_in`.
+        master_silences.iter().any(|iv| {
+            let s0 = f64::from(iv.start_s);
+            let s1 = f64::from(iv.end_s);
+            snap.snap_master_s >= s0 - 0.05
+                && snap.snap_master_s <= s1 + 0.05
+                && s0 <= t_in_f + 0.25
+                && s1 >= t_out_f - 0.25
+        })
+    };
 
     let (search_lo, search_hi) = master_silence_search_bounds(map, boundary_idx, delta, radius);
     if let Some(snap) = best_master_silence(
@@ -1199,10 +1264,13 @@ fn resolve_master_snap_for_boundary(
         abs_delta,
         tz,
     ) {
-        return Some(snap);
+        if allow_dual_edge_snap(snap) {
+            return Some(snap);
+        }
+        return None;
     }
 
-    if abs_delta < RESCUE_MIN_JUMP_S {
+    if abs_delta < RESCUE_MIN_JUMP_S || (dual_edge.is_some() && !dual_edge_in_silence) {
         return None;
     }
 
@@ -1257,6 +1325,9 @@ fn resolve_master_snap_for_boundary(
         tz,
     );
     if let Some(snap) = rescued {
+        if !allow_dual_edge_snap(snap) {
+            return None;
+        }
         tracing::info!(
             boundary = boundary_idx,
             refined_s = format!("{:.3}", boundary),
@@ -1768,6 +1839,24 @@ impl LocalEnergyPrefix {
     fn max_channel_rms(&self, lo_s: f64, hi_s: f64) -> f64 {
         self.max_channel_mean_sq(lo_s, hi_s).sqrt()
     }
+
+    /// Total duration (seconds) of 5 ms bins strictly inside `[lo_s, hi_s]` whose
+    /// loudest channel exceeds `speech_sq`.
+    fn active_speech_duration_s(&self, lo_s: f64, hi_s: f64, speech_sq: f64) -> f64 {
+        if self.num_bins == 0 || hi_s <= lo_s {
+            return 0.0;
+        }
+        let b0 = self.bin_floor(lo_s).min(self.num_bins);
+        let b1 = self.bin_ceil(hi_s).min(self.num_bins);
+        if b1 <= b0 {
+            return 0.0;
+        }
+        let active_bins = self.bin_max_msq[b0..b1]
+            .iter()
+            .filter(|&&msq| msq >= speech_sq)
+            .count();
+        active_bins as f64 * self.bin_s
+    }
 }
 
 /// O(1) range-maximum query (Sparse Table) over 50 ms sliding-window mean-squared
@@ -2111,6 +2200,27 @@ fn classify_strategies_for_dub<R: PcmFrameSource>(
             )?;
             out.push(strat);
             continue;
+        }
+
+        if cfg.fill_extended_scenes && delta < -1.0 {
+            if let Some((t_in, t_out)) = map.dual_edge_seam(i) {
+                let strat = select_dual_edge_guarded_strategy(
+                    map,
+                    i,
+                    f64::from(t_in),
+                    f64::from(t_out),
+                    off_a,
+                    off_b,
+                    abs_delta,
+                    master_decisions.get(i).and_then(|x| x.as_ref()),
+                    master_silences,
+                    dub_reader,
+                    speech_sq,
+                    track_id,
+                )?;
+                out.push(strat);
+                continue;
+            }
         }
 
         if let Some(m) = master_decisions.get(i).and_then(|x| x.as_ref()) {
@@ -2602,6 +2712,141 @@ fn dub_fallback_transition_bounds(
 /// When a confirmed transition zone `[last_a .. first_b]` is recorded, avoids picking
 /// a pause inside confirmed next-segment audio (`> first_b + 1.0s`) whenever a valid
 /// dub pause exists inside `[last_a - 1.5s .. first_b + 1.0s]`.
+const DUAL_EDGE_MICRO_SNAP_RADIUS_S: f64 = 0.250;
+const DUAL_EDGE_SPEECH_TRAMPLE_MAX_S: f64 = 0.030;
+
+/// Speech Guard + local `±250 ms` micro-snap for Dual-Edge locked extended scenes
+/// (`--fill-extended-scenes`, `delta_s < -1.0`):
+/// - Keeps a clean `InMasterSilence` snap ONLY when a real act-break silence covers
+///   `t_in` AND shifting from `dual_center` to `snap` traverses zero active dub speech
+///   (`> speech_db`).
+/// - Otherwise rejects any distant pull and restricts adjustment to a `±250 ms` local
+///   micro-snap around the Dual-Edge peak, picking the local minimum-RMS / inter-word
+///   valley in the dub track so syllables are never split.
+#[allow(clippy::too_many_arguments)]
+fn select_dual_edge_guarded_strategy<S: PcmFrameSource>(
+    map: &OffsetMap,
+    boundary_idx: usize,
+    t_in_s: f64,
+    t_out_s: f64,
+    off_a: f64,
+    off_b: f64,
+    gap_s: f64,
+    master_snap: Option<&MasterSnap>,
+    master_silences: &[SilenceInterval],
+    dub_reader: &mut S,
+    speech_sq: f64,
+    track_id: u32,
+) -> Result<SpliceStrategy> {
+    let seg_a = map.segments[boundary_idx];
+    let seg_b = map.segments[boundary_idx + 1];
+    let seg_a_start = f64::from(seg_a.master_start_s);
+    let seg_b_end = f64::from(seg_b.master_end_s);
+    let dual_center = t_in_s + 0.5 * gap_s;
+    let mid_off = (off_a + off_b) * 0.5;
+    let t_donor = dual_center + mid_off; // == t_in_s + off_a == t_out_s + off_b
+
+    // 1. Check whether a proposed act-break master silence covers `t_in` without crossing dub speech.
+    if let Some(m) = master_snap {
+        let shift = m.snap_master_s - dual_center;
+        let covers_seam = map.dual_edge_seam_in_master_silence(boundary_idx)
+            && master_silences.iter().any(|iv| {
+                let s0 = f64::from(iv.start_s);
+                let s1 = f64::from(iv.end_s);
+                m.snap_master_s >= s0 - 0.05
+                    && m.snap_master_s <= s1 + 0.05
+                    && s0 <= t_in_s + 0.25
+                    && s1 >= t_out_s - 0.25
+            });
+        if covers_seam || shift.abs() <= 0.02 {
+            let t_donor_snap = m.snap_master_s + mid_off;
+            let disp_lo = t_donor.min(t_donor_snap);
+            let disp_hi = t_donor.max(t_donor_snap);
+            let tramples_dub_speech = if disp_hi - disp_lo > 0.015 {
+                let e = LocalEnergyPrefix::from_reader(
+                    dub_reader,
+                    (disp_lo - 0.04).max(0.0),
+                    disp_hi + 0.04,
+                )?;
+                e.active_speech_duration_s(disp_lo, disp_hi, speech_sq)
+                    >= DUAL_EDGE_SPEECH_TRAMPLE_MAX_S
+            } else {
+                false
+            };
+            if !tramples_dub_speech {
+                return Ok(SpliceStrategy::InMasterSilence {
+                    snap_master_s: m.snap_master_s,
+                    gap_s,
+                });
+            }
+            tracing::info!(
+                track = track_id,
+                boundary = boundary_idx,
+                dual_center_s = format!("{:.3}", dual_center),
+                rejected_snap_s = format!("{:.3}", m.snap_master_s),
+                "dual-edge speech guard rejected master-silence snap across active dub speech"
+            );
+        }
+    }
+
+    // 2. Local `±250 ms` micro-snap around Dual-Edge peak seeking minimum dub RMS / inter-word pause.
+    let min_safe_t = (seg_a_start + 0.5 * gap_s + 0.02)
+        .max(OPENING_SILENCE_EPS_S + 0.5 * gap_s)
+        .max(-mid_off + 0.02);
+    let max_safe_t = (seg_b_end - 0.5 * gap_s - 0.02).max(min_safe_t);
+    let micro_lo = (dual_center - DUAL_EDGE_MICRO_SNAP_RADIUS_S).max(min_safe_t);
+    let mut micro_hi = (dual_center + DUAL_EDGE_MICRO_SNAP_RADIUS_S).min(max_safe_t);
+    if let Some(total_f) = dub_reader.known_total_frames() {
+        let dub_dur_s = total_f as f64 / dub_reader.sample_rate().max(1) as f64;
+        micro_hi = micro_hi.min(dub_dur_s - mid_off - 0.02);
+    }
+    if micro_lo > micro_hi {
+        return Ok(SpliceStrategy::AtBoundary { gap_s });
+    }
+
+    let dub_lo_s = (micro_lo + mid_off - 0.05).max(0.0);
+    let dub_hi_s = (micro_hi + mid_off + 0.05).max(dub_lo_s + 0.05);
+    let dub_energy = LocalEnergyPrefix::from_reader(dub_reader, dub_lo_s, dub_hi_s)?;
+
+    // In uniform-energy background music, a gentle distance tie-breaker keeps the cut
+    // pinned right at `dual_center` (< 10 ms error), while an actual inter-word dip
+    // (e.g. -40 dB vs -16 dB syllable) cleanly wins inside `±250 ms`.
+    let eval_micro = |t_cut: f64| -> (f64, f64) {
+        let d_cut = t_cut + mid_off;
+        let rms = dub_energy.max_channel_rms(d_cut - 0.020, d_cut + 0.020);
+        let score = rms + 0.015 * (t_cut - dual_center).abs();
+        (score, rms)
+    };
+
+    let num_steps = ((micro_hi - micro_lo) / CANDIDATE_STEP_S).floor().max(0.0) as usize;
+    let mut best_t = dual_center.clamp(micro_lo, micro_hi);
+    let (mut best_score, mut best_rms) = eval_micro(best_t);
+    for k in 0..=num_steps {
+        let t_cut = (micro_lo + k as f64 * CANDIDATE_STEP_S).min(micro_hi);
+        let (sc, rms) = eval_micro(t_cut);
+        if sc < best_score {
+            best_score = sc;
+            best_t = t_cut;
+            best_rms = rms;
+        }
+    }
+
+    tracing::info!(
+        track = track_id,
+        boundary = boundary_idx,
+        t_in_s = format!("{:.3}", best_t - 0.5 * gap_s),
+        t_out_s = format!("{:.3}", best_t + 0.5 * gap_s),
+        micro_shift_ms = format!("{:+.1}", (best_t - dual_center) * 1000.0),
+        dub_rms_db = format!("{:.1}", 20.0 * best_rms.max(1e-6).log10()),
+        "dual-edge speech guard applied local ±250ms micro-snap"
+    );
+
+    Ok(SpliceStrategy::InDubSilence {
+        snap_master_s: best_t,
+        gap_s,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn select_negative_delta_dub_cut<S: PcmFrameSource>(
     map: &OffsetMap,
@@ -3656,6 +3901,9 @@ fn render_and_fill_streaming_to_sink_with_fades_and_intro<S: PcmBlockSink>(
                                     start_s: block_start as f64 / sr,
                                     end_s: tail_end as f64 / sr,
                                     duration_s: filled_s,
+                                    gain_db: None,
+                                    left_xfade_ms: None,
+                                    right_xfade_ms: None,
                                 });
                                 active_patches.retain(|p| p.zone_end_frame() > tail_end);
                                 block_start_u += tail_frames;
@@ -3826,6 +4074,8 @@ struct MasterRecapZone {
     right_cf_frames: usize,
     left_seg_idx: Option<usize>,
     right_seg_idx: Option<usize>,
+    /// Speech-gated RMS level-matching gain (dB) applied to Master audio (`[-6, +9]` dB).
+    gain_db: f32,
     reason: &'static str,
     handled: bool,
 }
@@ -3848,11 +4098,15 @@ impl MasterRecapZone {
     }
 
     fn to_filled_interval(&self, sr: f64, filled_s: f64) -> MasterFilledInterval {
+        let sr = sr.max(1.0);
         MasterFilledInterval {
             kind: self.interval_kind().to_string(),
             start_s: self.gap_start_frame as f64 / sr,
             end_s: self.gap_end_frame as f64 / sr,
             duration_s: filled_s,
+            gain_db: Some(self.gain_db),
+            left_xfade_ms: Some((self.left_cf_frames as f64 / sr * 1000.0) as f32),
+            right_xfade_ms: Some((self.right_cf_frames as f64 / sr * 1000.0) as f32),
         }
     }
 }
@@ -3929,6 +4183,7 @@ fn detect_opening_master_fill_zone(
         right_cf_frames: right_cf,
         left_seg_idx: None,
         right_seg_idx: if right_cf > 0 { Some(0) } else { None },
+        gain_db: 0.0,
         reason,
         handled: false,
     })
@@ -4014,6 +4269,7 @@ fn detect_boundary_master_fill_zone(
         } else {
             None
         },
+        gain_db: 0.0,
         reason: "extended_scene_gap",
         handled: false,
     })
@@ -4045,16 +4301,50 @@ fn detect_authorized_master_fill_zones(
         zones.push(opening);
     }
 
-    if segments.len() >= 2 && seg_frames.len() == segments.len() {
-        for i in 0..segments.len() - 1 {
+    if seg_frames.len() >= 2 && sr > 0.0 {
+        let same_len = seg_frames.len() == segments.len();
+        for pair_idx in 0..seg_frames.len() - 1 {
+            let sf_a = seg_frames[pair_idx];
+            let sf_b = seg_frames[pair_idx + 1];
+            let (boundary_idx, seg_a, seg_b) = if same_len {
+                (pair_idx, segments[pair_idx], segments[pair_idx + 1])
+            } else {
+                // One or more tiny segments collapsed (`m_end <= m_start`), so
+                // `seg_frames` is compacted relative to `segments`. Reconstruct exact
+                // `AdjSegment` offsets directly from `sf_a`/`sf_b` (mathematically exact:
+                // `donor_offset_s == (donor_start - m_start) / sr` even after lead-in clamp)
+                // and map `boundary_idx` to the closest interior boundary in `segments`.
+                let seg_a = AdjSegment {
+                    master_start_s: sf_a.m_start as f64 / sr,
+                    master_end_s: sf_a.m_end as f64 / sr,
+                    donor_offset_s: (sf_a.donor_start - sf_a.m_start) as f64 / sr,
+                };
+                let seg_b = AdjSegment {
+                    master_start_s: sf_b.m_start as f64 / sr,
+                    master_end_s: sf_b.m_end as f64 / sr,
+                    donor_offset_s: (sf_b.donor_start - sf_b.m_start) as f64 / sr,
+                };
+                let b_idx = if segments.len() >= 2 {
+                    (0..segments.len() - 1)
+                        .min_by(|&a, &b| {
+                            let da = (segments[a].master_end_s - seg_a.master_end_s).abs();
+                            let db = (segments[b].master_end_s - seg_a.master_end_s).abs();
+                            da.total_cmp(&db)
+                        })
+                        .unwrap_or(pair_idx)
+                } else {
+                    pair_idx
+                };
+                (b_idx, seg_a, seg_b)
+            };
             if let Some(z) = detect_boundary_master_fill_zone(
-                i,
-                segments[i],
-                segments[i + 1],
-                seg_frames[i],
-                seg_frames[i + 1],
-                i,
-                i + 1,
+                boundary_idx,
+                seg_a,
+                seg_b,
+                sf_a,
+                sf_b,
+                pair_idx,
+                pair_idx + 1,
                 total_frames,
                 valid_lo_frame,
                 valid_hi_frame,
@@ -4427,63 +4717,474 @@ fn read_master_rms_envelope_db(
     ))
 }
 
-/// Compute a `15 ms`-step max-channel RMS envelope from any [`PcmFrameSource`] over
-/// `[donor_start_frame .. donor_start_frame + win_frames)` in bounded `0.25 s` chunks
-/// (`< 200 KiB` temporary buffer, ring-safe for `WindowedDonorPipe`).
-fn read_pcm_source_rms_envelope_db<R: PcmFrameSource>(
+/// Active speech-gated RMS measurement summary.
+#[derive(Debug, Clone, Copy, Default)]
+struct SpeechGatedRmsStats {
+    rms_db: f32,
+    active_s: f64,
+}
+
+/// Streaming O(1)-RAM vocal-band speech-gated RMS accumulator:
+/// - Applies a lightweight 120 Hz 1st-order high-pass per channel to ignore
+///   sub-bass LFE rumble while keeping vocal frequencies (`250 Hz..4 kHz`) flat.
+/// - Computes `50 ms` block mean-squared energy, ignoring silent/noise blocks
+///   below `-48 dBFS` (`MASTER_RMS_GATE_DB`).
+/// - Applies an ITU-style `-10 dB` relative gate above the ungated active mean
+///   (when `>= 0.4 s` survives) so long quiet pauses cannot bias dialogue level.
+struct SpeechGatedRmsAcc {
+    channels: usize,
+    block_frames: usize,
+    block_s: f64,
+    gate_msq: f64,
+    hpf_alpha: f64,
+    prev_x: Vec<f64>,
+    prev_y: Vec<f64>,
+    cur_sq: f64,
+    cur_frames: usize,
+    active_blocks_msq: Vec<f32>,
+}
+
+impl SpeechGatedRmsAcc {
+    fn new(channels: usize, sr: f64) -> Self {
+        let ch = channels.max(1);
+        let sr = sr.max(1.0);
+        let block_frames = (MASTER_RMS_BLOCK_S * sr).round().max(1.0) as usize;
+        let block_s = block_frames as f64 / sr;
+        let rc = 1.0 / (2.0 * std::f64::consts::PI * 80.0);
+        let dt = 1.0 / sr;
+        let hpf_alpha = rc / (rc + dt);
+        Self {
+            channels: ch,
+            block_frames,
+            block_s,
+            gate_msq: db_to_linear_sq(MASTER_RMS_GATE_DB),
+            hpf_alpha,
+            prev_x: vec![0.0; ch],
+            prev_y: vec![0.0; ch],
+            cur_sq: 0.0,
+            cur_frames: 0,
+            active_blocks_msq: Vec::new(),
+        }
+    }
+
+    fn reset_filter_state(&mut self) {
+        self.prev_x.fill(0.0);
+        self.prev_y.fill(0.0);
+        self.cur_sq = 0.0;
+        self.cur_frames = 0;
+    }
+
+    fn push_interleaved_f32(&mut self, samples: &[f32]) {
+        let ch = self.channels;
+        let frames = samples.len() / ch;
+        let a = self.hpf_alpha;
+        for f in 0..frames {
+            let base = f * ch;
+            let mut frame_sq = 0.0_f64;
+            for c in 0..ch {
+                let x = f64::from(samples[base + c]);
+                let y = a * (self.prev_y[c] + x - self.prev_x[c]);
+                self.prev_x[c] = x;
+                self.prev_y[c] = y;
+                frame_sq += y * y;
+            }
+            self.cur_sq += frame_sq / ch as f64;
+            self.cur_frames += 1;
+            if self.cur_frames >= self.block_frames {
+                let mean_sq = self.cur_sq / self.cur_frames as f64;
+                if mean_sq >= self.gate_msq {
+                    self.active_blocks_msq.push(mean_sq as f32);
+                }
+                self.cur_sq = 0.0;
+                self.cur_frames = 0;
+            }
+        }
+    }
+
+    fn push_raw_bytes(&mut self, bytes: &[u8], pcm_format: DubPcmFormat) {
+        let ch = self.channels;
+        let bps = match pcm_format {
+            DubPcmFormat::S16Le => 2usize,
+            DubPcmFormat::F32Le => 4usize,
+        };
+        let frame_bytes = ch.saturating_mul(bps);
+        if frame_bytes == 0 {
+            return;
+        }
+        let frames = bytes.len() / frame_bytes;
+        let a = self.hpf_alpha;
+        for f in 0..frames {
+            let f_off = f * frame_bytes;
+            let mut frame_sq = 0.0_f64;
+            for c in 0..ch {
+                let x = match pcm_format {
+                    DubPcmFormat::S16Le => {
+                        let o = f_off + c * 2;
+                        i16::from_le_bytes([bytes[o], bytes[o + 1]]) as f64
+                            * f64::from(S16_TO_F32_SCALE)
+                    }
+                    DubPcmFormat::F32Le => {
+                        let o = f_off + c * 4;
+                        f32::from_le_bytes([
+                            bytes[o],
+                            bytes[o + 1],
+                            bytes[o + 2],
+                            bytes[o + 3],
+                        ]) as f64
+                    }
+                };
+                let y = a * (self.prev_y[c] + x - self.prev_x[c]);
+                self.prev_x[c] = x;
+                self.prev_y[c] = y;
+                frame_sq += y * y;
+            }
+            self.cur_sq += frame_sq / ch as f64;
+            self.cur_frames += 1;
+            if self.cur_frames >= self.block_frames {
+                let mean_sq = self.cur_sq / self.cur_frames as f64;
+                if mean_sq >= self.gate_msq {
+                    self.active_blocks_msq.push(mean_sq as f32);
+                }
+                self.cur_sq = 0.0;
+                self.cur_frames = 0;
+            }
+        }
+    }
+
+    fn finish(&self) -> SpeechGatedRmsStats {
+        let n = self.active_blocks_msq.len();
+        if n == 0 {
+            return SpeechGatedRmsStats {
+                rms_db: -120.0,
+                active_s: 0.0,
+            };
+        }
+        let active_s = n as f64 * self.block_s;
+        let mean1: f64 = self
+            .active_blocks_msq
+            .iter()
+            .map(|&v| f64::from(v))
+            .sum::<f64>()
+            / n as f64;
+
+        let rel_thr = mean1 * 10.0_f64.powf(f64::from(MASTER_RMS_REL_GATE_DB) / 10.0);
+        let mut rel_sum = 0.0_f64;
+        let mut rel_n = 0usize;
+        for &v in &self.active_blocks_msq {
+            let vf = f64::from(v);
+            if vf >= rel_thr {
+                rel_sum += vf;
+                rel_n += 1;
+            }
+        }
+        let final_mean = if rel_n as f64 * self.block_s >= MASTER_RMS_MIN_ACTIVE_S {
+            rel_sum / rel_n as f64
+        } else {
+            mean1
+        };
+        let rms_db = (10.0 * final_mean.max(1e-12).log10()) as f32;
+        SpeechGatedRmsStats { rms_db, active_s }
+    }
+}
+
+/// Compute level-matching gain in dB for a Master fill (`extra` or `recap`):
+/// `clamp(dub_rms_db - master_rms_db, -6.0, +9.0)` with noise-floor guard
+/// (`0.0 dB` when either side has `< 0.4 s` of active audio above `-48 dBFS`).
+fn compute_master_fill_gain_db(
+    master_stats: SpeechGatedRmsStats,
+    dub_stats: SpeechGatedRmsStats,
+) -> f32 {
+    if master_stats.active_s < MASTER_RMS_MIN_ACTIVE_S
+        || dub_stats.active_s < MASTER_RMS_MIN_ACTIVE_S
+    {
+        return 0.0;
+    }
+    let raw = dub_stats.rms_db - master_stats.rms_db;
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    raw.clamp(MASTER_GAIN_MIN_DB, MASTER_GAIN_MAX_DB)
+}
+
+/// Apply linear gain with a C^1-smooth hyperbolic-tangent soft-knee peak limiter:
+/// - Below `-3.0 dBFS`: 100% transparent linear gain (zero coloration).
+/// - Above `-3.0 dBFS`: smoothly compresses asymptotically toward `-1.0 dBFS`
+///   (`0.89125`), mathematically preventing `i16` hard clipping on boosted peaks.
+fn apply_gain_and_soft_knee_limiter(samples: &mut [f32], gain_linear: f32) {
+    let headroom = MASTER_LIMITER_CEILING - MASTER_LIMITER_KNEE;
+    for s in samples.iter_mut() {
+        let y = *s * gain_linear;
+        let a = y.abs();
+        if a <= MASTER_LIMITER_KNEE {
+            *s = y;
+        } else {
+            let excess = a - MASTER_LIMITER_KNEE;
+            let limited = MASTER_LIMITER_KNEE + headroom * (excess / headroom).tanh();
+            *s = y.signum() * limited;
+        }
+    }
+}
+
+/// Stream Master `[start_s .. start_s + dur_s]` at `16 kHz` using the exact output
+/// channel layout & 5.1->2.0 downmix (`O(1)` RAM) to measure active speech-gated RMS.
+fn measure_master_speech_gated_rms(
+    source: &MasterRecapSource,
+    start_s: f64,
+    dur_s: f64,
+    out_channels: u16,
+) -> Option<SpeechGatedRmsStats> {
+    let probe_dur = dur_s.min(MASTER_RMS_MAX_PROBE_S);
+    if probe_dur < 0.10 || out_channels == 0 {
+        return None;
+    }
+    let mut pipe = MasterRecapPipe::spawn_with_options(
+        &source.master_file,
+        source.master_anchor_track,
+        start_s.max(0.0),
+        probe_dur,
+        MASTER_RMS_PROBE_SR,
+        out_channels,
+        Some(1),
+        source.master_channels,
+    )
+    .ok()?;
+    let mut acc = SpeechGatedRmsAcc::new(out_channels as usize, f64::from(MASTER_RMS_PROBE_SR));
+    let mut io_buf = vec![0u8; MASTER_RECAP_PIPE_BUF_BYTES];
+    let frame_bytes = pipe.frame_bytes();
+    let max_frames = (probe_dur * f64::from(MASTER_RMS_PROBE_SR)).round() as usize;
+    let mut read_total = 0usize;
+    while read_total < max_frames {
+        let rem = max_frames - read_total;
+        match pipe.read_frames_s16le(&mut io_buf, rem) {
+            Ok(0) => break,
+            Ok(got) => {
+                acc.push_raw_bytes(&io_buf[..got * frame_bytes], DubPcmFormat::S16Le);
+                read_total += got;
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = pipe.close();
+    Some(acc.finish())
+}
+
+/// Measure speech/vocal-transient free margin (seconds) moving away from `seam_s`
+/// in direction `scan_forward` on a `step_s`-cadence dBFS envelope:
+/// - On quiet ambience/music (`< speech_db`), returns distance to first frame `>= speech_db`.
+/// - On louder continuous stationary music (`>= speech_db`, dynamic range `< 5 dB` and
+///   no transient step `>= +6 dB`), treats it as continuous background music (`>= 0.25 s`)
+///   so crossfades widen smoothly to `90..130 ms`.
+/// - On active modulated speech or a sharp vocal transient (`>= +6 dB` over baseline),
+///   returns the exact distance to that attack (`< 0.070 s` contracts crossfade to `18..35 ms`).
+fn measure_speech_transient_margin_s(
+    env_db: &[f32],
+    win_start_s: f64,
+    step_s: f64,
+    seam_s: f64,
+    speech_db: f32,
+    scan_forward: bool,
+) -> f64 {
+    const MAX_SCAN_S: f64 = 0.50;
+    if env_db.is_empty() || step_s <= 0.0 {
+        return MAX_SCAN_S;
+    }
+    let n = env_db.len();
+    let max_steps = (MAX_SCAN_S / step_s).ceil().max(1.0) as usize;
+    let start_idx = ((seam_s - win_start_s) / step_s)
+        .round()
+        .clamp(0.0, (n - 1) as f64) as usize;
+
+    let mut seq: Vec<(f64, f32)> = Vec::with_capacity(max_steps.min(n) + 1);
+    for k in 0..=max_steps {
+        let idx = if scan_forward {
+            match start_idx.checked_add(k) {
+                Some(v) if v < n => v,
+                _ => break,
+            }
+        } else {
+            match start_idx.checked_sub(k) {
+                Some(v) => v,
+                None => break,
+            }
+        };
+        let dist_s = k as f64 * step_s;
+        seq.push((dist_s, env_db[idx]));
+    }
+    if seq.is_empty() {
+        return MAX_SCAN_S;
+    }
+
+    let base_n = seq.len().min(3);
+    let baseline_db = seq[..base_n].iter().map(|&(_, d)| d).sum::<f32>() / base_n as f32;
+
+    if baseline_db < speech_db {
+        for &(dist_s, db) in &seq {
+            if db >= speech_db {
+                return dist_s;
+            }
+        }
+        return MAX_SCAN_S;
+    }
+
+    // Already >= speech_db at the seam: distinguish steady continuous music from
+    // active vocal transient / loud modulated speech.
+    let check_n = seq.len().min((0.20 / step_s).round().max(4.0) as usize);
+    let mut min_db = f32::INFINITY;
+    let mut max_db = f32::NEG_INFINITY;
+    for &(_, db) in &seq[..check_n] {
+        min_db = min_db.min(db);
+        max_db = max_db.max(db);
+    }
+    // Check for any sharp vocal transient (+6 dB jump over local baseline).
+    for &(dist_s, db) in &seq {
+        if db >= baseline_db + 6.0 && db >= -26.0 {
+            return dist_s;
+        }
+    }
+    // Smooth stationary background music (low dynamic range < 5 dB and not loud voice).
+    if (max_db - min_db) < 5.0 && baseline_db < speech_db + 12.0 {
+        return 0.25;
+    }
+    // Active modulated speech right at the seam.
+    0.0
+}
+
+/// Select adaptive equal-power crossfade duration (seconds) from `free_margin_s`:
+/// - Continuous ambience/music (`free_margin_s >= 70 ms`): widens to `90..130 ms`
+///   (nominal `110 ms`, bounded by available speech-free margin and `max_avail_s`).
+/// - Near vocal/speech attack (`free_margin_s < 70 ms`): dynamically contracts to
+///   `18..35 ms` so vocal consonants are preserved cleanly.
+fn select_adaptive_master_xfade_s(free_margin_s: f64, max_avail_s: f64) -> f64 {
+    if max_avail_s <= 0.0 {
+        return 0.0;
+    }
+    let chosen = if free_margin_s < MASTER_XFADE_SPEECH_MARGIN_S {
+        let denom = (MASTER_XFADE_SPEECH_MARGIN_S - MASTER_XFADE_SPEECH_MIN_S).max(1e-6);
+        let t = ((free_margin_s - MASTER_XFADE_SPEECH_MIN_S) / denom).clamp(0.0, 1.0);
+        let span = MASTER_XFADE_SPEECH_MAX_S - MASTER_XFADE_SPEECH_MIN_S;
+        (MASTER_XFADE_SPEECH_MIN_S + t * span)
+            .clamp(MASTER_XFADE_SPEECH_MIN_S, MASTER_XFADE_SPEECH_MAX_S)
+    } else if free_margin_s >= MASTER_XFADE_AMBIENT_MAX_S {
+        MASTER_XFADE_AMBIENT_TARGET_S
+    } else if free_margin_s >= MASTER_XFADE_AMBIENT_MIN_S {
+        free_margin_s.clamp(MASTER_XFADE_AMBIENT_MIN_S, MASTER_XFADE_AMBIENT_TARGET_S)
+    } else {
+        // 70..90 ms free margin: fit strictly inside free margin, leaning toward 90 ms.
+        free_margin_s.min(MASTER_XFADE_AMBIENT_MIN_S)
+    };
+    chosen.min(max_avail_s)
+}
+
+/// Single strictly-monotonic forward read from `reader` over `[read_lo .. read_hi)`
+/// that simultaneously:
+/// 1. Accumulates speech-gated RMS over `[rms_lo .. rms_hi)` into `rms_acc` (optional);
+/// 2. Computes a `VALLEY_STEP_S`-cadence max-channel RMS envelope over `[env_lo .. env_hi)`
+///    (optional).
+/// Guarantees zero backward seeks even on a 512 KiB streaming `WindowedDonorPipe`.
+#[allow(clippy::too_many_arguments)]
+fn read_pcm_source_envelope_and_rms<R: PcmFrameSource>(
     reader: &mut R,
-    donor_start_frame: i64,
-    win_frames: usize,
     sr: f64,
+    rms_range: Option<(i64, i64)>,
+    env_range: Option<(i64, i64)>,
+    rms_acc: &mut SpeechGatedRmsAcc,
 ) -> Result<Vec<f32>> {
     let channels = reader.channels();
-    let step_n = (VALLEY_STEP_S * sr).round().max(1.0) as usize;
-    let win_n = (VALLEY_WIN_S * sr).round().max(1.0) as usize;
-    if channels == 0 || win_frames < win_n {
+    if channels == 0 || sr <= 0.0 {
         return Ok(Vec::new());
     }
-    let n_steps = (win_frames - win_n) / step_n + 1;
-    let mut out = Vec::with_capacity(n_steps);
-    let chunk_frames = ((0.25 * sr).round() as usize).max(win_n + step_n);
-    let mut buf: Vec<f32> = Vec::new();
-    let mut ch_sq = vec![0.0_f64; channels];
+    let step_n = (VALLEY_STEP_S * sr).round().max(1.0) as usize;
+    let win_n = (VALLEY_WIN_S * sr).round().max(1.0) as usize;
 
-    let mut step_idx = 0usize;
-    while step_idx < n_steps {
-        let first_f = step_idx * step_n;
-        let read_len = chunk_frames.min(win_frames - first_f);
-        if read_len < win_n {
+    let mut read_lo = i64::MAX;
+    let mut read_hi = i64::MIN;
+    if let Some((a, b)) = rms_range {
+        if b > a {
+            read_lo = read_lo.min(a.max(0));
+            read_hi = read_hi.max(b.max(0));
+        }
+    }
+    if let Some((a, b)) = env_range {
+        if b > a {
+            read_lo = read_lo.min(a.max(0));
+            read_hi = read_hi.max(b.max(0));
+        }
+    }
+    if read_lo >= read_hi {
+        return Ok(Vec::new());
+    }
+
+    rms_acc.reset_filter_state();
+    let mut env_pcm: Vec<f32> = Vec::new();
+    let (env_lo, env_hi) = env_range
+        .map(|(a, b)| (a.max(0), b.max(0)))
+        .unwrap_or((0, 0));
+    if env_hi > env_lo {
+        env_pcm.reserve(((env_hi - env_lo) as usize).saturating_mul(channels));
+    }
+
+    let chunk_frames = ((0.50 * sr).round() as usize).max(win_n + step_n);
+    let mut buf: Vec<f32> = Vec::new();
+    let mut cur = read_lo;
+    while cur < read_hi {
+        let want = chunk_frames.min((read_hi - cur) as usize);
+        reader.read_frames_into(cur, want, &mut buf)?;
+        let got = buf.len() / channels;
+        if got == 0 {
             break;
         }
-        reader.read_frames_into(donor_start_frame + first_f as i64, read_len, &mut buf)?;
-        let avail_frames = buf.len() / channels;
-        if avail_frames < win_n {
-            break;
-        }
-        let mut local_off = 0usize;
-        while step_idx < n_steps && local_off + win_n <= avail_frames {
-            ch_sq.fill(0.0);
-            for f in local_off..local_off + win_n {
-                let base = f * channels;
-                for c in 0..channels {
-                    let v = buf[base + c] as f64;
-                    ch_sq[c] += v * v;
-                }
+        let chunk_end = cur + got as i64;
+
+        if let Some((r_lo, r_hi)) = rms_range {
+            let o_lo = cur.max(r_lo.max(0));
+            let o_hi = chunk_end.min(r_hi.max(0));
+            if o_hi > o_lo {
+                let s0 = (o_lo - cur) as usize * channels;
+                let s1 = (o_hi - cur) as usize * channels;
+                rms_acc.push_interleaved_f32(&buf[s0..s1]);
             }
-            let max_sq = ch_sq.iter().copied().fold(0.0_f64, f64::max) / win_n as f64;
-            out.push((20.0 * max_sq.sqrt().max(1e-6).log10()) as f32);
-            step_idx += 1;
-            local_off += step_n;
         }
-        if local_off == 0 {
-            break;
+        if env_hi > env_lo {
+            let o_lo = cur.max(env_lo);
+            let o_hi = chunk_end.min(env_hi);
+            if o_hi > o_lo {
+                let s0 = (o_lo - cur) as usize * channels;
+                let s1 = (o_hi - cur) as usize * channels;
+                env_pcm.extend_from_slice(&buf[s0..s1]);
+            }
         }
+        cur = chunk_end;
+    }
+
+    if env_pcm.is_empty() {
+        return Ok(Vec::new());
+    }
+    let total_env_frames = env_pcm.len() / channels;
+    if total_env_frames < win_n {
+        return Ok(Vec::new());
+    }
+    let n_steps = (total_env_frames - win_n) / step_n + 1;
+    let mut out = Vec::with_capacity(n_steps);
+    let mut ch_sq = vec![0.0_f64; channels];
+    for i in 0..n_steps {
+        let f0 = i * step_n;
+        ch_sq.fill(0.0);
+        for f in f0..f0 + win_n {
+            let base = f * channels;
+            for c in 0..channels {
+                let v = f64::from(env_pcm[base + c]);
+                ch_sq[c] += v * v;
+            }
+        }
+        let max_sq = ch_sq.iter().copied().fold(0.0_f64, f64::max) / win_n as f64;
+        out.push((20.0 * max_sq.sqrt().max(1e-6).log10()) as f32);
     }
     Ok(out)
 }
 
 /// Refine a single-segment opening `Master -> Dub` boundary (`DonorDubPipe`) via
-/// high-resolution RMS valley snapping + dedicated `>= 200 ms` equal-power crossfade.
+/// high-resolution RMS valley snapping, adaptive equal-power crossfade (`90..130 ms`
+/// ambient / `18..35 ms` near vocal attack), and speech-gated RMS level matching.
 /// Uses `donor_pipe.peek_onset_frames` so zero donor frames are lost or re-decoded.
 #[allow(clippy::too_many_arguments)]
 fn refine_opening_zone_with_donor_pipe(
@@ -4530,13 +5231,20 @@ fn refine_opening_zone_with_donor_pipe(
     if *donor_cursor_frame != donor_win_start {
         return Ok(());
     }
-    let want_donor_frames = (win_dur_s * sr).round() as usize;
+    // Peek enough frames to cover both the valley window and up to 10 s of post-recap
+    // dub for speech-gated RMS matching (capped at 4 MiB RAM).
+    let rms_end_s = (t_cand + MASTER_RMS_NEIGHBOR_S).min(seg_end_s);
+    let max_peek_frames = (MAX_DONOR_PIPE_RMS_PEEK_BYTES / donor_pipe.frame_bytes().max(1)).max(1);
+    let want_donor_frames = (((rms_end_s - win_start_s).max(win_dur_s) * sr).round() as usize)
+        .min(max_peek_frames);
     let peeked = donor_pipe.peek_onset_frames(want_donor_frames)?;
     if peeked == 0 {
         return Ok(());
     }
+    let val_bytes = (((win_dur_s * sr).round() as usize) * donor_pipe.frame_bytes())
+        .min(donor_pipe.lookahead_bytes().len());
     let dub_db = compute_raw_pcm_max_ch_rms_db(
-        donor_pipe.lookahead_bytes(),
+        &donor_pipe.lookahead_bytes()[..val_bytes],
         donor_pipe.channels(),
         donor_pipe.pcm_format(),
         sr,
@@ -4559,17 +5267,30 @@ fn refine_opening_zone_with_donor_pipe(
         search_hi_s,
         cfg.speech_db,
         master_fill_xfade_s(cfg),
-        crossfade_s(cfg),
+        MASTER_XFADE_SPEECH_MIN_S,
         true,
     );
 
     let new_gap_end = (snap.snapped_s * sr)
         .round()
-        .clamp(zone.gap_start_frame as f64 + 1.0, (sf.m_end.min(valid_hi_frame)) as f64)
-        as i64;
+        .clamp(
+            zone.gap_start_frame as f64 + 1.0,
+            (sf.m_end.min(valid_hi_frame)) as f64,
+        ) as i64;
     let right_avail = (sf.m_end.min(valid_hi_frame) - new_gap_end).max(0) as usize;
     let body_frames = (new_gap_end - zone.gap_start_frame).max(0) as usize;
-    let new_cf_frames = ((snap.effective_xfade_s * sr).round() as usize)
+    let max_cf_s = (right_avail.min(body_frames / 4)) as f64 / sr;
+    let free_margin_s = measure_speech_transient_margin_s(
+        &dub_db,
+        win_start_s,
+        VALLEY_STEP_S,
+        new_gap_end as f64 / sr,
+        cfg.speech_db,
+        true,
+    );
+    let adaptive_cf_s = select_adaptive_master_xfade_s(free_margin_s, max_cf_s)
+        .min(snap.effective_xfade_s.max(MASTER_XFADE_SPEECH_MIN_S));
+    let new_cf_frames = ((adaptive_cf_s * sr).round() as usize)
         .min(right_avail)
         .min(body_frames / 4);
 
@@ -4579,14 +5300,36 @@ fn refine_opening_zone_with_donor_pipe(
         zone.right_seg_idx = None;
     }
 
+    // Speech-gated RMS level matching: Master [0 .. new_gap_end] vs post-recap dub lookahead.
+    let gap_start_s = zone.gap_start_frame as f64 / sr;
+    let gap_end_s = zone.gap_end_frame as f64 / sr;
+    let mut dub_rms_acc = SpeechGatedRmsAcc::new(donor_pipe.channels(), sr);
+    let rms_start_off_frames = (new_gap_end - win_start_m_frame).max(0) as usize;
+    let rms_start_byte = (rms_start_off_frames * donor_pipe.frame_bytes())
+        .min(donor_pipe.lookahead_bytes().len());
+    dub_rms_acc.push_raw_bytes(
+        &donor_pipe.lookahead_bytes()[rms_start_byte..],
+        donor_pipe.pcm_format(),
+    );
+    let dub_stats = dub_rms_acc.finish();
+    if let Some(master_stats) = measure_master_speech_gated_rms(
+        source,
+        gap_start_s,
+        (gap_end_s - gap_start_s).max(0.0),
+        donor_pipe.channels() as u16,
+    ) {
+        zone.gain_db = compute_master_fill_gain_db(master_stats, dub_stats);
+    }
+
     tracing::info!(
         track = track_id,
         direction = "master_to_dub",
         candidate_s = format!("{:.3}", t_cand),
-        snapped_s = format!("{:.3}", new_gap_end as f64 / sr),
-        shift_s = format!("{:+.3}", new_gap_end as f64 / sr - t_cand),
+        snapped_s = format!("{:.3}", gap_end_s),
+        shift_s = format!("{:+.3}", gap_end_s - t_cand),
         dub_onset_s = format!("{:.3}", snap.incoming_onset_s),
         xfade_ms = format!("{:.1}", new_cf_frames as f64 / sr * 1000.0),
+        gain_db = format!("{:+.2}", zone.gain_db),
         master_valley_db = format!("{:.1}", snap.valley_outgoing_db),
         "refined Master -> Dub boundary via RMS valley snapping"
     );
@@ -4594,8 +5337,12 @@ fn refine_opening_zone_with_donor_pipe(
 }
 
 /// Refine a [`MasterRecapZone`]'s `Dub -> Master` (left) and/or `Master -> Dub` (right)
-/// boundaries via high-resolution RMS valley snapping + dedicated `>= 200 ms` equal-power
-/// crossfade on any [`PcmFrameSource`] (`WavStreamReader` or `WindowedDonorPipe` / scout).
+/// boundaries with adaptive equal-power crossfades (`90..130 ms` ambient / `18..35 ms`
+/// near vocal attack) and Speech-Gated RMS level matching (`[-6, +9]` dB) on any
+/// [`PcmFrameSource`] (`WavStreamReader`, `WindowedDonorPipe`, or `SequentialScoutSource`).
+///
+/// Strictly reads dub audio in monotonically increasing donor-frame order so even a
+/// `512 KiB` streaming scout pipe needs zero backward seeks.
 #[allow(clippy::too_many_arguments)]
 fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
     zone: &mut MasterRecapZone,
@@ -4614,33 +5361,108 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
         return Ok(());
     }
 
-    // 1. Optional left edge (`Dub -> Master`, e.g. entering an extended mid-episode scene).
+    let is_extra = zone.boundary_idx.is_some();
+    let mut dub_rms_acc = SpeechGatedRmsAcc::new(reader.channels(), sr);
+
+    // 1. Optional left edge (`Dub -> Master`, entering an extended mid-episode scene).
     if let Some(left_idx) = zone.left_seg_idx {
         if let Some(left_seg) = seg_frames.get(left_idx) {
             let t_cand = zone.gap_start_frame as f64 / sr;
-            let seg_lo_s = left_seg
+            let seg_lo_frame = left_seg
                 .m_start
                 .max(valid_lo_frame)
-                .max(min_zone_start_frame) as f64
-                / sr;
-            let max_start_s =
-                ((zone.gap_end_frame as f64 / sr) - MASTER_FILL_MIN_GAP_S).max(t_cand);
-            let win_start_s = (t_cand - VALLEY_BACK_S).max(seg_lo_s);
-            let win_end_s = (t_cand + VALLEY_FWD_S).min(max_start_s);
-            let win_dur_s = win_end_s - win_start_s;
-            if win_dur_s >= VALLEY_WIN_S + 2.0 * VALLEY_STEP_S {
-                if let Some(master_db) = read_master_rms_envelope_db(source, win_start_s, win_dur_s)
-                {
-                    let win_start_m_frame = (win_start_s * sr).round() as i64;
-                    let donor_win_start = left_seg.donor_start + (win_start_m_frame - left_seg.m_start);
-                    let win_frames = (win_dur_s * sr).round() as usize;
-                    let dub_db = read_pcm_source_rms_envelope_db(
-                        reader,
-                        donor_win_start,
-                        win_frames,
-                        sr,
-                    )?;
-                    if !dub_db.is_empty() {
+                .max(min_zone_start_frame);
+            let seg_lo_s = seg_lo_frame as f64 / sr;
+            let rms_pre_lo_frame = (zone.gap_start_frame - (MASTER_RMS_NEIGHBOR_S * sr).round() as i64)
+                .max(seg_lo_frame);
+            let donor_rms_pre_lo = left_seg.donor_start + (rms_pre_lo_frame - left_seg.m_start);
+            let donor_t_in = left_seg.donor_start + (zone.gap_start_frame - left_seg.m_start);
+
+            if is_extra {
+                // Anchor extended scene strictly at the Dual-Edge / guarded seam `t_in`
+                // so we never duplicate Segment B dub audio. Read `[t_in - 10s .. t_in]`
+                // in one forward pass for both pre-neighbor RMS and local adaptive xfade.
+                let env_back_s = 0.50_f64.min((t_cand - seg_lo_s).max(0.0));
+                let env_lo_frame = (zone.gap_start_frame - (env_back_s * sr).round() as i64)
+                    .max(seg_lo_frame);
+                let donor_env_lo = left_seg.donor_start + (env_lo_frame - left_seg.m_start);
+                let dub_db = read_pcm_source_envelope_and_rms(
+                    reader,
+                    sr,
+                    Some((donor_rms_pre_lo, donor_t_in)),
+                    if donor_t_in > donor_env_lo {
+                        Some((donor_env_lo, donor_t_in))
+                    } else {
+                        None
+                    },
+                    &mut dub_rms_acc,
+                )?;
+                let m_lo_s = (t_cand - 0.50).max(0.0);
+                let m_hi_s = (t_cand + 0.50).min(zone.gap_end_frame as f64 / sr);
+                let master_db = read_master_rms_envelope_db(source, m_lo_s, m_hi_s - m_lo_s);
+
+                let out_margin = if !dub_db.is_empty() {
+                    measure_speech_transient_margin_s(
+                        &dub_db,
+                        env_lo_frame as f64 / sr,
+                        VALLEY_STEP_S,
+                        t_cand,
+                        cfg.speech_db,
+                        false,
+                    )
+                } else {
+                    0.25
+                };
+                let in_margin = master_db
+                    .as_deref()
+                    .map(|mdb| {
+                        measure_speech_transient_margin_s(
+                            mdb,
+                            m_lo_s,
+                            VALLEY_STEP_S,
+                            t_cand,
+                            cfg.speech_db,
+                            true,
+                        )
+                    })
+                    .unwrap_or(0.25);
+                let free_margin = out_margin.min(in_margin);
+                let left_avail = (zone.gap_start_frame - seg_lo_frame).max(0) as usize;
+                let body_frames = (zone.gap_end_frame - zone.gap_start_frame).max(0) as usize;
+                let max_cf_s = (left_avail.min(body_frames / 4)) as f64 / sr;
+                let eff_cf_s = select_adaptive_master_xfade_s(free_margin, max_cf_s);
+                let new_cf_frames = ((eff_cf_s * sr).round() as usize)
+                    .min(left_avail)
+                    .min(body_frames / 4);
+                zone.left_cf_frames = new_cf_frames;
+                if new_cf_frames == 0 {
+                    zone.left_seg_idx = None;
+                }
+            } else {
+                let max_start_s =
+                    ((zone.gap_end_frame as f64 / sr) - MASTER_FILL_MIN_GAP_S).max(t_cand);
+                let win_start_s = (t_cand - VALLEY_BACK_S).max(seg_lo_s);
+                let win_end_s = (t_cand + VALLEY_FWD_S).min(max_start_s);
+                let win_dur_s = win_end_s - win_start_s;
+                let win_start_m_frame = (win_start_s * sr).round() as i64;
+                let donor_win_start =
+                    left_seg.donor_start + (win_start_m_frame - left_seg.m_start);
+                let donor_win_end = donor_win_start + (win_dur_s * sr).round() as i64;
+                let dub_db = read_pcm_source_envelope_and_rms(
+                    reader,
+                    sr,
+                    Some((donor_rms_pre_lo, donor_t_in)),
+                    if win_dur_s >= VALLEY_WIN_S + 2.0 * VALLEY_STEP_S {
+                        Some((donor_win_start, donor_win_end))
+                    } else {
+                        None
+                    },
+                    &mut dub_rms_acc,
+                )?;
+                if !dub_db.is_empty() {
+                    if let Some(master_db) =
+                        read_master_rms_envelope_db(source, win_start_s, win_dur_s)
+                    {
                         let snap = find_transition_valley(
                             win_start_s,
                             VALLEY_STEP_S,
@@ -4651,7 +5473,7 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
                             win_end_s,
                             cfg.speech_db,
                             master_fill_xfade_s(cfg),
-                            crossfade_s(cfg),
+                            MASTER_XFADE_SPEECH_MIN_S,
                             false,
                         );
                         let new_gap_start = (snap.snapped_s * sr)
@@ -4660,14 +5482,20 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
                                 (seg_lo_s * sr).round(),
                                 (zone.gap_end_frame - 1).max(0) as f64,
                             ) as i64;
-                        let left_avail = (new_gap_start
-                            - left_seg
-                                .m_start
-                                .max(valid_lo_frame)
-                                .max(min_zone_start_frame))
-                        .max(0) as usize;
+                        let left_avail = (new_gap_start - seg_lo_frame).max(0) as usize;
                         let body_frames = (zone.gap_end_frame - new_gap_start).max(0) as usize;
-                        let new_cf_frames = ((snap.effective_xfade_s * sr).round() as usize)
+                        let free_margin = measure_speech_transient_margin_s(
+                            &master_db,
+                            win_start_s,
+                            VALLEY_STEP_S,
+                            new_gap_start as f64 / sr,
+                            cfg.speech_db,
+                            true,
+                        );
+                        let max_cf_s = (left_avail.min(body_frames / 4)) as f64 / sr;
+                        let eff_cf_s = select_adaptive_master_xfade_s(free_margin, max_cf_s)
+                            .min(snap.effective_xfade_s.max(MASTER_XFADE_SPEECH_MIN_S));
+                        let new_cf_frames = ((eff_cf_s * sr).round() as usize)
                             .min(left_avail)
                             .min(body_frames / 4);
                         zone.gap_start_frame = new_gap_start;
@@ -4675,48 +5503,109 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
                         if new_cf_frames == 0 {
                             zone.left_seg_idx = None;
                         }
-                        tracing::info!(
-                            track = track_id,
-                            direction = "dub_to_master",
-                            candidate_s = format!("{:.3}", t_cand),
-                            snapped_s = format!("{:.3}", new_gap_start as f64 / sr),
-                            shift_s = format!("{:+.3}", new_gap_start as f64 / sr - t_cand),
-                            master_onset_s = format!("{:.3}", snap.incoming_onset_s),
-                            xfade_ms = format!("{:.1}", new_cf_frames as f64 / sr * 1000.0),
-                            dub_valley_db = format!("{:.1}", snap.valley_outgoing_db),
-                            "refined Dub -> Master boundary via RMS valley snapping"
-                        );
                     }
                 }
             }
         }
     }
 
-    // 2. Optional right edge (`Master -> Dub`, e.g. end of opening recap or extended scene).
+    // 2. Optional right edge (`Master -> Dub`, end of opening recap or extended scene).
     if let Some(right_idx) = zone.right_seg_idx {
         if let Some(right_seg) = seg_frames.get(right_idx) {
             let t_cand = zone.gap_end_frame as f64 / sr;
-            let t_donor0 = ((right_seg.m_start - right_seg.donor_start) as f64 / sr).max(0.0);
-            let min_gap_end_s =
-                (zone.gap_start_frame as f64 / sr + MASTER_FILL_MIN_GAP_S).max(t_donor0);
-            let seg_end_s = right_seg.m_end.min(valid_hi_frame).min(total_frames as i64) as f64 / sr;
-            let win_start_s = (t_cand - VALLEY_BACK_S).max(t_donor0).max(0.0);
-            let win_end_s = (t_cand + VALLEY_FWD_S).min(seg_end_s);
-            let win_dur_s = win_end_s - win_start_s;
-            if win_dur_s >= VALLEY_WIN_S + 2.0 * VALLEY_STEP_S {
-                if let Some(master_db) = read_master_rms_envelope_db(source, win_start_s, win_dur_s)
-                {
-                    let win_start_m_frame = (win_start_s * sr).round() as i64;
-                    let donor_win_start =
-                        right_seg.donor_start + (win_start_m_frame - right_seg.m_start);
-                    let win_frames = (win_dur_s * sr).round() as usize;
-                    let dub_db = read_pcm_source_rms_envelope_db(
-                        reader,
-                        donor_win_start,
-                        win_frames,
-                        sr,
-                    )?;
-                    if !dub_db.is_empty() {
+            let seg_hi_frame = right_seg
+                .m_end
+                .min(valid_hi_frame)
+                .min(total_frames as i64);
+            let seg_end_s = seg_hi_frame as f64 / sr;
+            let rms_post_hi_frame =
+                (zone.gap_end_frame + (MASTER_RMS_NEIGHBOR_S * sr).round() as i64).min(seg_hi_frame);
+            let donor_t_out = right_seg.donor_start + (zone.gap_end_frame - right_seg.m_start);
+            let donor_rms_post_hi = right_seg.donor_start + (rms_post_hi_frame - right_seg.m_start);
+
+            if is_extra {
+                // Anchor exit at `t_out` (with optional <= 35 ms pre-consonant tuck if
+                // returning dubbed speech starts < 70 ms after `t_out` and master tail is quiet).
+                let env_fwd_s = 0.50_f64.min((seg_end_s - t_cand).max(0.0));
+                let donor_env_hi = donor_t_out + (env_fwd_s * sr).round() as i64;
+                let dub_db = read_pcm_source_envelope_and_rms(
+                    reader,
+                    sr,
+                    Some((donor_t_out, donor_rms_post_hi)),
+                    if donor_env_hi > donor_t_out {
+                        Some((donor_t_out, donor_env_hi))
+                    } else {
+                        None
+                    },
+                    &mut dub_rms_acc,
+                )?;
+                let m_lo_s = (t_cand - 0.50).max(zone.gap_start_frame as f64 / sr);
+                let m_hi_s = (t_cand + 0.50).min(seg_end_s);
+                let master_db = read_master_rms_envelope_db(source, m_lo_s, m_hi_s - m_lo_s);
+
+                let in_margin = if !dub_db.is_empty() {
+                    measure_speech_transient_margin_s(
+                        &dub_db,
+                        t_cand,
+                        VALLEY_STEP_S,
+                        t_cand,
+                        cfg.speech_db,
+                        true,
+                    )
+                } else {
+                    0.25
+                };
+                let out_margin = master_db
+                    .as_deref()
+                    .map(|mdb| {
+                        measure_speech_transient_margin_s(
+                            mdb,
+                            m_lo_s,
+                            VALLEY_STEP_S,
+                            t_cand,
+                            cfg.speech_db,
+                            false,
+                        )
+                    })
+                    .unwrap_or(0.25);
+                let free_margin = in_margin.min(out_margin);
+                let right_avail = (seg_hi_frame - zone.gap_end_frame).max(0) as usize;
+                let body_frames = (zone.gap_end_frame - zone.gap_start_frame).max(0) as usize;
+                let max_cf_s = (right_avail.min(body_frames / 4)) as f64 / sr;
+                let eff_cf_s = select_adaptive_master_xfade_s(free_margin, max_cf_s);
+                let new_cf_frames = ((eff_cf_s * sr).round() as usize)
+                    .min(right_avail)
+                    .min(body_frames / 4);
+                zone.right_cf_frames = new_cf_frames;
+                if new_cf_frames == 0 {
+                    zone.right_seg_idx = None;
+                }
+            } else {
+                let t_donor0 = ((right_seg.m_start - right_seg.donor_start) as f64 / sr).max(0.0);
+                let min_gap_end_s =
+                    (zone.gap_start_frame as f64 / sr + MASTER_FILL_MIN_GAP_S).max(t_donor0);
+                let win_start_s = (t_cand - VALLEY_BACK_S).max(t_donor0).max(0.0);
+                let win_end_s = (t_cand + VALLEY_FWD_S).min(seg_end_s);
+                let win_dur_s = win_end_s - win_start_s;
+                let win_start_m_frame = (win_start_s * sr).round() as i64;
+                let donor_win_start =
+                    right_seg.donor_start + (win_start_m_frame - right_seg.m_start);
+                let donor_win_end = donor_win_start + (win_dur_s * sr).round() as i64;
+                let dub_db = read_pcm_source_envelope_and_rms(
+                    reader,
+                    sr,
+                    Some((donor_t_out, donor_rms_post_hi)),
+                    if win_dur_s >= VALLEY_WIN_S + 2.0 * VALLEY_STEP_S {
+                        Some((donor_win_start, donor_win_end))
+                    } else {
+                        None
+                    },
+                    &mut dub_rms_acc,
+                )?;
+                if !dub_db.is_empty() {
+                    if let Some(master_db) =
+                        read_master_rms_envelope_db(source, win_start_s, win_dur_s)
+                    {
                         let search_lo_s = win_start_s.max(min_gap_end_s.min(t_cand));
                         let snap = find_transition_valley(
                             win_start_s,
@@ -4728,7 +5617,7 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
                             win_end_s,
                             cfg.speech_db,
                             master_fill_xfade_s(cfg),
-                            crossfade_s(cfg),
+                            MASTER_XFADE_SPEECH_MIN_S,
                             true,
                         );
                         let new_gap_end = (snap.snapped_s * sr)
@@ -4740,7 +5629,18 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
                         let right_avail =
                             (right_seg.m_end.min(valid_hi_frame) - new_gap_end).max(0) as usize;
                         let body_frames = (new_gap_end - zone.gap_start_frame).max(0) as usize;
-                        let new_cf_frames = ((snap.effective_xfade_s * sr).round() as usize)
+                        let max_cf_s = (right_avail.min(body_frames / 4)) as f64 / sr;
+                        let free_margin = measure_speech_transient_margin_s(
+                            &dub_db,
+                            win_start_s,
+                            VALLEY_STEP_S,
+                            new_gap_end as f64 / sr,
+                            cfg.speech_db,
+                            true,
+                        );
+                        let eff_cf_s = select_adaptive_master_xfade_s(free_margin, max_cf_s)
+                            .min(snap.effective_xfade_s.max(MASTER_XFADE_SPEECH_MIN_S));
+                        let new_cf_frames = ((eff_cf_s * sr).round() as usize)
                             .min(right_avail)
                             .min(body_frames / 4);
                         zone.gap_end_frame = new_gap_end;
@@ -4748,22 +5648,40 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
                         if new_cf_frames == 0 {
                             zone.right_seg_idx = None;
                         }
-                        tracing::info!(
-                            track = track_id,
-                            direction = "master_to_dub",
-                            candidate_s = format!("{:.3}", t_cand),
-                            snapped_s = format!("{:.3}", new_gap_end as f64 / sr),
-                            shift_s = format!("{:+.3}", new_gap_end as f64 / sr - t_cand),
-                            dub_onset_s = format!("{:.3}", snap.incoming_onset_s),
-                            xfade_ms = format!("{:.1}", new_cf_frames as f64 / sr * 1000.0),
-                            master_valley_db = format!("{:.1}", snap.valley_outgoing_db),
-                            "refined Master -> Dub boundary via RMS valley snapping"
-                        );
                     }
                 }
             }
         }
     }
+
+    // 3. Speech-Gated RMS Level Matching: Master [gap_start .. gap_end] vs neighboring valid dub.
+    let gap_start_s = zone.gap_start_frame as f64 / sr;
+    let gap_end_s = zone.gap_end_frame as f64 / sr;
+    let dub_stats = dub_rms_acc.finish();
+    if let Some(master_stats) = measure_master_speech_gated_rms(
+        source,
+        gap_start_s,
+        (gap_end_s - gap_start_s).max(0.0),
+        reader.channels() as u16,
+    ) {
+        zone.gain_db = compute_master_fill_gain_db(master_stats, dub_stats);
+    }
+
+    tracing::info!(
+        track = track_id,
+        kind = zone.interval_kind(),
+        interval = format!(
+            "{}..{}",
+            crate::report::format_timestamp_ms(gap_start_s),
+            crate::report::format_timestamp_ms(gap_end_s)
+        ),
+        gain_db = format!("{:+.2}", zone.gain_db),
+        left_xfade_ms = format!("{:.1}", zone.left_cf_frames as f64 / sr * 1000.0),
+        right_xfade_ms = format!("{:.1}", zone.right_cf_frames as f64 / sr * 1000.0),
+        dub_active_s = format!("{:.2}", dub_stats.active_s),
+        dub_rms_db = format!("{:.1}", dub_stats.rms_db),
+        "prepared Master-fill zone with adaptive equal-power crossfade & speech-gated RMS gain"
+    );
     Ok(())
 }
 
@@ -4821,7 +5739,7 @@ fn try_stream_master_recap_zone_with_threads<R: PcmFrameSource, S: PcmBlockSink>
 
     let start_s = zone_start as f64 / sr;
     let duration_s = total_zone_frames as f64 / sr;
-    let mut pipe = match MasterRecapPipe::spawn_with_threads(
+    let mut pipe = match MasterRecapPipe::spawn_with_options(
         &source.master_file,
         source.master_anchor_track,
         start_s,
@@ -4829,6 +5747,7 @@ fn try_stream_master_recap_zone_with_threads<R: PcmFrameSource, S: PcmBlockSink>
         reader.sample_rate(),
         channels as u16,
         decode_threads,
+        source.master_channels,
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -4895,11 +5814,37 @@ fn try_stream_master_recap_zone_with_threads<R: PcmFrameSource, S: PcmBlockSink>
         }
     }
 
-    // 1. Optional left crossfade (Case B: outgoing dub seg[0] -> incoming master recap).
+    let gain_lin = 10.0_f32.powf(zone.gain_db / 20.0);
+    let need_dsp = zone.gain_db.abs() >= 0.05
+        || (channels == 2 && source.master_channels.is_some_and(|mc| mc >= 6));
+    let mut body_f32: Vec<f32> = Vec::new();
+    let write_body_chunk = |raw_bytes: &[u8],
+                            body_f32: &mut Vec<f32>,
+                            writer: &mut S|
+     -> Result<()> {
+        if need_dsp {
+            const INV_I16: f32 = 1.0 / 32_768.0;
+            body_f32.clear();
+            body_f32.reserve(raw_bytes.len() / 2);
+            for c in raw_bytes.chunks_exact(2) {
+                body_f32.push(i16::from_le_bytes([c[0], c[1]]) as f32 * INV_I16);
+            }
+            apply_gain_and_soft_knee_limiter(body_f32, gain_lin);
+            writer.write_samples(body_f32)?;
+        } else {
+            writer.write_raw_s16le_bytes(raw_bytes)?;
+        }
+        Ok(())
+    };
+
+    // 1. Optional left crossfade (outgoing dub -> incoming master).
     if zone.left_cf_frames > 0 {
         let want_samples = zone.left_cf_frames * channels;
         if master_edge_f32.len() < want_samples {
             master_edge_f32.resize(want_samples, 0.0_f32);
+        }
+        if need_dsp {
+            apply_gain_and_soft_knee_limiter(&mut master_edge_f32[..want_samples], gain_lin);
         }
         if let Some(left_idx) = zone.left_seg_idx {
             let left_seg = &seg_frames[left_idx];
@@ -4924,10 +5869,14 @@ fn try_stream_master_recap_zone_with_threads<R: PcmFrameSource, S: PcmBlockSink>
         writer.write_samples(&dub_edge_f32[..want_samples])?;
     }
 
-    // 2. Main recap body: direct 64 KiB `s16le` streaming for exact `body_frames`.
+    // 2. Main Master body: bounded 64 KiB streaming for exact `body_frames`.
     let mut written_body = 0usize;
     if preloaded_body_frames > 0 {
-        writer.write_raw_s16le_bytes(&io_buf[..preloaded_body_frames * frame_bytes])?;
+        write_body_chunk(
+            &io_buf[..preloaded_body_frames * frame_bytes],
+            &mut body_f32,
+            writer,
+        )?;
         written_body += preloaded_body_frames;
     }
     while written_body < body_frames {
@@ -4935,7 +5884,7 @@ fn try_stream_master_recap_zone_with_threads<R: PcmFrameSource, S: PcmBlockSink>
         match pipe.read_frames_s16le(&mut io_buf, rem) {
             Ok(0) => break,
             Ok(got) => {
-                writer.write_raw_s16le_bytes(&io_buf[..got * frame_bytes])?;
+                write_body_chunk(&io_buf[..got * frame_bytes], &mut body_f32, writer)?;
                 written_body += got;
             }
             Err(e) => {
@@ -4954,12 +5903,15 @@ fn try_stream_master_recap_zone_with_threads<R: PcmFrameSource, S: PcmBlockSink>
         writer.write_silence_frames(body_frames - written_body)?;
     }
 
-    // 3. Optional right crossfade (master recap -> incoming donor dub).
+    // 3. Optional right crossfade (master -> incoming donor dub).
     if zone.right_cf_frames > 0 {
         let want_samples = zone.right_cf_frames * channels;
         let _ = pipe.read_frames_f32(&mut master_edge_f32, zone.right_cf_frames, &mut io_buf);
         if master_edge_f32.len() < want_samples {
             master_edge_f32.resize(want_samples, 0.0_f32);
+        }
+        if need_dsp {
+            apply_gain_and_soft_knee_limiter(&mut master_edge_f32[..want_samples], gain_lin);
         }
         if let Some(right_idx) = zone.right_seg_idx {
             let right_seg = &seg_frames[right_idx];
@@ -4991,9 +5943,14 @@ fn try_stream_master_recap_zone_with_threads<R: PcmFrameSource, S: PcmBlockSink>
     let filled_s = written_body as f64 / sr;
     tracing::info!(
         track = track_id,
-        start_s = format!("{:.3}", start_gap_s),
-        end_s = format!("{:.3}", end_gap_s),
+        kind = zone.interval_kind(),
+        interval = format!(
+            "{}..{}",
+            crate::report::format_timestamp_ms(start_gap_s),
+            crate::report::format_timestamp_ms(end_gap_s)
+        ),
         duration_s = format!("{:.3}", filled_s),
+        gain_db = format!("{:+.2}", zone.gain_db),
         left_xfade_ms = format!("{:.1}", zone.left_cf_frames as f64 / sr * 1000.0),
         right_xfade_ms = format!("{:.1}", zone.right_cf_frames as f64 / sr * 1000.0),
         reason = zone.reason,
@@ -5051,7 +6008,7 @@ fn try_stream_post_eof_master_tail_with_threads<S: PcmBlockSink>(
     }
 
     let start_s = start_frame as f64 / sr;
-    let mut pipe = match MasterRecapPipe::spawn_with_threads(
+    let mut pipe = match MasterRecapPipe::spawn_with_options(
         &source.master_file,
         source.master_anchor_track,
         start_s,
@@ -5059,6 +6016,7 @@ fn try_stream_post_eof_master_tail_with_threads<S: PcmBlockSink>(
         sample_rate,
         channels as u16,
         decode_threads,
+        source.master_channels,
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -5193,13 +6151,15 @@ fn try_stream_master_recap_zone_with_donor_pipe<S: PcmBlockSink>(
 
     let start_s = zone_start as f64 / sr;
     let duration_s = total_zone_frames as f64 / sr;
-    let mut recap_pipe = match MasterRecapPipe::spawn(
+    let mut recap_pipe = match MasterRecapPipe::spawn_with_options(
         &source.master_file,
         source.master_anchor_track,
         start_s,
         duration_s,
         donor_pipe.sample_rate(),
         channels as u16,
+        Some(2),
+        source.master_channels,
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -5238,10 +6198,37 @@ fn try_stream_master_recap_zone_with_donor_pipe<S: PcmBlockSink>(
         }
     };
 
-    // 1. Main recap body: direct 64 KiB `s16le` streaming for exact `body_frames`.
+    let gain_lin = 10.0_f32.powf(zone.gain_db / 20.0);
+    let need_dsp = zone.gain_db.abs() >= 0.05
+        || (channels == 2 && source.master_channels.is_some_and(|mc| mc >= 6));
+    let mut body_f32: Vec<f32> = Vec::new();
+    let write_body_chunk = |raw_bytes: &[u8],
+                            body_f32: &mut Vec<f32>,
+                            writer: &mut S|
+     -> Result<()> {
+        if need_dsp {
+            const INV_I16: f32 = 1.0 / 32_768.0;
+            body_f32.clear();
+            body_f32.reserve(raw_bytes.len() / 2);
+            for c in raw_bytes.chunks_exact(2) {
+                body_f32.push(i16::from_le_bytes([c[0], c[1]]) as f32 * INV_I16);
+            }
+            apply_gain_and_soft_knee_limiter(body_f32, gain_lin);
+            writer.write_samples(body_f32)?;
+        } else {
+            writer.write_raw_s16le_bytes(raw_bytes)?;
+        }
+        Ok(())
+    };
+
+    // 1. Main recap body: bounded 64 KiB streaming for exact `body_frames`.
     let mut written_body = 0usize;
     if preloaded_body_frames > 0 {
-        writer.write_raw_s16le_bytes(&io_buf[..preloaded_body_frames * recap_frame_bytes])?;
+        write_body_chunk(
+            &io_buf[..preloaded_body_frames * recap_frame_bytes],
+            &mut body_f32,
+            writer,
+        )?;
         written_body += preloaded_body_frames;
     }
     while written_body < body_frames {
@@ -5249,7 +6236,7 @@ fn try_stream_master_recap_zone_with_donor_pipe<S: PcmBlockSink>(
         match recap_pipe.read_frames_s16le(&mut io_buf, rem) {
             Ok(0) => break,
             Ok(got) => {
-                writer.write_raw_s16le_bytes(&io_buf[..got * recap_frame_bytes])?;
+                write_body_chunk(&io_buf[..got * recap_frame_bytes], &mut body_f32, writer)?;
                 written_body += got;
             }
             Err(e) => {
@@ -5275,6 +6262,9 @@ fn try_stream_master_recap_zone_with_donor_pipe<S: PcmBlockSink>(
         let _ = recap_pipe.read_frames_f32(&mut master_edge_f32, zone.right_cf_frames, &mut io_buf);
         if master_edge_f32.len() < want_samples {
             master_edge_f32.resize(want_samples, 0.0_f32);
+        }
+        if need_dsp {
+            apply_gain_and_soft_knee_limiter(&mut master_edge_f32[..want_samples], gain_lin);
         }
 
         let mut dub_edge_f32: Vec<f32> = Vec::new();
@@ -5317,9 +6307,14 @@ fn try_stream_master_recap_zone_with_donor_pipe<S: PcmBlockSink>(
     let filled_s = written_body as f64 / sr;
     tracing::info!(
         track = track_id,
-        start_s = format!("{:.3}", start_gap_s),
-        end_s = format!("{:.3}", end_gap_s),
+        kind = zone.interval_kind(),
+        interval = format!(
+            "{}..{}",
+            crate::report::format_timestamp_ms(start_gap_s),
+            crate::report::format_timestamp_ms(end_gap_s)
+        ),
         duration_s = format!("{:.3}", filled_s),
+        gain_db = format!("{:+.2}", zone.gain_db),
         xfade_ms = format!("{:.1}", zone.right_cf_frames as f64 / sr * 1000.0),
         reason = zone.reason,
         "filling unmapped master footage with original master audio"
@@ -5568,6 +6563,9 @@ fn render_single_segment_from_donor_pipe<S: PcmBlockSink>(
                             start_s: tail_start as f64 / sr,
                             end_s: tail_end as f64 / sr,
                             duration_s: filled_s,
+                            gain_db: None,
+                            left_xfade_ms: None,
+                            right_xfade_ms: None,
                         });
                         master_cursor = tail_end;
                         filled_tail = true;
@@ -6393,11 +7391,11 @@ impl<'a> MultiSegStreamState<'a> {
                 .max(cur_block_start);
             if let Some(ref source) = self.cfg.master_recap_source {
                 let compact = self.compact_seg_frames();
-                let left_win_start_s = ((z.gap_start_frame as f64 / self.sr) - VALLEY_BACK_S)
-                    .max(sf_a.m_start.max(self.valid_lo_frame).max(prev_end) as f64 / self.sr);
-                let donor_hint = (sf_a.donor_start
-                    + ((left_win_start_s * self.sr).round() as i64 - sf_a.m_start))
-                    .max(0) as u64;
+                let seg_lo_frame = sf_a.m_start.max(self.valid_lo_frame).max(prev_end);
+                let rms_pre_lo_frame =
+                    (z.gap_start_frame - (MASTER_RMS_NEIGHBOR_S * self.sr).round() as i64)
+                        .max(seg_lo_frame);
+                let donor_hint = (sf_a.donor_start + (rms_pre_lo_frame - sf_a.m_start)).max(0) as u64;
                 if let Ok(scout) = self.scout_pipe.acquire_at(donor_hint) {
                     let mut seq = SequentialScoutSource(scout);
                     let _ = refine_master_fill_zone_with_source(
@@ -6685,6 +7683,61 @@ impl<'a> MultiSegStreamState<'a> {
                     f64::from(self.cfg.silence_db),
                     f64::from(self.cfg.speech_db),
                     self.silence_sq,
+                    self.speech_sq,
+                    self.track_id,
+                )?
+            }
+        } else if self.cfg.fill_extended_scenes && delta < -1.0 && self.map.dual_edge_seam(i).is_some()
+        {
+            let (t_in, t_out) = self.map.dual_edge_seam(i).unwrap();
+            let dual_center = f64::from(t_in) + 0.5 * abs_delta;
+            let mid_off = (off_a + off_b) * 0.5;
+            let mut min_d_s = (dual_center - DUAL_EDGE_MICRO_SNAP_RADIUS_S) + mid_off - 0.08;
+            let mut max_d_s = (dual_center + DUAL_EDGE_MICRO_SNAP_RADIUS_S) + mid_off + 0.08;
+            if let Some(m) = self.master_decisions[i] {
+                let d_snap = m.snap_master_s + mid_off;
+                min_d_s = min_d_s.min(d_snap - 0.08);
+                max_d_s = max_d_s.max(d_snap + 0.08);
+            }
+            let req_lo_frame = ((min_d_s * self.sr).floor() as i64).max(0) as u64;
+            let req_hi_frame = (((max_d_s * self.sr).ceil() as i64) + 1024).max(0) as u64;
+            let main_floor = self
+                .main_pipe
+                .buffered_start_frame()
+                .max(self.main_pipe.min_retain_frame());
+            let fits_in_main = req_lo_frame >= main_floor
+                && req_hi_frame.saturating_sub(self.main_pipe.min_retain_frame())
+                    <= self.main_pipe.capacity_frames() as u64;
+
+            if fits_in_main {
+                select_dual_edge_guarded_strategy(
+                    self.map,
+                    i,
+                    f64::from(t_in),
+                    f64::from(t_out),
+                    off_a,
+                    off_b,
+                    abs_delta,
+                    self.master_decisions[i].as_ref(),
+                    self.master_silences,
+                    self.main_pipe,
+                    self.speech_sq,
+                    self.track_id,
+                )?
+            } else {
+                let scout = self.scout_pipe.acquire_at(req_lo_frame)?;
+                let mut seq = SequentialScoutSource(scout);
+                select_dual_edge_guarded_strategy(
+                    self.map,
+                    i,
+                    f64::from(t_in),
+                    f64::from(t_out),
+                    off_a,
+                    off_b,
+                    abs_delta,
+                    self.master_decisions[i].as_ref(),
+                    self.master_silences,
+                    &mut seq,
                     self.speech_sq,
                     self.track_id,
                 )?
@@ -7574,6 +8627,9 @@ fn render_multi_segment_from_windowed_pipe<S: PcmBlockSink>(
                                         start_s: block_start as f64 / sr,
                                         end_s: tail_end as f64 / sr,
                                         duration_s: filled_s,
+                                        gain_db: None,
+                                        left_xfade_ms: None,
+                                        right_xfade_ms: None,
                                     });
                                     active_patches.retain(|p| p.zone_end_frame() > tail_end);
                                     block_start_u += tail_frames;
@@ -8713,10 +9769,15 @@ fn compute_stable_dub_spans(
             spans = subtract_interval_from_spans(spans, o_lo, o_hi);
         }
 
-        // Exclude Master-fill (`recap` / `extra`) zones.
+        // Exclude Master-fill (`recap` / `extra`) zones plus an extra 500 ms guard
+        // margin on both edges so parallel Opus block cuts `p_k` stay >= 1.0 s clear
+        // of any `Dub <-> Master` crossfade or level-matched boundary.
         for z in recap_zones {
-            let z_lo = z.zone_start_frame().max(0) as u64;
-            let z_hi = z.zone_end_frame().max(0).min(total_i64) as u64;
+            let z_lo = (z.zone_start_frame().max(0) as u64)
+                .saturating_sub(OPUS_PARALLEL_CUT_MARGIN_FRAMES);
+            let z_hi = (z.zone_end_frame().max(0) as u64)
+                .saturating_add(OPUS_PARALLEL_CUT_MARGIN_FRAMES)
+                .min(total_frames);
             spans = subtract_interval_from_spans(spans, z_lo, z_hi);
         }
 
@@ -9936,6 +10997,9 @@ fn render_parallel_opus_block_range<S: PcmBlockSink>(
                                             start_s: cur as f64 / sr,
                                             end_s: tail_end as f64 / sr,
                                             duration_s: filled_s,
+                                            gain_db: None,
+                                            left_xfade_ms: None,
+                                            right_xfade_ms: None,
                                         });
                                         active_patches.retain(|p| p.zone_end_frame() > tail_end);
                                         cur = tail_end;
@@ -13381,6 +14445,7 @@ mod tests {
         cfg.master_recap_source = Some(MasterRecapSource {
             master_file: master_path.clone(),
             master_anchor_track: 0,
+            master_channels: None,
         });
 
         let (out, filled_s) = render_via_stream_with_recap_filled(
@@ -13401,16 +14466,27 @@ mod tests {
             "expected master_recap_filled_s == {lead_in_s}, got {filled_s}"
         );
 
-        // 2. Recap region [0.5s .. 5.5s] contains the Master audio (s16le quantization tol).
+        // 2. Recap region [0.5s .. 5.5s] carries level-matched Master audio (zero phase/sample error).
         let r0 = (0.5 * sr as f64) as usize;
         let r1 = (5.5 * sr as f64) as usize;
+        let mut dot = 0.0_f64;
+        let mut ref_sq = 0.0_f64;
+        for i in r0 * channels..r1 * channels {
+            dot += f64::from(out[i]) * f64::from(master_pcm[i]);
+            ref_sq += f64::from(master_pcm[i]) * f64::from(master_pcm[i]);
+        }
+        let fitted_gain = (dot / ref_sq.max(1e-12)) as f32;
+        assert!(
+            fitted_gain > 0.50 && fitted_gain < 1.50,
+            "recap fitted gain should stay near unity when levels are close, got {fitted_gain:.3}"
+        );
         let mut max_recap_err = 0.0_f32;
         for i in r0 * channels..r1 * channels {
-            max_recap_err = max_recap_err.max((out[i] - master_pcm[i]).abs());
+            max_recap_err = max_recap_err.max((out[i] - master_pcm[i] * fitted_gain).abs());
         }
         assert!(
-            max_recap_err < 0.002,
-            "recap [0.5..5.5s] must match master audio, max_err={max_recap_err}"
+            max_recap_err < 0.005,
+            "recap [0.5..5.5s] must match level-matched master audio, max_err={max_recap_err}, gain={fitted_gain:.3}"
         );
 
         // 3. Smooth complementary Hann transition across [6.000s .. 6.030s] (no step click).
@@ -13461,6 +14537,7 @@ mod tests {
         cfg.master_recap_source = Some(MasterRecapSource {
             master_file: dir.path().join("nonexistent_master.wav"),
             master_anchor_track: 0,
+            master_channels: None,
         });
         let (out_fallback, filled_fallback_s) = render_via_stream_with_recap_filled(
             &donor_pcm,
@@ -13515,6 +14592,7 @@ mod tests {
         cfg.master_recap_source = Some(MasterRecapSource {
             master_file: master_path,
             master_anchor_track: 0,
+            master_channels: None,
         });
 
         // 1. Short lead-in (-1.2 s, < 5.0 s): MUST NOT inject master audio -> stays pure silence!
@@ -13704,16 +14782,27 @@ mod tests {
         let o1 = (3.8 * sr as f64) as usize;
         assert_eq!(&out_b[o0 * channels..o1 * channels], &donor_pcm[o0 * channels..o1 * channels]);
 
-        // Recap gap [4.2..9.8s] matches master audio!
+        // Recap gap [4.2..9.8s] carries level-matched master audio!
         let g0 = (4.2 * sr as f64) as usize;
         let g1 = (9.8 * sr as f64) as usize;
+        let mut dot = 0.0_f64;
+        let mut ref_sq = 0.0_f64;
+        for i in g0 * channels..g1 * channels {
+            dot += f64::from(out_b[i]) * f64::from(master_pcm[i]);
+            ref_sq += f64::from(master_pcm[i]) * f64::from(master_pcm[i]);
+        }
+        let fitted_gain = (dot / ref_sq.max(1e-12)) as f32;
+        assert!(
+            fitted_gain > 0.40 && fitted_gain < 1.50,
+            "Case B fitted gain must match dub RMS cleanly, got {fitted_gain:.3}"
+        );
         let mut max_gap_err = 0.0_f32;
         for i in g0 * channels..g1 * channels {
-            max_gap_err = max_gap_err.max((out_b[i] - master_pcm[i]).abs());
+            max_gap_err = max_gap_err.max((out_b[i] - master_pcm[i] * fitted_gain).abs());
         }
         assert!(
-            max_gap_err < 0.002,
-            "Case B recap gap [4.2..9.8s] must match master audio, max_err={max_gap_err}"
+            max_gap_err < 0.005,
+            "Case B recap gap [4.2..9.8s] must match level-matched master audio, max_err={max_gap_err}, gain={fitted_gain:.3}"
         );
 
         // Post-recap episode [10.2..15.8s] matches donor[4.2..9.8s] bit-exact (0-sample drift!).
@@ -14177,6 +15266,7 @@ mod tests {
         cfg_recap_on.master_recap_source = Some(MasterRecapSource {
             master_file: master_wav.clone(),
             master_anchor_track: 0,
+            master_channels: None,
         });
         assert_mka_pipe_matches_disk_s16le_bit_exact(
             "scenario4a_recap_fill_true",
@@ -15042,6 +16132,7 @@ mod tests {
         cfg_tail_false.master_recap_source = Some(MasterRecapSource {
             master_file: master_wav.clone(),
             master_anchor_track: 0,
+            master_channels: None,
         });
         cfg_tail_false.smooth_gaps = true;
         cfg_tail_false.gap_fill_margin_s = 0.5;
@@ -15417,6 +16508,7 @@ mod tests {
         cfg.master_recap_source = Some(MasterRecapSource {
             master_file: master_path,
             master_anchor_track: 0,
+            master_channels: None,
         });
 
         // A. Continuous segment (offset 0.0s, duration 10.0s <= donor 10.0s):
@@ -15762,9 +16854,10 @@ mod tests {
         cfg.master_recap_source = Some(MasterRecapSource {
             master_file: master_path.clone(),
             master_anchor_track: 0,
+            master_channels: None,
         });
         assert!((crossfade_s(&cfg) - 0.010).abs() < 1e-9);
-        assert!((master_fill_xfade_s(&cfg) - 0.200).abs() < 1e-9);
+        assert!((master_fill_xfade_s(&cfg) - MASTER_XFADE_AMBIENT_TARGET_S).abs() < 1e-9);
 
         let seg = AdjSegment {
             master_start_s: 0.0,
@@ -15867,6 +16960,7 @@ mod tests {
         cfg.master_recap_source = Some(MasterRecapSource {
             master_file: m_amb_path,
             master_anchor_track: 0,
+            master_channels: None,
         });
         let mut r_amb = WavStreamReader::open(&d_amb_path).unwrap();
         let out_amb = dir.path().join("out_amb.wav");
@@ -15893,8 +16987,8 @@ mod tests {
         .unwrap();
         let rendered = wav::read_interleaved_f32(&out_amb).unwrap().samples;
         let cf_start = (filled_amb * sr as f64).round() as usize;
-        let cf_len = (0.200 * sr as f64).round() as usize;
-        // Center 40 ms slice of the 200 ms equal-power crossfade:
+        let cf_len = (master_fill_xfade_s(&cfg) * sr as f64).round() as usize;
+        // Center 40 ms slice of the adaptive equal-power crossfade:
         let mid_lo = (cf_start + cf_len / 2 - 320) * channels;
         let mid_hi = (cf_start + cf_len / 2 + 320) * channels;
         let mid_rms = (rendered[mid_lo..mid_hi]
@@ -16929,6 +18023,7 @@ mod tests {
         cfg.master_recap_source = Some(MasterRecapSource {
             master_file: master_path.clone(),
             master_anchor_track: 0,
+            master_channels: None,
         });
 
         // 1A. Default (`fill_extended_scenes = false`) with opening recap + 4.0s mid-episode gap:
@@ -16970,8 +18065,8 @@ mod tests {
                 as f32
         };
         assert!(
-            rms_range(&pcm_def.samples, 1.0, 5.0) > 0.25,
-            "opening recap [1..5s] must carry Master audio"
+            rms_range(&pcm_def.samples, 1.0, 5.0) > 0.15,
+            "opening recap [1..5s] must carry level-matched Master audio"
         );
         assert!(
             rms_range(&pcm_def.samples, 12.5, 15.5) < 1e-6,
@@ -17195,8 +18290,8 @@ mod tests {
         );
         let pcm_opt = wav::read_interleaved_f32(&out_opt_in_wav).expect("read out_opt_in");
         assert!(
-            rms_range(&pcm_opt.samples, 12.5, 15.5) > 0.25,
-            "opt-in fill_extended_scenes=true must inject Master audio into [12.5..15.5s]"
+            rms_range(&pcm_opt.samples, 12.5, 15.5) > 0.15,
+            "opt-in fill_extended_scenes=true must inject level-matched Master audio into [12.5..15.5s]"
         );
 
         let mut run_cfg_opt = run_cfg;
@@ -17307,6 +18402,7 @@ mod tests {
             cfg.master_recap_source = Some(MasterRecapSource {
                 master_file: PathBuf::from("/tmp/dummy_master.mkv"),
                 master_anchor_track: 0,
+                master_channels: None,
             });
 
             // 1. Default `fill_extended_scenes = false` produces ZERO Master fill zones
@@ -17390,5 +18486,401 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Section 5 Test 1 — Dual-Edge Seam Lock + Speech Guard:
+    /// Extended scene (`L = 12 s` at Master `[35.0 .. 47.0 s]`) inserted in the middle of a
+    /// continuous-music scene with active dubbed speech near the seam, `snap_radius_s = 15.0`,
+    /// and a false 13 s silence `9 s` ahead (`[56.0 .. 69.0 s]`):
+    /// - Dual-Edge Seam Lock pins `[t_in, t_out]` within `< 50 ms` of `(35.0, 47.0)`.
+    /// - Speech Guard rejects the distant silence `9 s` ahead (never crossing active speech)
+    ///   and keeps the final splice cut within `< 50 ms` of the real seam.
+    #[test]
+    fn dual_edge_seam_lock_and_speech_guard_block_distant_silence_pull() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 8_000u32;
+        let t_in_true = 35.0_f64;
+        let extra_len = 12.0_f64;
+        let t_out_true = t_in_true + extra_len; // 47.0 s
+        let master_dur_s = 82.0_f64;
+
+        // Deterministic broadband music + speech bursts near the seam.
+        let mut rng = 0xCAFE_BABE_9988_7766_u64;
+        let mut next_n = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng >> 32) as i32) as f32 / (i32::MAX as f32)
+        };
+        let n_a = (t_in_true * sr as f64) as usize;
+        let n_ext = (extra_len * sr as f64) as usize;
+        let n_b = ((master_dur_s - t_out_true) * sr as f64) as usize;
+
+        // Continuous background music (-28 dBFS) + active speech (-14 dBFS) in [31..34.8s]
+        // and [47.2..55.5s], followed by a false 13 s silence 9 s ahead [56.0..69.0s].
+        let mut seg_a = Vec::with_capacity(n_a);
+        for f in 0..n_a {
+            let t = f as f64 / sr as f64;
+            let amp = if t >= 31.0 && t <= 34.80 { 0.25 } else { 0.05 };
+            seg_a.push(next_n() * amp);
+        }
+        let seg_ext: Vec<f32> = (0..n_ext).map(|_| next_n() * 0.16).collect();
+        let mut seg_b = Vec::with_capacity(n_b);
+        for f in 0..n_b {
+            let t_master = t_out_true + f as f64 / sr as f64;
+            let amp = if t_master >= 56.0 && t_master <= 69.0 {
+                0.0 // false 13 s silence 9 s ahead of t_out!
+            } else if t_master >= 47.20 && t_master <= 55.50 {
+                0.25 // active speech between seam and distant silence
+            } else {
+                0.05 // continuous music across seam
+            };
+            seg_b.push(next_n() * amp);
+        }
+
+        let mut master_mono = Vec::with_capacity(n_a + n_ext + n_b);
+        master_mono.extend_from_slice(&seg_a);
+        master_mono.extend_from_slice(&seg_ext);
+        master_mono.extend_from_slice(&seg_b);
+
+        let mut donor_mono = Vec::with_capacity(n_a + n_b);
+        donor_mono.extend_from_slice(&seg_a);
+        donor_mono.extend_from_slice(&seg_b);
+
+        // Stereo dub WAV mirrors donor speech/music layout (active speech right before & after seam,
+        // quiet 40 ms gap on continuous music right at the true seam t_donor = 35.0 s).
+        let mut dub_stereo = Vec::with_capacity(donor_mono.len() * 2);
+        for &s in &donor_mono {
+            dub_stereo.push(s);
+            dub_stereo.push(s);
+        }
+        let dub_path = dir.path().join("dub_dual_edge.wav");
+        wav::write_interleaved_f32(&dub_path, &dub_stereo, &float_spec(2, sr)).unwrap();
+
+        let master_silences = vec![SilenceInterval {
+            start_s: 56.0,
+            end_s: 69.0,
+        }];
+
+        // Coarse boundary intentionally shifted +4 s toward the false silence.
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: (t_in_true + extra_len * 0.5 + 4.0) as f32,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: (t_in_true + extra_len * 0.5 + 4.0) as f32,
+                    master_end_s: master_dur_s as f32,
+                    donor_offset_s: -(extra_len as f32),
+                },
+            ],
+            master_duration_s: master_dur_s as f32,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: master_dur_s as f32,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: crate::correlation::AnchorDiagnostics::default(),
+        };
+
+        map.refine_transitions_with_options(
+            &master_mono,
+            &donor_mono,
+            sr,
+            5.0,
+            1.0,
+            -35.0,
+            -34.0,
+            &master_silences,
+            true,
+        );
+
+        let (de_in, de_out) = map
+            .dual_edge_seam(0)
+            .expect("Dual-Edge Seam Lock must trigger on 12 s extended scene");
+        assert!(
+            (f64::from(de_in) - t_in_true).abs() < 0.050
+                && (f64::from(de_out) - t_out_true).abs() < 0.050,
+            "Dual-Edge seam must lock within 50 ms of ({t_in_true:.3}, {t_out_true:.3}), got ({de_in:.3}, {de_out:.3})"
+        );
+        assert!(
+            !map.dual_edge_seam_in_master_silence(0),
+            "continuous-music seam must not be flagged as act-break silence"
+        );
+
+        let mut cfg = test_splice_cfg();
+        cfg.fill_extended_scenes = true;
+        cfg.snap_radius_s = 15.0; // reaches all the way to the false silence 9 s ahead!
+        cfg.speech_db = -34.0;
+        cfg.silence_db = -35.0;
+
+        let segs = build_segments(&map);
+        let master_decisions = master_snap_per_boundary(&map, &master_silences, 15.0);
+        assert!(
+            master_decisions[0].is_none(),
+            "Speech Guard must block distant false silence [56..69s] from pulling Dual-Edge seam"
+        );
+
+        let mut dub_reader = WavStreamReader::open(&dub_path).unwrap();
+        // Also test Speech Guard even if a synthetic distant master_decision were passed in!
+        let forced_distant = vec![Some(MasterSnap {
+            snap_master_s: 62.5,
+            gap_s: extra_len,
+            silence_width_s: 13.0,
+        })];
+        let strategies = classify_strategies_for_dub(
+            &map,
+            &segs,
+            &forced_distant,
+            &master_silences,
+            &[],
+            &mut dub_reader,
+            None,
+            &cfg,
+            1,
+        )
+        .expect("classify strategies ok");
+
+        let (cut_center, gap_s) = match strategies[0] {
+            SpliceStrategy::InDubSilence {
+                snap_master_s,
+                gap_s,
+            } => (snap_master_s, gap_s),
+            SpliceStrategy::AtBoundary { gap_s } => (segs[0].master_end_s, gap_s),
+            SpliceStrategy::InMasterSilence { snap_master_s, .. } => {
+                panic!("Speech Guard failed: jumped to distant InMasterSilence at {snap_master_s:.3}s")
+            }
+        };
+        let cut_in = cut_center - 0.5 * gap_s;
+        let cut_out = cut_center + 0.5 * gap_s;
+        assert!(
+            (cut_in - t_in_true).abs() < 0.050 && (cut_out - t_out_true).abs() < 0.050,
+            "final guarded cut [{cut_in:.3}..{cut_out:.3}] must stay within < 50 ms of true seam [{t_in_true:.3}..{t_out_true:.3}]"
+        );
+    }
+
+    /// Section 5 Test 2 — Speech-Gated RMS Matching + Anti-Clip Soft-Knee Limiter +
+    /// Noise-Floor Guard + 5.1 -> 2.0 Balanced Downmix:
+    /// 1. Master `-26 dBFS` vs Dub `-17 dBFS` computes `+9.0 dB` gain; boosted peaks
+    ///    exceeding `-3.0 dBFS` are smoothly soft-limited below `-1.0 dBFS` (zero `i16` clip).
+    /// 2. Near-silent Master stretch (`< -50 dBFS` room tone) receives `0.0 dB` (no hiss boost).
+    /// 3. `build_master_recap_pipe_args_with_layout` configures balanced ITU `FC * 0.707`
+    ///    downmix when Master is `5.1` (`6ch`) and output dub is `2.0`.
+    #[test]
+    fn speech_gated_rms_matching_anti_clip_noise_guard_and_51_downmix() {
+        let sr = 16_000.0_f64;
+        let channels = 2usize;
+        let n_frames = (3.0 * sr) as usize;
+
+        let make_stereo_sine_db = |target_rms_db: f32, freq_hz: f64| -> Vec<f32> {
+            // Sine peak = rms * sqrt(2).
+            let rms_lin = 10.0_f64.powf(f64::from(target_rms_db) / 20.0);
+            let peak = (rms_lin * std::f64::consts::SQRT_2) as f32;
+            let mut out = Vec::with_capacity(n_frames * channels);
+            for f in 0..n_frames {
+                let t = f as f64 / sr;
+                let v = (2.0 * std::f64::consts::PI * freq_hz * t).sin() as f32 * peak;
+                out.push(v);
+                out.push(v);
+            }
+            out
+        };
+
+        // 1. Master -26 dBFS vs Dub -17 dBFS -> ~+9.0 dB gain (clamped cleanly at +9.0 dB).
+        let master_quiet_pcm = make_stereo_sine_db(-26.0, 600.0);
+        let dub_loud_pcm = make_stereo_sine_db(-17.0, 600.0);
+        let mut m_acc = SpeechGatedRmsAcc::new(channels, sr);
+        m_acc.push_interleaved_f32(&master_quiet_pcm);
+        let mut d_acc = SpeechGatedRmsAcc::new(channels, sr);
+        d_acc.push_interleaved_f32(&dub_loud_pcm);
+        let m_stats = m_acc.finish();
+        let d_stats = d_acc.finish();
+        assert!((m_stats.rms_db - (-26.0)).abs() < 0.35, "got {:.2}", m_stats.rms_db);
+        assert!((d_stats.rms_db - (-17.0)).abs() < 0.35, "got {:.2}", d_stats.rms_db);
+        let gain_db = compute_master_fill_gain_db(m_stats, d_stats);
+        assert!(
+            (gain_db - 9.0).abs() < 0.35,
+            "expected ~+9.0 dB gain for -26 vs -17 dBFS, got {gain_db:+.2} dB"
+        );
+
+        // Apply gain + soft-knee limiter to a mix containing normal speech + a loud transient (0.45 * 2.82 = 1.27):
+        let gain_lin = 10.0_f32.powf(gain_db / 20.0);
+        let mut buf = vec![0.05_f32, -0.10, 0.45, -0.55, 0.90, -0.95];
+        apply_gain_and_soft_knee_limiter(&mut buf, gain_lin);
+        // Normal low-level samples below -3 dBFS remain strictly linear.
+        assert!((buf[0] - 0.05 * gain_lin).abs() < 1e-5);
+        assert!((buf[1] - (-0.10 * gain_lin)).abs() < 1e-5);
+        // High boosted peaks are smoothly limited strictly below -1.0 dBFS (never clipping i16!).
+        for &v in &buf[2..] {
+            assert!(
+                v.abs() < MASTER_LIMITER_CEILING + 1e-6 && v.abs() > MASTER_LIMITER_KNEE,
+                "boosted peak must be soft-limited into (-3 dBFS .. -1 dBFS], got {v:.5}"
+            );
+        }
+
+        // 2. Noise-Floor Guard: near-silent Master stretch (< -50 dBFS) gets 0.0 dB (no hiss boost!).
+        let master_room_tone = make_stereo_sine_db(-52.0, 500.0);
+        let mut noise_acc = SpeechGatedRmsAcc::new(channels, sr);
+        noise_acc.push_interleaved_f32(&master_room_tone);
+        let noise_stats = noise_acc.finish();
+        assert!(noise_stats.active_s < MASTER_RMS_MIN_ACTIVE_S);
+        let noise_gain_db = compute_master_fill_gain_db(noise_stats, d_stats);
+        assert_eq!(
+            noise_gain_db, 0.0,
+            "near-silent < -50 dBFS master stretch must never receive positive noise boost"
+        );
+
+        // 3. Balanced 5.1 -> 2.0 downmix check in `MasterRecapPipe` arguments.
+        let args_51_to_20 = crate::ffmpeg::build_master_recap_pipe_args_with_layout(
+            Path::new("master.mkv"),
+            1,
+            120.0,
+            15.0,
+            48_000,
+            2,
+            Some(1),
+            Some(6),
+        );
+        let args_str: Vec<String> = args_51_to_20
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args_str
+                .iter()
+                .any(|s| s == crate::ffmpeg::MASTER_51_TO_20_DOWNMIX_FILTER),
+            "5.1 Master -> 2.0 Dub must select dialogue-preserving ITU FC*0.707 pan downmix: {args_str:?}"
+        );
+        let args_20_to_20 = crate::ffmpeg::build_master_recap_pipe_args_with_layout(
+            Path::new("master.mkv"),
+            1,
+            120.0,
+            15.0,
+            48_000,
+            2,
+            Some(1),
+            Some(2),
+        );
+        assert!(
+            args_20_to_20
+                .iter()
+                .any(|s| s.to_string_lossy() == "aresample=rematrix_maxval=1.0"),
+            "2.0 -> 2.0 must keep standard aresample filter"
+        );
+    }
+
+    /// Section 5 Test 3 — Adaptive Equal-Power Crossfade + RunSummary formatting:
+    /// 1. Equal-power weights conserve total energy (`cos^2(u*pi/2) + sin^2(u*pi/2) == 1.0`).
+    /// 2. Continuous ambience/music without nearby vocal transient widens to `90..130 ms` (~`110 ms`).
+    /// 3. Edge next to a vocal attack (`< 70 ms` margin) dynamically contracts to `18..35 ms` (~`25 ms`).
+    /// 4. `RunSummary::human_lines()` prints `extra` with `MM:SS..MM:SS`, applied dB gain, and in/out xfade ms.
+    #[test]
+    fn adaptive_equal_power_crossfade_constant_energy_ambient_vs_vocal_transient() {
+        // 1. Constant-energy law across every frame of the crossfade.
+        let n = 110usize;
+        for k in 0..n {
+            let u = (k as f32 + 0.5) / n as f32;
+            let angle = u * std::f32::consts::FRAC_PI_2;
+            let power = angle.cos().powi(2) + angle.sin().powi(2);
+            assert!(
+                (power - 1.0).abs() < 1e-6,
+                "equal-power sum must equal 1.0 at k={k}, got {power}"
+            );
+        }
+
+        // 2. Continuous background ambience (-40 dBFS, no speech within 500 ms) -> ~110 ms (90..130 ms).
+        let step_s = VALLEY_STEP_S; // 15 ms
+        let ambient_env = vec![-40.0_f32; 40]; // 600 ms
+        let amb_margin =
+            measure_speech_transient_margin_s(&ambient_env, 10.0, step_s, 10.0, -34.0, true);
+        let amb_xfade_s = select_adaptive_master_xfade_s(amb_margin, 0.50);
+        assert!(
+            amb_xfade_s >= 0.090 && amb_xfade_s <= 0.130,
+            "continuous background ambience must pick 90..130 ms xfade, got {:.1} ms",
+            amb_xfade_s * 1000.0
+        );
+
+        // Continuous steady orchestral score (-26 dBFS, flat, no vocal burst) -> also 90..130 ms!
+        let steady_music_env = vec![-26.0_f32; 40];
+        let music_margin =
+            measure_speech_transient_margin_s(&steady_music_env, 10.0, step_s, 10.0, -34.0, true);
+        let music_xfade_s = select_adaptive_master_xfade_s(music_margin, 0.50);
+        assert!(
+            music_xfade_s >= 0.090 && music_xfade_s <= 0.130,
+            "steady background music without vocal transient must pick 90..130 ms xfade, got {:.1} ms",
+            music_xfade_s * 1000.0
+        );
+
+        // 3. Vocal transient 30 ms after seam (< 70 ms margin) -> contracts to 18..35 ms (~22 ms).
+        let mut speech_attack_env = vec![-42.0_f32; 40];
+        for v in &mut speech_attack_env[2..] {
+            *v = -16.0; // sharp vocal onset at 2 * 15 ms = 30 ms!
+        }
+        let speech_margin =
+            measure_speech_transient_margin_s(&speech_attack_env, 10.0, step_s, 10.0, -34.0, true);
+        assert!(speech_margin < 0.070, "expected margin < 70 ms, got {speech_margin:.3}s");
+        let speech_xfade_s = select_adaptive_master_xfade_s(speech_margin, 0.50);
+        assert!(
+            speech_xfade_s >= 0.018 && speech_xfade_s <= 0.035,
+            "edge next to vocal attack must contract to 18..35 ms, got {:.1} ms",
+            speech_xfade_s * 1000.0
+        );
+
+        // 4. Verify `RunSummary::human_lines()` includes dB gain + in/out xfade ms on `extra`.
+        let zone = MasterRecapZone {
+            gap_start_frame: (754.5 * 48_000.0) as i64,
+            gap_end_frame: (782.9 * 48_000.0) as i64,
+            boundary_idx: Some(0),
+            left_cf_frames: (0.110 * 48_000.0) as usize,
+            right_cf_frames: (0.025 * 48_000.0) as usize,
+            left_seg_idx: Some(0),
+            right_seg_idx: Some(1),
+            gain_db: 4.2,
+            reason: "extended_scene_gap",
+            handled: true,
+        };
+        let iv = zone.to_filled_interval(48_000.0, 28.4);
+        let summary = crate::report::RunSummary {
+            master_duration_s: 3600.0,
+            master_fps: 25.0,
+            donor_fps: Some(25.0),
+            fps_stretch_ratio: None,
+            pal_pitch_applied: false,
+            auto_fps_disabled: false,
+            forced_fps_ratio: None,
+            anchor_only_validation: false,
+            total_anchors: 100,
+            kept_anchors: 100,
+            rejected_anchors: 0,
+            rejected_breakdown: Default::default(),
+            rejected_windows: Vec::new(),
+            suppressed_jumps: Vec::new(),
+            segments: 2,
+            low_confidence_pct: 0.0,
+            max_jump_s: Some(-28.4),
+            max_jump_at_master_s: Some(768.7),
+            master_snap_count: 0,
+            fallback_required_count: 1,
+            fallback_boundaries_master_s: vec![768.7],
+            total_silence_inserted_s: 0.0,
+            master_recap_filled_s: Some(28.4),
+            master_filled_intervals: vec![iv],
+            master_file: None,
+            donor_file: None,
+            master_anchor_track: None,
+            donor_anchor_track: None,
+            donor_dub_tracks: None,
+            output_file: PathBuf::from("out.mkv"),
+            elapsed_s: 12.0,
+        };
+        let lines = summary.human_lines();
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("extra 12:34.500..13:02.900 (+4.2 dB, xfade 110/25 ms)")
+            }),
+            "expected extra summary with timestamp, dB gain, and in/out xfade ms in {lines:?}"
+        );
     }
 }

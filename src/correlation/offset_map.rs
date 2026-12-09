@@ -150,6 +150,23 @@ pub struct SuppressedJumpDiag {
 pub struct BoundaryTransitionZone {
     pub last_a_s: Option<f32>,
     pub first_b_s: Option<f32>,
+    /// Exact `(t_in_s, t_out_s)` insertion seam pinned by Dual-Edge Seam Lock
+    /// when `--fill-extended-scenes` is active and `delta_s < -1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_edge_seam_s: Option<(f32, f32)>,
+    /// True when a Dual-Edge locked extended cut already lies inside a clean
+    /// Master silence (act break) without active speech across the seam.
+    #[serde(default)]
+    pub seam_in_master_silence: bool,
+}
+
+/// Record of a large (`> --max-segment-jump-s`, `<= 180 s`) coherent extended-cut
+/// plateau accepted under `--fill-extended-scenes`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AcceptedExtendedJumpDiag {
+    pub master_time_s: f32,
+    pub delta_s: f32,
+    pub window_count: usize,
 }
 
 /// Lightweight `[5/7]` diagnostics attached to [`OffsetMap`] (< 4 KiB total).
@@ -174,6 +191,9 @@ pub struct AnchorDiagnostics {
     /// populated by transition refinement (`len == segments.len() - 1` when set).
     #[serde(skip)]
     pub(crate) transition_zones: Vec<BoundaryTransitionZone>,
+    /// Large coherent extended-scene jumps accepted under `--fill-extended-scenes`.
+    #[serde(skip)]
+    pub(crate) accepted_extended_jumps: Vec<AcceptedExtendedJumpDiag>,
 }
 
 impl AnchorDiagnostics {
@@ -264,6 +284,34 @@ impl OffsetMap {
         min_confidence: f32,
         max_jump_s: f32,
     ) -> std::result::Result<Self, BuildError> {
+        Self::build_with_options(
+            anchors,
+            silent_flags,
+            frame_rate,
+            master_duration_s,
+            correlation_window_s,
+            min_confidence,
+            max_jump_s,
+            false,
+        )
+    }
+
+    /// Full map builder with optional extended-scene plateau rescue
+    /// (`allow_extended_scenes`, enabled by `--fill-extended-scenes`): accepts
+    /// verified coherent plateaus (`>= 3` consecutive raw windows agreeing within
+    /// `<= 0.25 s` with strong correlation confidence) even when `|delta_s| > max_jump_s`
+    /// up to `180 s`, while still rejecting isolated 1–2 window spikes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_options(
+        anchors: &[AnchorPoint],
+        silent_flags: &[bool],
+        frame_rate: f32,
+        master_duration_s: f32,
+        correlation_window_s: f32,
+        min_confidence: f32,
+        max_jump_s: f32,
+        allow_extended_scenes: bool,
+    ) -> std::result::Result<Self, BuildError> {
         let total = anchors.len();
         let kept: Vec<AnchorPoint> = anchors
             .iter()
@@ -291,6 +339,7 @@ impl OffsetMap {
         let mut current_offset = smoothed[0].offset_s;
         let mut suppressed_jumps = 0usize;
         let mut suppressed_log: Vec<SuppressedJump> = Vec::new();
+        let mut accepted_extended_jumps: Vec<AcceptedExtendedJumpDiag> = Vec::new();
         let mut alias_suppress_until = 0usize;
         let mut visited_global_dom = global_dom.is_some_and(|d| {
             d.is_clearly_dominant
@@ -393,7 +442,16 @@ impl OffsetMap {
                     (ok && !blocked_by_larger_global, run_cnt)
                 };
 
-                if !is_dominant_opening_plateau {
+                let extended_plateau_windows = if !is_dominant_opening_plateau
+                    && allow_extended_scenes
+                    && jump_abs <= EXTENDED_CUT_MAX_JUMP_S
+                {
+                    check_extended_cut_plateau(&kept, idx, curr.offset_s, min_confidence)
+                } else {
+                    None
+                };
+
+                if !is_dominant_opening_plateau && extended_plateau_windows.is_none() {
                     // GCC-PHAT picked a different correlation peak in a low-information
                     // region (e.g. credits music). Real master/donor pairs rarely have
                     // jumps this large — credits can shift by tens of seconds in theory,
@@ -418,17 +476,38 @@ impl OffsetMap {
                     suppressed_jumps += 1;
                     continue;
                 }
-                tracing::info!(
-                    master_time_s = curr.master_time_s,
-                    proposed_offset_s = curr.offset_s,
-                    current_offset_s = current_offset,
-                    jump_s = jump,
-                    new_run_count,
-                    max_prev_plateau_count,
-                    global_dominant = is_entering_global_dom,
-                    rem_dom_span_s = format!("{:.1}", rem_dom_span_s),
-                    "accepting large jump into global dominant episode plateau (recap/lead-in)"
-                );
+                if let Some(ext_wins) = extended_plateau_windows {
+                    let prev_center =
+                        prev.master_time_s + prev.effective_window_s(correlation_window_s) * 0.5;
+                    let curr_center =
+                        curr.master_time_s + curr.effective_window_s(correlation_window_s) * 0.5;
+                    let boundary_est = ((prev_center + curr_center) * 0.5).min(master_duration_s);
+                    accepted_extended_jumps.push(AcceptedExtendedJumpDiag {
+                        master_time_s: boundary_est,
+                        delta_s: jump,
+                        window_count: ext_wins,
+                    });
+                    tracing::info!(
+                        master_time_s = format!("{:.3}", boundary_est),
+                        proposed_offset_s = format!("{:+.3}", curr.offset_s),
+                        current_offset_s = format!("{:+.3}", current_offset),
+                        jump_s = format!("{:+.3}", jump),
+                        coherent_windows = ext_wins,
+                        "Extended cut jump accepted (--fill-extended-scenes)"
+                    );
+                } else {
+                    tracing::info!(
+                        master_time_s = curr.master_time_s,
+                        proposed_offset_s = curr.offset_s,
+                        current_offset_s = current_offset,
+                        jump_s = jump,
+                        new_run_count,
+                        max_prev_plateau_count,
+                        global_dominant = is_entering_global_dom,
+                        rem_dom_span_s = format!("{:.1}", rem_dom_span_s),
+                        "accepting large jump into global dominant episode plateau (recap/lead-in)"
+                    );
+                }
             } else if cur_agree_count >= 2 {
                 // Defense 1: block short runs (<= 2 RAW anchors) adjacent to suppressed
                 // (`> max_jump_s`) windows when they exhibit window-boundary aliasing
@@ -568,6 +647,7 @@ impl OffsetMap {
                 direct_suppressed_jumps,
                 correlation_window_s,
                 transition_zones: Vec::new(),
+                accepted_extended_jumps,
             },
         };
         map.refresh_anchor_diagnostics(
@@ -892,6 +972,12 @@ impl OffsetMap {
         }
     }
 
+    /// Accepted large extended-cut jumps (`> --max-segment-jump-s`, `<= 180 s`)
+    /// rescued under `--fill-extended-scenes`.
+    pub fn accepted_extended_jumps(&self) -> &[AcceptedExtendedJumpDiag] {
+        &self.diagnostics.accepted_extended_jumps
+    }
+
     /// Confirmed pre-cut / post-cut transition edges `(last_a_s, first_b_s)` for
     /// interior boundary `boundary_idx`, when recorded by transition refinement.
     pub fn transition_zone(&self, boundary_idx: usize) -> Option<(Option<f32>, Option<f32>)> {
@@ -900,6 +986,24 @@ impl OffsetMap {
             .get(boundary_idx)
             .map(|z| (z.last_a_s, z.first_b_s))
             .filter(|&(la, fb)| la.is_some() || fb.is_some())
+    }
+
+    /// Dual-Edge Seam Lock `(t_in_s, t_out_s)` for interior boundary `boundary_idx`,
+    /// populated when `--fill-extended-scenes` locks an extended-cut insertion seam.
+    pub fn dual_edge_seam(&self, boundary_idx: usize) -> Option<(f32, f32)> {
+        self.diagnostics
+            .transition_zones
+            .get(boundary_idx)
+            .and_then(|z| z.dual_edge_seam_s)
+    }
+
+    /// Returns `true` when boundary `boundary_idx` was Dual-Edge locked inside a
+    /// clean Master act-break silence (no active speech across the seam).
+    pub fn dual_edge_seam_in_master_silence(&self, boundary_idx: usize) -> bool {
+        self.diagnostics
+            .transition_zones
+            .get(boundary_idx)
+            .is_some_and(|z| z.seam_in_master_silence)
     }
 
     /// Explicitly record confirmed transition edges `(last_a_s, first_b_s)` for
@@ -915,9 +1019,34 @@ impl OffsetMap {
                 .transition_zones
                 .resize(boundary_idx + 1, BoundaryTransitionZone::default());
         }
+        let prev = self.diagnostics.transition_zones[boundary_idx];
         self.diagnostics.transition_zones[boundary_idx] = BoundaryTransitionZone {
             last_a_s,
             first_b_s,
+            dual_edge_seam_s: prev.dual_edge_seam_s,
+            seam_in_master_silence: prev.seam_in_master_silence,
+        };
+    }
+
+    /// Explicitly record a Dual-Edge Seam Lock `(t_in_s, t_out_s)` for interior
+    /// boundary `boundary_idx` (also used in tests).
+    pub fn set_dual_edge_seam(
+        &mut self,
+        boundary_idx: usize,
+        t_in_s: f32,
+        t_out_s: f32,
+        seam_in_master_silence: bool,
+    ) {
+        if self.diagnostics.transition_zones.len() <= boundary_idx {
+            self.diagnostics
+                .transition_zones
+                .resize(boundary_idx + 1, BoundaryTransitionZone::default());
+        }
+        self.diagnostics.transition_zones[boundary_idx] = BoundaryTransitionZone {
+            last_a_s: Some(t_in_s),
+            first_b_s: Some(t_out_s),
+            dual_edge_seam_s: Some((t_in_s, t_out_s)),
+            seam_in_master_silence,
         };
     }
 
@@ -989,6 +1118,36 @@ impl OffsetMap {
         donor_scale_ratio: f64,
         silence_db: f32,
         master_silences: &[crate::audio::vad::SilenceInterval],
+    ) -> Vec<BoundaryTrace> {
+        self.refine_transitions_with_options(
+            master,
+            donor,
+            sample_rate,
+            half_hop_s,
+            donor_scale_ratio,
+            silence_db,
+            -34.0,
+            master_silences,
+            false,
+        )
+    }
+
+    /// Full transition refinement with optional Dual-Edge Seam Lock
+    /// (`fill_extended_scenes == true`, `delta_s < -1.0`), locking extended-scene
+    /// insertions `[t_in, t_in + L]` simultaneously against both pre-seam and
+    /// post-seam donor edges at ~5 ms precision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_transitions_with_options(
+        &mut self,
+        master: &[f32],
+        donor: &[f32],
+        sample_rate: u32,
+        half_hop_s: f32,
+        donor_scale_ratio: f64,
+        silence_db: f32,
+        speech_db: f32,
+        master_silences: &[crate::audio::vad::SilenceInterval],
+        fill_extended_scenes: bool,
     ) -> Vec<BoundaryTrace> {
         if self.segments.len() < 2 {
             self.diagnostics.transition_zones.clear();
@@ -1314,7 +1473,7 @@ impl OffsetMap {
             // Consolidate confirmed `(last_a_s, first_b_s)` transition edges:
             // Prefer `regime` (0.25s non-overlapping block edges, never smeared into
             // silence by a 4s window center), falling back to `coarse` or `local_phat`.
-            let (zone_last_a, zone_first_b) = match (
+            let (mut zone_last_a, mut zone_first_b) = match (
                 regime,
                 coarse.last_a_center,
                 coarse.first_b_center,
@@ -1327,22 +1486,80 @@ impl OffsetMap {
                 (None, ca, cb, pa, pb) => (ca.or(pa), cb.or(pb)),
             };
 
-            if let (Some(la), Some(fb)) = (zone_last_a, zone_first_b) {
-                if fb - la >= NEUTRAL_GAP_MIN_S {
-                    if let Some(valley_s) = find_silence_valley_in_zone(
-                        master,
-                        sample_rate,
-                        la,
-                        fb,
-                        delta_s,
-                        silence_db,
-                        master_silences,
-                        seg_lo_bound,
-                        seg_hi_bound,
-                    ) {
-                        chosen_boundary = Some(valley_s);
-                        if subframe_refined.is_some_and(|sr| (sr - valley_s).abs() > 0.75) {
-                            subframe_refined = None;
+            // Dual-Edge Seam Lock (`--fill-extended-scenes` with `delta_s < -1.0`):
+            // Simultaneously maximize pre-seam (`master[t_in-2s..t_in]` vs donor at `off_a`)
+            // and post-seam (`master[t_in+L..t_in+L+2s]` vs donor at `off_b`) correlation
+            // while penalizing internal-edge leakage inside `[t_in, t_in+L]`, refining to
+            // 5 ms precision across both `fps_ratio == 1.0` and drifted (`!= 1.0`) anchors.
+            let mut dual_edge_seam_s: Option<(f32, f32)> = None;
+            let mut seam_in_master_silence = false;
+            if fill_extended_scenes && delta_s < -1.0 {
+                let l_s = -delta_s;
+                let mut t_in_lo = (scaled_lo - l_s).max(seg_lo_bound);
+                let mut t_in_hi = scaled_hi.min(seg_hi_bound - l_s);
+                if let Some(la) = zone_last_a {
+                    t_in_lo = t_in_lo.min((la - 15.0).max(seg_lo_bound));
+                    t_in_hi = t_in_hi.max((la + 15.0).min(seg_hi_bound - l_s));
+                }
+                if let Some(fb) = zone_first_b {
+                    let est_in = fb - l_s;
+                    t_in_lo = t_in_lo.min((est_in - 15.0).max(seg_lo_bound));
+                    t_in_hi = t_in_hi.max((est_in + 15.0).min(seg_hi_bound - l_s));
+                }
+                if let Some(de) = dual_edge_seam_lock(
+                    master,
+                    donor,
+                    sample_rate,
+                    t_in_lo,
+                    t_in_hi,
+                    off_a,
+                    off_b,
+                    donor_scale_ratio,
+                    quiet_floor_db,
+                    speech_db,
+                    master_silences,
+                ) {
+                    let seam_center = de.t_in_s + 0.5 * l_s;
+                    dual_edge_seam_s = Some((de.t_in_s, de.t_out_s));
+                    seam_in_master_silence = de.in_master_silence;
+                    chosen_boundary = Some(seam_center);
+                    subframe_refined = Some(seam_center);
+                    zone_last_a = Some(de.t_in_s);
+                    zone_first_b = Some(de.t_out_s);
+                    tracing::info!(
+                        boundary = i,
+                        t_in_s = format!("{:.3}", de.t_in_s),
+                        t_out_s = format!("{:.3}", de.t_out_s),
+                        extra_dur_s = format!("{:.3}", l_s),
+                        score = format!("{:.3}", de.score),
+                        corr_pre = format!("{:.3}", de.corr_pre),
+                        corr_post = format!("{:.3}", de.corr_post),
+                        corr_in_left = format!("{:.3}", de.corr_in_left),
+                        corr_in_right = format!("{:.3}", de.corr_in_right),
+                        in_master_silence = de.in_master_silence,
+                        "dual-edge seam lock pinned extended scene"
+                    );
+                }
+            }
+
+            if dual_edge_seam_s.is_none() {
+                if let (Some(la), Some(fb)) = (zone_last_a, zone_first_b) {
+                    if fb - la >= NEUTRAL_GAP_MIN_S {
+                        if let Some(valley_s) = find_silence_valley_in_zone(
+                            master,
+                            sample_rate,
+                            la,
+                            fb,
+                            delta_s,
+                            silence_db,
+                            master_silences,
+                            seg_lo_bound,
+                            seg_hi_bound,
+                        ) {
+                            chosen_boundary = Some(valley_s);
+                            if subframe_refined.is_some_and(|sr| (sr - valley_s).abs() > 0.75) {
+                                subframe_refined = None;
+                            }
                         }
                     }
                 }
@@ -1351,6 +1568,8 @@ impl OffsetMap {
             self.diagnostics.transition_zones[i] = BoundaryTransitionZone {
                 last_a_s: zone_last_a,
                 first_b_s: zone_first_b,
+                dual_edge_seam_s,
+                seam_in_master_silence,
             };
 
             match chosen_boundary {
@@ -1383,6 +1602,13 @@ impl OffsetMap {
                     );
                     self.segments[i].master_end_s = refined;
                     self.segments[i + 1].master_start_s = refined;
+                    for ext in &mut self.diagnostics.accepted_extended_jumps {
+                        if (ext.delta_s - delta_s).abs() <= 0.15
+                            && (ext.master_time_s - original).abs() <= scaled_half_bracket_s + abs_delta + 5.0
+                        {
+                            ext.master_time_s = refined;
+                        }
+                    }
                 }
                 None => {
                     let reason = match (coarse.last_a_center, coarse.first_b_center) {
@@ -2548,6 +2774,72 @@ fn check_entering_global_dominant_plateau(
         && rem_span_s > max_prev_plateau_span_s
         && max_prev_plateau_span_s < dom.covered_duration_s * 0.5;
     (dominates_prior, rem_count, rem_span_s)
+}
+
+/// Maximum single extended-cut jump (seconds) accepted by coherent-plateau rescue
+/// when `--fill-extended-scenes` is active.
+pub const EXTENDED_CUT_MAX_JUMP_S: f32 = 180.0;
+const EXTENDED_PLATEAU_MIN_WINDOWS: usize = 3;
+const EXTENDED_PLATEAU_TOL_S: f32 = 0.25;
+
+/// Verify whether `kept[idx..]` starts a genuine coherent extended-cut plateau:
+/// at least `3` consecutive raw kept windows agreeing within `<= 0.25 s` of each
+/// other and `target_offset_s`, with strong correlation confidence (rejecting
+/// isolated 1–2 window noise spikes).
+fn check_extended_cut_plateau(
+    kept: &[AnchorPoint],
+    idx: usize,
+    target_offset_s: f32,
+    min_confidence: f32,
+) -> Option<usize> {
+    if idx >= kept.len() {
+        return None;
+    }
+    // Because `smoothed` is 5-wide median-filtered, the first raw anchor matching
+    // `target_offset_s` is at `idx` (or at most `idx + 1` if `idx` is transitional).
+    let start = if (kept[idx].offset_s - target_offset_s).abs() <= EXTENDED_PLATEAU_TOL_S {
+        idx
+    } else if idx + 1 < kept.len()
+        && (kept[idx + 1].offset_s - target_offset_s).abs() <= EXTENDED_PLATEAU_TOL_S
+    {
+        idx + 1
+    } else {
+        return None;
+    };
+
+    let mut run_count = 0usize;
+    let mut min_off = f32::INFINITY;
+    let mut max_off = f32::NEG_INFINITY;
+    let mut conf_sum = 0.0_f64;
+
+    for a in &kept[start..] {
+        if (a.offset_s - target_offset_s).abs() > EXTENDED_PLATEAU_TOL_S {
+            break;
+        }
+        let next_min = min_off.min(a.offset_s);
+        let next_max = max_off.max(a.offset_s);
+        if next_max - next_min > EXTENDED_PLATEAU_TOL_S {
+            break;
+        }
+        min_off = next_min;
+        max_off = next_max;
+        conf_sum += f64::from(a.confidence);
+        run_count += 1;
+    }
+
+    if run_count < EXTENDED_PLATEAU_MIN_WINDOWS {
+        return None;
+    }
+    let mean_conf = (conf_sum / run_count as f64) as f32;
+    let req_conf = if run_count >= 4 {
+        min_confidence
+    } else {
+        min_confidence.max(7.5)
+    };
+    if mean_conf < req_conf {
+        return None;
+    }
+    Some(run_count)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4127,6 +4419,511 @@ fn block_abs_corr_and_energy(
 /// in 0.25s blocks on the in-RAM anchor PCM. Maximizes cumulative normalized similarity
 /// `sum_{k < split} sim_A[k] + sum_{k >= split} sim_B[k]` where `sim` combines phase-invariant
 /// `|corr|` and RMS envelope level tracking.
+#[derive(Debug, Clone, Copy)]
+struct DualEdgeSeamResult {
+    t_in_s: f32,
+    t_out_s: f32,
+    score: f32,
+    corr_pre: f32,
+    corr_post: f32,
+    corr_in_left: f32,
+    corr_in_right: f32,
+    in_master_silence: bool,
+}
+
+const DUAL_EDGE_OUTER_W_S: f32 = 2.0;
+const DUAL_EDGE_NEAR_W_S: f32 = 0.50;
+const DUAL_EDGE_INNER_MAX_W_S: f32 = 1.0;
+const DUAL_EDGE_COARSE_BIN_S: f32 = 0.010;
+const DUAL_EDGE_FINE_STEP_S: f32 = 0.005;
+const DUAL_EDGE_FINE_RADIUS_S: f32 = 0.150;
+
+/// Compute normalized Pearson correlation between two equal-length positive envelopes.
+fn env_pearson(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    if n < 4 {
+        return 0.0;
+    }
+    let mut ma = 0.0_f64;
+    let mut mb = 0.0_f64;
+    for i in 0..n {
+        ma += f64::from(a[i]);
+        mb += f64::from(b[i]);
+    }
+    ma /= n as f64;
+    mb /= n as f64;
+    let mut num = 0.0_f64;
+    let mut da = 0.0_f64;
+    let mut db = 0.0_f64;
+    for i in 0..n {
+        let xa = f64::from(a[i]) - ma;
+        let xb = f64::from(b[i]) - mb;
+        num += xa * xb;
+        da += xa * xa;
+        db += xb * xb;
+    }
+    let denom = (da * db).sqrt();
+    if denom < 1e-12 {
+        0.0
+    } else {
+        (num / denom).clamp(-1.0, 1.0) as f32
+    }
+}
+
+/// Dual-Edge Seam Lock for an extended scene `[t_in, t_in + L]` missing in Donor
+/// (`L = off_a - off_b > 1.0`): sweeps `t_in` across `[t_in_lo, t_in_hi]` using
+/// O(N) prefix-sum correlation at 10 ms cadence followed by sample-exact 5 ms
+/// micro-refinement maximizing:
+///   `corr_pre(t_in - 2s .. t_in) + corr_post(t_out .. t_out + 2s)`
+///   `+ 0.45 * (corr_near_pre + corr_near_post)`
+///   `- 0.60 * (corr_in_left + corr_in_right)`
+/// Supports both `donor_scale_ratio == 1.0` and drifted (`!= 1.0`) anchor buffers.
+#[allow(clippy::too_many_arguments)]
+fn dual_edge_seam_lock(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    t_in_lo_req: f32,
+    t_in_hi_req: f32,
+    off_a: f32,
+    off_b: f32,
+    donor_scale_ratio: f64,
+    quiet_floor_db: f32,
+    speech_db: f32,
+    master_silences: &[crate::audio::vad::SilenceInterval],
+) -> Option<DualEdgeSeamResult> {
+    let l_s = off_a - off_b;
+    if sample_rate == 0 || master.is_empty() || donor.len() < 2 || l_s <= 1.0 {
+        return None;
+    }
+    let sr_f64 = f64::from(sample_rate);
+    let sr = sample_rate as f32;
+    let master_dur_s = master.len() as f32 / sr;
+    let donor_dur_scaled_s = ((donor.len() as f64 / sr_f64) * donor_scale_ratio) as f32;
+
+    let edge_w_s = DUAL_EDGE_OUTER_W_S;
+    let near_w_s = DUAL_EDGE_NEAR_W_S;
+    let inner_w_s = DUAL_EDGE_INNER_MAX_W_S.min(l_s * 0.35).max(0.25);
+
+    // Enforce full in-bounds coverage for both outer 2 s windows on Master AND Donor:
+    //   master[t_in - edge_w .. t_in + L + edge_w]
+    //   donor_scaled[t_donor - edge_w .. t_donor + edge_w], where t_donor = t_in + off_a.
+    let valid_lo = edge_w_s.max(edge_w_s - off_a);
+    let valid_hi = (master_dur_s - l_s - edge_w_s).min(donor_dur_scaled_s - edge_w_s - off_a);
+    let t_in_lo = t_in_lo_req.max(valid_lo);
+    let t_in_hi = t_in_hi_req.min(valid_hi);
+    if t_in_hi <= t_in_lo + 0.05 {
+        return None;
+    }
+
+    let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
+    let inv_ratio = 1.0 / donor_scale_ratio;
+    let quiet_msq = 10.0_f64.powf(f64::from(quiet_floor_db) / 10.0);
+
+    // Quick micro-lag polish (±3 samples) on outer matching regions so minor fractional
+    // lag jitter never depresses signed waveform correlation.
+    let step_coarse = (sample_rate / 8_000).max(1) as usize;
+    let edge_samps = (edge_w_s * sr).round() as usize;
+    let polish_lag_multi = |probes: &[f32], base_off: f32| -> (i64, f32) {
+        let mut best_dlag = 0i64;
+        let mut best_r = 0.0_f32;
+        for &probe_m_s in probes {
+            if probe_m_s < 0.0 {
+                continue;
+            }
+            let m0 = (probe_m_s * sr).round() as usize;
+            if m0 + edge_samps > master.len() {
+                continue;
+            }
+            // Evaluate `dlag = 0` first so exact lag always wins ties against
+            // `corr_at_lag_with_energy`'s internal ±2 sample micro-lag check.
+            let (r0, msq0) = corr_at_lag_with_energy(
+                master,
+                donor,
+                m0,
+                base_off,
+                sample_rate,
+                is_scaled,
+                donor_scale_ratio,
+                edge_samps,
+                step_coarse,
+            );
+            if msq0 >= quiet_msq && r0.is_finite() && r0.abs() > best_r {
+                best_r = r0.abs();
+                best_dlag = 0;
+            }
+            if best_r >= 0.50 {
+                continue;
+            }
+            for dlag in [-1_i64, 1, -2, 2, -3, 3] {
+                let off_adj = base_off + (dlag as f64 / sr_f64) as f32;
+                let (r, msq) = corr_at_lag_with_energy(
+                    master,
+                    donor,
+                    m0,
+                    off_adj,
+                    sample_rate,
+                    is_scaled,
+                    donor_scale_ratio,
+                    edge_samps,
+                    step_coarse,
+                );
+                if msq >= quiet_msq && r.is_finite() && r.abs() > best_r + 0.02 {
+                    best_r = r.abs();
+                    best_dlag = dlag;
+                }
+            }
+        }
+        (best_dlag, best_r)
+    };
+    let probes_a = [
+        (t_in_lo - edge_w_s).max(0.0),
+        (t_in_lo - 2.0 * edge_w_s).max(0.0),
+        (t_in_lo + 0.25 * (t_in_hi - t_in_lo) - edge_w_s).max(0.0),
+    ];
+    let probes_b = [
+        (t_in_hi + l_s).min((master_dur_s - edge_w_s).max(0.0)),
+        (t_in_hi + l_s + edge_w_s).min((master_dur_s - edge_w_s).max(0.0)),
+        (t_in_lo + 0.75 * (t_in_hi - t_in_lo) + l_s).min((master_dur_s - edge_w_s).max(0.0)),
+    ];
+    let (dlag_a, probe_ra) = polish_lag_multi(&probes_a, off_a);
+    let (dlag_b, probe_rb) = polish_lag_multi(&probes_b, off_b);
+    let off_a_eff = off_a + (dlag_a as f64 / sr_f64) as f32;
+    let off_b_eff = off_b + (dlag_b as f64 / sr_f64) as f32;
+
+    // Stage 1: Single O(N) prefix-sum pass at 10 ms bin resolution over
+    // `[t_in_lo - edge_w_s .. t_in_hi + L + edge_w_s]`.
+    let bin_samps = (DUAL_EDGE_COARSE_BIN_S * sr).round().max(16.0) as usize;
+    let bin_s = bin_samps as f32 / sr;
+    let region_lo_s = (t_in_lo - edge_w_s).max(0.0);
+    let region_hi_s = (t_in_hi + l_s + edge_w_s).min(master_dur_s);
+    let region_lo_samp = (region_lo_s * sr).floor().max(0.0) as usize;
+    let region_hi_samp = ((region_hi_s * sr).ceil() as usize).min(master.len());
+    let nb = region_hi_samp.saturating_sub(region_lo_samp) / bin_samps;
+    let edge_bins = (edge_w_s / bin_s).round().max(4.0) as usize;
+    let near_bins = (near_w_s / bin_s).round().max(2.0) as usize;
+    let inner_bins = (inner_w_s / bin_s).round().max(2.0) as usize;
+    let l_bins = (l_s / bin_s).round().max(1.0) as usize;
+    if nb <= 2 * edge_bins + l_bins + 2 {
+        return None;
+    }
+
+    let mut p_aa = vec![0.0_f64; nb + 1];
+    let mut p_ba = vec![0.0_f64; nb + 1];
+    let mut p_aba = vec![0.0_f64; nb + 1];
+    let mut p_bb = vec![0.0_f64; nb + 1];
+    let mut p_abb = vec![0.0_f64; nb + 1];
+    let mut m_env = vec![0.0_f32; nb];
+    let mut da_env = vec![0.0_f32; nb];
+    let mut db_env = vec![0.0_f32; nb];
+
+    let off_a_samps_f = f64::from(off_a_eff) * sr_f64;
+    let off_b_samps_f = f64::from(off_b_eff) * sr_f64;
+    let lag_a_i = off_a_samps_f.round() as i64;
+    let lag_b_i = off_b_samps_f.round() as i64;
+    let pts_per_bin = (bin_samps + step_coarse - 1) / step_coarse;
+    let inv_pts = 1.0 / pts_per_bin.max(1) as f64;
+    let donor_len_i = donor.len() as i64;
+
+    for k in 0..nb {
+        let s0 = region_lo_samp + k * bin_samps;
+        let mut aa = 0.0_f64;
+        let mut ba = 0.0_f64;
+        let mut aba = 0.0_f64;
+        let mut bb = 0.0_f64;
+        let mut abb = 0.0_f64;
+        let mut j = 0usize;
+        if is_scaled {
+            while j < bin_samps {
+                let m_idx = s0 + j;
+                let a = f64::from(master[m_idx]);
+                aa += a * a;
+                let da_pos = (m_idx as f64 + off_a_samps_f) * inv_ratio;
+                if da_pos >= 0.0 {
+                    let di = da_pos.floor() as usize;
+                    if di + 1 < donor.len() {
+                        let frac = da_pos - di as f64;
+                        let v = f64::from(donor[di]) * (1.0 - frac) + f64::from(donor[di + 1]) * frac;
+                        ba += v * v;
+                        aba += a * v;
+                    }
+                }
+                let db_pos = (m_idx as f64 + off_b_samps_f) * inv_ratio;
+                if db_pos >= 0.0 {
+                    let di = db_pos.floor() as usize;
+                    if di + 1 < donor.len() {
+                        let frac = db_pos - di as f64;
+                        let v = f64::from(donor[di]) * (1.0 - frac) + f64::from(donor[di + 1]) * frac;
+                        bb += v * v;
+                        abb += a * v;
+                    }
+                }
+                j += step_coarse;
+            }
+        } else {
+            while j < bin_samps {
+                let m_idx = s0 + j;
+                let a = f64::from(master[m_idx]);
+                aa += a * a;
+                let da_i = m_idx as i64 + lag_a_i;
+                if da_i >= 0 && da_i < donor_len_i {
+                    let v = f64::from(donor[da_i as usize]);
+                    ba += v * v;
+                    aba += a * v;
+                }
+                let db_i = m_idx as i64 + lag_b_i;
+                if db_i >= 0 && db_i < donor_len_i {
+                    let v = f64::from(donor[db_i as usize]);
+                    bb += v * v;
+                    abb += a * v;
+                }
+                j += step_coarse;
+            }
+        }
+        p_aa[k + 1] = p_aa[k] + aa;
+        p_ba[k + 1] = p_ba[k] + ba;
+        p_aba[k + 1] = p_aba[k] + aba;
+        p_bb[k + 1] = p_bb[k] + bb;
+        p_abb[k + 1] = p_abb[k] + abb;
+        m_env[k] = (aa * inv_pts).sqrt() as f32;
+        da_env[k] = (ba * inv_pts).sqrt() as f32;
+        db_env[k] = (bb * inv_pts).sqrt() as f32;
+    }
+
+    // Decide whether phase-sensitive waveform correlation is healthy on BOTH sides,
+    // or whether lossy-codec phase dispersion / sub-ms lag jitter requires falling
+    // back to 10 ms RMS envelope correlation (phase-invariant, ~10..20 ms lock).
+    let use_env_mode = {
+        let wave_ok = probe_ra >= 0.22 && probe_rb >= 0.22;
+        if wave_ok {
+            false
+        } else {
+            let ea = env_pearson(&m_env[..edge_bins.min(nb)], &da_env[..edge_bins.min(nb)]);
+            let eb_lo = nb.saturating_sub(edge_bins);
+            let eb = env_pearson(&m_env[eb_lo..nb], &db_env[eb_lo..nb]);
+            ea.max(eb) >= 0.45
+        }
+    };
+
+    let wave_corr_range = |k0: usize, k1: usize, use_a: bool| -> f32 {
+        if k1 <= k0 || k1 > nb {
+            return 0.0;
+        }
+        let saa = p_aa[k1] - p_aa[k0];
+        let total_pts = ((k1 - k0) * pts_per_bin).max(1) as f64;
+        if saa / total_pts < quiet_msq {
+            return 0.0;
+        }
+        let (sbb, sab) = if use_a {
+            (p_ba[k1] - p_ba[k0], p_aba[k1] - p_aba[k0])
+        } else {
+            (p_bb[k1] - p_bb[k0], p_abb[k1] - p_abb[k0])
+        };
+        let denom = (saa * sbb).sqrt();
+        if denom < 1e-12 {
+            0.0
+        } else {
+            (sab / denom).abs().min(1.0) as f32
+        }
+    };
+
+    let corr_range = |k0: usize, k1: usize, use_a: bool| -> f32 {
+        if use_env_mode {
+            if k1 <= k0 || k1 > nb {
+                return 0.0;
+            }
+            let saa = p_aa[k1] - p_aa[k0];
+            let total_pts = ((k1 - k0) * pts_per_bin).max(1) as f64;
+            if saa / total_pts < quiet_msq {
+                return 0.0;
+            }
+            let target = if use_a { &da_env[k0..k1] } else { &db_env[k0..k1] };
+            env_pearson(&m_env[k0..k1], target).max(0.0)
+        } else {
+            wave_corr_range(k0, k1, use_a)
+        }
+    };
+
+    let k_lo = (((t_in_lo - region_lo_s) / bin_s).ceil().max(edge_bins as f32)) as usize;
+    let k_hi = (((t_in_hi - region_lo_s) / bin_s)
+        .floor()
+        .min((nb.saturating_sub(l_bins + edge_bins)) as f32)) as usize;
+    if k_hi < k_lo {
+        return None;
+    }
+
+    // Sweep every 10 ms bin in O(1), keeping the top 2 distinct local peaks (>= 1.0 s apart).
+    let mut best1: Option<(f32, usize)> = None;
+    let mut best2: Option<(f32, usize)> = None;
+    let sep_bins = (1.0 / bin_s).round() as usize;
+
+    for k in k_lo..=k_hi {
+        let k_out = k + l_bins;
+        let c_pre = corr_range(k - edge_bins, k, true);
+        let c_post = corr_range(k_out, k_out + edge_bins, false);
+        if c_pre < 0.15 || c_post < 0.15 {
+            continue;
+        }
+        let c_near_pre = corr_range(k - near_bins, k, true);
+        let c_near_post = corr_range(k_out, k_out + near_bins, false);
+        let c_in_l = corr_range(k, (k + inner_bins).min(k_out), true);
+        let c_in_r = corr_range(k_out.saturating_sub(inner_bins).max(k), k_out, false);
+        let score = (c_pre + c_post) + 0.45 * (c_near_pre + c_near_post) - 0.60 * (c_in_l + c_in_r);
+
+        if best1.map_or(true, |(s, _)| score > s) {
+            if let Some(prev) = best1 {
+                if k.abs_diff(prev.1) >= sep_bins && best2.map_or(true, |(s2, _)| prev.0 > s2) {
+                    best2 = Some(prev);
+                }
+            }
+            best1 = Some((score, k));
+        } else if let Some((_, k1)) = best1 {
+            if k.abs_diff(k1) >= sep_bins && best2.map_or(true, |(s2, _)| score > s2) {
+                best2 = Some((score, k));
+            }
+        }
+    }
+
+    let first_peak = best1?;
+
+    // Stage 2: Fine 5 ms refinement around top Stage-1 peak(s).
+    let mut best_fine: Option<DualEdgeSeamResult> = None;
+    let near_samps = (near_w_s * sr).round().max(16.0) as usize;
+    let inner_samps = (inner_w_s * sr).round().max(16.0) as usize;
+
+    let eval_fine = |t_in_s: f32| -> Option<DualEdgeSeamResult> {
+        let t_out_s = t_in_s + l_s;
+        if use_env_mode {
+            let k = ((t_in_s - region_lo_s) / bin_s).round() as usize;
+            let k_out = ((t_out_s - region_lo_s) / bin_s).round() as usize;
+            if k < edge_bins || k_out + edge_bins > nb || k_out <= k {
+                return None;
+            }
+            let c_pre = corr_range(k - edge_bins, k, true);
+            let c_post = corr_range(k_out, k_out + edge_bins, false);
+            let c_near_pre = corr_range(k - near_bins, k, true);
+            let c_near_post = corr_range(k_out, k_out + near_bins, false);
+            let c_in_l = corr_range(k, (k + inner_bins).min(k_out), true);
+            let c_in_r = corr_range(k_out.saturating_sub(inner_bins).max(k), k_out, false);
+            let score =
+                (c_pre + c_post) + 0.45 * (c_near_pre + c_near_post) - 0.60 * (c_in_l + c_in_r);
+            return Some(DualEdgeSeamResult {
+                t_in_s,
+                t_out_s,
+                score,
+                corr_pre: c_pre,
+                corr_post: c_post,
+                corr_in_left: c_in_l,
+                corr_in_right: c_in_r,
+                in_master_silence: false,
+            });
+        }
+
+        let m_in = (t_in_s * sr).round() as usize;
+        let m_out = (t_out_s * sr).round() as usize;
+        if m_in < edge_samps || m_out + edge_samps > master.len() || m_out <= m_in {
+            return None;
+        }
+        let eval_win = |start: usize, win: usize, off: f32| -> f32 {
+            let (r, msq) = corr_at_lag_with_energy(
+                master,
+                donor,
+                start,
+                off,
+                sample_rate,
+                is_scaled,
+                donor_scale_ratio,
+                win,
+                step_coarse,
+            );
+            if msq < quiet_msq || !r.is_finite() {
+                0.0
+            } else {
+                r.abs().min(1.0)
+            }
+        };
+        let c_pre = eval_win(m_in - edge_samps, edge_samps, off_a_eff);
+        let c_post = eval_win(m_out, edge_samps, off_b_eff);
+        let c_near_pre = eval_win(m_in - near_samps, near_samps, off_a_eff);
+        let c_near_post = eval_win(m_out, near_samps, off_b_eff);
+        let eff_in = inner_samps.min(m_out - m_in);
+        let c_in_l = eval_win(m_in, eff_in, off_a_eff);
+        let c_in_r = eval_win(m_out - eff_in, eff_in, off_b_eff);
+        let score = (c_pre + c_post) + 0.45 * (c_near_pre + c_near_post) - 0.60 * (c_in_l + c_in_r);
+        Some(DualEdgeSeamResult {
+            t_in_s,
+            t_out_s,
+            score,
+            corr_pre: c_pre,
+            corr_post: c_post,
+            corr_in_left: c_in_l,
+            corr_in_right: c_in_r,
+            in_master_silence: false,
+        })
+    };
+
+    let peaks: Vec<usize> = match best2 {
+        Some((_, k2)) => vec![first_peak.1, k2],
+        None => vec![first_peak.1],
+    };
+    for peak_k in peaks {
+        let center_s = region_lo_s + peak_k as f32 * bin_s;
+        if use_env_mode {
+            if let Some(res) = eval_fine(center_s.clamp(t_in_lo, t_in_hi)) {
+                if best_fine.map_or(true, |b| res.score > b.score) {
+                    best_fine = Some(res);
+                }
+            }
+        } else {
+            let f_lo = (center_s - DUAL_EDGE_FINE_RADIUS_S).max(t_in_lo);
+            let f_hi = (center_s + DUAL_EDGE_FINE_RADIUS_S).min(t_in_hi);
+            let steps = ((f_hi - f_lo) / DUAL_EDGE_FINE_STEP_S).round().max(1.0) as usize;
+            for s in 0..=steps {
+                let t = (f_lo + s as f32 * DUAL_EDGE_FINE_STEP_S).min(f_hi);
+                if let Some(res) = eval_fine(t) {
+                    if best_fine.map_or(true, |b| res.score > b.score) {
+                        best_fine = Some(res);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut chosen = best_fine?;
+
+    // Acceptance gate: both outer edges must genuinely correlate AND both internal
+    // edges must diverge (rejecting repetitive end-credits music loops where one
+    // internal edge still matches with high correlation).
+    if chosen.corr_pre < 0.25 || chosen.corr_post < 0.25 || chosen.score < 0.55 {
+        return None;
+    }
+    let left_diverges = chosen.corr_in_left < chosen.corr_pre - 0.08 && chosen.corr_in_left < 0.65;
+    let right_diverges = chosen.corr_in_right < chosen.corr_post - 0.08 && chosen.corr_in_right < 0.65;
+    if !(left_diverges && right_diverges) {
+        return None;
+    }
+
+    // Check whether `[t_in, t_out]` sits cleanly inside an act-break master silence
+    // with zero active speech (`>= speech_db`) across the edges.
+    let speech_msq = 10.0_f64.powf(f64::from(speech_db) / 10.0);
+    let edge_has_speech = |t_s: f32| -> bool {
+        let lo = ((t_s - 0.25).max(0.0) * sr).round() as usize;
+        let hi = (((t_s + 0.25) * sr).round() as usize).min(master.len());
+        if hi <= lo {
+            return false;
+        }
+        let sum_sq: f64 = master[lo..hi].iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        sum_sq / (hi - lo) as f64 >= speech_msq
+    };
+    let covered_by_silence = master_silences.iter().any(|iv| {
+        iv.start_s <= chosen.t_in_s + 0.25 && iv.end_s >= chosen.t_out_s - 0.25
+    });
+    chosen.in_master_silence =
+        covered_by_silence && !edge_has_speech(chosen.t_in_s) && !edge_has_speech(chosen.t_out_s);
+
+    Some(chosen)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn regime_change_sweep(
     master: &[f32],
@@ -6543,6 +7340,325 @@ mod tests {
         assert!(
             crate::report::format_suppressed_jumps_summary_line(&rows)
                 .contains("try --max-segment-jump-s 28")
+        );
+    }
+
+    /// Section 5 Test 4 — Extended Plateau Rescue:
+    /// With `fill_extended_scenes = true` (`allow_extended_scenes = true`) and
+    /// `max_segment_jump_s = 15.0`:
+    /// 1. A coherent 32 s extended scene jump (`delta_s = -32.0 s`) supported by 4+
+    ///    aligned windows agreeing within `<= 0.25 s` creates a new segment instead
+    ///    of being suppressed and records `accepted_extended_jumps`.
+    /// 2. Isolated 1–2 window noise spikes (`-32.0 s`) remain rejected.
+    /// 3. With `allow_extended_scenes = false` (default), the same `-32.0 s` jump
+    ///    stays suppressed under `max_segment_jump_s = 15.0`.
+    /// 4. End-to-end `correlate_sliding_with_options(..., allow_extended_scenes = true)`
+    ///    recovers a 32 s extended cut even when `max_drift_s = 15.0`.
+    #[test]
+    fn extended_plateau_rescue_accepts_32s_coherent_scene_and_rejects_short_spikes() {
+        let mut anchors = Vec::new();
+        // Segment 0: 10 windows at offset 0.0 s (t = 0..100 s).
+        for k in 0..10 {
+            anchors.push(AnchorPoint {
+                master_time_s: k as f32 * 10.0,
+                offset_s: 0.0,
+                confidence: 25.0,
+                window_s: 10.0,
+            });
+        }
+        // Isolated 2-window spike at -32.0 s (t = 100..120 s), returning to 0.0 s.
+        anchors.push(AnchorPoint {
+            master_time_s: 100.0,
+            offset_s: -32.0,
+            confidence: 20.0,
+            window_s: 10.0,
+        });
+        anchors.push(AnchorPoint {
+            master_time_s: 110.0,
+            offset_s: -32.0,
+            confidence: 20.0,
+            window_s: 10.0,
+        });
+        for k in 12..18 {
+            anchors.push(AnchorPoint {
+                master_time_s: k as f32 * 10.0,
+                offset_s: 0.0,
+                confidence: 25.0,
+                window_s: 10.0,
+            });
+        }
+        // Real 32 s extended scene jump followed by 5 coherent windows at -32.0 s (<= 0.25 s spread).
+        for (idx, off) in [-32.00_f32, -32.04, -31.97, -32.02, -32.01].iter().enumerate() {
+            anchors.push(AnchorPoint {
+                master_time_s: 215.0 + idx as f32 * 10.0,
+                offset_s: *off,
+                confidence: 22.0,
+                window_s: 10.0,
+            });
+        }
+        let silent = vec![false; anchors.len()];
+
+        // 1. Default (`allow_extended_scenes = false`): `-32 s` exceeds `max_jump_s = 15 s` -> suppressed!
+        let map_default = OffsetMap::build_with_options(
+            &anchors,
+            &silent,
+            25.0,
+            280.0,
+            10.0,
+            6.0,
+            15.0,
+            false,
+        )
+        .expect("default build ok");
+        assert_eq!(
+            map_default.segments.len(),
+            1,
+            "without --fill-extended-scenes, -32s jump above 15s limit must stay suppressed"
+        );
+        assert!(map_default.accepted_extended_jumps().is_empty());
+
+        // 2. Opt-in (`allow_extended_scenes = true`): rescues the 5-window `-32 s` plateau
+        //    while STILL rejecting the isolated 2-window spike at t = 100..110 s!
+        let map_ext = OffsetMap::build_with_options(
+            &anchors,
+            &silent,
+            25.0,
+            280.0,
+            10.0,
+            6.0,
+            15.0,
+            true,
+        )
+        .expect("extended build ok");
+        assert_eq!(
+            map_ext.segments.len(),
+            2,
+            "expected exactly 2 segments (isolated 2-win spike ignored, 5-win -32s plateau accepted), got {:?}",
+            map_ext.segments
+        );
+        assert!((map_ext.segments[0].donor_offset_s - 0.0).abs() < 0.05);
+        assert!((map_ext.segments[1].donor_offset_s - (-32.0)).abs() < 0.10);
+        assert_eq!(map_ext.accepted_extended_jumps().len(), 1);
+        assert!((map_ext.accepted_extended_jumps()[0].delta_s - (-32.0)).abs() < 0.10);
+        assert!(map_ext.accepted_extended_jumps()[0].window_count >= 4);
+
+        // 3. Isolated 2-window spike at the very end of the file must STILL be rejected!
+        let mut tail_spike = Vec::new();
+        for k in 0..8 {
+            tail_spike.push(AnchorPoint {
+                master_time_s: k as f32 * 10.0,
+                offset_s: 0.0,
+                confidence: 25.0,
+                window_s: 10.0,
+            });
+        }
+        for k in 8..10 {
+            tail_spike.push(AnchorPoint {
+                master_time_s: k as f32 * 10.0,
+                offset_s: -32.0,
+                confidence: 20.0,
+                window_s: 10.0,
+            });
+        }
+        let map_tail_spike = OffsetMap::build_with_options(
+            &tail_spike,
+            &vec![false; tail_spike.len()],
+            25.0,
+            120.0,
+            10.0,
+            6.0,
+            15.0,
+            true,
+        )
+        .expect("tail spike build ok");
+        assert_eq!(
+            map_tail_spike.segments.len(),
+            1,
+            "isolated 2-window tail spike must be rejected even with --fill-extended-scenes"
+        );
+
+        // 4. End-to-end sliding correlation + OffsetMap with a real 32 s extended scene
+        //    under `max_drift_s = 15.0` and `max_segment_jump_s = 15.0`.
+        let sr = 8_000u32;
+        let seg_a_s = 40usize;
+        let ext_s = 32usize;
+        let seg_b_s = 45usize;
+        let mut rng_state = 0x5EED_CAFE_1234_5678_u64;
+        let mut next_sample = || -> f32 {
+            rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((rng_state >> 32) as i32) as f32 / (i32::MAX as f32)) * 0.25
+        };
+        let seg_a: Vec<f32> = (0..seg_a_s * sr as usize).map(|_| next_sample()).collect();
+        let ext_scene: Vec<f32> = (0..ext_s * sr as usize).map(|_| next_sample()).collect();
+        let seg_b: Vec<f32> = (0..seg_b_s * sr as usize).map(|_| next_sample()).collect();
+
+        let mut master = Vec::with_capacity(seg_a.len() + ext_scene.len() + seg_b.len());
+        master.extend_from_slice(&seg_a);
+        master.extend_from_slice(&ext_scene);
+        master.extend_from_slice(&seg_b);
+
+        let mut donor = Vec::with_capacity(seg_a.len() + seg_b.len());
+        donor.extend_from_slice(&seg_a);
+        donor.extend_from_slice(&seg_b);
+
+        let (raw, flags) = crate::correlation::correlate_sliding_with_options(
+            &master,
+            &donor,
+            sr,
+            8.0,
+            4.0,
+            15.0,
+            true,
+            &|_| {},
+        );
+        let e2e_map = OffsetMap::build_with_options(
+            &raw,
+            &flags,
+            25.0,
+            master.len() as f32 / sr as f32,
+            8.0,
+            6.0,
+            15.0,
+            true,
+        )
+        .expect("e2e extended map ok");
+        assert_eq!(
+            e2e_map.segments.len(),
+            2,
+            "sliding correlation + plateau rescue must recover 32 s extended cut under max_drift_s=15s, got {:?}",
+            e2e_map.segments
+        );
+        assert!((e2e_map.segments[0].donor_offset_s - 0.0).abs() < 0.05);
+        assert!((e2e_map.segments[1].donor_offset_s - (-32.0)).abs() < 0.05);
+    }
+
+    /// Verify Dual-Edge Seam Lock pins `[t_in, t_in + L]` to `< 25 ms` on BOTH
+    /// `fps_ratio == 1.0` AND drifted `fps_ratio = 25.0 / 23.976` (PAL vs NTSC).
+    #[test]
+    fn dual_edge_seam_lock_tracks_12s_extended_scene_on_identity_and_drifted_fps() {
+        let sr = 8_000u32;
+        let t_in_true = 30.0_f32;
+        let extra_len = 12.0_f32;
+        let t_out_true = t_in_true + extra_len;
+        let master_dur_s = 72.0_f32;
+
+        let mut rng = 0x1122_3344_5566_7788_u64;
+        let mut next_u = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((rng >> 32) as i32) as f32 / (i32::MAX as f32)) * 0.20
+        };
+        let n_a = (t_in_true * sr as f32) as usize;
+        let n_ext = (extra_len * sr as f32) as usize;
+        let n_b = ((master_dur_s - t_out_true) * sr as f32) as usize;
+
+        let seg_a: Vec<f32> = (0..n_a).map(|_| next_u()).collect();
+        let seg_ext: Vec<f32> = (0..n_ext).map(|_| next_u()).collect();
+        let seg_b: Vec<f32> = (0..n_b).map(|_| next_u()).collect();
+
+        let mut master = Vec::with_capacity(n_a + n_ext + n_b);
+        master.extend_from_slice(&seg_a);
+        master.extend_from_slice(&seg_ext);
+        master.extend_from_slice(&seg_b);
+
+        let mut donor_1x = Vec::with_capacity(n_a + n_b);
+        donor_1x.extend_from_slice(&seg_a);
+        donor_1x.extend_from_slice(&seg_b);
+
+        // 1. Identity FPS ratio (1.0), intentionally coarse initial boundary 6 s late.
+        let mut map_1x = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: t_in_true + extra_len * 0.5 + 5.5,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: t_in_true + extra_len * 0.5 + 5.5,
+                    master_end_s: master_dur_s,
+                    donor_offset_s: -extra_len,
+                },
+            ],
+            master_duration_s: master_dur_s,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: master_dur_s,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics::default(),
+        };
+        map_1x.refine_transitions_with_options(
+            &master,
+            &donor_1x,
+            sr,
+            5.0,
+            1.0,
+            -35.0,
+            -34.0,
+            &[],
+            true,
+        );
+        let (in_1x, out_1x) = map_1x
+            .dual_edge_seam(0)
+            .expect("1x Dual-Edge Seam Lock must succeed");
+        assert!(
+            (in_1x - t_in_true).abs() < 0.025 && (out_1x - t_out_true).abs() < 0.025,
+            "1x Dual-Edge seam expected ({t_in_true:.3}, {t_out_true:.3}), got ({in_1x:.3}, {out_1x:.3})"
+        );
+
+        // 2. Drifted FPS ratio (Master 23.976 vs Donor 25.000 -> donor_scale_ratio = 25 / 23.976).
+        let ratio = 25.0_f64 / (24_000.0 / 1001.0);
+        let raw_donor_len = ((donor_1x.len() as f64) / ratio).floor() as usize;
+        let mut donor_drifted = Vec::with_capacity(raw_donor_len);
+        for i in 0..raw_donor_len {
+            let pos = i as f64 * ratio;
+            let idx = (pos.floor() as usize).min(donor_1x.len() - 2);
+            let frac = (pos - idx as f64) as f32;
+            donor_drifted.push(donor_1x[idx] * (1.0 - frac) + donor_1x[idx + 1] * frac);
+        }
+        let mut map_drift = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: t_in_true + extra_len * 0.5 - 4.0,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: t_in_true + extra_len * 0.5 - 4.0,
+                    master_end_s: master_dur_s,
+                    donor_offset_s: -extra_len,
+                },
+            ],
+            master_duration_s: master_dur_s,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: master_dur_s,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics::default(),
+        };
+        map_drift.refine_transitions_with_options(
+            &master,
+            &donor_drifted,
+            sr,
+            5.0,
+            ratio,
+            -35.0,
+            -34.0,
+            &[],
+            true,
+        );
+        let (in_d, out_d) = map_drift
+            .dual_edge_seam(0)
+            .expect("drifted Dual-Edge Seam Lock must succeed");
+        assert!(
+            (in_d - t_in_true).abs() < 0.030 && (out_d - t_out_true).abs() < 0.030,
+            "drifted Dual-Edge seam expected ({t_in_true:.3}, {t_out_true:.3}), got ({in_d:.3}, {out_d:.3})"
         );
     }
 }

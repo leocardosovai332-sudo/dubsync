@@ -3298,7 +3298,16 @@ pub const MASTER_RECAP_PIPE_BUF_BYTES: usize = PCM_PIPE_BUF_BYTES;
 /// Build the FFmpeg argument vector to stream an exact `[start_s, start_s + duration_s]`
 /// window of `master_anchor_track` as interleaved `s16le` matching the target dub's
 /// sample rate and channel count, with clipping-safe channel rematrixing (`rematrix_maxval=1.0`).
-pub(crate) fn build_master_recap_pipe_args(
+/// Balanced ITU-R BS.775 dialogue-preserving downmix filter used when
+/// streaming a surround Master (`>= 6` channels, e.g. 5.1 / 5.1(side) / 7.1)
+/// into a stereo (`2.0`) dubbed track. Preserves Center dialogue at exact ITU
+/// `0.707` weight into both L and R while attenuating surrounds (`0.35`) and
+/// dropping LFE rumble, with zero lookahead latency.
+pub(crate) const MASTER_51_TO_20_DOWNMIX_FILTER: &str =
+    "pan=stereo|FL=0.707*FL+0.707*FC+0.35*BL+0.35*SL|FR=0.707*FR+0.707*FC+0.35*BR+0.35*SR";
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_master_recap_pipe_args_with_layout(
     master_file: &Path,
     master_anchor_track: u32,
     start_s: f64,
@@ -3306,6 +3315,7 @@ pub(crate) fn build_master_recap_pipe_args(
     sample_rate: u32,
     channels: u16,
     threads: Option<u32>,
+    master_channels: Option<u32>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::with_capacity(28);
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
@@ -3353,8 +3363,13 @@ pub(crate) fn build_master_recap_pipe_args(
     let padded_dur_s = (duration_s + 0.05).max(0.05);
     push(&mut args, "-t");
     push(&mut args, &format!("{padded_dur_s:.6}"));
+    let af = if channels == 2 && master_channels.is_some_and(|mc| mc >= 6) {
+        MASTER_51_TO_20_DOWNMIX_FILTER
+    } else {
+        "aresample=rematrix_maxval=1.0"
+    };
     push(&mut args, "-af");
-    push(&mut args, "aresample=rematrix_maxval=1.0");
+    push(&mut args, af);
     push(&mut args, "-ac");
     push(&mut args, &channels.to_string());
     push(&mut args, "-ar");
@@ -3404,14 +3419,7 @@ impl MasterRecapPipe {
         channels: u16,
         threads: Option<u32>,
     ) -> Result<Self> {
-        let ch = channels as usize;
-        let frame_bytes = ch.saturating_mul(2);
-        if frame_bytes == 0 || sample_rate == 0 {
-            return Err(DubsyncError::FfmpegFailed {
-                stderr: "invalid audio format for master recap pipe".into(),
-            });
-        }
-        let args = build_master_recap_pipe_args(
+        Self::spawn_with_options(
             master_file,
             master_anchor_track,
             start_s,
@@ -3419,6 +3427,37 @@ impl MasterRecapPipe {
             sample_rate,
             channels,
             threads,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_options(
+        master_file: &Path,
+        master_anchor_track: u32,
+        start_s: f64,
+        duration_s: f64,
+        sample_rate: u32,
+        channels: u16,
+        threads: Option<u32>,
+        master_channels: Option<u32>,
+    ) -> Result<Self> {
+        let ch = channels as usize;
+        let frame_bytes = ch.saturating_mul(2);
+        if frame_bytes == 0 || sample_rate == 0 {
+            return Err(DubsyncError::FfmpegFailed {
+                stderr: "invalid audio format for master recap pipe".into(),
+            });
+        }
+        let args = build_master_recap_pipe_args_with_layout(
+            master_file,
+            master_anchor_track,
+            start_s,
+            duration_s,
+            sample_rate,
+            channels,
+            threads,
+            master_channels,
         );
         let mut child = crate::binpath::ffmpeg_command()
             .args(&args)

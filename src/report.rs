@@ -237,6 +237,15 @@ pub struct MasterFilledInterval {
     pub start_s: f64,
     pub end_s: f64,
     pub duration_s: f64,
+    /// Speech-gated RMS level-matching gain (dB) applied to this Master audio fill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain_db: Option<f32>,
+    /// Effective equal-power entry crossfade (`Dub -> Master`) in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_xfade_ms: Option<f32>,
+    /// Effective equal-power exit crossfade (`Master -> Dub`) in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_xfade_ms: Option<f32>,
 }
 
 /// Format a master-timeline timestamp as `MM:SS.d` for `< 3600s` (e.g. `27:10.9`)
@@ -452,12 +461,33 @@ impl RunSummary {
                 .master_filled_intervals
                 .iter()
                 .map(|iv| {
-                    format!(
+                    let base = format!(
                         "{} {}..{}",
                         iv.kind,
                         format_timestamp_ms(iv.start_s),
                         format_timestamp_ms(iv.end_s)
-                    )
+                    );
+                    if iv.kind == "extra" {
+                        match (iv.gain_db, iv.left_xfade_ms, iv.right_xfade_ms) {
+                            (Some(g), Some(lx), Some(rx)) => {
+                                format!("{base} ({g:+.1} dB, xfade {lx:.0}/{rx:.0} ms)")
+                            }
+                            (Some(g), _, _) => format!("{base} ({g:+.1} dB)"),
+                            _ => base,
+                        }
+                    } else if let Some(g) = iv.gain_db {
+                        match (iv.left_xfade_ms, iv.right_xfade_ms) {
+                            (Some(lx), Some(rx)) if lx > 0.0 => {
+                                format!("{base} ({g:+.1} dB, xfade {lx:.0}/{rx:.0} ms)")
+                            }
+                            (_, Some(rx)) if rx > 0.0 => {
+                                format!("{base} ({g:+.1} dB, xfade {rx:.0} ms)")
+                            }
+                            _ => format!("{base} ({g:+.1} dB)"),
+                        }
+                    } else {
+                        base
+                    }
                 })
                 .collect();
             out.push(format!(
@@ -1024,6 +1054,9 @@ mod tests {
             start_s: 0.0,
             end_s: 211.375,
             duration_s: 211.375,
+            gain_db: None,
+            left_xfade_ms: None,
+            right_xfade_ms: None,
         }];
         let lines_filled = s_filled.human_lines();
         assert!(
@@ -1066,18 +1099,27 @@ mod tests {
                 start_s: 0.0,
                 end_s: 211.375,
                 duration_s: 211.375,
+                gain_db: None,
+                left_xfade_ms: None,
+                right_xfade_ms: None,
             },
             MasterFilledInterval {
                 kind: "extra".to_string(),
                 start_s: 24.0 * 60.0 + 10.5,
                 end_s: 24.0 * 60.0 + 25.0,
                 duration_s: 14.5,
+                gain_db: None,
+                left_xfade_ms: None,
+                right_xfade_ms: None,
             },
             MasterFilledInterval {
                 kind: "tail".to_string(),
                 start_s: 3600.0 + 125.25,
                 end_s: 3600.0 + 135.25,
                 duration_s: 10.0,
+                gain_db: None,
+                left_xfade_ms: None,
+                right_xfade_ms: None,
             },
         ];
         let lines_multi = s_multi.human_lines();

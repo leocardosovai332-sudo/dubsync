@@ -482,6 +482,34 @@ pub fn correlate_sliding_with_silent_flags(
     max_drift_s: f32,
     progress: &(dyn Fn(f32) + Sync),
 ) -> (Vec<AnchorPoint>, Vec<bool>) {
+    correlate_sliding_with_options(
+        master,
+        donor,
+        sample_rate,
+        window_s,
+        hop_s,
+        max_drift_s,
+        false,
+        progress,
+    )
+}
+
+/// Sliding-window correlation with extended-scene tracking (`allow_extended_scenes`):
+/// when enabled (`--fill-extended-scenes`), Tier-3 wide fallback scans adjacent
+/// bounded donor bands up to ±180 s relative to the active segment offset whenever
+/// a long extended cut pushes the next segment past `±max_drift_s`, preventing
+/// cumulative drift across multiple extended scenes from losing subsequent segments.
+#[allow(clippy::too_many_arguments)]
+pub fn correlate_sliding_with_options(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    window_s: f32,
+    hop_s: f32,
+    max_drift_s: f32,
+    allow_extended_scenes: bool,
+    progress: &(dyn Fn(f32) + Sync),
+) -> (Vec<AnchorPoint>, Vec<bool>) {
     let (anchors, stats, silent_flags) = correlate_sliding_full(
         master,
         donor,
@@ -490,6 +518,7 @@ pub fn correlate_sliding_with_silent_flags(
         hop_s,
         max_drift_s,
         true,
+        allow_extended_scenes,
         progress,
     );
     tracing::info!(
@@ -797,10 +826,13 @@ pub(crate) fn correlate_sliding_with_stats(
         hop_s,
         max_drift_s,
         enable_predictive,
+        false,
         progress,
     );
     (anchors, stats)
 }
+
+const EXTENDED_SCENE_MAX_SINGLE_JUMP_S: f32 = 180.0;
 
 #[allow(clippy::too_many_arguments)]
 fn correlate_sliding_full(
@@ -811,6 +843,7 @@ fn correlate_sliding_full(
     hop_s: f32,
     max_drift_s: f32,
     enable_predictive: bool,
+    allow_extended_scenes: bool,
     progress: &(dyn Fn(f32) + Sync),
 ) -> (Vec<AnchorPoint>, SlidingStats, Vec<bool>) {
     let sr = sample_rate as f32;
@@ -914,7 +947,14 @@ fn correlate_sliding_full(
                     "sparse wide probe detected global dominant episode plateau outside --max-drift-s"
                 );
                 global_hint_samps = Some(hint);
-                seed_offset_samps = hint;
+                // When `--fill-extended-scenes` is active, multiple extended scenes can
+                // push the dominant mid-episode plateau far past `--max-drift-s` even
+                // though t = 0 starts synced near 0 s. Keep `seed_offset_samps = 0` so
+                // early scenes lock cleanly while `global_hint_samps` stays available as
+                // a fallback search band for any true opening recap.
+                if !allow_extended_scenes {
+                    seed_offset_samps = hint;
+                }
             }
         }
     }
@@ -1277,14 +1317,25 @@ fn correlate_sliding_full(
                         // near `donor = 0` (e.g. a 70 s Blu-ray recap with `--max-drift-s 60`).
                         let normal_is_strong =
                             best_res.as_ref().is_some_and(|(r, _)| is_strong_lock(r));
-                        if spec.master_start <= leadin_horizon_samps
-                            && (!normal_is_strong || (!has_locked_pred && donor_start > 0))
-                        {
+                        let want_opening_bands = spec.master_start <= leadin_horizon_samps
+                            && (!normal_is_strong || (!has_locked_pred && donor_start > 0));
+                        let want_extended_bands = allow_extended_scenes && !normal_is_strong;
+                        if want_opening_bands || want_extended_bands {
                             let band_step =
                                 wide_donor_samps.saturating_sub(spec.window_samps).max(1);
-                            // Backward bands: catch Master exclusive recap > max_drift_s (offset < -max_drift_s).
+                            let ext_bands = (((EXTENDED_SCENE_MAX_SINGLE_JUMP_S - max_drift_s)
+                                .max(0.0))
+                                / (2.0 * max_drift_s).max(1.0))
+                            .ceil()
+                            .clamp(1.0, 4.0) as usize;
+                            let max_back_bands = if want_opening_bands {
+                                LEADIN_MAX_BACK_BANDS.max(ext_bands)
+                            } else {
+                                ext_bands
+                            };
+                            // Backward bands: catch Master exclusive recap or extended scene > max_drift_s.
                             let mut cur_lo = donor_start.min(donor.len());
-                            for _ in 0..LEADIN_MAX_BACK_BANDS {
+                            for _ in 0..max_back_bands {
                                 if cur_lo == 0 {
                                     break;
                                 }
@@ -1304,12 +1355,20 @@ fn correlate_sliding_full(
                                 }
                                 cur_lo = band_lo;
                             }
-                            // Forward band: catch Donor exclusive recap > max_drift_s (offset > +max_drift_s).
+                            // Forward band: catch Donor exclusive recap or extra scene > max_drift_s.
+                            let allow_fwd = (want_opening_bands
+                                && spec.master_start <= leadin_fwd_horizon_samps)
+                                || want_extended_bands;
                             if !best_res.as_ref().is_some_and(|(r, _)| is_strong_lock(r))
-                                && spec.master_start <= leadin_fwd_horizon_samps
+                                && allow_fwd
                             {
+                                let max_fwd_bands = if want_opening_bands {
+                                    LEADIN_MAX_FWD_BANDS.max(ext_bands.min(2))
+                                } else {
+                                    ext_bands.min(2)
+                                };
                                 let mut cur_hi = donor_end;
-                                for _ in 0..LEADIN_MAX_FWD_BANDS {
+                                for _ in 0..max_fwd_bands {
                                     if cur_hi >= donor.len() {
                                         break;
                                     }
@@ -1430,7 +1489,14 @@ fn correlate_sliding_full(
                                 "mid-opening dry spell triggered sparse wide probe — re-anchoring to global plateau"
                             );
                             global_hint_samps = Some(hint);
-                            seed_offset_samps = hint;
+                            // In `--fill-extended-scenes` mode, preserve `seed_offset_samps` if
+                            // we already established a real locked segment so a later episode
+                            // plateau cannot skip over an intermediate extended cut.
+                            let already_locked_before =
+                                anchors.iter().any(|a| a.confidence >= LEADIN_LOCK_CONF);
+                            if !allow_extended_scenes || !already_locked_before {
+                                seed_offset_samps = hint;
+                            }
                         }
                     }
                 }
@@ -1528,7 +1594,9 @@ fn correlate_sliding_full(
                                 && (last.master_time_s + last.offset_s) >= -0.5
                                 && (global_off_s < -5.0 && d_end <= entry_donor + 60.0)
                         });
-                    if !opening_is_valid_cold_open {
+                    if !opening_is_valid_cold_open
+                        && !(allow_extended_scenes && early_locked_next_start.is_some())
+                    {
                         seed_offset_samps = hint;
                     }
                 }
