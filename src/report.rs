@@ -239,6 +239,23 @@ pub struct MasterFilledInterval {
     pub duration_s: f64,
 }
 
+/// Format a master-timeline timestamp as `MM:SS.d` for `< 3600s` (e.g. `27:10.9`)
+/// or `HH:MM:SS.d` for `>= 3600s` (e.g. `01:08:15.4`).
+pub fn format_timestamp_tenths(seconds: f64) -> String {
+    let total_tenths = (seconds.max(0.0) * 10.0).round() as u64;
+    let tenths = total_tenths % 10;
+    let total_s = total_tenths / 10;
+    let s = total_s % 60;
+    if total_s >= 3600 {
+        let h = total_s / 3600;
+        let m = (total_s % 3600) / 60;
+        format!("{h:02}:{m:02}:{s:02}.{tenths}")
+    } else {
+        let m = total_s / 60;
+        format!("{m:02}:{s:02}.{tenths}")
+    }
+}
+
 /// Format a timestamp in seconds as `mm:ss.mmm` (or `hh:mm:ss.mmm` when >= 60 min).
 pub fn format_timestamp_ms(seconds: f64) -> String {
     let total_ms = (seconds.max(0.0) * 1000.0).round() as u64;
@@ -290,6 +307,8 @@ pub struct RunSummary {
     pub max_jump_at_master_s: Option<f32>,
     pub master_snap_count: usize,
     pub fallback_required_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_boundaries_master_s: Vec<f32>,
     pub total_silence_inserted_s: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_recap_filled_s: Option<f64>,
@@ -395,10 +414,24 @@ impl RunSummary {
         if let (Some(mag), Some(at)) = (self.max_jump_s, self.max_jump_at_master_s) {
             out.push(format!("Largest jump: {:+.3}s at master t={:.2}s", mag, at));
         }
-        out.push(format!(
-            "Splices: {} into master silence, {} need per-dub fallback",
-            self.master_snap_count, self.fallback_required_count
-        ));
+        if self.fallback_required_count > 0 && !self.fallback_boundaries_master_s.is_empty() {
+            let stamps: Vec<String> = self
+                .fallback_boundaries_master_s
+                .iter()
+                .map(|&t| format_timestamp_tenths(f64::from(t)))
+                .collect();
+            out.push(format!(
+                "Splices: {} into master silence, {} need per-dub fallback [{}]",
+                self.master_snap_count,
+                self.fallback_required_count,
+                stamps.join(", ")
+            ));
+        } else {
+            out.push(format!(
+                "Splices: {} into master silence, {} need per-dub fallback",
+                self.master_snap_count, self.fallback_required_count
+            ));
+        }
         if self.total_silence_inserted_s > 0.001 {
             out.push(format!(
                 "Total silence inserted: {:.3}s",
@@ -796,6 +829,7 @@ mod tests {
             max_jump_at_master_s: Some(305.4),
             master_snap_count: 2,
             fallback_required_count: 1,
+            fallback_boundaries_master_s: Vec::new(),
             total_silence_inserted_s: 3.250,
             master_recap_filled_s: None,
             master_filled_intervals: Vec::new(),

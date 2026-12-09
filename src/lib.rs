@@ -682,6 +682,7 @@ fn build_run_summary(
     // (including any negative lead-in silence when segments[0].donor_offset_s < 0).
     let mut master_snap_count = 0usize;
     let mut fallback_required_count = 0usize;
+    let mut fallback_boundaries_master_s = Vec::new();
     let mut lead_in_silence_s = 0.0_f32;
     let mut interior_silence_s = 0.0_f32;
     if let Some(first) = map.segments.first() {
@@ -710,6 +711,7 @@ fn build_run_summary(
                 master_snap_count += 1;
             } else {
                 fallback_required_count += 1;
+                fallback_boundaries_master_s.push(map.segments[i].master_end_s);
             }
         }
     }
@@ -756,6 +758,7 @@ fn build_run_summary(
         max_jump_at_master_s,
         master_snap_count,
         fallback_required_count,
+        fallback_boundaries_master_s,
         total_silence_inserted_s,
         master_recap_filled_s,
         master_filled_intervals,
@@ -1609,17 +1612,27 @@ fn build_offset_map(
         donor_scale_ratio,
     );
 
+    // Master-anchor silence detection (only allocates a few KiB of SilenceInterval
+    // structs on the already-loaded mono buffer). Computed right before transition
+    // refinement so wide neutral `[last_a .. first_b]` gaps snap cleanly into the
+    // real master-anchor silence valley without re-scanning later.
+    let master_silences = audio::vad::detect_silence_mono(
+        &master_samples,
+        master_sr,
+        cfg.silence_db,
+        cfg.silence_min_ms as f32 / 1000.0,
+    );
+
     let half_hop_s = cfg.correlation_window_s * 0.25;
-    let traces = match detected_drift {
-        Some(d) => map.refine_transitions_with_ratio(
-            &master_samples,
-            &donor_samples,
-            master_sr,
-            half_hop_s,
-            d.ratio,
-        ),
-        None => map.refine_transitions(&master_samples, &donor_samples, master_sr, half_hop_s),
-    };
+    let traces = map.refine_transitions_with_context(
+        &master_samples,
+        &donor_samples,
+        master_sr,
+        half_hop_s,
+        donor_scale_ratio,
+        cfg.silence_db,
+        &master_silences,
+    );
     map.update_boundary_guards(&raw, master_fps as f32, cfg.correlation_window_s, 6.0);
     map.refresh_anchor_diagnostics(
         &raw,
@@ -1634,16 +1647,6 @@ fn build_offset_map(
     // Donor anchor PCM is no longer needed once transitions are refined.
     drop(donor_samples);
 
-    // Master-anchor silence detection. This is the primary signal the splicer uses to
-    // place each segment boundary in a moment that is *visually and audibly* silent in
-    // the master video — so the inserted silence gap (Δ<0) or hard cut (Δ≥0) is
-    // imperceptible regardless of dialog state.
-    let master_silences = audio::vad::detect_silence_mono(
-        &master_samples,
-        master_sr,
-        cfg.silence_db,
-        cfg.silence_min_ms as f32 / 1000.0,
-    );
     // Capture compact local master slices around positive-delta boundaries for [6/7]
     // (after donor_samples has already been dropped, and right before dropping master_samples).
     let master_anchor_windows = sync::extract_master_boundary_windows(

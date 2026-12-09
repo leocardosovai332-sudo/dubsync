@@ -144,6 +144,14 @@ pub struct SuppressedJumpDiag {
     pub source: SuppressedJumpSource,
 }
 
+/// Confirmed pre-cut / post-cut transition edges recorded by `[5/7]` boundary
+/// refinement for one interior segment boundary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct BoundaryTransitionZone {
+    pub last_a_s: Option<f32>,
+    pub first_b_s: Option<f32>,
+}
+
 /// Lightweight `[5/7]` diagnostics attached to [`OffsetMap`] (< 4 KiB total).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AnchorDiagnostics {
@@ -157,6 +165,15 @@ pub struct AnchorDiagnostics {
     /// retained so post-refinement refresh merges cleanly without losing them.
     #[serde(skip)]
     direct_suppressed_jumps: Vec<SuppressedJumpDiag>,
+    /// Effective correlation window duration (seconds) used when building or
+    /// refining this map, enabling wide-window rescue bounds without changing
+    /// downstream signatures.
+    #[serde(skip)]
+    pub(crate) correlation_window_s: f32,
+    /// Per-interior-boundary confirmed transition edges `(last_a_s, first_b_s)`
+    /// populated by transition refinement (`len == segments.len() - 1` when set).
+    #[serde(skip)]
+    pub(crate) transition_zones: Vec<BoundaryTransitionZone>,
 }
 
 impl AnchorDiagnostics {
@@ -549,6 +566,8 @@ impl OffsetMap {
                 rejected_windows: Vec::new(),
                 suppressed_jumps: Vec::new(),
                 direct_suppressed_jumps,
+                correlation_window_s,
+                transition_zones: Vec::new(),
             },
         };
         map.refresh_anchor_diagnostics(
@@ -852,10 +871,60 @@ impl OffsetMap {
         }
     }
 
+    /// Effective correlation window (seconds) recorded for this map, falling back
+    /// to the maximum anchor window recorded in `boundary_guards`.
+    pub fn correlation_window_s(&self) -> f32 {
+        if self.diagnostics.correlation_window_s > 0.0 {
+            self.diagnostics.correlation_window_s
+        } else {
+            self.boundary_guards
+                .iter()
+                .map(|g| g.prev_anchor_window_s.max(g.next_anchor_window_s))
+                .fold(0.0_f32, f32::max)
+        }
+    }
+
+    /// Record the effective correlation window (seconds) on this map (used by
+    /// synthetic maps and refinement callers).
+    pub fn set_correlation_window_s(&mut self, window_s: f32) {
+        if window_s > 0.0 && window_s.is_finite() {
+            self.diagnostics.correlation_window_s = window_s;
+        }
+    }
+
+    /// Confirmed pre-cut / post-cut transition edges `(last_a_s, first_b_s)` for
+    /// interior boundary `boundary_idx`, when recorded by transition refinement.
+    pub fn transition_zone(&self, boundary_idx: usize) -> Option<(Option<f32>, Option<f32>)> {
+        self.diagnostics
+            .transition_zones
+            .get(boundary_idx)
+            .map(|z| (z.last_a_s, z.first_b_s))
+            .filter(|&(la, fb)| la.is_some() || fb.is_some())
+    }
+
+    /// Explicitly record confirmed transition edges `(last_a_s, first_b_s)` for
+    /// interior boundary `boundary_idx`.
+    pub fn set_transition_zone(
+        &mut self,
+        boundary_idx: usize,
+        last_a_s: Option<f32>,
+        first_b_s: Option<f32>,
+    ) {
+        if self.diagnostics.transition_zones.len() <= boundary_idx {
+            self.diagnostics
+                .transition_zones
+                .resize(boundary_idx + 1, BoundaryTransitionZone::default());
+        }
+        self.diagnostics.transition_zones[boundary_idx] = BoundaryTransitionZone {
+            last_a_s,
+            first_b_s,
+        };
+    }
+
     /// Refine each interior segment boundary in two passes:
     ///
-    /// 1. **Coarse pass** — sweep a 4 s-max window at 0.25 s hop across the bracket
-    ///    (`±half_hop_s` plus a `FINE_WINDOW_MAX_S` edge buffer). Locates the transition
+    /// 1. **Coarse pass** — sweep a 4 s-max window at 0.25 s hop across the scaled
+    ///    bracket (`±max(15.0, 0.85 * W + |delta_s|)`). Locates the transition
     ///    zone: where lag_a stops winning and lag_b starts.
     /// 2. **Sub-frame pass** — re-sweep `[last_a_center − 0.5, first_b_center + 0.5]`
     ///    with a 1 s window at 0.05 s hop. Same comparison; pins the boundary to ~50 ms
@@ -871,7 +940,15 @@ impl OffsetMap {
         sample_rate: u32,
         half_hop_s: f32,
     ) -> Vec<BoundaryTrace> {
-        self.refine_transitions_with_ratio(master, donor, sample_rate, half_hop_s, 1.0)
+        self.refine_transitions_with_context(
+            master,
+            donor,
+            sample_rate,
+            half_hop_s,
+            1.0,
+            DEFAULT_REFINE_SILENCE_DB,
+            &[],
+        )
     }
 
     /// Same as [`refine_transitions`], but evaluates the un-resampled `donor` anchor
@@ -887,50 +964,116 @@ impl OffsetMap {
         half_hop_s: f32,
         donor_scale_ratio: f64,
     ) -> Vec<BoundaryTrace> {
+        self.refine_transitions_with_context(
+            master,
+            donor,
+            sample_rate,
+            half_hop_s,
+            donor_scale_ratio,
+            DEFAULT_REFINE_SILENCE_DB,
+            &[],
+        )
+    }
+
+    /// Full transition refinement with explicit `silence_db` threshold and optional
+    /// precomputed `master_silences`, supporting quiet post-cut foley discrimination
+    /// down to `min(silence_db - 10.0, -48.0)` dB and silence-valley placement inside
+    /// wide neutral `[last_a .. first_b]` gaps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_transitions_with_context(
+        &mut self,
+        master: &[f32],
+        donor: &[f32],
+        sample_rate: u32,
+        half_hop_s: f32,
+        donor_scale_ratio: f64,
+        silence_db: f32,
+        master_silences: &[crate::audio::vad::SilenceInterval],
+    ) -> Vec<BoundaryTrace> {
         if self.segments.len() < 2 {
+            self.diagnostics.transition_zones.clear();
             return Vec::new();
         }
-        let mut traces = Vec::with_capacity(self.segments.len() - 1);
+        let num_boundaries = self.segments.len() - 1;
+        let mut traces = Vec::with_capacity(num_boundaries);
+        self.diagnostics.transition_zones = vec![BoundaryTransitionZone::default(); num_boundaries];
         let edge_buffer_s = FINE_WINDOW_MAX_S;
-        for i in 0..self.segments.len() - 1 {
+        let master_dur_s = if sample_rate > 0 {
+            master.len() as f32 / sample_rate as f32
+        } else {
+            self.master_duration_s
+        };
+        // Never blind quiet foley/ambience sub-windows using `--speech-db` (e.g. -34 dB);
+        // allow direct 2-hypothesis (`offset_a` vs `offset_b`) comparison down to a much
+        // lower energy floor so quiet scene openings classify cleanly as `B`.
+        let quiet_floor_db = (silence_db - 10.0).min(QUIET_FOLEY_FLOOR_MAX_DB);
+
+        for i in 0..num_boundaries {
             let original = self.segments[i].master_end_s;
             let off_a = self.segments[i].donor_offset_s;
             let off_b = self.segments[i + 1].donor_offset_s;
+            let delta_s = off_b - off_a;
+            let abs_delta = delta_s.abs();
             let seg_lo_bound = self.segments[i].master_start_s.max(0.0);
-            let seg_hi_bound = self.segments[i + 1].master_end_s;
+            let seg_hi_bound = self.segments[i + 1].master_end_s.min(master_dur_s);
             let guard = self.boundary_guards.get(i).copied();
 
+            // Automatically scale refinement bracket with `correlation_window_s` and
+            // `|delta_s|` (`±max(15.0, 0.85 * W + |delta_s|)`) so wide windows (e.g. 25 s)
+            // around loud act-ends + commercial silence + quiet openings always cover
+            // the true transition.
+            let corr_win_s = self
+                .correlation_window_s()
+                .max(guard.map_or(0.0, |g| g.prev_anchor_window_s.max(g.next_anchor_window_s)))
+                .max(half_hop_s * 4.0);
+            if self.diagnostics.correlation_window_s <= 0.0 && corr_win_s > 0.0 {
+                self.diagnostics.correlation_window_s = corr_win_s;
+            }
+            let scaled_half_bracket_s =
+                MIN_SCALED_HALF_BRACKET_S.max(REGIME_ZONE_WINDOW_FRAC * corr_win_s + abs_delta);
+            let scaled_lo = (original - scaled_half_bracket_s)
+                .max(seg_lo_bound)
+                .max(0.0);
+            let scaled_hi = (original + scaled_half_bracket_s)
+                .min(seg_hi_bound)
+                .min(master_dur_s);
+
             // Stage 0a (O(N) 0.25s regime-change sweep): wide correlation windows (e.g.
-            // 25s–30s) can lag `boundary_master_s` by 4–12s when the post-cut scene starts
-            // with quiet ambient audio. Sweep `[prev_anchor - 0.85*W, next_anchor + 0.85*W]`
-            // (clamped to neighbouring segment boundaries) in 0.25s blocks on the in-RAM
-            // 16 kHz anchors to locate the global optimal regime-change point `t*`
-            // (`max_k sum_{j<k} sim_A[j] + sum_{j>=k} sim_B[j]`) in <1 ms per boundary.
+            // 25s–30s) can lag `boundary_master_s` by 4–16s when the post-cut scene starts
+            // with quiet ambient audio. Sweep at least `[scaled_lo, scaled_hi]` in 0.25s
+            // blocks on the in-RAM 16 kHz anchors to locate the global optimal regime
+            // change point `t*` (`max_k sum_{j<k} sim_A[j] + sum_{j>=k} sim_B[j]`) in <1 ms.
             let regime = regime_change_sweep(
                 master,
                 donor,
                 sample_rate,
                 original,
                 half_hop_s,
+                scaled_lo,
+                scaled_hi,
                 seg_lo_bound,
                 seg_hi_bound,
                 guard,
                 off_a,
                 off_b,
                 donor_scale_ratio,
+                silence_db,
+                quiet_floor_db,
+                master_silences,
             );
 
-            // Stage 0b (Coarse-to-Fine Local PHAT): evaluate 4..6 short sub-windows
-            // (~4s–6s) across the uncertain interval between the last reliable anchor
-            // of seg[i] and the first reliable anchor of seg[i+1]. Phase-invariant and
-            // broadband, so it locates both speech and explosion/SFX transitions to
-            // within ~1–2s and narrows the downstream fine/sub-frame bracket.
+            // Stage 0b (Coarse-to-Fine Local PHAT): evaluate short sub-windows
+            // (~4s–6s) across the uncertain interval (at least `[scaled_lo, scaled_hi]`).
+            // Phase-invariant and broadband, so it locates both speech and explosion/SFX
+            // transitions to within ~1–2s and narrows the downstream fine/sub-frame bracket.
             let local_phat = local_phat_coarse_to_fine(
                 master,
                 donor,
                 sample_rate,
                 original,
                 half_hop_s,
+                scaled_lo,
+                scaled_hi,
                 seg_lo_bound,
                 seg_hi_bound,
                 guard,
@@ -940,9 +1083,18 @@ impl OffsetMap {
             );
 
             let (initial_lo, initial_hi) = if let Some(reg) = regime {
-                let lo = (reg.refined_s - edge_buffer_s - 1.0).max(seg_lo_bound);
-                let hi = (reg.refined_s + edge_buffer_s + 1.0).min(seg_hi_bound);
-                (lo, hi)
+                let gap = (reg.first_b_s - reg.last_a_s).max(0.0);
+                if gap <= 30.0 {
+                    let lo = (reg.last_a_s.min(reg.refined_s) - edge_buffer_s - 1.0)
+                        .max(seg_lo_bound);
+                    let hi = (reg.first_b_s.max(reg.refined_s) + edge_buffer_s + 1.0)
+                        .min(seg_hi_bound);
+                    (lo, hi)
+                } else {
+                    let lo = (reg.refined_s - edge_buffer_s - 1.0).max(seg_lo_bound);
+                    let hi = (reg.refined_s + edge_buffer_s + 1.0).min(seg_hi_bound);
+                    (lo, hi)
+                }
             } else if let (Some(la), Some(fb)) =
                 (local_phat.last_a_center, local_phat.first_b_center)
             {
@@ -950,9 +1102,7 @@ impl OffsetMap {
                 let hi = (fb + edge_buffer_s).min(seg_hi_bound);
                 (lo, hi)
             } else {
-                let lo = (original - half_hop_s - edge_buffer_s).max(seg_lo_bound);
-                let hi = (original + half_hop_s + edge_buffer_s).min(seg_hi_bound);
-                (lo, hi)
+                (scaled_lo, scaled_hi)
             };
             if initial_hi <= initial_lo {
                 continue;
@@ -966,7 +1116,7 @@ impl OffsetMap {
             let mut bracket_hi = initial_hi;
             let mut extended_lo_s = 0.0_f32;
             let mut extended_hi_s = 0.0_f32;
-            let coarse = loop {
+            let mut coarse = loop {
                 let result = refine_one_boundary(
                     master,
                     donor,
@@ -979,6 +1129,7 @@ impl OffsetMap {
                     FINE_WINDOW_MAX_S,
                     FINE_HOP_S,
                     donor_scale_ratio,
+                    quiet_floor_db,
                 );
 
                 let need_extend_hi =
@@ -1026,42 +1177,88 @@ impl OffsetMap {
                 }
             };
 
+            // Quiet-foley sub-window tightening: when the 4s coarse pass leaves a wide
+            // neutral zone `[last_a .. first_b]` (> 1.5s), re-evaluate with a shorter
+            // 1.5s 2-hypothesis sub-window down to `quiet_floor_db` so quiet post-cut
+            // foley/ambience immediately after a black screen classifies as `B` and pulls
+            // `first_b` back toward the true end of the commercial break.
+            if let (Some(a_c), Some(b_c)) = (coarse.last_a_center, coarse.first_b_center) {
+                if b_c - a_c > 1.5 && b_c - a_c <= 35.0 {
+                    let tight_lo = (a_c - 1.5).max(bracket_lo);
+                    let tight_hi = (b_c + 1.5).min(bracket_hi);
+                    if tight_hi - tight_lo >= QUIET_SUBWIN_S + FINE_HOP_S {
+                        let tight = refine_one_boundary(
+                            master,
+                            donor,
+                            sample_rate,
+                            tight_lo,
+                            tight_hi,
+                            off_a,
+                            off_b,
+                            FINE_WINDOW_MIN_S,
+                            QUIET_SUBWIN_S,
+                            FINE_HOP_S,
+                            donor_scale_ratio,
+                            quiet_floor_db,
+                        );
+                        if let (Some(ta), Some(tb)) = (tight.last_a_center, tight.first_b_center) {
+                            if tb >= ta && (tb - ta) < (b_c - a_c) {
+                                coarse.last_a_center = Some(ta.max(a_c));
+                                coarse.first_b_center = Some(tb.min(b_c));
+                                if let (Some(la), Some(fb)) =
+                                    (coarse.last_a_center, coarse.first_b_center)
+                                {
+                                    if fb >= la {
+                                        coarse.refined_s = Some((la + fb) * 0.5);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let bracket_str = format!("[{:.2}, {:.2}]", bracket_lo, bracket_hi);
             let mut chosen_boundary: Option<f32> = coarse.refined_s;
             let mut subframe_refined: Option<f32> = None;
             let mut subframe_trace: Vec<TracePoint> = Vec::new();
 
-            // Sub-frame second pass — only meaningful if the coarse pass found both sides.
+            // Sub-frame second pass — only meaningful if the coarse pass found both sides
+            // and the transition zone is sharp/narrow (multi-second silent gaps are placed
+            // into their silence valley below rather than mid-silence 1 s cross-correlation).
             if let (Some(a_center), Some(b_center)) = (coarse.last_a_center, coarse.first_b_center)
             {
-                let sub_lo = (a_center - SUBFRAME_PAD_S).max(bracket_lo);
-                let sub_hi = (b_center + SUBFRAME_PAD_S).min(bracket_hi);
-                if sub_hi > sub_lo {
-                    let sub = refine_one_boundary(
-                        master,
-                        donor,
-                        sample_rate,
-                        sub_lo,
-                        sub_hi,
-                        off_a,
-                        off_b,
-                        SUBFRAME_WINDOW_S.min((sub_hi - sub_lo) * 0.5),
-                        SUBFRAME_WINDOW_S,
-                        SUBFRAME_HOP_S,
-                        donor_scale_ratio,
-                    );
-                    subframe_trace = sub.trace.clone();
-                    if let (Some(sub_r), Some(coarse_r)) = (sub.refined_s, coarse.refined_s) {
-                        if (sub_r - coarse_r).abs() <= SUBFRAME_DISAGREEMENT_LIMIT_S {
-                            subframe_refined = Some(sub_r);
-                            chosen_boundary = Some(sub_r);
-                        } else {
-                            tracing::warn!(
-                                boundary = i,
-                                coarse = format!("{:.3}", coarse_r),
-                                subframe = format!("{:.3}", sub_r),
-                                "sub-frame refinement disagrees with coarse pass by > {SUBFRAME_DISAGREEMENT_LIMIT_S}s — transition zone is ambiguous, keeping coarse"
-                            );
+                if b_center - a_center <= 2.5 {
+                    let sub_lo = (a_center - SUBFRAME_PAD_S).max(bracket_lo);
+                    let sub_hi = (b_center + SUBFRAME_PAD_S).min(bracket_hi);
+                    if sub_hi > sub_lo {
+                        let sub = refine_one_boundary(
+                            master,
+                            donor,
+                            sample_rate,
+                            sub_lo,
+                            sub_hi,
+                            off_a,
+                            off_b,
+                            SUBFRAME_WINDOW_S.min((sub_hi - sub_lo) * 0.5),
+                            SUBFRAME_WINDOW_S,
+                            SUBFRAME_HOP_S,
+                            donor_scale_ratio,
+                            quiet_floor_db,
+                        );
+                        subframe_trace = sub.trace.clone();
+                        if let (Some(sub_r), Some(coarse_r)) = (sub.refined_s, coarse.refined_s) {
+                            if (sub_r - coarse_r).abs() <= SUBFRAME_DISAGREEMENT_LIMIT_S {
+                                subframe_refined = Some(sub_r);
+                                chosen_boundary = Some(sub_r);
+                            } else {
+                                tracing::warn!(
+                                    boundary = i,
+                                    coarse = format!("{:.3}", coarse_r),
+                                    subframe = format!("{:.3}", sub_r),
+                                    "sub-frame refinement disagrees with coarse pass by > {SUBFRAME_DISAGREEMENT_LIMIT_S}s — transition zone is ambiguous, keeping coarse"
+                                );
+                            }
                         }
                     }
                 }
@@ -1114,6 +1311,48 @@ impl OffsetMap {
                 }
             }
 
+            // Consolidate confirmed `(last_a_s, first_b_s)` transition edges:
+            // Prefer `regime` (0.25s non-overlapping block edges, never smeared into
+            // silence by a 4s window center), falling back to `coarse` or `local_phat`.
+            let (zone_last_a, zone_first_b) = match (
+                regime,
+                coarse.last_a_center,
+                coarse.first_b_center,
+                local_phat.last_a_center,
+                local_phat.first_b_center,
+            ) {
+                (Some(reg), _, _, _, _) => (Some(reg.last_a_s), Some(reg.first_b_s)),
+                (None, Some(ca), Some(cb), _, _) if cb >= ca => (Some(ca), Some(cb)),
+                (None, _, _, Some(pa), Some(pb)) if pb >= pa => (Some(pa), Some(pb)),
+                (None, ca, cb, pa, pb) => (ca.or(pa), cb.or(pb)),
+            };
+
+            if let (Some(la), Some(fb)) = (zone_last_a, zone_first_b) {
+                if fb - la >= NEUTRAL_GAP_MIN_S {
+                    if let Some(valley_s) = find_silence_valley_in_zone(
+                        master,
+                        sample_rate,
+                        la,
+                        fb,
+                        delta_s,
+                        silence_db,
+                        master_silences,
+                        seg_lo_bound,
+                        seg_hi_bound,
+                    ) {
+                        chosen_boundary = Some(valley_s);
+                        if subframe_refined.is_some_and(|sr| (sr - valley_s).abs() > 0.75) {
+                            subframe_refined = None;
+                        }
+                    }
+                }
+            }
+
+            self.diagnostics.transition_zones[i] = BoundaryTransitionZone {
+                last_a_s: zone_last_a,
+                first_b_s: zone_first_b,
+            };
+
             match chosen_boundary {
                 Some(refined) => {
                     tracing::info!(
@@ -1129,12 +1368,12 @@ impl OffsetMap {
                         refined_s = format!("{:.3}", refined),
                         shift_s = format!("{:+.3}", refined - original),
                         bracket = %bracket_str,
-                        last_a_center_s = coarse
-                            .last_a_center
+                        last_a_center_s = zone_last_a
+                            .or(coarse.last_a_center)
                             .map(|v| format!("{:.3}", v))
                             .unwrap_or_else(|| "—".into()),
-                        first_b_center_s = coarse
-                            .first_b_center
+                        first_b_center_s = zone_first_b
+                            .or(coarse.first_b_center)
                             .map(|v| format!("{:.3}", v))
                             .unwrap_or_else(|| "—".into()),
                         subframe_refined_s = subframe_refined
@@ -1177,8 +1416,8 @@ impl OffsetMap {
                 refined_local_phat_s: local_phat.refined_s,
                 refined_coarse_s: coarse.refined_s,
                 refined_subframe_s: subframe_refined,
-                last_a_center_s: coarse.last_a_center,
-                first_b_center_s: coarse.first_b_center,
+                last_a_center_s: zone_last_a.or(coarse.last_a_center),
+                first_b_center_s: zone_first_b.or(coarse.first_b_center),
                 trace: coarse.trace,
                 subframe_trace,
             });
@@ -2763,84 +3002,111 @@ fn median_filter_offsets(anchors: &[AnchorPoint], k: usize) -> Vec<AnchorPoint> 
     out
 }
 
-/// Pearson cross-correlation of `master[master_start..+window]` against
-/// `donor[master_start + lag..+window]`. Returns NEG_INFINITY if the donor slice
-/// would fall outside its buffer.
-fn corr_at_lag(
-    master: &[f32],
-    donor: &[f32],
-    master_start: usize,
-    lag_samples: i64,
-    window: usize,
-) -> f32 {
-    let donor_start_i = master_start as i64 + lag_samples;
-    if donor_start_i < 0 {
-        return f32::NEG_INFINITY;
-    }
-    let donor_start = donor_start_i as usize;
-    if master_start + window > master.len() || donor_start + window > donor.len() {
-        return f32::NEG_INFINITY;
-    }
-    let mut sum_ab = 0.0_f64;
-    let mut sum_aa = 0.0_f64;
-    let mut sum_bb = 0.0_f64;
-    for i in 0..window {
-        let a = master[master_start + i] as f64;
-        let b = donor[donor_start + i] as f64;
-        sum_ab += a * b;
-        sum_aa += a * a;
-        sum_bb += b * b;
-    }
-    let denom = (sum_aa * sum_bb).sqrt();
-    if denom < 1e-12 {
-        0.0
-    } else {
-        (sum_ab / denom) as f32
-    }
-}
-
-/// Scaled Pearson cross-correlation for evaluating a post-drift-corrected offset
-/// `offset_s` directly against the un-resampled `donor` anchor buffer (zero extra
-/// RAM, no re-correlation). For sample `k`, un-resampled donor sample position is
-/// `(k + offset_s * sample_rate) / donor_scale_ratio`, linearly interpolated.
-fn corr_at_lag_scaled(
+/// Normalized Pearson cross-correlation of `master[master_start..+window]` against
+/// `donor` at `offset_s` (supporting optional linear drift scale `donor_scale_ratio`,
+/// decimation `step`, and small micro-lag tolerance `±2` samples when `|r| < 0.35`).
+/// Returns `(signed_corr, master_msq)` where `signed_corr` is `NEG_INFINITY` when
+/// the donor slice falls outside its buffer.
+#[allow(clippy::too_many_arguments)]
+fn corr_at_lag_with_energy(
     master: &[f32],
     donor: &[f32],
     master_start: usize,
     offset_s: f32,
     sample_rate: u32,
+    is_scaled: bool,
     donor_scale_ratio: f64,
     window: usize,
-) -> f32 {
-    if master_start + window > master.len() || donor.len() < 2 {
-        return f32::NEG_INFINITY;
+    step: usize,
+) -> (f32, f64) {
+    if master_start + window > master.len() || donor.len() < 2 || window == 0 {
+        return (f32::NEG_INFINITY, 0.0);
     }
-    let inv_ratio = 1.0 / donor_scale_ratio;
-    let off_samps = f64::from(offset_s) * f64::from(sample_rate);
-    let start_d = (master_start as f64 + off_samps) * inv_ratio;
-    let end_d = ((master_start + window - 1) as f64 + off_samps) * inv_ratio;
-    if start_d < 0.0 || end_d < 0.0 || (end_d.ceil() as usize) >= donor.len() {
-        return f32::NEG_INFINITY;
-    }
-    let mut sum_ab = 0.0_f64;
-    let mut sum_aa = 0.0_f64;
-    let mut sum_bb = 0.0_f64;
-    for i in 0..window {
+    let step = step.max(1);
+    let mut saa = 0.0_f64;
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < window {
         let a = master[master_start + i] as f64;
-        let d = ((master_start + i) as f64 + off_samps) * inv_ratio;
-        let idx = d.floor() as usize;
-        let frac = d - idx as f64;
-        let b = donor[idx] as f64 * (1.0 - frac) + donor[idx + 1] as f64 * frac;
-        sum_ab += a * b;
-        sum_aa += a * a;
-        sum_bb += b * b;
+        saa += a * a;
+        count += 1;
+        i += step;
     }
-    let denom = (sum_aa * sum_bb).sqrt();
-    if denom < 1e-12 {
-        0.0
-    } else {
-        (sum_ab / denom) as f32
+    if count == 0 {
+        return (f32::NEG_INFINITY, 0.0);
     }
+    let m_msq = saa / count as f64;
+
+    let eval_lag = |dlag: i64| -> Option<f32> {
+        if is_scaled {
+            let inv_ratio = 1.0 / donor_scale_ratio;
+            let off_samps = f64::from(offset_s) * f64::from(sample_rate) + dlag as f64;
+            let start_d = (master_start as f64 + off_samps) * inv_ratio;
+            let end_d = ((master_start + window - 1) as f64 + off_samps) * inv_ratio;
+            if start_d < 0.0 || end_d < 0.0 || (end_d.ceil() as usize) >= donor.len() {
+                return None;
+            }
+            let mut sab = 0.0_f64;
+            let mut sbb = 0.0_f64;
+            let mut j = 0usize;
+            while j < window {
+                let a = master[master_start + j] as f64;
+                let d = ((master_start + j) as f64 + off_samps) * inv_ratio;
+                let idx = d.floor() as usize;
+                let frac = d - idx as f64;
+                let b = donor[idx] as f64 * (1.0 - frac) + donor[idx + 1] as f64 * frac;
+                sab += a * b;
+                sbb += b * b;
+                j += step;
+            }
+            let denom = (saa * sbb).sqrt();
+            Some(if denom < 1e-12 {
+                0.0
+            } else {
+                (sab / denom) as f32
+            })
+        } else {
+            let lag_samps = (f64::from(offset_s) * f64::from(sample_rate)).round() as i64 + dlag;
+            let d_start_i = master_start as i64 + lag_samps;
+            if d_start_i < 0 {
+                return None;
+            }
+            let d_start = d_start_i as usize;
+            if d_start + window > donor.len() {
+                return None;
+            }
+            let mut sab = 0.0_f64;
+            let mut sbb = 0.0_f64;
+            let mut j = 0usize;
+            while j < window {
+                let a = master[master_start + j] as f64;
+                let b = donor[d_start + j] as f64;
+                sab += a * b;
+                sbb += b * b;
+                j += step;
+            }
+            let denom = (saa * sbb).sqrt();
+            Some(if denom < 1e-12 {
+                0.0
+            } else {
+                (sab / denom) as f32
+            })
+        }
+    };
+
+    let Some(mut best_r) = eval_lag(0) else {
+        return (f32::NEG_INFINITY, m_msq);
+    };
+    if best_r.abs() < 0.35 && saa > 1e-12 {
+        for dlag in [-2_i64, 2_i64] {
+            if let Some(r) = eval_lag(dlag) {
+                if r.abs() > best_r.abs() {
+                    best_r = r;
+                }
+            }
+        }
+    }
+    (best_r, m_msq)
 }
 
 // Coarse-to-fine local GCC-PHAT probe parameters: evaluates 4..6 short
@@ -2877,6 +3143,8 @@ fn local_phat_coarse_to_fine(
     sample_rate: u32,
     original: f32,
     half_hop_s: f32,
+    scaled_lo: f32,
+    scaled_hi: f32,
     seg_lo_bound: f32,
     seg_hi_bound: f32,
     guard: Option<BoundaryAnchorGuard>,
@@ -2896,7 +3164,8 @@ fn local_phat_coarse_to_fine(
     let raw_span = match guard {
         Some(g) => (g.next_anchor_center_s() - g.prev_anchor_center_s()).max(0.0),
         None => half_hop_s * 2.0,
-    };
+    }
+    .max(scaled_hi - scaled_lo);
     let mut sub_win_s = if raw_span >= 18.0 {
         LOCAL_PHAT_WIN_MAX_S
     } else if raw_span >= 12.0 {
@@ -2907,13 +3176,21 @@ fn local_phat_coarse_to_fine(
 
     let (uncertain_lo, uncertain_hi) = match guard {
         Some(g) => {
-            let lo = (g.prev_anchor_center_s().min(original) - sub_win_s).max(seg_lo_bound);
-            let hi = (g.next_anchor_center_s().max(original) + sub_win_s).min(hi_cap);
+            let lo = (g.prev_anchor_center_s().min(original) - sub_win_s)
+                .min(scaled_lo)
+                .max(seg_lo_bound);
+            let hi = (g.next_anchor_center_s().max(original) + sub_win_s)
+                .max(scaled_hi)
+                .min(hi_cap);
             (lo, hi)
         }
         None => {
-            let lo = (original - half_hop_s - sub_win_s).max(seg_lo_bound);
-            let hi = (original + half_hop_s + sub_win_s).min(hi_cap);
+            let lo = (original - half_hop_s - sub_win_s)
+                .min(scaled_lo)
+                .max(seg_lo_bound);
+            let hi = (original + half_hop_s + sub_win_s)
+                .max(scaled_hi)
+                .min(hi_cap);
             (lo, hi)
         }
     };
@@ -2923,6 +3200,7 @@ fn local_phat_coarse_to_fine(
         return LocalPhatResult::default();
     }
     sub_win_s = sub_win_s.min(span * 0.45).max(1.5);
+    let pass1_probes = ((span / sub_win_s).ceil() as usize).clamp(6, 12);
 
     let pass1 = run_local_phat_probes(
         master,
@@ -2931,7 +3209,7 @@ fn local_phat_coarse_to_fine(
         uncertain_lo,
         uncertain_hi,
         sub_win_s,
-        6,
+        pass1_probes,
         off_a,
         off_b,
         donor_scale_ratio,
@@ -2993,7 +3271,7 @@ fn run_local_phat_probes(
         return LocalPhatResult::default();
     }
 
-    let count = num_probes.clamp(4, 6);
+    let count = num_probes.clamp(4, 12);
     let probe_margin_samps = (LOCAL_PHAT_PROBE_MARGIN_S * sr).round() as usize;
     let donor_probe_len = win_samps + 2 * probe_margin_samps;
     let lag_tol_s = ((off_b - off_a).abs() * 0.4).clamp(0.005, 0.04);
@@ -3206,6 +3484,16 @@ fn score_probe_offset(
 const FINE_WINDOW_MAX_S: f32 = 4.0;
 const FINE_WINDOW_MIN_S: f32 = 0.5;
 const FINE_HOP_S: f32 = 0.25;
+const QUIET_SUBWIN_S: f32 = 1.5;
+const DEFAULT_REFINE_SILENCE_DB: f32 = -45.0;
+const QUIET_FOLEY_FLOOR_MAX_DB: f32 = -48.0;
+const MIN_SCALED_HALF_BRACKET_S: f32 = 15.0;
+const NEUTRAL_GAP_MIN_S: f32 = 1.0;
+const VALLEY_SEARCH_PAD_S: f32 = 1.5;
+const VALLEY_BIN_S: f32 = 0.10;
+const FINE_MIN_CORR: f32 = 0.12;
+const FINE_WIN_RATIO: f32 = 1.30;
+const FINE_MIN_MARGIN: f32 = 0.05;
 
 // Sub-frame second-pass parameters: tighter window + 5x finer hop, called inside the
 // narrow [last_a_center, first_b_center] subrange that the coarse pass identified.
@@ -3258,9 +3546,10 @@ struct RefineResult {
     trace: Vec<TracePoint>,
 }
 
-/// Parametrized fine sweep over `[bracket_start_s, bracket_end_s]` comparing
-/// `corr_at_lag` at `offset_a_s` and `offset_b_s`. The window length is adaptive
-/// (clamped between `min_window_s` and `max_window_s`) and the hop is `hop_s`.
+/// Parametrized fine sweep over `[bracket_start_s, bracket_end_s]` performing direct
+/// 2-hypothesis (`offset_a_s` vs `offset_b_s`) normalized correlation down to
+/// `quiet_floor_db` (never gated by `--speech-db`), requiring a clear safety margin
+/// between the two lag scores and selecting the globally optimal A->B split.
 #[allow(clippy::too_many_arguments)]
 fn refine_one_boundary(
     master: &[f32],
@@ -3274,10 +3563,9 @@ fn refine_one_boundary(
     max_window_s: f32,
     hop_s: f32,
     donor_scale_ratio: f64,
+    quiet_floor_db: f32,
 ) -> RefineResult {
     let sr = sample_rate as f32;
-    let lag_a = (offset_a_s * sr).round() as i64;
-    let lag_b = (offset_b_s * sr).round() as i64;
     let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
 
     let bracket_width_s = (bracket_end_s - bracket_start_s).max(0.0);
@@ -3294,70 +3582,132 @@ fn refine_one_boundary(
         return RefineResult::default();
     }
 
-    let mut last_a_center: Option<f32> = None;
-    let mut first_b_center: Option<f32> = None;
+    let step = if fine_window_s >= 1.5 {
+        (sample_rate / 8_000).max(1) as usize
+    } else {
+        1
+    };
+    let quiet_floor_msq = 10_f64.powf(f64::from(quiet_floor_db) / 10.0);
+
+    let mut classified: Vec<(f32, ProbeSide)> = Vec::new();
     let mut trace = Vec::new();
 
     let mut pos = lo_samp;
     while pos + window <= hi_samp.min(master.len()) {
         let center_s = (pos as f32 + window as f32 * 0.5) / sr;
-        let (s_a, s_b) = if is_scaled {
-            (
-                corr_at_lag_scaled(
-                    master,
-                    donor,
-                    pos,
-                    offset_a_s,
-                    sample_rate,
-                    donor_scale_ratio,
-                    window,
-                ),
-                corr_at_lag_scaled(
-                    master,
-                    donor,
-                    pos,
-                    offset_b_s,
-                    sample_rate,
-                    donor_scale_ratio,
-                    window,
-                ),
-            )
-        } else {
-            (
-                corr_at_lag(master, donor, pos, lag_a, window),
-                corr_at_lag(master, donor, pos, lag_b, window),
-            )
-        };
+        let (s_a, m_msq) = corr_at_lag_with_energy(
+            master,
+            donor,
+            pos,
+            offset_a_s,
+            sample_rate,
+            is_scaled,
+            donor_scale_ratio,
+            window,
+            step,
+        );
+        let (s_b, _) = corr_at_lag_with_energy(
+            master,
+            donor,
+            pos,
+            offset_b_s,
+            sample_rate,
+            is_scaled,
+            donor_scale_ratio,
+            window,
+            step,
+        );
         trace.push(TracePoint {
             master_t_s: center_s,
             s_a,
             s_b,
         });
-        if s_a.is_finite() || s_b.is_finite() {
+        // Skip deeply silent windows (< quiet_floor_db) so mute commercial gaps stay
+        // strictly neutral instead of spuriously advancing `last_a_center`.
+        if m_msq >= quiet_floor_msq && (s_a.is_finite() || s_b.is_finite()) {
             // Compare absolute correlation so phase-inverted codec downmixes
             // (e.g. 5.1 EAC3 vs 2.0 AAC yielding r ≈ -0.7) classify the true side
             // instead of losing to near-zero uncorrelated noise (+0.02).
-            let abs_a = if s_a.is_finite() {
-                s_a.abs()
-            } else {
-                f32::NEG_INFINITY
-            };
-            let abs_b = if s_b.is_finite() {
-                s_b.abs()
-            } else {
-                f32::NEG_INFINITY
-            };
-            if abs_a >= abs_b {
-                last_a_center = Some(center_s);
-            } else if first_b_center.is_none() {
-                first_b_center = Some(center_s);
+            let abs_a = if s_a.is_finite() { s_a.abs() } else { 0.0 };
+            let abs_b = if s_b.is_finite() { s_b.abs() } else { 0.0 };
+            if abs_a >= FINE_MIN_CORR
+                && abs_a >= abs_b * FINE_WIN_RATIO
+                && (abs_a - abs_b) >= FINE_MIN_MARGIN
+            {
+                classified.push((center_s, ProbeSide::A));
+            } else if abs_b >= FINE_MIN_CORR
+                && abs_b >= abs_a * FINE_WIN_RATIO
+                && (abs_b - abs_a) >= FINE_MIN_MARGIN
+            {
+                classified.push((center_s, ProbeSide::B));
             }
         }
         pos += hop;
     }
 
+    if classified.is_empty() {
+        return RefineResult {
+            refined_s: None,
+            last_a_center: None,
+            first_b_center: None,
+            trace,
+        };
+    }
+
+    let has_a = classified.iter().any(|&(_, s)| s == ProbeSide::A);
+    let has_b = classified.iter().any(|&(_, s)| s == ProbeSide::B);
+    if !has_a {
+        return RefineResult {
+            refined_s: None,
+            last_a_center: None,
+            first_b_center: classified.first().map(|&(t, _)| t),
+            trace,
+        };
+    }
+    if !has_b {
+        return RefineResult {
+            refined_s: None,
+            last_a_center: classified.last().map(|&(t, _)| t),
+            first_b_center: None,
+            trace,
+        };
+    }
+
+    // Pick optimal split maximizing A's on the left and B's on the right so an
+    // isolated noisy window inside Segment B can never drag `last_a` past `first_b`.
+    let n = classified.len();
+    let total_b = classified
+        .iter()
+        .filter(|&&(_, s)| s == ProbeSide::B)
+        .count();
+    let mut best_split = 1usize;
+    let mut best_score = 0usize;
+    let mut a_left = 0usize;
+    let mut b_right = total_b;
+    for split in 1..n {
+        match classified[split - 1].1 {
+            ProbeSide::A => a_left += 1,
+            ProbeSide::B => b_right -= 1,
+        }
+        let score = a_left + b_right;
+        if score > best_score {
+            best_score = score;
+            best_split = split;
+        }
+    }
+
+    let last_a_center = classified[..best_split]
+        .iter()
+        .rev()
+        .find(|&&(_, s)| s == ProbeSide::A)
+        .map(|&(t, _)| t);
+    let first_b_center = classified[best_split..]
+        .iter()
+        .find(|&&(_, s)| s == ProbeSide::B)
+        .map(|&(t, _)| t);
+
     let refined_s = match (last_a_center, first_b_center) {
-        (Some(a), Some(b)) => Some((a + b) * 0.5),
+        (Some(a), Some(b)) if b >= a => Some((a + b) * 0.5),
         _ => None,
     };
     RefineResult {
@@ -3368,17 +3718,292 @@ fn refine_one_boundary(
     }
 }
 
+/// Locate the center of the best silence / minimum-RMS valley inside a neutral
+/// transition zone `[last_a_s .. first_b_s]` (expanded by `±1.5s`, clamped to
+/// neighboring segment bounds). When `delta_s < 0`, prefers a silence valley wide
+/// enough to accommodate `|delta_s|`. Returns `None` on flat active uncorrelated
+/// stretches (e.g. an active exclusive recap) so the caller keeps the zone midpoint.
+#[allow(clippy::too_many_arguments)]
+fn find_silence_valley_in_zone(
+    master: &[f32],
+    sample_rate: u32,
+    last_a_s: f32,
+    first_b_s: f32,
+    delta_s: f32,
+    silence_db: f32,
+    master_silences: &[crate::audio::vad::SilenceInterval],
+    seg_lo_bound: f32,
+    seg_hi_bound: f32,
+) -> Option<f32> {
+    if sample_rate == 0 || master.is_empty() {
+        return None;
+    }
+    let sr = sample_rate as f32;
+    let master_dur_s = master.len() as f32 / sr;
+    let hi_cap = seg_hi_bound.min(master_dur_s);
+    let zone_lo = last_a_s.min(first_b_s).clamp(seg_lo_bound, hi_cap);
+    let zone_hi = last_a_s.max(first_b_s).clamp(seg_lo_bound, hi_cap);
+    let zone_mid = (zone_lo + zone_hi) * 0.5;
+    let search_lo = (zone_lo - VALLEY_SEARCH_PAD_S)
+        .max(seg_lo_bound)
+        .max(0.15);
+    let search_hi = (zone_hi + VALLEY_SEARCH_PAD_S).min(hi_cap);
+    if search_hi <= search_lo + 0.25 {
+        return None;
+    }
+
+    let needed = delta_s.abs();
+    let is_neg_delta = delta_s < -1e-4;
+    let step = (sample_rate / 4_000).max(1) as usize;
+
+    let slice_rms_db = |a_s: f32, b_s: f32| -> f64 {
+        let s0 = ((a_s.max(0.0) * sr).round() as usize).min(master.len());
+        let s1 = ((b_s.max(0.0) * sr).round() as usize).min(master.len());
+        if s1 <= s0 {
+            return -120.0;
+        }
+        let mut sum = 0.0_f64;
+        let mut cnt = 0usize;
+        let mut idx = s0;
+        while idx < s1 {
+            let v = master[idx] as f64;
+            sum += v * v;
+            cnt += 1;
+            idx += step;
+        }
+        regime_msq_to_db(sum / cnt.max(1) as f64)
+    };
+
+    // Helper: inside a candidate silence interval `[lo, hi]`, if it is much wider than
+    // `needed` (e.g. a commercial silence merged with `-42 dB` quiet foley under `-35 dB`
+    // threshold), pick the deepest quiet sub-window of width `win_w` instead of letting
+    // the higher-level foley tail pull the center out of the true black screen.
+    let deepest_center_in_span = |lo: f32, hi: f32, win_w: f32| -> f32 {
+        let span = hi - lo;
+        if span <= win_w + 1.0 || span < 1.0 {
+            return (lo + hi) * 0.5;
+        }
+        let bin_s = VALLEY_BIN_S;
+        let nb = ((span / bin_s).floor() as usize).max(1);
+        let w_bins = ((win_w / bin_s).round() as usize).clamp(1, nb);
+        let mut b_db = Vec::with_capacity(nb);
+        for k in 0..nb {
+            let t0 = lo + k as f32 * bin_s;
+            let t1 = (t0 + bin_s).min(hi);
+            b_db.push(slice_rms_db(t0, t1));
+        }
+        let mut min_db = f64::INFINITY;
+        let mut max_db = f64::NEG_INFINITY;
+        for &d in &b_db {
+            min_db = min_db.min(d);
+            max_db = max_db.max(d);
+        }
+        if max_db - min_db < 4.0 {
+            return (lo + hi) * 0.5;
+        }
+        let mut prefix = Vec::with_capacity(nb + 1);
+        prefix.push(0.0_f64);
+        for &d in &b_db {
+            prefix.push(prefix.last().unwrap() + d);
+        }
+        let mut best_mean = f64::INFINITY;
+        let mut best_lo_k = 0usize;
+        let mut best_hi_k = 0usize;
+        for k in 0..=(nb - w_bins) {
+            let mean = (prefix[k + w_bins] - prefix[k]) / w_bins as f64;
+            if mean < best_mean - 0.5 {
+                best_mean = mean;
+                best_lo_k = k;
+                best_hi_k = k;
+            } else if (mean - best_mean).abs() <= 0.5 {
+                best_hi_k = k;
+            }
+        }
+        let mid_k = (best_lo_k + best_hi_k) as f32 * 0.5;
+        lo + (mid_k + w_bins as f32 * 0.5) * bin_s
+    };
+
+    // Pass A: check precomputed `master_silences` intervals intersecting `[search_lo, search_hi]`
+    // with their FULL duration (no edge amputation).
+    let mut best_ms: Option<(u8, f64, f32, f32)> = None; // (tier, score, width, center)
+    for s in master_silences {
+        if s.start_s <= 0.15 {
+            continue;
+        }
+        if s.end_s < search_lo || s.start_s > search_hi {
+            continue;
+        }
+        let full_w = s.end_s - s.start_s;
+        if full_w < 0.30 {
+            continue;
+        }
+        // Respect confirmed `zone_lo` / `zone_hi` if the detected silence merged into
+        // quiet post-cut foley (e.g. `-42 dB` under `--silence-db=-35`) while the part
+        // inside `[zone_lo, zone_hi]` already fits `needed`.
+        let eff_lo = if s.start_s < zone_lo - 0.5 && s.end_s - zone_lo >= needed.max(0.5) {
+            zone_lo
+        } else {
+            s.start_s
+        };
+        let eff_hi = if s.end_s > zone_hi + 0.5 && zone_hi - eff_lo >= needed.max(0.5) {
+            zone_hi
+        } else {
+            s.end_s
+        };
+        let (use_lo, use_hi) = if eff_hi > eff_lo + 0.25 {
+            (eff_lo, eff_hi)
+        } else {
+            (s.start_s, s.end_s)
+        };
+        let center = deepest_center_in_span(use_lo, use_hi, needed.max(1.0))
+            .clamp(seg_lo_bound.max(0.15), hi_cap);
+        let rms_db = slice_rms_db(use_lo, use_hi);
+        let tier = if is_neg_delta {
+            if full_w >= needed && (use_hi - use_lo) >= needed * 0.95 {
+                2
+            } else if full_w >= needed * 0.75 {
+                1
+            } else {
+                0
+            }
+        } else if full_w >= 0.5 {
+            1
+        } else {
+            0
+        };
+        let dist = (center - zone_mid).abs() as f64;
+        // Lower score is better: prefer lower RMS, closer to zone center, wider interval.
+        let score = rms_db * 0.15 + dist * 0.5 - f64::from(full_w.min(needed.max(4.0))) * 0.4;
+        let better = match best_ms {
+            None => true,
+            Some((bt, bs, bw, _)) => {
+                tier > bt
+                    || (tier == bt && score < bs - 1e-6)
+                    || (tier == bt && (score - bs).abs() <= 1e-6 && full_w > bw)
+            }
+        };
+        if better {
+            best_ms = Some((tier, score, full_w, center));
+        }
+    }
+    if let Some((_, _, _, center)) = best_ms {
+        return Some(center);
+    }
+
+    // Pass B: direct O(N) 100 ms RMS bin scan on `master` over `[search_lo, search_hi]`.
+    let span = search_hi - search_lo;
+    let nb = ((span / VALLEY_BIN_S).floor() as usize).max(1);
+    let mut bin_db = Vec::with_capacity(nb);
+    for k in 0..nb {
+        let t0 = search_lo + k as f32 * VALLEY_BIN_S;
+        let t1 = (t0 + VALLEY_BIN_S).min(search_hi);
+        bin_db.push(slice_rms_db(t0, t1));
+    }
+
+    // B1: contiguous silence runs below `silence_db` (>= 0.30s).
+    let sil_thresh = f64::from(silence_db);
+    let mut best_run: Option<(u8, f64, f32, f32)> = None;
+    let mut run_start: Option<usize> = None;
+    for k in 0..=nb {
+        let is_sil = k < nb && bin_db[k] <= sil_thresh;
+        if is_sil {
+            if run_start.is_none() {
+                run_start = Some(k);
+            }
+        } else if let Some(rs) = run_start.take() {
+            let len = k - rs;
+            if len >= 3 {
+                let r_lo = search_lo + rs as f32 * VALLEY_BIN_S;
+                let r_hi = (search_lo + k as f32 * VALLEY_BIN_S).min(search_hi);
+                let w = r_hi - r_lo;
+                let center = deepest_center_in_span(r_lo, r_hi, needed.max(1.0))
+                    .clamp(seg_lo_bound.max(0.15), hi_cap);
+                let mean_db: f64 = bin_db[rs..k].iter().sum::<f64>() / len as f64;
+                let tier = if is_neg_delta {
+                    if w >= needed {
+                        2
+                    } else if w >= needed * 0.75 {
+                        1
+                    } else {
+                        0
+                    }
+                } else {
+                    1
+                };
+                let dist = (center - zone_mid).abs() as f64;
+                let score = mean_db * 0.15 + dist * 0.5 - f64::from(w.min(needed.max(4.0))) * 0.4;
+                let better = match best_run {
+                    None => true,
+                    Some((bt, bs, bw, _)) => {
+                        tier > bt
+                            || (tier == bt && score < bs - 1e-6)
+                            || (tier == bt && (score - bs).abs() <= 1e-6 && w > bw)
+                    }
+                };
+                if better {
+                    best_run = Some((tier, score, w, center));
+                }
+            }
+        }
+    }
+    if let Some((_, _, _, center)) = best_run {
+        return Some(center);
+    }
+
+    // B2: no run below `silence_db` (e.g. Dark Winds black screen with -28 dB ambience).
+    // Only snap to the lowest-RMS window when it is a genuine valley (>= 6 dB quieter
+    // than the zone's 75th-percentile RMS, or within +3 dB of `silence_db`) so flat
+    // active uncorrelated recaps keep their centered midpoint.
+    let mut sorted_db = bin_db.clone();
+    sorted_db.sort_by(|a, b| a.total_cmp(b));
+    let p75_db = sorted_db[(sorted_db.len() * 3) / 4];
+
+    let win_s = if is_neg_delta {
+        needed.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let w_bins = ((win_s / VALLEY_BIN_S).round() as usize).clamp(1, nb);
+    let mut prefix = Vec::with_capacity(nb + 1);
+    prefix.push(0.0_f64);
+    for &d in &bin_db {
+        prefix.push(prefix.last().unwrap() + d);
+    }
+    let mut min_win_db = f64::INFINITY;
+    let mut best_lo_k = 0usize;
+    let mut best_hi_k = 0usize;
+    for k in 0..=(nb - w_bins) {
+        let mean = (prefix[k + w_bins] - prefix[k]) / w_bins as f64;
+        if mean < min_win_db - 0.5 {
+            min_win_db = mean;
+            best_lo_k = k;
+            best_hi_k = k;
+        } else if (mean - min_win_db).abs() <= 0.5 {
+            best_hi_k = k;
+        }
+    }
+    if min_win_db <= sil_thresh + 3.0 || (p75_db - min_win_db) >= 6.0 {
+        let mid_k = (best_lo_k + best_hi_k) as f32 * 0.5;
+        let center = (search_lo + (mid_k + w_bins as f32 * 0.5) * VALLEY_BIN_S)
+            .clamp(seg_lo_bound.max(0.15), hi_cap);
+        Some(center)
+    } else {
+        None
+    }
+}
+
 // Fast O(N) post-segmentation regime-change sweep parameters.
 const REGIME_BLOCK_S: f32 = 0.25;
 const REGIME_ZONE_WINDOW_FRAC: f32 = 0.85;
 const REGIME_LEVEL_WEIGHT: f64 = 0.30;
 const REGIME_MIN_GAIN: f64 = 0.45;
-const REGIME_SILENCE_FLOOR_DB: f64 = -65.0;
 const REGIME_AGREEMENT_TOL_S: f32 = 0.75;
 
 #[derive(Debug, Clone, Copy)]
 struct RegimeChangeResult {
     refined_s: f32,
+    last_a_s: f32,
+    first_b_s: f32,
 }
 
 fn regime_msq_to_db(msq: f64) -> f64 {
@@ -3509,18 +4134,25 @@ fn regime_change_sweep(
     sample_rate: u32,
     original: f32,
     half_hop_s: f32,
+    scaled_lo: f32,
+    scaled_hi: f32,
     seg_lo_bound: f32,
     seg_hi_bound: f32,
     guard: Option<BoundaryAnchorGuard>,
     off_a: f32,
     off_b: f32,
     donor_scale_ratio: f64,
+    silence_db: f32,
+    quiet_floor_db: f32,
+    master_silences: &[crate::audio::vad::SilenceInterval],
 ) -> Option<RegimeChangeResult> {
     if sample_rate == 0 || master.is_empty() || donor.len() < 2 {
         return None;
     }
     let sr = sample_rate as f32;
     let master_dur_s = master.len() as f32 / sr;
+    let delta_s = off_b - off_a;
+    let abs_delta = delta_s.abs();
     let window_s = guard
         .map(|g| g.prev_anchor_window_s.max(g.next_anchor_window_s))
         .unwrap_or(half_hop_s * 4.0)
@@ -3532,14 +4164,17 @@ fn regime_change_sweep(
         ),
         None => (original - half_hop_s, original + half_hop_s),
     };
-    let large_jump = (off_b - off_a).abs() > 5.0;
-    let margin_s = if large_jump && guard.is_none() {
-        (window_s * REGIME_ZONE_WINDOW_FRAC).max((off_b - off_a).abs() * 0.6 + 8.0)
-    } else {
-        window_s * REGIME_ZONE_WINDOW_FRAC
-    };
-    let zone_lo = (prev_ref - margin_s).max(seg_lo_bound).max(0.0);
-    let zone_hi = (next_ref + margin_s).min(seg_hi_bound).min(master_dur_s);
+    let large_jump = abs_delta > 5.0;
+    let margin_s = MIN_SCALED_HALF_BRACKET_S
+        .max(window_s * REGIME_ZONE_WINDOW_FRAC + abs_delta);
+    let zone_lo = (prev_ref - margin_s)
+        .min(scaled_lo)
+        .max(seg_lo_bound)
+        .max(0.0);
+    let zone_hi = (next_ref + margin_s)
+        .max(scaled_hi)
+        .min(seg_hi_bound)
+        .min(master_dur_s);
     if zone_hi <= zone_lo + REGIME_BLOCK_S * 4.0 {
         return None;
     }
@@ -3614,12 +4249,36 @@ fn regime_change_sweep(
     }
     let g_db = median_f64(&mut gains).unwrap_or(0.0);
 
+    let q_floor = f64::from(quiet_floor_db);
+    let sil_db = f64::from(silence_db);
     let mut sim_a = Vec::with_capacity(nb);
     let mut sim_b = Vec::with_capacity(nb);
     for k in 0..nb {
-        if m_db[k] <= REGIME_SILENCE_FLOOR_DB
-            || (large_jump && ca[k] < 0.20 && cb[k] < 0.20)
-        {
+        if m_db[k] <= q_floor {
+            // Truly silent commercial / black-screen block: strictly neutral.
+            sim_a.push(0.0);
+            sim_b.push(0.0);
+        } else if m_db[k] <= sil_db {
+            // Quiet foley / low-ambience band (`quiet_floor_db < m_db <= silence_db`):
+            // evaluate direct 2-hypothesis correlation (`offset_a` vs `offset_b`) with a
+            // clear margin, WITHOUT letting room-tone level similarity bias silent gaps.
+            if ca[k] >= f64::from(FINE_MIN_CORR)
+                && ca[k] >= cb[k] * f64::from(FINE_WIN_RATIO)
+                && (ca[k] - cb[k]) >= f64::from(FINE_MIN_MARGIN)
+            {
+                sim_a.push(ca[k]);
+                sim_b.push(0.0);
+            } else if cb[k] >= f64::from(FINE_MIN_CORR)
+                && cb[k] >= ca[k] * f64::from(FINE_WIN_RATIO)
+                && (cb[k] - ca[k]) >= f64::from(FINE_MIN_MARGIN)
+            {
+                sim_a.push(0.0);
+                sim_b.push(cb[k]);
+            } else {
+                sim_a.push(0.0);
+                sim_b.push(0.0);
+            }
+        } else if large_jump && ca[k] < 0.20 && cb[k] < 0.20 {
             sim_a.push(0.0);
             sim_b.push(0.0);
         } else {
@@ -3676,9 +4335,30 @@ fn regime_change_sweep(
         }
     }
     let k_lo = k_lo?;
+    let last_a_s = ((lo_samp as f32 + k_lo as f32 * win as f32) / sr).clamp(seg_lo_bound, seg_hi_bound);
+    let first_b_s = ((lo_samp as f32 + k_hi as f32 * win as f32) / sr).clamp(seg_lo_bound, seg_hi_bound);
     let split_mid = (k_lo + k_hi) as f32 * 0.5;
-    let refined_s = ((lo_samp as f32 + split_mid * win as f32) / sr).clamp(seg_lo_bound, seg_hi_bound);
-    Some(RegimeChangeResult { refined_s })
+    let mut refined_s = ((lo_samp as f32 + split_mid * win as f32) / sr).clamp(seg_lo_bound, seg_hi_bound);
+    if first_b_s - last_a_s >= NEUTRAL_GAP_MIN_S {
+        if let Some(valley_s) = find_silence_valley_in_zone(
+            master,
+            sample_rate,
+            last_a_s,
+            first_b_s,
+            delta_s,
+            silence_db,
+            master_silences,
+            seg_lo_bound,
+            seg_hi_bound,
+        ) {
+            refined_s = valley_s;
+        }
+    }
+    Some(RegimeChangeResult {
+        refined_s,
+        last_a_s,
+        first_b_s,
+    })
 }
 
 // Lead-in staircase PCM audit constants (O(1) RAM, < 2 ms CPU).

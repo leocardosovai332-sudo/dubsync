@@ -1072,35 +1072,202 @@ struct MasterSnap {
     silence_width_s: f64,
 }
 
-/// Compute the tightened post-refinement master-silence search window around
-/// interior boundary `boundary_idx`:
-/// `[boundary - min(radius, max(delta, 0) + 2.5), boundary + min(radius, 2.5)]`,
-/// intersected with `snap_search_bounds` (flanking confirmed anchors & segment
-/// limits) and kept strictly above `OPENING_SILENCE_EPS_S` (`0.15 s`).
-///
-/// Prevents a refined interior boundary from jumping 8–20 s into the next scene
-/// just to grab a wider dialogue pause when `--snap-radius-s` is large.
+/// Minimum jump magnitude (`|delta_s| >= 1.0 s`) eligible for expanded
+/// act-break master-silence rescue when the primary search finds no silence.
+const RESCUE_MIN_JUMP_S: f64 = 1.0;
+
+/// Minimum duration floor (seconds) for a rescued act-break silence outside the
+/// primary radius (`max(1.5, 0.75 * |delta_s|)` and `>= |delta_s|`).
+const RESCUE_MIN_SILENCE_S: f64 = 1.5;
+
+/// Margin (seconds) padded around confirmed `[last_a .. first_b]` transition edges
+/// when building the primary master-silence search window.
+const TRANSITION_ZONE_PAD_S: f64 = 2.0;
+
+/// Compute the primary master-silence search window around interior boundary
+/// `boundary_idx`:
+/// - For `delta <= 0`: covers `union([boundary - radius, boundary + radius],
+///   [last_a - 2.0, first_b + 2.0])` within flanking confirmed anchors and segment bounds.
+/// - For `delta > 0`: keeps the tight post-refinement reach
+///   `[boundary - min(radius, delta + 2.5), boundary + min(radius, 2.5)]` unioned with
+///   `[last_a - 2.0, first_b + 2.0]` so distant forward dialogue pauses in Scene B are
+///   never grabbed when `--snap-radius-s` is large.
 fn master_silence_search_bounds(
     map: &OffsetMap,
     boundary_idx: usize,
     delta: f64,
     radius: f64,
 ) -> (f64, f64) {
-    let boundary = map.segments[boundary_idx].master_end_s as f64;
-    let (guard_lo, guard_hi) = snap_search_bounds(map, boundary_idx, radius);
-    let pos_delta = delta.max(0.0);
-    let max_back = radius.min(pos_delta + MASTER_SNAP_BACK_MARGIN_S);
-    let max_fwd = radius.min(MASTER_SNAP_FWD_MARGIN_S);
-    let lo = guard_lo
-        .max(boundary - max_back)
+    let seg_a = map.segments[boundary_idx];
+    let seg_b = map.segments[boundary_idx + 1];
+    let boundary = seg_a.master_end_s as f64;
+    let seg_a_start = seg_a.master_start_s as f64;
+    let seg_b_end = seg_b.master_end_s as f64;
+    let seg_a_floor = (seg_a_start + INTERIOR_SNAP_MIN_TIME_S)
+        .min(boundary)
         .max(OPENING_SILENCE_EPS_S);
-    let hi = guard_hi.min(boundary + max_fwd);
+    let seg_b_ceil = (seg_b_end - INTERIOR_SNAP_MIN_TIME_S).max(boundary);
+    let (guard_lo, guard_hi) = snap_search_bounds(map, boundary_idx, radius);
+
+    let (mut lo, mut hi) = if delta > 0.0 {
+        let max_back = radius.min(delta + MASTER_SNAP_BACK_MARGIN_S);
+        let max_fwd = radius.min(MASTER_SNAP_FWD_MARGIN_S);
+        (
+            guard_lo
+                .max(boundary - max_back)
+                .max(OPENING_SILENCE_EPS_S),
+            guard_hi.min(boundary + max_fwd),
+        )
+    } else {
+        (guard_lo.max(OPENING_SILENCE_EPS_S), guard_hi)
+    };
+
+    if let Some((la_opt, fb_opt)) = map.transition_zone(boundary_idx) {
+        let non_overlap_lo = if boundary_idx > 0 {
+            seg_a_floor.max((seg_a_start + boundary) * 0.5)
+        } else {
+            seg_a_floor
+        };
+        let non_overlap_hi = if boundary_idx + 1 < map.segments.len() - 1 {
+            seg_b_ceil.min((boundary + seg_b_end) * 0.5)
+        } else {
+            seg_b_ceil
+        };
+        let (anchor_lo, anchor_hi) = if delta <= 0.0 {
+            match map.boundary_guards.get(boundary_idx) {
+                Some(g) => (
+                    (g.prev_anchor_center_s() as f64 + ANCHOR_GUARD_MARGIN_S).min(boundary),
+                    (g.next_anchor_center_s() as f64 - ANCHOR_GUARD_MARGIN_S).max(boundary),
+                ),
+                None => (non_overlap_lo, non_overlap_hi),
+            }
+        } else {
+            (non_overlap_lo, non_overlap_hi)
+        };
+        let tz_min_lo = non_overlap_lo.max(anchor_lo).max(OPENING_SILENCE_EPS_S);
+        let tz_max_hi = non_overlap_hi.min(anchor_hi);
+        if let Some(la) = la_opt {
+            lo = lo.min((f64::from(la) - TRANSITION_ZONE_PAD_S).max(tz_min_lo));
+        }
+        if let Some(fb) = fb_opt {
+            hi = hi.max((f64::from(fb) + TRANSITION_ZONE_PAD_S).min(tz_max_hi));
+        }
+    }
+
     (lo.min(boundary), hi.max(boundary))
 }
 
+/// Resolve the best master-anchor silence for interior boundary `boundary_idx`:
+/// 1. Primary search over `union([boundary ± radius], [last_a - 2.0, first_b + 2.0])`
+///    evaluating every intersecting `[s_start, s_end]` with its FULL duration (never
+///    truncating partially overlapping silences at `boundary ± radius`).
+/// 2. If primary finds nothing on a substantial jump (`|delta_s| >= 1.0s`), run an
+///    expanded commercial-break rescue search up to `±max(radius, 0.65 * W + |delta_s|)`
+///    (respecting neighboring segment limits and confirmed anchor guards, and keeping
+///    positive-delta forward reach bounded) accepting ONLY clear act-break silences of
+///    duration `>= max(|delta_s|, max(1.5, 0.75 * |delta_s|))`.
+fn resolve_master_snap_for_boundary(
+    map: &OffsetMap,
+    boundary_idx: usize,
+    master_silences: &[SilenceInterval],
+    radius: f64,
+) -> Option<MasterSnap> {
+    let seg_a = map.segments[boundary_idx];
+    let seg_b = map.segments[boundary_idx + 1];
+    let boundary = seg_a.master_end_s as f64;
+    let seg_a_start = seg_a.master_start_s as f64;
+    let seg_b_end = seg_b.master_end_s as f64;
+    let delta = seg_b.donor_offset_s as f64 - seg_a.donor_offset_s as f64;
+    let abs_delta = delta.abs();
+    let tz = map.transition_zone(boundary_idx);
+
+    let (search_lo, search_hi) = master_silence_search_bounds(map, boundary_idx, delta, radius);
+    if let Some(snap) = best_master_silence(
+        boundary,
+        delta,
+        master_silences,
+        search_lo,
+        search_hi,
+        seg_a_start,
+        seg_b_end,
+        abs_delta,
+        tz,
+    ) {
+        return Some(snap);
+    }
+
+    if abs_delta < RESCUE_MIN_JUMP_S {
+        return None;
+    }
+
+    let corr_win_s = f64::from(map.correlation_window_s());
+    let rescue_radius = radius.max(0.65 * corr_win_s + abs_delta);
+    let seg_a_floor = (seg_a_start + INTERIOR_SNAP_MIN_TIME_S)
+        .min(boundary)
+        .max(OPENING_SILENCE_EPS_S);
+    let seg_b_ceil = (seg_b_end - INTERIOR_SNAP_MIN_TIME_S).max(boundary);
+    let non_overlap_lo = if boundary_idx > 0 {
+        seg_a_floor.max((seg_a_start + boundary) * 0.5)
+    } else {
+        seg_a_floor
+    };
+    let non_overlap_hi = if boundary_idx + 1 < map.segments.len() - 1 {
+        seg_b_ceil.min((boundary + seg_b_end) * 0.5)
+    } else {
+        seg_b_ceil
+    };
+
+    let mut rescue_lo = (boundary - rescue_radius)
+        .max(non_overlap_lo)
+        .max(OPENING_SILENCE_EPS_S);
+    let mut rescue_hi = if delta > 0.0 {
+        (boundary + radius.min(MASTER_SNAP_FWD_MARGIN_S)).min(non_overlap_hi)
+    } else {
+        (boundary + rescue_radius).min(non_overlap_hi)
+    };
+    if delta <= 0.0 {
+        if let Some(g) = map.boundary_guards.get(boundary_idx) {
+            let anchor_lo = (g.prev_anchor_center_s() as f64 + ANCHOR_GUARD_MARGIN_S).min(boundary);
+            let anchor_hi = (g.next_anchor_center_s() as f64 - ANCHOR_GUARD_MARGIN_S).max(boundary);
+            rescue_lo = rescue_lo.max(anchor_lo);
+            rescue_hi = rescue_hi.min(anchor_hi);
+        }
+    }
+    let rescue_lo = rescue_lo.min(boundary);
+    let rescue_hi = rescue_hi.max(boundary);
+    let rescue_min_width = abs_delta
+        .max(RESCUE_MIN_SILENCE_S)
+        .max(0.75 * abs_delta);
+
+    let rescued = best_master_silence(
+        boundary,
+        delta,
+        master_silences,
+        rescue_lo,
+        rescue_hi,
+        seg_a_start,
+        seg_b_end,
+        rescue_min_width,
+        tz,
+    );
+    if let Some(snap) = rescued {
+        tracing::info!(
+            boundary = boundary_idx,
+            refined_s = format!("{:.3}", boundary),
+            snap_s = format!("{:.3}", snap.snap_master_s),
+            silence_width_s = format!("{:.3}", snap.silence_width_s),
+            delta_s = format!("{:+.3}", delta),
+            rescue_radius_s = format!("{:.2}", rescue_radius),
+            "rescued act-break master-anchor silence via expanded search"
+        );
+    }
+    rescued
+}
+
 /// Find the best master-anchor silence for interior boundary `boundary_idx`
-/// respecting `--snap-radius-s`, post-refinement tight local reach, and the
-/// anchor/opening-silence safety locks.
+/// respecting `--snap-radius-s`, transition-zone coverage, non-truncation of
+/// intersecting intervals, wide-window commercial-break rescue, and anchor/opening
+/// silence safety locks.
 /// Returns `Some((snap_master_s, silence_width_s))` when a qualifying silence exists.
 pub fn best_master_silence_for_boundary(
     map: &OffsetMap,
@@ -1108,19 +1275,8 @@ pub fn best_master_silence_for_boundary(
     master_silences: &[SilenceInterval],
     radius: f64,
 ) -> Option<(f64, f64)> {
-    let boundary = map.segments[boundary_idx].master_end_s as f64;
-    let delta = map.segments[boundary_idx + 1].donor_offset_s as f64
-        - map.segments[boundary_idx].donor_offset_s as f64;
-    let (search_lo, search_hi) = master_silence_search_bounds(map, boundary_idx, delta, radius);
-    best_master_silence(
-        boundary,
-        delta,
-        master_silences,
-        radius,
-        search_lo,
-        search_hi,
-    )
-    .map(|m| (m.snap_master_s, m.silence_width_s))
+    resolve_master_snap_for_boundary(map, boundary_idx, master_silences, radius)
+        .map(|m| (m.snap_master_s, m.silence_width_s))
 }
 
 fn master_snap_per_boundary(
@@ -1132,42 +1288,41 @@ fn master_snap_per_boundary(
         return Vec::new();
     }
     (0..map.segments.len() - 1)
-        .map(|i| {
-            let boundary = map.segments[i].master_end_s as f64;
-            let delta =
-                map.segments[i + 1].donor_offset_s as f64 - map.segments[i].donor_offset_s as f64;
-            let (search_lo, search_hi) = master_silence_search_bounds(map, i, delta, radius);
-            best_master_silence(boundary, delta, master_silences, radius, search_lo, search_hi)
-        })
+        .map(|i| resolve_master_snap_for_boundary(map, i, master_silences, radius))
         .collect()
 }
 
-/// Pick the master silence best suited to absorb |Δ| at this boundary. We require
-/// the silence to be at least `|Δ|` wide so the inserted gap fits *entirely inside*
-/// the silence — the 20 ms crossfade at the gap edges then lands in silent content
-/// and is therefore inaudible.
+/// Pick the master silence best suited to absorb |Δ| at this boundary.
 ///
-/// The candidate centre must stay within `[search_lo, search_hi]` (enforcing
-/// post-refinement local bounds, `--snap-radius-s`, flanking confirmed anchors,
-/// and non-zero floor) and must never target the file-opening silence
-/// (`start <= OPENING_SILENCE_EPS_S`).
-///
-/// Scoring heavily penalizes distance outside the transition interval
-/// `[boundary - max(delta, 0), boundary]` so a wider unrelated pause never beats
-/// the real transition; ties prefer proximity to the cut start and extra width.
+/// Any interval `[start, end]` that **intersects** `[search_lo, search_hi]` is
+/// evaluated with its **full** duration `end - start` (never amputating `start` at
+/// `search_lo` or `end` at `search_hi`, nor rejecting a real commercial break simply
+/// because one endpoint extends past `±snap_radius_s`). We still require full
+/// `width >= min_width_s` (at least `|Δ|`) so the inserted gap fits entirely inside
+/// silent content, and never target the file-opening silence (`start <= 0.15 s`).
+#[allow(clippy::too_many_arguments)]
 fn best_master_silence(
     boundary: f64,
     delta: f64,
     silences: &[SilenceInterval],
-    radius: f64,
     search_lo: f64,
     search_hi: f64,
+    seg_a_start: f64,
+    seg_b_end: f64,
+    min_width_s: f64,
+    transition_zone: Option<(Option<f32>, Option<f32>)>,
 ) -> Option<MasterSnap> {
     let needed = delta.abs();
+    let req_width = min_width_s.max(needed);
     let gap_s = if delta < 0.0 { needed } else { 0.0 };
     let trans_lo = boundary - delta.max(0.0);
     let trans_hi = boundary;
     let target = if delta > 0.0 { trans_lo } else { boundary };
+    let min_center = (seg_a_start + INTERIOR_SNAP_MIN_TIME_S)
+        .min(boundary)
+        .max(OPENING_SILENCE_EPS_S);
+    let max_center = (seg_b_end - INTERIOR_SNAP_MIN_TIME_S).max(boundary);
+
     let mut best: Option<(f64, f64, f64)> = None; // (score, width, center)
     for s in silences {
         let start = s.start_s as f64;
@@ -1176,22 +1331,50 @@ fn best_master_silence(
         if start <= OPENING_SILENCE_EPS_S {
             continue;
         }
+        // Require intersection with `[search_lo, search_hi]`, preserving full `[start, end]`.
+        if end < search_lo || start > search_hi {
+            continue;
+        }
         let width = end - start;
-        if width < needed {
+        if width < req_width {
             continue;
         }
-        let center = (start + end) * 0.5;
-        if center <= OPENING_SILENCE_EPS_S || center < search_lo || center > search_hi {
+
+        // Default to the full interval's center. If an over-wide silence merged into
+        // confirmed quiet post-cut foley (e.g. `-42 dB` under `--silence-db=-35`) while
+        // the sub-span before `first_b` (and after `last_a`) already fits `needed`,
+        // center inside that non-invading sub-span so the splice stays in the black screen.
+        let mut eff_start = start;
+        let mut eff_end = end;
+        if let Some((la_opt, fb_opt)) = transition_zone {
+            // Trim trailing leak into confirmed Segment B quiet foley FIRST so it
+            // takes priority if the black screen before `first_b` already fits `needed`.
+            if let Some(fb) = fb_opt {
+                let fb_f = f64::from(fb);
+                if eff_end > fb_f + 0.25 && fb_f - eff_start >= needed {
+                    eff_end = fb_f;
+                }
+            }
+            if let Some(la) = la_opt {
+                let la_f = f64::from(la);
+                if eff_start < la_f - 0.25 && eff_end - la_f >= needed {
+                    eff_start = la_f;
+                }
+            }
+        }
+        let center = (eff_start + eff_end) * 0.5;
+        if center <= OPENING_SILENCE_EPS_S || center < min_center || center > max_center {
             continue;
         }
-        // Keep the inserted silence gap away from t = 0.0 as well.
-        if gap_s > 0.0 && center - gap_s * 0.5 <= OPENING_SILENCE_EPS_S {
+        // Keep the inserted silence gap inside the valid neighbor segment bounds and away from t = 0.0.
+        if gap_s > 0.0
+            && (center - gap_s * 0.5 <= OPENING_SILENCE_EPS_S
+                || center - gap_s * 0.5 < seg_a_start
+                || center + gap_s * 0.5 > seg_b_end)
+        {
             continue;
         }
-        let dist = (center - boundary).abs();
-        if dist > radius {
-            continue;
-        }
+
         let out_dist = if center < trans_lo {
             trans_lo - center
         } else if center > trans_hi {
@@ -1292,6 +1475,7 @@ fn classify_strategies(
                 dub_silences,
                 search_lo,
                 search_hi,
+                dub_fallback_transition_bounds(map, i),
             ) {
                 return SpliceStrategy::InDubSilence {
                     snap_master_s: t,
@@ -1958,6 +2142,7 @@ fn classify_strategies_for_dub<R: PcmFrameSource>(
                 dub_silences,
                 search_lo,
                 search_hi,
+                dub_fallback_transition_bounds(map, i),
             ) {
                 out.push(SpliceStrategy::InDubSilence {
                     snap_master_s: t,
@@ -2271,24 +2456,47 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
     };
 
     // Sweep aligned 5 ms grid across `[cand_lo, cand_hi]`, plus exact endpoints and anchors.
+    let tz_bounds = dub_fallback_transition_bounds(map, boundary_idx);
+    let in_tz = |t: f64| -> bool {
+        match tz_bounds {
+            Some((lo_opt, hi_opt)) => {
+                lo_opt.map_or(true, |lo| t >= lo) && hi_opt.map_or(true, |hi| t <= hi)
+            }
+            None => false,
+        }
+    };
     let mut best = evaluate(cand_lo);
+    let mut best_in_tz: Option<PositiveCutCandidate> = in_tz(cand_lo).then_some(best);
+    let mut consider_pos = |cand: PositiveCutCandidate| {
+        if cand.cost < best.cost {
+            best = cand;
+        }
+        if in_tz(cand.t_cut) && best_in_tz.map_or(true, |prev| cand.cost < prev.cost) {
+            best_in_tz = Some(cand);
+        }
+    };
     let first_grid = (cand_lo / POS_CANDIDATE_STEP_S).ceil() as i64;
     let last_grid = (cand_hi / POS_CANDIDATE_STEP_S).floor() as i64;
     for g in first_grid..=last_grid {
         let t_cut = g as f64 * POS_CANDIDATE_STEP_S;
         if t_cut > cand_lo && t_cut < cand_hi {
-            let cand = evaluate(t_cut);
-            if cand.cost < best.cost {
-                best = cand;
-            }
+            consider_pos(evaluate(t_cut));
         }
     }
     for special in [cand_hi, trans_lo, boundary] {
         if special >= cand_lo && special <= cand_hi {
-            let cand = evaluate(special);
-            if cand.cost < best.cost {
-                best = cand;
-            }
+            consider_pos(evaluate(special));
+        }
+    }
+    // Guard against jumping into a dialogue pause inside confirmed next-segment audio
+    // (`> first_b + 1.0s`) when a clean dub pause already exists inside `[last_a - 1.5 .. first_b + 1.0]`.
+    if let (Some((_, Some(tz_hi))), Some(tz_cand)) = (tz_bounds, best_in_tz) {
+        if best.t_cut > tz_hi
+            && tz_cand.stats.deleted_speech_frames == 0
+            && tz_cand.left_trunc_bins == 0
+            && tz_cand.stats.active_frac < 1.0
+        {
+            best = tz_cand;
         }
     }
 
@@ -2364,10 +2572,30 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
     }
 }
 
+/// Preferred transition-zone bounds `[last_a - 1.5, first_b + 1.0]` used to guard
+/// `per-dub fallback` (`InDubSilence`) against jumping into a dialogue pause inside
+/// audio already confirmed as belonging to the next segment (`> first_b + 1.0 s`).
+fn dub_fallback_transition_bounds(
+    map: &OffsetMap,
+    boundary_idx: usize,
+) -> Option<(Option<f64>, Option<f64>)> {
+    let (la_opt, fb_opt) = map.transition_zone(boundary_idx)?;
+    let tz_lo = la_opt.map(|a| f64::from(a) - 1.5);
+    let tz_hi = fb_opt.map(|b| f64::from(b) + 1.0);
+    if tz_lo.is_some() || tz_hi.is_some() {
+        Some((tz_lo, tz_hi))
+    } else {
+        None
+    }
+}
+
 /// Negative-delta (`delta < 0`) local minimum-RMS splice placement (A4) inside
 /// `[boundary - 3.0, boundary + 3.0]` clamped by `snap_search_bounds`.
 /// Picks the quietest donor point `d_splice = t_cut + (off_a + off_b) / 2` (and
 /// `d_next = t_cut + off_b`) so gap-fill / room-tone never splits a word in half.
+/// When a confirmed transition zone `[last_a .. first_b]` is recorded, avoids picking
+/// a pause inside confirmed next-segment audio (`> first_b + 1.0s`) whenever a valid
+/// dub pause exists inside `[last_a - 1.5s .. first_b + 1.0s]`.
 #[allow(clippy::too_many_arguments)]
 fn select_negative_delta_dub_cut<S: PcmFrameSource>(
     map: &OffsetMap,
@@ -2452,11 +2680,23 @@ fn select_negative_delta_dub_cut<S: PcmFrameSource>(
         (score, rms_splice, local_rms)
     };
 
+    let tz_bounds = dub_fallback_transition_bounds(map, boundary_idx);
+    let in_tz = |t: f64| -> bool {
+        match tz_bounds {
+            Some((lo_opt, hi_opt)) => {
+                lo_opt.map_or(true, |lo| t >= lo) && hi_opt.map_or(true, |hi| t <= hi)
+            }
+            None => false,
+        }
+    };
+
     let num_steps = ((cand_hi - cand_lo) / CANDIDATE_STEP_S).floor().max(0.0) as usize;
     let mut best_t = cand_lo;
     let (mut best_score, mut best_rms_splice, mut best_local_rms) = eval_neg(cand_lo);
-    for k in 1..=num_steps {
-        let t_cut = (cand_lo + k as f64 * CANDIDATE_STEP_S).min(cand_hi);
+    let mut best_tz: Option<(f64, f64, f64, f64)> =
+        in_tz(cand_lo).then_some((cand_lo, best_score, best_rms_splice, best_local_rms));
+
+    let mut consider_neg = |t_cut: f64| {
         let (score, rms_splice, local_rms) = eval_neg(t_cut);
         if score < best_score {
             best_t = t_cut;
@@ -2464,20 +2704,31 @@ fn select_negative_delta_dub_cut<S: PcmFrameSource>(
             best_rms_splice = rms_splice;
             best_local_rms = local_rms;
         }
+        if in_tz(t_cut) && best_tz.map_or(true, |(_, bs, _, _)| score < bs) {
+            best_tz = Some((t_cut, score, rms_splice, local_rms));
+        }
+    };
+    for k in 1..=num_steps {
+        let t_cut = (cand_lo + k as f64 * CANDIDATE_STEP_S).min(cand_hi);
+        consider_neg(t_cut);
     }
     if boundary >= cand_lo && boundary <= cand_hi {
-        let (score, rms_splice, local_rms) = eval_neg(boundary);
-        if score < best_score {
-            best_t = boundary;
-            best_rms_splice = rms_splice;
-            best_local_rms = local_rms;
-        }
+        consider_neg(boundary);
     }
 
     let (_, _, boundary_local_rms) = eval_neg(boundary.clamp(cand_lo, cand_hi));
-    if best_rms_splice < silence_lin
-        || (best_rms_splice < speech_lin && best_local_rms < boundary_local_rms * 0.75)
-    {
+    let qualifies = |rms_splice: f64, local_rms: f64| -> bool {
+        rms_splice < silence_lin
+            || (rms_splice < speech_lin && local_rms < boundary_local_rms * 0.75)
+    };
+
+    if let (Some((_, Some(tz_hi))), Some((tz_t, _, tz_rms, tz_local))) = (tz_bounds, best_tz) {
+        if best_t > tz_hi && qualifies(tz_rms, tz_local) {
+            return Ok(Some(tz_t));
+        }
+    }
+
+    if qualifies(best_rms_splice, best_local_rms) {
         Ok(Some(best_t))
     } else {
         Ok(None)
@@ -2488,6 +2739,9 @@ fn select_negative_delta_dub_cut<S: PcmFrameSource>(
 /// `[search_lo, search_hi]` (enforcing `--snap-radius-s`, anchor safety locks,
 /// and non-zero floor) such that *both* donor reads (`t' + off_a` and `t' + off_b`)
 /// sit inside detected dub silence intervals, never snapping into file-opening silence.
+/// When `prefer_zone` (`[last_a - 1.5, first_b + 1.0]`) is provided, avoids choosing
+/// a pause inside confirmed next-segment audio (`> first_b + 1.0`) whenever a valid
+/// mutual dub silence exists inside the transition zone.
 fn find_dub_mutual_silence(
     boundary: f64,
     off_a: f64,
@@ -2495,6 +2749,7 @@ fn find_dub_mutual_silence(
     silences: &[SilenceInterval],
     search_lo: f64,
     search_hi: f64,
+    prefer_zone: Option<(Option<f64>, Option<f64>)>,
 ) -> Option<f64> {
     let delta = off_b - off_a;
     let gap_s = if delta < 0.0 { delta.abs() } else { 0.0 };
@@ -2517,6 +2772,7 @@ fn find_dub_mutual_silence(
         .collect();
 
     let mut best: Option<(f64, f64)> = None;
+    let mut best_in_tz: Option<(f64, f64)> = None;
     for s_a in s_a_iter {
         let m_a_lo = s_a.start_s as f64 - off_a;
         let m_a_hi = s_a.end_s as f64 - off_a;
@@ -2539,6 +2795,28 @@ fn find_dub_mutual_silence(
             if best.map_or(true, |(d, _)| dev < d) {
                 best = Some((dev, t_prime));
             }
+            if let Some((tz_lo_opt, tz_hi_opt)) = prefer_zone {
+                let zlo = tz_lo_opt.map_or(lo, |z| lo.max(z));
+                let zhi = tz_hi_opt.map_or(hi, |z| hi.min(z));
+                if zlo <= zhi {
+                    let tz_t = boundary.clamp(zlo, zhi);
+                    if tz_t > OPENING_SILENCE_EPS_S
+                        && (gap_s <= 0.0 || tz_t - gap_s * 0.5 > OPENING_SILENCE_EPS_S)
+                    {
+                        let tz_dev = (tz_t - boundary).abs();
+                        if best_in_tz.map_or(true, |(d, _)| tz_dev < d) {
+                            best_in_tz = Some((tz_dev, tz_t));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let (Some((_, Some(tz_hi))), Some((_, tz_t)), Some((_, overall_t))) =
+        (prefer_zone, best_in_tz, best)
+    {
+        if overall_t > tz_hi {
+            return Some(tz_t);
         }
     }
     best.map(|(_, t)| t)
@@ -6495,6 +6773,7 @@ impl<'a> MultiSegStreamState<'a> {
                     &dub_silences,
                     guard_lo,
                     guard_hi,
+                    dub_fallback_transition_bounds(self.map, i),
                 ) {
                     SpliceStrategy::InDubSilence {
                         snap_master_s: t,
@@ -16105,5 +16384,441 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Regression test 1 — Jericho S01E01 Act 1 -> Act 2 scenario:
+    /// `correlation_window_s = 25`, `snap_radius_s = 10`, `silence_db = -35`, `speech_db = -34`.
+    /// - Loud Act 1 (`0..624.0s`)
+    /// - Master commercial silence `4.87s` (`624.0..628.87s`, `delta_s = -4.0s` cut in Donor)
+    /// - Quiet Act 2 opening with low foley (`628.87..635.8s`, ~`-42 dB`, below `--speech-db` and `--silence-db`)
+    /// - Loud Act 2 dialogue (`635.8s+`)
+    ///
+    /// Starting from a lagged coarse boundary at `635.75s`, verifies that both `refined_s`
+    /// and the final master-silence splice land inside the real commercial break
+    /// `[624.0..628.87s]` (`master_silence_used = true`) without invading `629..636s`.
+    #[test]
+    fn jericho_wide_window_quiet_act2_opening_refines_and_snaps_into_real_commercial_silence() {
+        use crate::report::{OffsetMapReport, RunSummary};
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let sr = 2_000u32;
+        let total_s = 680.0_f32;
+        let act1_end_s = 624.0_f32;
+        let sil_end_s = 628.87_f32; // 4.87 s real commercial silence
+        let quiet_end_s = 635.8_f32; // ~6.93 s quiet Act 2 opening (~ -42 dB)
+        let delta_s = -4.0_f32;
+        let lagged_coarse_s = 635.75_f32;
+
+        let n_master = (total_s * sr as f32).round() as usize;
+        let act1_end = (act1_end_s * sr as f32).round() as usize;
+        let sil_end = (sil_end_s * sr as f32).round() as usize;
+        let quiet_end = (quiet_end_s * sr as f32).round() as usize;
+        let delta_samps = ((-delta_s) * sr as f32).round() as usize;
+
+        let mut rng = StdRng::seed_from_u64(0x1E21_C401);
+        // Uniform[-1, 1] has RMS = 1/sqrt(3) ≈ 0.5774:
+        // -20 dBFS -> amp ≈ 0.173; -42 dBFS -> amp ≈ 0.0138.
+        let loud_amp = 0.18_f32;
+        let quiet_foley_amp = 0.0138_f32; // ~ -42 dBFS RMS
+
+        let mut master = vec![0.0_f32; n_master];
+        for (i, slot) in master.iter_mut().enumerate() {
+            if i < act1_end {
+                *slot = rng.gen_range(-1.0_f32..1.0) * loud_amp;
+            } else if i < sil_end {
+                *slot = 0.0; // real 4.87 s black-screen commercial silence
+            } else if i < quiet_end {
+                *slot = rng.gen_range(-1.0_f32..1.0) * quiet_foley_amp;
+            } else {
+                *slot = rng.gen_range(-1.0_f32..1.0) * loud_amp;
+            }
+        }
+
+        // Donor cuts 4.0s out of the commercial silence (keeping 0.87s black screen),
+        // so Act 2 starts at donor t = 624.87s (offset_b = -4.0s).
+        let donor_len = n_master - delta_samps;
+        let mut donor = vec![0.0_f32; donor_len];
+        for i in 0..act1_end {
+            donor[i] = master[i] * 0.90;
+        }
+        for i in sil_end..n_master {
+            donor[i - delta_samps] = master[i] * 0.90;
+        }
+
+        // Test BOTH: (a) continuous -42 dB foley where VAD(-35 dB) merges [624.0..635.8s],
+        // and (b) Jericho's exact measured master silence [623.973..628.843s] (when footsteps
+        // at 628.84s rose above -35 dB).
+        let vad_silences = vad::detect_silence_mono(&master, sr, -35.0, 0.30);
+        let measured_silences = vec![SilenceInterval {
+            start_s: 623.973,
+            end_s: 628.843,
+        }];
+
+        for (label, master_silences) in [
+            ("continuous_quiet_foley_merged_vad", &vad_silences),
+            ("measured_jericho_silence", &measured_silences),
+        ] {
+            let mut map = OffsetMap {
+                segments: vec![
+                    Segment {
+                        master_start_s: 0.0,
+                        master_end_s: lagged_coarse_s,
+                        donor_offset_s: 0.0,
+                    },
+                    Segment {
+                        master_start_s: lagged_coarse_s,
+                        master_end_s: total_s,
+                        donor_offset_s: delta_s,
+                    },
+                ],
+                master_duration_s: total_s,
+                anchor_count: 50,
+                rejected_count: 0,
+                suppressed_jumps: 0,
+                valid_master_start_s: 0.0,
+                valid_master_end_s: total_s,
+                boundary_guards: Vec::new(),
+                donor_intro_end_master_s: None,
+                diagnostics: Default::default(),
+            };
+            map.set_correlation_window_s(25.0);
+
+            let traces = map.refine_transitions_with_context(
+                &master,
+                &donor,
+                sr,
+                25.0 * 0.25,
+                1.0,
+                -35.0,
+                master_silences,
+            );
+            assert_eq!(traces.len(), 1);
+
+            let refined_s = map.segments[0].master_end_s;
+            assert!(
+                (act1_end_s..=sil_end_s).contains(&refined_s),
+                "[{label}] refined_s={refined_s:.3}s must fall inside real silence [{act1_end_s}..{sil_end_s}] (not 629..636s)"
+            );
+            if let Some((_, Some(fb))) = map.transition_zone(0) {
+                assert!(
+                    fb <= 630.5,
+                    "[{label}] quiet foley must pull first_b near ~629s, got {fb:.3}s"
+                );
+            }
+
+            let (snap_s, width_s) = best_master_silence_for_boundary(&map, 0, master_silences, 10.0)
+                .unwrap_or_else(|| panic!("[{label}] expected master-anchor silence snap"));
+            assert!(
+                (624.0..=628.87).contains(&snap_s),
+                "[{label}] snap_s={snap_s:.3}s must sit inside [624.0..628.87s]"
+            );
+            assert!(
+                snap_s - 2.0 >= 623.90 && snap_s + 2.0 <= 629.05,
+                "[{label}] 4.0s gap [{:.3}..{:.3}] must stay inside real silence without invading 629..636s",
+                snap_s - 2.0,
+                snap_s + 2.0
+            );
+            assert!(width_s >= 4.80, "[{label}] expected full silence width >= 4.80s, got {width_s:.3}s");
+
+            let summary = RunSummary {
+                master_duration_s: total_s,
+                master_fps: 23.976,
+                donor_fps: Some(23.976),
+                fps_stretch_ratio: None,
+                pal_pitch_applied: false,
+                auto_fps_disabled: false,
+                forced_fps_ratio: None,
+                anchor_only_validation: false,
+                total_anchors: 50,
+                kept_anchors: 50,
+                rejected_anchors: 0,
+                rejected_breakdown: Default::default(),
+                rejected_windows: Vec::new(),
+                suppressed_jumps: Vec::new(),
+                segments: 2,
+                low_confidence_pct: 0.0,
+                max_jump_s: Some(delta_s),
+                max_jump_at_master_s: Some(refined_s),
+                master_snap_count: 1,
+                fallback_required_count: 0,
+                fallback_boundaries_master_s: Vec::new(),
+                total_silence_inserted_s: delta_s.abs(),
+                master_recap_filled_s: None,
+                master_filled_intervals: Vec::new(),
+                master_file: None,
+                donor_file: None,
+                master_anchor_track: None,
+                donor_anchor_track: None,
+                donor_dub_tracks: None,
+                output_file: PathBuf::from("/tmp/jericho_out.mkv"),
+                elapsed_s: 1.0,
+            };
+            let report = OffsetMapReport::build(summary, &map, master_silences, 10.0);
+            assert!(
+                report.boundaries[0].master_silence_used,
+                "[{label}] report must record master_silence_used = true"
+            );
+        }
+    }
+
+    /// Regression test 2 — Non-truncation of partially intersecting silence at `snap_radius` edge
+    /// + wide-window commercial-break rescue (strict against short false snaps).
+    #[test]
+    fn master_silence_edge_is_never_truncated_at_snap_radius_and_rescues_wide_window_break() {
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 635.75,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 635.75,
+                    master_end_s: 1200.0,
+                    donor_offset_s: -4.003,
+                },
+            ],
+            master_duration_s: 1200.0,
+            anchor_count: 60,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 1200.0,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
+        };
+        map.set_correlation_window_s(25.0);
+
+        // Silence [623.97, 628.84] (width 4.87s) starts 1.78s BEFORE boundary - 10.0 = 625.75s,
+        // leaving only 3.09s inside the radius — must retain its FULL 4.87s width and accommodate |delta| = 4.003s.
+        let silences = vec![SilenceInterval {
+            start_s: 623.97,
+            end_s: 628.84,
+        }];
+        let (snap_s, width_s) = best_master_silence_for_boundary(&map, 0, &silences, 10.0)
+            .expect("partially overlapping commercial silence must NOT be truncated or rejected");
+        assert!(
+            (width_s - 4.87).abs() < 0.01,
+            "expected full 4.87s silence width preserved, got {width_s:.3}s"
+        );
+        assert!(
+            (snap_s - 626.405).abs() < 0.01,
+            "expected snap centered at full silence midpoint 626.405s, got {snap_s:.3}s"
+        );
+
+        // Even if boundary lagged completely past ±10.0 (e.g. 640.0s, 11.16s past end=628.84s),
+        // expanded wide-window rescue (±max(10, 0.65*25 + 4.003) = ±20.253s) rescues the 4.87s break.
+        map.segments[0].master_end_s = 640.0;
+        map.segments[1].master_start_s = 640.0;
+        let (rescued_s, rescued_w) = best_master_silence_for_boundary(&map, 0, &silences, 10.0)
+            .expect("wide-window commercial-break rescue should recover [623.97..628.84]");
+        assert!((rescued_w - 4.87).abs() < 0.01);
+        assert!((rescued_s - 626.405).abs() < 0.01);
+
+        // Strictness check: a short 1.3s pause outside ±10s must NOT be rescued for |delta| = 1.2s
+        // because rescue requires duration >= max(1.5, 0.75 * |delta|).
+        map.segments[1].donor_offset_s = -1.2;
+        let short_outside = vec![SilenceInterval {
+            start_s: 627.0,
+            end_s: 628.3, // width 1.3s < 1.5s floor, outside [630.0..650.0]
+        }];
+        assert!(
+            best_master_silence_for_boundary(&map, 0, &short_outside, 10.0).is_none(),
+            "short 1.3s silence outside snap_radius must remain rejected by rescue floor"
+        );
+    }
+
+    /// Regression test 3 — Dark Winds S01E04 scenario:
+    /// Transition where the Master black screen holds continuous `-28 dB` room ambience
+    /// (no silence `< -35 dB` in Master). Verifies that:
+    /// 1. `best_master_silence_for_boundary` returns `None` (`per-dub fallback`).
+    /// 2. `InDubSilence` stays inside the transition zone `[last_a - 1.5 .. first_b + 1.0]`
+    ///    instead of jumping to a quieter dialogue pause inside confirmed Act 2 (`> first_b + 1.0`).
+    /// 3. `RunSummary::human_lines()` shows `[MM:SS.d]` on `Splices:` when fallback > 0
+    ///    and stays identical (no brackets) when fallback == 0.
+    #[test]
+    fn dark_winds_continuous_ambience_keeps_per_dub_fallback_in_zone_and_logs_summary_timecode() {
+        use crate::report::RunSummary;
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 1_000u32;
+        let spec = float_spec(1, sr);
+        let boundary_s = 1630.9_f32; // 27:10.9
+        let delta_s = -2.5_f32;
+        let total_s = 1645.0_f32;
+
+        // Build a compact master slice? For 1645s at 1 kHz mono f32, buffer is only 6.5 MB.
+        // Master has -20 dB dialogue and -28 dB continuous ambience across the black screen
+        // [1629.5..1632.3] -> ZERO intervals below -35 dB!
+        let master_frames = (total_s * sr as f32) as usize;
+        let mut rng = StdRng::seed_from_u64(0xDA2C_0104);
+        let mut master = vec![0.0_f32; master_frames];
+        let black_lo = (1629.5 * sr as f32) as usize;
+        let black_hi = (1632.3 * sr as f32) as usize;
+        for (i, slot) in master.iter_mut().enumerate() {
+            let amp = if (black_lo..black_hi).contains(&i) {
+                0.070_f32 // ~ -28 dBFS RMS (> -35 dB silence_db!)
+            } else {
+                0.18_f32 // ~ -20 dBFS RMS
+            };
+            *slot = rng.gen_range(-1.0_f32..1.0) * amp;
+        }
+        let master_silences = vad::detect_silence_mono(&master, sr, -35.0, 0.30);
+        assert!(
+            master_silences.is_empty(),
+            "continuous -28 dB ambience must produce zero < -35 dB master silences"
+        );
+
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: boundary_s,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: boundary_s,
+                    master_end_s: total_s,
+                    donor_offset_s: delta_s,
+                },
+            ],
+            master_duration_s: total_s,
+            anchor_count: 80,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: total_s,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
+        };
+        map.set_correlation_window_s(25.0);
+        // Confirmed transition zone [last_a = 1629.5, first_b = 1631.5] -> tz_hi = 1632.5s.
+        map.set_transition_zone(0, Some(1629.5), Some(1631.5));
+
+        assert!(
+            best_master_silence_for_boundary(&map, 0, &master_silences, 10.0).is_none(),
+            "Dark Winds transition with no < -35 dB silence must fall back to per-dub"
+        );
+
+        // Build donor dub WAV:
+        // - Valid quiet dub pause inside the transition zone around t_cut = 1630.8s
+        //   (d_splice = t_cut - 1.25 = 1629.55s, rms ~ -44 dB < silence_db = -35 dB)
+        // - An even deeper digital-silence dialogue pause inside confirmed Act 2 at
+        //   t_cut = 1633.2s (> first_b + 1.0 = 1632.5s, d_splice = 1631.95s, rms = 0.0)
+        // Guard must pick the transition-zone pause (<= 1632.5s), NOT 1633.2s!
+        let donor_frames = ((total_s + 2.0) * sr as f32) as usize;
+        let mut dub = vec![0.0_f32; donor_frames];
+        let tz_pause_lo = ((1630.8 - 1.25 - 0.15) * sr as f32) as usize;
+        let tz_pause_hi = ((1630.8 - 1.25 + 0.15) * sr as f32) as usize;
+        let late_pause_lo = ((1633.2 - 1.25 - 0.20) * sr as f32) as usize;
+        let late_pause_hi = ((1633.2 - 1.25 + 0.20) * sr as f32) as usize;
+        let late_next_lo = ((1633.2 - 2.5 - 0.10) * sr as f32) as usize;
+        let late_next_hi = ((1633.2 - 2.5 + 0.10) * sr as f32) as usize;
+        for (i, slot) in dub.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            if (late_pause_lo..late_pause_hi).contains(&i)
+                || (late_next_lo..late_next_hi).contains(&i)
+            {
+                *slot = 0.0; // digital silence inside confirmed Act 2 (> first_b + 1.0s)
+            } else if (tz_pause_lo..tz_pause_hi).contains(&i) {
+                *slot = (2.0 * std::f32::consts::PI * 120.0 * t).sin() * 0.008; // -45 dB valid dub pause in zone
+            } else {
+                *slot = (2.0 * std::f32::consts::PI * 240.0 * t).sin() * 0.20;
+            }
+        }
+        let dub_path = dir.path().join("dark_winds_dub.wav");
+        wav::write_interleaved_f32(&dub_path, &dub, &spec).unwrap();
+
+        let mut cfg = test_splice_cfg();
+        cfg.silence_db = -35.0;
+        cfg.speech_db = -34.0;
+        cfg.snap_radius_s = 10.0;
+        let mut dub_reader = WavStreamReader::open(&dub_path).unwrap();
+        let segs = build_segments(&map);
+        let master_decisions = master_snap_per_boundary(&map, &master_silences, 10.0);
+        let strategies = classify_strategies_for_dub(
+            &map,
+            &segs,
+            &master_decisions,
+            &master_silences,
+            &[],
+            &mut dub_reader,
+            None,
+            &cfg,
+            1,
+        )
+        .unwrap();
+
+        match strategies[0] {
+            SpliceStrategy::InDubSilence {
+                snap_master_s,
+                gap_s,
+            } => {
+                assert!((gap_s - 2.5).abs() < 1e-6);
+                assert!(
+                    (1628.0..=1632.5).contains(&snap_master_s),
+                    "per-dub fallback must stay in transition zone [1628.0..1632.5], got {snap_master_s:.3}s"
+                );
+            }
+            other => panic!("expected InDubSilence per-dub fallback, got {other:?}"),
+        }
+
+        // Verify concise summary formatting with [MM:SS.d] when fallback > 0 and unchanged when 0.
+        let mut summary = RunSummary {
+            master_duration_s: total_s,
+            master_fps: 23.976,
+            donor_fps: Some(23.976),
+            fps_stretch_ratio: None,
+            pal_pitch_applied: false,
+            auto_fps_disabled: false,
+            forced_fps_ratio: None,
+            anchor_only_validation: false,
+            total_anchors: 80,
+            kept_anchors: 80,
+            rejected_anchors: 0,
+            rejected_breakdown: Default::default(),
+            rejected_windows: Vec::new(),
+            suppressed_jumps: Vec::new(),
+            segments: 5,
+            low_confidence_pct: 0.0,
+            max_jump_s: Some(delta_s),
+            max_jump_at_master_s: Some(boundary_s),
+            master_snap_count: 3,
+            fallback_required_count: 1,
+            fallback_boundaries_master_s: vec![boundary_s],
+            total_silence_inserted_s: 2.5,
+            master_recap_filled_s: None,
+            master_filled_intervals: Vec::new(),
+            master_file: None,
+            donor_file: None,
+            master_anchor_track: None,
+            donor_anchor_track: None,
+            donor_dub_tracks: None,
+            output_file: PathBuf::from("/tmp/dark_winds.mkv"),
+            elapsed_s: 1.0,
+        };
+        let lines_with_fb = summary.human_lines();
+        assert!(
+            lines_with_fb
+                .iter()
+                .any(|l| l == "Splices: 3 into master silence, 1 need per-dub fallback [27:10.9]"),
+            "expected [27:10.9] in summary Splices line, got {lines_with_fb:#?}"
+        );
+
+        summary.master_snap_count = 4;
+        summary.fallback_required_count = 0;
+        summary.fallback_boundaries_master_s.clear();
+        let lines_no_fb = summary.human_lines();
+        assert!(
+            lines_no_fb
+                .iter()
+                .any(|l| l == "Splices: 4 into master silence, 0 need per-dub fallback"),
+            "expected unchanged Splices line without brackets when fallback == 0, got {lines_no_fb:#?}"
+        );
     }
 }
