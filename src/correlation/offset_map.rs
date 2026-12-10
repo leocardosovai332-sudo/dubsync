@@ -2675,6 +2675,13 @@ impl OffsetMap {
                 }
 
                 if !cur_segs.is_empty() {
+                    let suppressed_islands = suppress_unconfirmed_non_linear_symmetric_islands(
+                        &mut cur_segs,
+                        master,
+                        donor,
+                        sample_rate,
+                        donor_scale_ratio,
+                    );
                     let (healed, bridges_after) = super::global_map::heal_same_offset_bridges(
                         &cur_segs,
                         master,
@@ -2684,7 +2691,7 @@ impl OffsetMap {
                         silence_db,
                         speech_db,
                     );
-                    if cur_segs.len() < before_prune || bridges_after > 0 {
+                    if cur_segs.len() < before_prune || suppressed_islands > 0 || bridges_after > 0 {
                         let old_zones = std::mem::take(&mut self.diagnostics.transition_zones);
                         self.segments = healed;
                         let nb = self.segments.len().saturating_sub(1);
@@ -2713,13 +2720,20 @@ impl OffsetMap {
                     }
                 }
             } else {
-                let pruned: Vec<Segment> = self
+                let mut pruned: Vec<Segment> = self
                     .segments
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, &s)| keep[idx].then_some(s))
                     .collect();
                 if !pruned.is_empty() {
+                    let suppressed_islands = suppress_unconfirmed_non_linear_symmetric_islands(
+                        &mut pruned,
+                        master,
+                        donor,
+                        sample_rate,
+                        donor_scale_ratio,
+                    );
                     let (healed, bridges_after) = super::global_map::heal_same_offset_bridges(
                         &pruned,
                         master,
@@ -2729,7 +2743,7 @@ impl OffsetMap {
                         silence_db,
                         speech_db,
                     );
-                    if pruned.len() < before_prune || bridges_after > 0 {
+                    if pruned.len() < before_prune || suppressed_islands > 0 || bridges_after > 0 {
                         let old_zones = std::mem::take(&mut self.diagnostics.transition_zones);
                         self.segments = healed;
                         let nb = self.segments.len().saturating_sub(1);
@@ -4393,6 +4407,84 @@ fn filter_spurious_symmetric_islands(
         suppressed_boundaries += 2;
     }
     suppressed_boundaries
+}
+
+/// Suppress short unconfirmed symmetric offset islands (`A -> B -> C`) in non-linear
+/// active-interval mode where `A` and `C` share the exact same plateau offset
+/// (`<= 0.18 s`), `B` is a short (`< 6.0 s`) small-excursion (`0.18..3.0 s`) blip
+/// directly bridging `A` and `C` (`gap_ab < 2.0 s`, `gap_bc < 2.0 s`), and `B` fails
+/// continuous full-rate GCC-PHAT waveform verification.
+///
+/// Merging `A + B + C` into one continuous segment eliminates false micro-splices and
+/// negative-delta digital-silence holes created when a fade-out ramp briefly aliases an
+/// adjacent offset before returning to the true plateau (e.g. `05:14..05:18`).
+fn suppress_unconfirmed_non_linear_symmetric_islands(
+    segments: &mut Vec<Segment>,
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    donor_scale_ratio: f64,
+) -> usize {
+    const PLATEAU_TOL_S: f32 = 0.18;
+    const MAX_ISLAND_JUMP_S: f32 = 3.0;
+    const MAX_ISLAND_DUR_S: f32 = 6.0;
+    const MAX_FLANK_GAP_S: f32 = 2.0;
+
+    let mut merged_count = 0usize;
+    let mut i = 0usize;
+    while i + 2 < segments.len() {
+        let seg_a = segments[i];
+        let seg_b = segments[i + 1];
+        let seg_c = segments[i + 2];
+
+        let plateau_diff = (seg_c.donor_offset_s - seg_a.donor_offset_s).abs();
+        let jump_ab = (seg_b.donor_offset_s - seg_a.donor_offset_s).abs();
+        let dur_b = (seg_b.master_end_s - seg_b.master_start_s).max(0.0);
+        let gap_ab = (seg_b.master_start_s - seg_a.master_end_s).max(0.0);
+        let gap_bc = (seg_c.master_start_s - seg_b.master_end_s).max(0.0);
+
+        if plateau_diff <= PLATEAU_TOL_S
+            && jump_ab > PLATEAU_TOL_S
+            && jump_ab <= MAX_ISLAND_JUMP_S
+            && dur_b < MAX_ISLAND_DUR_S
+            && gap_ab < MAX_FLANK_GAP_S
+            && gap_bc < MAX_FLANK_GAP_S
+            && !super::global_map::verify_segment_gcc_phat_continuous(
+                master,
+                donor,
+                sample_rate,
+                donor_scale_ratio,
+                seg_b,
+            )
+        {
+            let dur_a = (seg_a.master_end_s - seg_a.master_start_s).max(0.5);
+            let dur_c = (seg_c.master_end_s - seg_c.master_start_s).max(0.5);
+            let merged_offset =
+                (seg_a.donor_offset_s * dur_a + seg_c.donor_offset_s * dur_c) / (dur_a + dur_c);
+
+            tracing::info!(
+                island_start_s = format!("{:.3}", seg_b.master_start_s),
+                island_end_s = format!("{:.3}", seg_b.master_end_s),
+                island_dur_s = format!("{:.2}", dur_b),
+                island_offset_s = format!("{:+.4}", seg_b.donor_offset_s),
+                plateau_offset_s = format!("{:+.4}", merged_offset),
+                gap_ab_s = format!("{:.3}", gap_ab),
+                gap_bc_s = format!("{:.3}", gap_bc),
+                "suppressing unconfirmed non-linear symmetric offset island — merging A + B + C"
+            );
+
+            segments[i] = Segment {
+                master_start_s: seg_a.master_start_s,
+                master_end_s: seg_c.master_end_s,
+                donor_offset_s: merged_offset,
+            };
+            segments.drain((i + 1)..=(i + 2));
+            merged_count += 1;
+            continue;
+        }
+        i += 1;
+    }
+    merged_count
 }
 
 fn median_filter_offsets(anchors: &[AnchorPoint], k: usize) -> Vec<AnchorPoint> {
@@ -6180,7 +6272,7 @@ fn dual_edge_seam_lock_impl(
 
     let prefer_env = !is_subsecond && (probe_ra < 0.25 || probe_rb < 0.25);
 
-    let wave_corr_range = |k0: usize, k1: usize, use_a: bool| -> f32 {
+    let wave_corr_range_raw = |k0: usize, k1: usize, use_a: bool| -> f32 {
         if k1 <= k0 || k1 > nb {
             return 0.0;
         }
@@ -6188,22 +6280,6 @@ fn dual_edge_seam_lock_impl(
         let total_pts = ((k1 - k0) * pts_per_bin).max(1) as f64;
         if saa_raw / total_pts < quiet_msq {
             return 0.0;
-        }
-        if is_subsecond {
-            let saa_hp = p_aa_hp[k1] - p_aa_hp[k0];
-            if saa_hp / total_pts >= quiet_msq * 0.15 {
-                let (sbb, sab) = if use_a {
-                    (p_ba_hp[k1] - p_ba_hp[k0], p_aba_hp[k1] - p_aba_hp[k0])
-                } else {
-                    (p_bb_hp[k1] - p_bb_hp[k0], p_abb_hp[k1] - p_abb_hp[k0])
-                };
-                let denom = (saa_hp * sbb).sqrt();
-                return if denom < 1e-12 {
-                    0.0
-                } else {
-                    (sab / denom).abs().min(1.0) as f32
-                };
-            }
         }
         let (sbb, sab) = if use_a {
             (p_ba[k1] - p_ba[k0], p_aba[k1] - p_aba[k0])
@@ -6216,6 +6292,32 @@ fn dual_edge_seam_lock_impl(
         } else {
             (sab / denom).abs().min(1.0) as f32
         }
+    };
+
+    let wave_corr_range_hp = |k0: usize, k1: usize, use_a: bool| -> f32 {
+        if !is_subsecond || k1 <= k0 || k1 > nb {
+            return wave_corr_range_raw(k0, k1, use_a);
+        }
+        let saa_raw = p_aa[k1] - p_aa[k0];
+        let total_pts = ((k1 - k0) * pts_per_bin).max(1) as f64;
+        if saa_raw / total_pts < quiet_msq {
+            return 0.0;
+        }
+        let saa_hp = p_aa_hp[k1] - p_aa_hp[k0];
+        if saa_hp / total_pts >= quiet_msq * 0.15 {
+            let (sbb, sab) = if use_a {
+                (p_ba_hp[k1] - p_ba_hp[k0], p_aba_hp[k1] - p_aba_hp[k0])
+            } else {
+                (p_bb_hp[k1] - p_bb_hp[k0], p_abb_hp[k1] - p_abb_hp[k0])
+            };
+            let denom = (saa_hp * sbb).sqrt();
+            return if denom < 1e-12 {
+                0.0
+            } else {
+                (sab / denom).abs().min(1.0) as f32
+            };
+        }
+        wave_corr_range_raw(k0, k1, use_a)
     };
 
     let env_corr_cal = |k0: usize, k1: usize, use_a: bool| -> f32 {
@@ -6233,14 +6335,26 @@ fn dual_edge_seam_lock_impl(
     };
 
     // Apples-to-apples `(score_a, score_b)` evaluation:
-    // - For sub-second jumps (`|delta_s| < 2.0 s`), waveform correlation takes strict
-    //   primacy whenever at least one offset achieves `>= 0.22`; 10 ms RMS envelope is
-    //   used strictly as a secondary fallback when waveform is weak on BOTH offsets.
+    // - For sub-second jumps (`|delta_s| < 2.0 s`), high-passed (`220 Hz`) waveform
+    //   correlation suppresses periodic bass/LFE drones; if full-band raw waveform has
+    //   decisively stronger directional contrast WITHOUT bass-drone ambiguity
+    //   (`raw_min < 0.20`), prefer full-band raw so low-level room tone (< 220 Hz) still
+    //   tracks Scene A cleanly right up to the real scene cut.
     // - For larger jumps (`|delta_s| >= 2.0 s`), combines waveform and calibrated envelope.
     let side_pair_bins = |k0: usize, k1: usize| -> (f32, f32) {
-        let wa = wave_corr_range(k0, k1, true);
-        let wb = wave_corr_range(k0, k1, false);
         if is_subsecond {
+            let ha = wave_corr_range_hp(k0, k1, true);
+            let hb = wave_corr_range_hp(k0, k1, false);
+            let ra = wave_corr_range_raw(k0, k1, true);
+            let rb = wave_corr_range_raw(k0, k1, false);
+            let (wa, wb) = if ra.max(rb) >= 0.22
+                && ra.min(rb) < 0.20
+                && (ra - rb).abs() > (ha - hb).abs() + 0.08
+            {
+                (ra, rb)
+            } else {
+                (ha, hb)
+            };
             if wa.max(wb) >= 0.22 {
                 return (wa, wb);
             }
@@ -6252,6 +6366,8 @@ fn dual_edge_seam_lock_impl(
                 (wa, wb)
             }
         } else {
+            let wa = wave_corr_range_raw(k0, k1, true);
+            let wb = wave_corr_range_raw(k0, k1, false);
             (
                 wa.max(env_corr_cal(k0, k1, true)),
                 wb.max(env_corr_cal(k0, k1, false)),
@@ -6342,8 +6458,14 @@ fn dual_edge_seam_lock_impl(
         if require_silent_interior && p85_db > sil_gate_db {
             continue;
         }
-        let c_near_pre = corr_range(k - near_bins, k, true);
-        let c_near_post = corr_range(k_out, k_out + near_bins, false);
+        let (c_near_pre_a, c_near_pre_b) = side_pair_bins(k - near_bins, k);
+        let (c_near_post_a, c_near_post_b) = side_pair_bins(k_out, k_out + near_bins);
+        let d_near_pre = c_near_pre_a - c_near_pre_b;
+        let d_near_post = c_near_post_b - c_near_post_a;
+        let near_wrong_floor = if is_positive { -0.20 } else { -0.15 };
+        if d_near_pre < near_wrong_floor || d_near_post < near_wrong_floor {
+            continue;
+        }
         let (in_l_hi, in_r_lo) = if is_positive {
             ((k + inner_bins).min(nb), k_out.saturating_sub(inner_bins))
         } else {
@@ -6361,9 +6483,11 @@ fn dual_edge_seam_lock_impl(
         } else {
             0.25 * (d_pre + d_post)
         };
+        let near_contrast_w = if is_positive { 0.35 } else { 0.55 };
         let score = (c_pre + c_post)
             + contrast_bonus
-            + 0.45 * (c_near_pre + c_near_post)
+            + 0.45 * (c_near_pre_a + c_near_post_b)
+            + near_contrast_w * (d_near_pre + d_near_post)
             - 0.60 * (c_in_l + c_in_r)
             + sil_bonus;
 
@@ -6407,7 +6531,25 @@ fn dual_edge_seam_lock_impl(
         if require_silent_interior && p85_db > sil_gate_db {
             return None;
         }
-        let eval_win_wave = |start: usize, win: usize, off: f32| -> f32 {
+        let eval_win_wave_raw = |start: usize, win: usize, off: f32| -> f32 {
+            let (r, msq) = corr_at_lag_with_energy(
+                master,
+                donor,
+                start,
+                off,
+                sample_rate,
+                is_scaled,
+                donor_scale_ratio,
+                win,
+                step_coarse,
+            );
+            if msq < quiet_msq || !r.is_finite() {
+                0.0
+            } else {
+                r.abs().min(1.0)
+            }
+        };
+        let eval_win_wave_hp = |start: usize, win: usize, off: f32| -> f32 {
             if is_subsecond {
                 let (r_hp, hp_msq, raw_msq) = corr_at_lag_hp_with_energy(
                     master,
@@ -6427,22 +6569,7 @@ fn dual_edge_seam_lock_impl(
                     return r_hp.abs().min(1.0);
                 }
             }
-            let (r, msq) = corr_at_lag_with_energy(
-                master,
-                donor,
-                start,
-                off,
-                sample_rate,
-                is_scaled,
-                donor_scale_ratio,
-                win,
-                step_coarse,
-            );
-            if msq < quiet_msq || !r.is_finite() {
-                0.0
-            } else {
-                r.abs().min(1.0)
-            }
+            eval_win_wave_raw(start, win, off)
         };
         let k = ((t_in_s - region_lo_s) / bin_s)
             .round()
@@ -6453,9 +6580,19 @@ fn dual_edge_seam_lock_impl(
 
         let eval_fine_pair =
             |start: usize, win: usize, b0: usize, b1: usize| -> (f32, f32) {
-                let wa = eval_win_wave(start, win, off_a_eff);
-                let wb = eval_win_wave(start, win, off_b_eff);
                 if is_subsecond {
+                    let ha = eval_win_wave_hp(start, win, off_a_eff);
+                    let hb = eval_win_wave_hp(start, win, off_b_eff);
+                    let ra = eval_win_wave_raw(start, win, off_a_eff);
+                    let rb = eval_win_wave_raw(start, win, off_b_eff);
+                    let (wa, wb) = if ra.max(rb) >= 0.22
+                        && ra.min(rb) < 0.20
+                        && (ra - rb).abs() > (ha - hb).abs() + 0.08
+                    {
+                        (ra, rb)
+                    } else {
+                        (ha, hb)
+                    };
                     if wa.max(wb) >= 0.22 {
                         return (wa, wb);
                     }
@@ -6466,10 +6603,14 @@ fn dual_edge_seam_lock_impl(
                     } else {
                         (wa, wb)
                     }
-                } else if prefer_env || wa.max(wb) < 0.30 {
-                    (wa.max(env_corr_cal(b0, b1, true)), wb.max(env_corr_cal(b0, b1, false)))
                 } else {
-                    (wa, wb)
+                    let wa = eval_win_wave_raw(start, win, off_a_eff);
+                    let wb = eval_win_wave_raw(start, win, off_b_eff);
+                    if prefer_env || wa.max(wb) < 0.30 {
+                        (wa.max(env_corr_cal(b0, b1, true)), wb.max(env_corr_cal(b0, b1, false)))
+                    } else {
+                        (wa, wb)
+                    }
                 }
             };
 
@@ -6485,18 +6626,24 @@ fn dual_edge_seam_lock_impl(
             return None;
         }
 
-        let (c_near_pre, _) = eval_fine_pair(
+        let (c_near_pre_a, c_near_pre_b) = eval_fine_pair(
             m_in - near_samps,
             near_samps,
             k.saturating_sub(near_bins),
             k,
         );
-        let (_, c_near_post) = eval_fine_pair(
+        let (c_near_post_a, c_near_post_b) = eval_fine_pair(
             m_out,
             near_samps,
             k_out,
             (k_out + near_bins).min(nb),
         );
+        let d_near_pre = c_near_pre_a - c_near_pre_b;
+        let d_near_post = c_near_post_b - c_near_post_a;
+        let near_wrong_floor = if is_positive { -0.20 } else { -0.15 };
+        if d_near_pre < near_wrong_floor || d_near_post < near_wrong_floor {
+            return None;
+        }
         let eff_in = if is_positive {
             inner_samps.min(master.len() - m_in).min(m_in)
         } else {
@@ -6520,9 +6667,11 @@ fn dual_edge_seam_lock_impl(
         } else {
             0.25 * (d_pre + d_post)
         };
+        let near_contrast_w = if is_positive { 0.35 } else { 0.55 };
         let score = (c_pre + c_post)
             + contrast_bonus
-            + 0.45 * (c_near_pre + c_near_post)
+            + 0.45 * (c_near_pre_a + c_near_post_b)
+            + near_contrast_w * (d_near_pre + d_near_post)
             - 0.60 * (c_in_l + c_in_r)
             + sil_bonus;
         Some(DualEdgeSeamResult {
@@ -6786,7 +6935,13 @@ fn dual_edge_seam_lock_impl(
         let covered_by_silence = master_silences.iter().any(|iv| {
             iv.start_s <= chosen.t_in_s + 0.25 && iv.end_s >= chosen.t_out_s - 0.25
         });
+        // In `--fill-extended-scenes` (`!require_silent_interior`), distinguish real
+        // scene ambience (`> -62 dBFS`, e.g. `-39 dBFS` room tone under `--silence-db=-35`)
+        // from true deep black-screen silence (`<= -62 dBFS`), so wide ambient pauses
+        // never pull a locked seam away from the exact acoustic scene cut.
+        let deep_black_screen = require_silent_interior || chosen.inside_p85_db <= -62.0;
         chosen.in_master_silence = covered_by_silence
+            && deep_black_screen
             && !edge_has_speech(chosen.t_in_s, 0.25)
             && !edge_has_speech(chosen.t_out_s, 0.25);
     }

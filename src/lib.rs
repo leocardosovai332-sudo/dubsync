@@ -767,7 +767,7 @@ fn build_run_summary(
             .sum();
         let extra_filled: f32 = master_filled_intervals
             .iter()
-            .filter(|iv| iv.kind == "extra")
+            .filter(|iv| iv.kind == "extra" || iv.kind == "ambience")
             .map(|iv| iv.duration_s as f32)
             .sum();
         let tail_filled: f32 = master_filled_intervals

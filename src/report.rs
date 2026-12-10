@@ -281,6 +281,7 @@ pub fn format_splice_header_diagnostics(map: &OffsetMap) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MasterFilledInterval {
     /// Region kind: `"recap"` (opening), `"extra"` (mid-episode extended scene),
+    /// `"ambience"` (Master ambience bridge replacing digital zeros in `--fill-extended-scenes`),
     /// or `"tail"` (post-donor-EOF tail).
     pub kind: String,
     pub start_s: f64,

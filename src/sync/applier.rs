@@ -358,6 +358,15 @@ const MASTER_RMS_PROBE_SR: u32 = 16_000;
 const MASTER_RMS_MAX_PROBE_S: f64 = 120.0;
 const MASTER_GAIN_MIN_DB: f32 = -6.0;
 const MASTER_GAIN_MAX_DB: f32 = 9.0;
+/// Master Ambience Bridge (`--fill-extended-scenes` only) constants:
+/// replaces digital zeros (`-inf dBFS`) in short negative-delta gaps with
+/// conservatively level-matched Master room tone whenever the Master itself is
+/// above the deep black-screen silence floor (`-62 dBFS`).
+const AMBIENT_BRIDGE_MIN_GAP_S: f64 = 0.08;
+const AMBIENT_BRIDGE_SILENCE_FLOOR_DB: f32 = -62.0;
+const AMBIENT_BRIDGE_NOISE_CAP_DB: f32 = -54.0;
+const AMBIENT_BRIDGE_GAIN_MIN_DB: f32 = -9.0;
+const AMBIENT_BRIDGE_GAIN_MAX_DB: f32 = 3.0;
 /// Soft-knee ceiling `-1.0 dBFS` (`10^(-1/20)`) and linear knee onset `-3.0 dBFS` (`10^(-3/20)`).
 const MASTER_LIMITER_CEILING: f32 = 0.891_250_94;
 const MASTER_LIMITER_KNEE: f32 = 0.707_945_78;
@@ -4275,6 +4284,8 @@ impl MasterRecapZone {
     fn interval_kind(&self) -> &'static str {
         if self.reason == "exclusive_master_tail" {
             "tail"
+        } else if self.reason == "ambient_bridge" {
+            "ambience"
         } else if self.boundary_idx.is_none() {
             "recap"
         } else {
@@ -4481,22 +4492,37 @@ fn detect_boundary_master_fill_zone(
         NON_LINEAR_MIN_EXTRA_GAP_S
     };
 
-    if is_non_linear {
-        if gap_s < min_nl_gap_s {
+    let is_extra_zone = if is_non_linear {
+        gap_s >= min_nl_gap_s
+    } else {
+        -delta_s >= MASTER_FILL_MIN_GAP_S
+            && gap_s >= MASTER_FILL_MIN_GAP_S
+            && (max_smooth_s <= 0.0 || gap_s > max_smooth_s)
+    };
+
+    let (min_gap_frames_s, reason) = if is_extra_zone {
+        let min_s = if is_non_linear {
+            min_nl_gap_s
+        } else {
+            MASTER_FILL_MIN_GAP_S
+        };
+        (min_s, "extended_scene_gap")
+    } else if delta_s < -0.02 && gap_s >= AMBIENT_BRIDGE_MIN_GAP_S {
+        // `--fill-extended-scenes` Ambience Bridge: when a negative-delta gap would
+        // otherwise receive digital zeros (`0.0`), probe the Master over the exact
+        // gap span. Only leave genuine deep black-screen silence (`<= -62 dBFS`) as
+        // zeros; bridge real scene room tone (`> -62 dBFS`) smoothly from the Master.
+        let source = cfg.master_recap_source.as_ref()?;
+        let probe_ch = source.master_channels.unwrap_or(2).clamp(1, 2) as u16;
+        let master_rms_db = measure_master_ungated_rms_db(source, gap_start_s, gap_s, probe_ch)?;
+        if master_rms_db <= AMBIENT_BRIDGE_SILENCE_FLOOR_DB {
             return None;
         }
-    } else if -delta_s < MASTER_FILL_MIN_GAP_S
-        || gap_s < MASTER_FILL_MIN_GAP_S
-        || (max_smooth_s > 0.0 && gap_s <= max_smooth_s)
-    {
-        return None;
-    }
-
-    let min_gap_frames_s = if is_non_linear {
-        min_nl_gap_s
+        (AMBIENT_BRIDGE_MIN_GAP_S, "ambient_bridge")
     } else {
-        MASTER_FILL_MIN_GAP_S
+        return None;
     };
+
     let total_i64 = total_frames as i64;
     let gap_start_frame = sf_a.m_end.max(valid_lo_frame).min(total_i64);
     let gap_end_frame = sf_b.m_start.max(gap_start_frame).min(total_i64);
@@ -4542,7 +4568,7 @@ fn detect_boundary_master_fill_zone(
             None
         },
         gain_db: 0.0,
-        reason: "extended_scene_gap",
+        reason,
         handled: false,
     })
 }
@@ -4662,32 +4688,27 @@ fn detect_authorized_master_fill_zones_with_map(
                 };
                 (b_idx, seg_a, seg_b)
             };
-            let allow_short_speech_extra = map.is_some_and(|m| {
-                m.is_seam_locked(boundary_idx) && m.dual_edge_seam_has_active_speech(boundary_idx)
-            });
-            if let Some(z) = detect_boundary_master_fill_zone(
-                boundary_idx,
-                seg_a,
-                seg_b,
-                sf_a,
-                sf_b,
-                pair_idx,
-                pair_idx + 1,
-                total_frames,
-                valid_lo_frame,
-                valid_hi_frame,
-                sr,
-                cfg,
-                is_non_linear,
-                allow_short_speech_extra,
-            ) {
-                let overlaps_prev = zones
-                    .last()
-                    .is_some_and(|prev| z.zone_start_frame() < prev.zone_end_frame());
-                if !overlaps_prev {
-                    zones.push(z);
+                let allow_short_speech_extra = map.is_some_and(|m| {
+                    m.is_seam_locked(boundary_idx) && m.dual_edge_seam_has_active_speech(boundary_idx)
+                });
+                if let Some(z) = detect_boundary_master_fill_zone(
+                    boundary_idx,
+                    seg_a,
+                    seg_b,
+                    sf_a,
+                    sf_b,
+                    pair_idx,
+                    pair_idx + 1,
+                    total_frames,
+                    valid_lo_frame,
+                    valid_hi_frame,
+                    sr,
+                    cfg,
+                    is_non_linear,
+                    allow_short_speech_extra,
+                ) {
+                    push_or_merge_master_fill_zone(&mut zones, z);
                 }
-            }
         }
     }
 
@@ -5352,6 +5373,175 @@ fn measure_master_speech_gated_rms(
     Some(acc.finish())
 }
 
+/// Append a newly detected [`MasterRecapZone`], fusing directly if contiguous with the
+/// previous zone (e.g. an ambient bridge immediately preceding an `extra` block) or
+/// trimming overlapping crossfade aprons across a short intervening Donor segment so
+/// neither zone is dropped.
+fn push_or_merge_master_fill_zone(zones: &mut Vec<MasterRecapZone>, mut z: MasterRecapZone) -> bool {
+    if let Some(prev) = zones.last_mut() {
+        if !prev.handled && z.gap_start_frame <= prev.gap_end_frame + 1 {
+            prev.gap_end_frame = prev.gap_end_frame.max(z.gap_end_frame);
+            prev.right_cf_frames = z.right_cf_frames;
+            prev.right_seg_idx = z.right_seg_idx;
+            if prev.reason == "ambient_bridge" && z.reason != "ambient_bridge" {
+                prev.reason = z.reason;
+            }
+            return true;
+        }
+        if z.zone_start_frame() < prev.zone_end_frame() {
+            if prev.handled {
+                let max_left = (z.gap_start_frame - prev.zone_end_frame()).max(0) as usize;
+                z.left_cf_frames = z.left_cf_frames.min(max_left);
+                if z.left_cf_frames == 0 {
+                    z.left_seg_idx = None;
+                }
+            } else {
+                let between = (z.gap_start_frame - prev.gap_end_frame).max(0) as usize;
+                let half = between / 2;
+                prev.right_cf_frames = prev.right_cf_frames.min(half);
+                if prev.right_cf_frames == 0 {
+                    prev.right_seg_idx = None;
+                }
+                z.left_cf_frames = z
+                    .left_cf_frames
+                    .min(between.saturating_sub(prev.right_cf_frames));
+                if z.left_cf_frames == 0 {
+                    z.left_seg_idx = None;
+                }
+            }
+        }
+        if z.zone_start_frame() < prev.zone_end_frame() {
+            return false;
+        }
+    }
+    zones.push(z);
+    true
+}
+
+/// Measure ungated mean-square RMS (dBFS) of Master `[start_s .. start_s + dur_s]` at
+/// `16 kHz` in `O(1)` RAM using the target output channel count / 5.1->2.0 downmix.
+/// Returns `None` if probing fails or reads zero frames.
+fn measure_master_ungated_rms_db(
+    source: &MasterRecapSource,
+    start_s: f64,
+    dur_s: f64,
+    out_channels: u16,
+) -> Option<f32> {
+    let probe_dur = dur_s.min(MASTER_RMS_MAX_PROBE_S);
+    if probe_dur < 0.04 || out_channels == 0 {
+        return None;
+    }
+    let mut pipe = MasterRecapPipe::spawn_with_options(
+        &source.master_file,
+        source.master_anchor_track,
+        start_s.max(0.0),
+        probe_dur,
+        MASTER_RMS_PROBE_SR,
+        out_channels,
+        Some(1),
+        source.master_channels,
+    )
+    .ok()?;
+    let mut io_buf = vec![0u8; MASTER_RECAP_PIPE_BUF_BYTES];
+    let frame_bytes = pipe.frame_bytes();
+    let max_frames = (probe_dur * f64::from(MASTER_RMS_PROBE_SR)).round() as usize;
+    let mut read_total = 0usize;
+    let mut sum_sq = 0.0_f64;
+    let mut sample_cnt = 0usize;
+    while read_total < max_frames {
+        let rem = max_frames - read_total;
+        match pipe.read_frames_s16le(&mut io_buf, rem) {
+            Ok(0) => break,
+            Ok(got) => {
+                let bytes = &io_buf[..got * frame_bytes];
+                for c in bytes.chunks_exact(2) {
+                    let s = i16::from_le_bytes([c[0], c[1]]) as f64 * f64::from(S16_TO_F32_SCALE);
+                    sum_sq += s * s;
+                    sample_cnt += 1;
+                }
+                read_total += got;
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = pipe.close();
+    if sample_cnt == 0 {
+        return None;
+    }
+    let mean_sq = sum_sq / sample_cnt as f64;
+    Some(mean_sq_to_db(mean_sq, -120.0) as f32)
+}
+
+/// Estimate the local ambient floor (dBFS) from a short (`~0.5 s`) neighbor Donor RMS
+/// envelope, preferring non-speech frames below `speech_db` and ignoring digital silence.
+fn estimate_edge_ambience_db(env_db: &[f32], speech_db: f32) -> Option<f32> {
+    if env_db.is_empty() {
+        return None;
+    }
+    let mut quiet: Vec<f32> = env_db
+        .iter()
+        .copied()
+        .filter(|&d| d.is_finite() && d > -72.0 && d < speech_db)
+        .collect();
+    if !quiet.is_empty() {
+        quiet.sort_by(|a, b| a.total_cmp(b));
+        return Some(quiet[quiet.len() / 2]);
+    }
+    let mut valid: Vec<f32> = env_db
+        .iter()
+        .copied()
+        .filter(|&d| d.is_finite() && d > -72.0)
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    valid.sort_by(|a, b| a.total_cmp(b));
+    Some(valid[valid.len() / 4])
+}
+
+/// Compute a conservative RMS level-matching gain (dB) for a pure Master Ambience Bridge:
+/// - Matches `master_rms_db` to the immediate neighboring Donor ambient floor (preferring
+///   the quiet edge when the opposite edge jumps abruptly into a loud incoming scene/speech).
+/// - Clamps gain to `[-9.0, +3.0] dB` (and caps positive gain at `0.0 dB` below `-54 dBFS`)
+///   so quiet room tone never inflates hiss.
+fn compute_ambient_bridge_gain_db(
+    master_rms_db: f32,
+    left_env: Option<&[f32]>,
+    right_env: Option<&[f32]>,
+    speech_db: f32,
+) -> f32 {
+    if !master_rms_db.is_finite() || master_rms_db <= AMBIENT_BRIDGE_SILENCE_FLOOR_DB {
+        return 0.0;
+    }
+    let l_db = left_env.and_then(|e| estimate_edge_ambience_db(e, speech_db));
+    let r_db = right_env.and_then(|e| estimate_edge_ambience_db(e, speech_db));
+    let target_db = match (l_db, r_db) {
+        (Some(l), Some(r)) => {
+            if l < speech_db && r >= speech_db {
+                l
+            } else if r < speech_db && l >= speech_db {
+                r
+            } else if (l - r).abs() <= 6.0 {
+                0.5 * (l + r)
+            } else {
+                l.min(r) + 1.5
+            }
+        }
+        (Some(v), None) | (None, Some(v)) if v < speech_db => v,
+        _ => return 0.0,
+    };
+    let raw = target_db - master_rms_db;
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let max_gain = if master_rms_db < AMBIENT_BRIDGE_NOISE_CAP_DB {
+        0.0
+    } else {
+        AMBIENT_BRIDGE_GAIN_MAX_DB
+    };
+    raw.clamp(AMBIENT_BRIDGE_GAIN_MIN_DB, max_gain)
+}
+
 /// Measure speech/vocal-transient free margin (seconds) moving away from `seam_s`
 /// in direction `scan_forward` on a `step_s`-cadence dBFS envelope:
 /// - On quiet ambience/music (`< speech_db`), returns distance to first frame `>= speech_db`.
@@ -5587,7 +5777,9 @@ fn refine_opening_zone_with_donor_pipe(
         return Ok(());
     }
     let t_cand = zone.gap_end_frame as f64 / sr;
-    let t_donor0 = ((sf.m_start - sf.donor_start) as f64 / sr).max(0.0);
+    let t_donor0 = ((sf.m_start - sf.donor_start) as f64 / sr)
+        .max(sf.m_start as f64 / sr)
+        .max(0.0);
     let min_gap_end_s = (zone.gap_start_frame as f64 / sr + MASTER_FILL_MIN_GAP_S).max(t_donor0);
     let seg_end_s = sf.m_end.min(valid_hi_frame).min(total_frames as i64) as f64 / sr;
 
@@ -5747,6 +5939,8 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
 
     let is_extra = zone.boundary_idx.is_some() || zone.reason == "exclusive_master_tail";
     let mut dub_rms_acc = SpeechGatedRmsAcc::new(reader.channels(), sr);
+    let mut left_dub_env: Option<Vec<f32>> = None;
+    let mut right_dub_env: Option<Vec<f32>> = None;
 
     // 1. Optional left edge (`Dub -> Master`, entering an extended mid-episode scene).
     if let Some(left_idx) = zone.left_seg_idx {
@@ -5821,6 +6015,9 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
                 zone.left_cf_frames = new_cf_frames;
                 if new_cf_frames == 0 {
                     zone.left_seg_idx = None;
+                }
+                if !dub_db.is_empty() {
+                    left_dub_env = Some(dub_db);
                 }
             } else {
                 let max_start_s =
@@ -5964,8 +6161,13 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
                 if new_cf_frames == 0 {
                     zone.right_seg_idx = None;
                 }
+                if !dub_db.is_empty() {
+                    right_dub_env = Some(dub_db);
+                }
             } else {
-                let t_donor0 = ((right_seg.m_start - right_seg.donor_start) as f64 / sr).max(0.0);
+                let t_donor0 = ((right_seg.m_start - right_seg.donor_start) as f64 / sr)
+                    .max(right_seg.m_start as f64 / sr)
+                    .max(0.0);
                 let min_gap_end_s =
                     (zone.gap_start_frame as f64 / sr + MASTER_FILL_MIN_GAP_S).max(t_donor0);
                 let win_start_s = (t_cand - VALLEY_BACK_S).max(t_donor0).max(0.0);
@@ -6038,11 +6240,26 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
         }
     }
 
-    // 3. Speech-Gated RMS Level Matching: Master [gap_start .. gap_end] vs neighboring valid dub.
+    // 3. Level Matching: conservative ambient matching for `ambient_bridge`,
+    //    Speech-Gated RMS matching for `recap` / `extra` / `tail`.
     let gap_start_s = zone.gap_start_frame as f64 / sr;
     let gap_end_s = zone.gap_end_frame as f64 / sr;
     let dub_stats = dub_rms_acc.finish();
-    if let Some(master_stats) = measure_master_speech_gated_rms(
+    if zone.reason == "ambient_bridge" {
+        if let Some(master_rms_db) = measure_master_ungated_rms_db(
+            source,
+            gap_start_s,
+            (gap_end_s - gap_start_s).max(0.0),
+            reader.channels() as u16,
+        ) {
+            zone.gain_db = compute_ambient_bridge_gain_db(
+                master_rms_db,
+                left_dub_env.as_deref(),
+                right_dub_env.as_deref(),
+                cfg.speech_db,
+            );
+        }
+    } else if let Some(master_stats) = measure_master_speech_gated_rms(
         source,
         gap_start_s,
         (gap_end_s - gap_start_s).max(0.0),
@@ -6217,8 +6434,9 @@ fn refine_all_master_fill_zones_sorted_by_donor<R: PcmFrameSource>(
                         0.0,
                     )
                 } else {
-                    let t_donor0 =
-                        ((right_seg.m_start - right_seg.donor_start) as f64 / sr).max(0.0);
+                    let t_donor0 = ((right_seg.m_start - right_seg.donor_start) as f64 / sr)
+                        .max(right_seg.m_start as f64 / sr)
+                        .max(0.0);
                     let min_gap_end_s =
                         (zone.gap_start_frame as f64 / sr + MASTER_FILL_MIN_GAP_S).max(t_donor0);
                     let win_start_s = (t_cand - VALLEY_BACK_S).max(t_donor0).max(0.0);
@@ -6490,7 +6708,21 @@ fn refine_all_master_fill_zones_sorted_by_donor<R: PcmFrameSource>(
         let gap_start_s = zone.gap_start_frame as f64 / sr;
         let gap_end_s = zone.gap_end_frame as f64 / sr;
         let dub_stats = slot.rms_acc.finish();
-        if let Some(master_stats) = measure_master_speech_gated_rms(
+        if zone.reason == "ambient_bridge" {
+            if let Some(master_rms_db) = measure_master_ungated_rms_db(
+                source,
+                gap_start_s,
+                (gap_end_s - gap_start_s).max(0.0),
+                ch as u16,
+            ) {
+                zone.gain_db = compute_ambient_bridge_gain_db(
+                    master_rms_db,
+                    slot.left_env.as_ref().map(|(_, v)| v.as_slice()),
+                    slot.right_env.as_ref().map(|(_, v)| v.as_slice()),
+                    cfg.speech_db,
+                );
+            }
+        } else if let Some(master_stats) = measure_master_speech_gated_rms(
             source,
             gap_start_s,
             (gap_end_s - gap_start_s).max(0.0),
@@ -8183,14 +8415,15 @@ impl<'a> MultiSegStreamState<'a> {
         } else {
             NON_LINEAR_MIN_EXTRA_GAP_S
         };
-        if is_non_linear {
-            if gap_s < min_nl_gap_s {
-                return Ok(());
-            }
-        } else if -delta_s < MASTER_FILL_MIN_GAP_S
-            || gap_s < MASTER_FILL_MIN_GAP_S
-            || (max_smooth_s > 0.0 && gap_s <= max_smooth_s)
-        {
+        let qualifies_extra = if is_non_linear {
+            gap_s >= min_nl_gap_s
+        } else {
+            -delta_s >= MASTER_FILL_MIN_GAP_S
+                && gap_s >= MASTER_FILL_MIN_GAP_S
+                && (max_smooth_s <= 0.0 || gap_s > max_smooth_s)
+        };
+        let qualifies_ambient = delta_s < -0.02 && gap_s >= AMBIENT_BRIDGE_MIN_GAP_S;
+        if !qualifies_extra && !qualifies_ambient {
             return Ok(());
         }
 
@@ -8265,13 +8498,8 @@ impl<'a> MultiSegStreamState<'a> {
                     z = one_zone.into_iter().next().unwrap();
                 }
             }
-            let overlaps_prev = self.recap_zones.iter().any(|prev| {
-                z.zone_start_frame() < prev.zone_end_frame()
-                    && z.zone_end_frame() > prev.zone_start_frame()
-            });
-            if !overlaps_prev {
+            if push_or_merge_master_fill_zone(&mut self.recap_zones, z) {
                 self.skip_smooth_boundaries.push(i);
-                self.recap_zones.push(z);
             }
         }
         Ok(())
@@ -21913,5 +22141,618 @@ mod tests {
             f64::from(de_cut_ng) >= t_true_lo - 0.05 && f64::from(de_cut_ng) <= t_true_hi + 0.05,
             "unguarded W=25 back_reach must still lock ~29.05s from coarse 76.38s, got {de_cut_ng:.3}"
         );
+    }
+
+    /// Regression test for `--fill-extended-scenes` room-tone transitions (`46:46..46:48`):
+    /// 1. Speech ends at `t=46.0s`, Master sustains `-40 dBFS` room tone until the scene cut
+    ///    at `t=48.0s` (`delta_s = -2.0s`): verifies zero drop to digital silence (`-inf dBFS`)
+    ///    across `[46.0..48.0s]` and that the transition respects `48.0s`.
+    /// 2. Sub-second room-tone continuation (`delta_s = -0.52s`): Donor keeps matching Scene A
+    ///    room tone across `46.0..47.48s` while Master holds `0.52s` extra room tone
+    ///    `47.48..48.0s` before Scene B hits at `48.0s`. Dual-Edge Seam Lock must NOT cut
+    ///    prematurely at `46.0s` (must lock `~47.48..48.00s`), and Master Ambience Bridge
+    ///    (`kind == "ambience"`) must fill `[47.48..48.00s]` with conservative gain and zero
+    ///    digital-silence dropout.
+    /// 3. Scope isolation: standard mode (`fill_extended_scenes = false`) and deep black
+    ///    screens (`<= -62 dBFS`) never trigger `ambient_bridge`.
+    #[test]
+    fn extended_scenes_room_tone_ambience_bridge_respects_scene_cut_and_avoids_digital_silence() {
+        if !has_ffmpeg_for_tests() {
+            eprintln!("skipping ambience bridge test: ffmpeg not in PATH");
+            return;
+        }
+        let sr = 16_000u32;
+        let s = sr as usize;
+
+        // Deterministic low-mid rich room-tone generator (~ -40 dBFS RMS).
+        let synth_room_tone = |len: usize, seed: u64, amp: f32| -> Vec<f32> {
+            let mut rng = seed ^ 0xA076_1D64_78BD_642F;
+            let mut out = vec![0.0_f32; len];
+            let mut lp = 0.0_f32;
+            for slot in out.iter_mut() {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let w = ((rng >> 32) as i32) as f32 / (i32::MAX as f32);
+                // Warm low-mid room tone (~ 120..400 Hz dominant, similar to indoor film tone)
+                lp += 0.08 * (w - lp);
+                *slot = lp * amp;
+            }
+            out
+        };
+        let min_50ms_db = |samples: &[f32], t0_s: f64, t1_s: f64| -> f64 {
+            let win = (0.050 * sr as f64).round() as usize;
+            let lo = (t0_s * sr as f64).round() as usize;
+            let hi = ((t1_s * sr as f64).round() as usize).min(samples.len());
+            let mut min_db = f64::INFINITY;
+            let mut pos = lo;
+            while pos + win <= hi {
+                let msq = samples[pos..pos + win]
+                    .iter()
+                    .map(|&v| f64::from(v) * f64::from(v))
+                    .sum::<f64>()
+                    / win as f64;
+                let db = mean_sq_to_db(msq, -120.0);
+                if db < min_db {
+                    min_db = db;
+                }
+                pos += win;
+            }
+            min_db
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // --- Part 1: Speech ends at 46.0s, Master holds -40 dBFS room tone to 48.0s (delta=-2.0s) ---
+        let scene_a_speech = synth_speech_like(46 * s, sr, 4601, 0.22);
+        let room_2s = synth_room_tone(2 * s, 4602, 0.052); // ~ -40 dBFS
+        let scene_b_speech = synth_speech_like(16 * s, sr, 4603, 0.22);
+
+        let mut master_1 = Vec::with_capacity(64 * s);
+        master_1.extend_from_slice(&scene_a_speech); // 0..46.0
+        master_1.extend_from_slice(&room_2s); // 46.0..48.0 (-40 dBFS room tone)
+        master_1.extend_from_slice(&scene_b_speech); // 48.0..64.0
+
+        let mut donor_1 = Vec::with_capacity(62 * s);
+        donor_1.extend_from_slice(&scene_a_speech); // 0..46.0
+        donor_1.extend_from_slice(&scene_b_speech); // 46.0..62.0 (off_b = -2.0)
+
+        let sil_1 = vad::detect_silence_mono(&master_1, sr, -35.0, 0.12);
+        assert!(
+            sil_1.iter().any(|iv| iv.start_s <= 46.2 && iv.end_s >= 47.8),
+            "master -40 dBFS room tone [46..48s] must register below --silence-db=-35, got {sil_1:?}"
+        );
+
+        let mut map_1 = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 45.0,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 45.0,
+                    master_end_s: 64.0,
+                    donor_offset_s: -2.0,
+                },
+            ],
+            master_duration_s: 64.0,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 64.0,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: crate::correlation::AnchorDiagnostics::default(),
+        };
+        map_1.refine_transitions_with_options(
+            &master_1,
+            &donor_1,
+            sr,
+            10.0,
+            1.0,
+            -35.0,
+            -34.0,
+            &sil_1,
+            true,
+        );
+        let (de1_in, de1_out) = map_1
+            .dual_edge_seam(0)
+            .expect("Dual-Edge Seam Lock must pin 46.0..48.0s room-tone seam");
+        assert!(
+            (f64::from(de1_in) - 46.0).abs() < 0.15 && (f64::from(de1_out) - 48.0).abs() < 0.15,
+            "Part 1 seam must respect 46.0..48.0s scene cut, got ({de1_in:.3}, {de1_out:.3})"
+        );
+        assert!(
+            !map_1.dual_edge_seam_in_master_silence(0),
+            "-40 dBFS room tone must not be treated as a deep <=-62 dBFS black screen in --fill-extended-scenes"
+        );
+
+        let m1_path = dir.path().join("m1.wav");
+        let d1_path = dir.path().join("d1.wav");
+        let o1_path = dir.path().join("o1.wav");
+        write_f32_mono_wav(&m1_path, sr, &master_1);
+        write_f32_mono_wav(&d1_path, sr, &donor_1);
+        let mut cfg_1 = test_splice_cfg();
+        cfg_1.fill_extended_scenes = true;
+        cfg_1.smooth_gaps = true;
+        cfg_1.gap_fill_margin_s = 0.6;
+        cfg_1.gap_fill_max_ratio = 1.1;
+        cfg_1.gap_fill_silence_fade_ms = 30;
+        cfg_1.silence_db = -35.0;
+        cfg_1.speech_db = -34.0;
+        cfg_1.master_recap_source = Some(MasterRecapSource {
+            master_file: m1_path,
+            master_anchor_track: 0,
+            master_channels: Some(1),
+        });
+        let adj_1 = vec![
+            AdjSegment {
+                master_start_s: 0.0,
+                master_end_s: f64::from(de1_in),
+                donor_offset_s: 0.0,
+            },
+            AdjSegment {
+                master_start_s: f64::from(de1_out),
+                master_end_s: 64.0,
+                donor_offset_s: -2.0,
+            },
+        ];
+        let mut r1 = WavStreamReader::open(&d1_path).unwrap();
+        let w1 = WavStreamWriter::create(&o1_path, float_spec(1, sr), (64 * s) as u64).unwrap();
+        let (filled_1, ivs_1) = render_and_fill_streaming_to_sink_with_fades_and_intro(
+            &mut r1,
+            w1,
+            &adj_1,
+            &[],
+            64.0,
+            0.0,
+            64.0,
+            None,
+            0.010,
+            &cfg_1,
+            dir.path(),
+            1,
+        )
+        .unwrap();
+        assert!(filled_1 >= 1.85, "expected ~2.0s Master room tone filled, got {filled_1:.3}s ({ivs_1:?})");
+        let out_1 = wav::read_interleaved_f32(&o1_path).unwrap();
+        let min_db_1 = min_50ms_db(&out_1.samples, 46.0, 48.0);
+        assert!(
+            min_db_1 > -55.0,
+            "Part 1 must have zero digital-silence dropout across [46.0..48.0s], got min 50ms = {min_db_1:.1} dBFS"
+        );
+
+        // --- Part 2: Exact 46:46..46:48 sub-second continuation (delta_s = -0.52s) ---
+        // Speech ends at 46.0s; Donor keeps matching Scene A room tone across 46.0..47.48s;
+        // Master holds 0.52s extra room tone 47.48..48.00s before Scene B hits at 48.00s.
+        let shared_tail_n = (1.48 * sr as f64).round() as usize;
+        let extra_tail_n = (0.52 * sr as f64).round() as usize;
+        let shared_room = synth_room_tone(shared_tail_n, 4610, 0.052);
+        let extra_room = synth_room_tone(extra_tail_n, 4611, 0.052);
+
+        let mut master_2 = Vec::with_capacity(64 * s);
+        master_2.extend_from_slice(&scene_a_speech); // 0..46.0
+        master_2.extend_from_slice(&shared_room); // 46.0..47.48 (shared with Donor!)
+        master_2.extend_from_slice(&extra_room); // 47.48..48.00 (0.52s Master extra)
+        master_2.extend_from_slice(&scene_b_speech); // 48.00..64.00
+
+        let mut donor_2 = Vec::with_capacity(64 * s);
+        donor_2.extend_from_slice(&scene_a_speech); // 0..46.0
+        donor_2.extend_from_slice(&shared_room); // 46.0..47.48 (still Scene A!)
+        donor_2.extend_from_slice(&scene_b_speech); // 47.48..63.48 (off_b = -0.52)
+
+        let sil_2 = vad::detect_silence_mono(&master_2, sr, -35.0, 0.12);
+        let mut map_2 = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 45.5,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 45.5,
+                    master_end_s: 64.0,
+                    donor_offset_s: -0.52,
+                },
+            ],
+            master_duration_s: 64.0,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 64.0,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: crate::correlation::AnchorDiagnostics::default(),
+        };
+        map_2.refine_transitions_with_options(
+            &master_2,
+            &donor_2,
+            sr,
+            10.0,
+            1.0,
+            -35.0,
+            -34.0,
+            &sil_2,
+            true,
+        );
+        let (de2_in, de2_out) = map_2
+            .dual_edge_seam(0)
+            .expect("Dual-Edge Seam Lock must pin sub-second 47.48..48.00s seam");
+        assert!(
+            de2_in >= 47.30 && (f64::from(de2_out) - 48.0).abs() < 0.15,
+            "Part 2 must NOT cut prematurely at 46.0s while Donor matches Scene A; expected ~47.48..48.00s, got ({de2_in:.3}, {de2_out:.3})"
+        );
+
+        let m2_path = dir.path().join("m2.wav");
+        let d2_path = dir.path().join("d2.wav");
+        let o2_path = dir.path().join("o2.wav");
+        write_f32_mono_wav(&m2_path, sr, &master_2);
+        write_f32_mono_wav(&d2_path, sr, &donor_2);
+        let mut cfg_2 = cfg_1.clone();
+        cfg_2.master_recap_source = Some(MasterRecapSource {
+            master_file: m2_path.clone(),
+            master_anchor_track: 0,
+            master_channels: Some(1),
+        });
+        let adj_2 = vec![
+            AdjSegment {
+                master_start_s: 0.0,
+                master_end_s: f64::from(de2_in),
+                donor_offset_s: 0.0,
+            },
+            AdjSegment {
+                master_start_s: f64::from(de2_out),
+                master_end_s: 64.0,
+                donor_offset_s: -0.52,
+            },
+        ];
+        let mut r2 = WavStreamReader::open(&d2_path).unwrap();
+        let w2 = WavStreamWriter::create(&o2_path, float_spec(1, sr), (64 * s) as u64).unwrap();
+        let (filled_2, ivs_2) = render_and_fill_streaming_to_sink_with_fades_and_intro(
+            &mut r2,
+            w2,
+            &adj_2,
+            &[],
+            64.0,
+            0.0,
+            64.0,
+            None,
+            0.010,
+            &cfg_2,
+            dir.path(),
+            1,
+        )
+        .unwrap();
+        assert!(
+            ivs_2.iter().any(|iv| iv.kind == "ambience"),
+            "sub-second -40 dBFS room-tone gap must emit an `ambience` bridge, got {ivs_2:?} (filled={filled_2:.3}s)"
+        );
+        let amb_gain = ivs_2
+            .iter()
+            .find(|iv| iv.kind == "ambience")
+            .and_then(|iv| iv.gain_db)
+            .unwrap_or(0.0);
+        assert!(
+            (AMBIENT_BRIDGE_GAIN_MIN_DB..=AMBIENT_BRIDGE_GAIN_MAX_DB).contains(&amb_gain),
+            "ambient bridge gain {amb_gain:+.2} dB must stay within conservative bounds"
+        );
+        let out_2 = wav::read_interleaved_f32(&o2_path).unwrap();
+        let min_db_2 = min_50ms_db(&out_2.samples, 45.8, 48.2);
+        assert!(
+            min_db_2 > -55.0,
+            "Part 2 must have zero digital-silence dropout across [45.8..48.2s], got min 50ms = {min_db_2:.1} dBFS"
+        );
+
+        // --- Part 3: Standard mode (`fill_extended_scenes = false`) & deep black screen (`<= -62 dBFS`) ---
+        let mut cfg_std = cfg_2.clone();
+        cfg_std.fill_extended_scenes = false;
+        let sf_2: Vec<SegFrames> = adj_2
+            .iter()
+            .map(|seg| SegFrames {
+                m_start: (seg.master_start_s * sr as f64).round() as i64,
+                m_end: (seg.master_end_s * sr as f64).round() as i64,
+                donor_start: ((seg.master_start_s + seg.donor_offset_s) * sr as f64).round() as i64,
+                seg_len: ((seg.master_end_s - seg.master_start_s).max(0.0) * sr as f64).round()
+                    as usize,
+                fade_in_frames: 40,
+                fade_out_frames: 40,
+                fade_in_hann: false,
+                fade_out_hann: false,
+            })
+            .collect();
+        let std_zones = detect_authorized_master_fill_zones_with_map(
+            &adj_2,
+            &sf_2,
+            master_2.len(),
+            0,
+            master_2.len() as i64,
+            None,
+            f64::from(sr),
+            &cfg_std,
+            false,
+            Some(&map_2),
+        );
+        assert!(
+            std_zones.is_empty(),
+            "standard mode (fill_extended_scenes=false) must emit zero ambience/extra zones, got {std_zones:?}"
+        );
+
+        // Deep black-screen Master (`-90 dBFS` digital silence inside [47.48..48.00s]) must stay silent!
+        let mut master_black = master_2.clone();
+        let b_lo = (47.48 * sr as f64).round() as usize;
+        let b_hi = (48.00 * sr as f64).round() as usize;
+        master_black[b_lo..b_hi].fill(0.0);
+        let m_black_path = dir.path().join("m_black.wav");
+        write_f32_mono_wav(&m_black_path, sr, &master_black);
+        let mut cfg_black = cfg_2.clone();
+        cfg_black.master_recap_source = Some(MasterRecapSource {
+            master_file: m_black_path,
+            master_anchor_track: 0,
+            master_channels: Some(1),
+        });
+        let black_zones = detect_authorized_master_fill_zones_with_map(
+            &adj_2,
+            &sf_2,
+            master_black.len(),
+            0,
+            master_black.len() as i64,
+            None,
+            f64::from(sr),
+            &cfg_black,
+            false,
+            Some(&map_2),
+        );
+        assert!(
+            black_zones.is_empty(),
+            "deep digital black screen (<=-62 dBFS) must NOT trigger ambient_bridge, got {black_zones:?}"
+        );
+    }
+
+    /// Regression test for the `~05:18 -> 05:22.33` transition into an `extra` block
+    /// whose first active speech starts ~4 s after the dubbed segment ends:
+    /// 1. Suppresses an unconfirmed short symmetric offset island (`off_a -> off_a + 0.75 -> off_a`)
+    ///    in non-linear refinement so no spurious `0.75 s` digital-silence gap opens before `extra`.
+    /// 2. Even when a real `0.75 s` ambient gap precedes or directly abuts an `extra` block
+    ///    whose first speech begins ~4 s later, renders continuous audio with zero digital-silence
+    ///    hole (`min 50ms RMS > -60 dBFS`) and cleanly fuses contiguous Master spans.
+    #[test]
+    fn extended_scenes_contiguous_ambient_lead_and_spurious_island_into_extra_has_no_mute_hole() {
+        if !has_ffmpeg_for_tests() {
+            eprintln!("skipping contiguous extra lead-in test: ffmpeg not in PATH");
+            return;
+        }
+        let sr = 16_000u32;
+        let s = sr as usize;
+
+        let synth_amb = |len: usize, seed: u64, amp: f32| -> Vec<f32> {
+            let mut rng = seed ^ 0x517C_C1B7_2722_0A95;
+            let mut out = vec![0.0_f32; len];
+            let mut lp = 0.0_f32;
+            for slot in out.iter_mut() {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let w = ((rng >> 32) as i32) as f32 / (i32::MAX as f32);
+                lp += 0.10 * (w - lp);
+                *slot = lp * amp;
+            }
+            out
+        };
+        let min_50ms_db = |samples: &[f32], t0_s: f64, t1_s: f64| -> f64 {
+            let win = (0.050 * sr as f64).round() as usize;
+            let lo = (t0_s * sr as f64).round() as usize;
+            let hi = ((t1_s * sr as f64).round() as usize).min(samples.len());
+            let mut min_db = f64::INFINITY;
+            let mut pos = lo;
+            while pos + win <= hi {
+                let msq = samples[pos..pos + win]
+                    .iter()
+                    .map(|&v| f64::from(v) * f64::from(v))
+                    .sum::<f64>()
+                    / win as f64;
+                let db = mean_sq_to_db(msq, -120.0);
+                if db < min_db {
+                    min_db = db;
+                }
+                pos += win;
+            }
+            min_db
+        };
+
+        // --- Part 1: Spurious symmetric island before an `extra` block ---
+        // Master [0..38s]:
+        //   0.0..8.0s   : matched PT segment A (off = 0.0)
+        //   8.0..12.75s : different SFX/fade (uncorrelated at +0.75)
+        //   12.75..16.5s: matched PT segment C (off = 0.0)
+        //   16.5..20.5s : 4.0s quiet ambient lead-in of extended scene (-42 dBFS)
+        //   20.5..26.5s : 6.0s active speech of extended scene (-18 dBFS)
+        //   26.5..38.0s : resumed matched PT segment D (off = -10.0)
+        let seg_a = synth_speech_like(8 * s, sr, 5181, 0.22);
+        let mid_m = synth_amb((4.75 * sr as f64).round() as usize, 5182, 0.06);
+        let mid_d = synth_amb((4.75 * sr as f64).round() as usize, 5183, 0.06);
+        let seg_c = synth_speech_like((3.75 * sr as f64).round() as usize, sr, 5184, 0.22);
+        let extra_amb = synth_amb(4 * s, 5185, 0.042); // ~ -42 dBFS ambient lead-in
+        let extra_speech = synth_speech_like(6 * s, sr, 5186, 0.22);
+        let seg_d = synth_speech_like((11.5 * sr as f64).round() as usize, sr, 5187, 0.22);
+
+        let mut master = Vec::new();
+        master.extend_from_slice(&seg_a); // 0.00..8.00
+        master.extend_from_slice(&mid_m); // 8.00..12.75
+        master.extend_from_slice(&seg_c); // 12.75..16.50
+        master.extend_from_slice(&extra_amb); // 16.50..20.50 (4s ambient lead-in)
+        master.extend_from_slice(&extra_speech); // 20.50..26.50 (speech starts 4s into extra)
+        master.extend_from_slice(&seg_d); // 26.50..38.00
+
+        let mut donor = Vec::new();
+        donor.extend_from_slice(&seg_a); // 0.00..8.00
+        donor.extend_from_slice(&mid_d); // 8.00..12.75
+        donor.extend_from_slice(&seg_c); // 12.75..16.50
+        donor.extend_from_slice(&seg_d); // 16.50..28.00 (off_d = -10.0)
+
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 8.0,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 8.0,
+                    master_end_s: 12.0,
+                    donor_offset_s: 0.75, // spurious symmetric island (+0.75 -> -0.75)!
+                },
+                Segment {
+                    master_start_s: 12.75,
+                    master_end_s: 16.5,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 26.5,
+                    master_end_s: 38.0,
+                    donor_offset_s: -10.0,
+                },
+            ],
+            master_duration_s: 38.0,
+            anchor_count: 16,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 38.0,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: crate::correlation::AnchorDiagnostics::default(),
+        };
+        map.diagnostics.non_linear_active_intervals = true;
+        let master_silences = vad::detect_silence_mono(&master, sr, -35.0, 0.12);
+        map.refine_transitions_with_options(
+            &master,
+            &donor,
+            sr,
+            8.0,
+            1.0,
+            -35.0,
+            -34.0,
+            &master_silences,
+            true,
+        );
+        assert!(
+            !map.segments
+                .iter()
+                .any(|seg| (seg.donor_offset_s - 0.75).abs() < 0.25),
+            "unconfirmed symmetric island (+0.75) must be suppressed before extra, got {:?}",
+            map.segments
+        );
+        assert!(
+            map.segments
+                .iter()
+                .any(|seg| seg.master_start_s <= 0.5 && seg.master_end_s >= 16.0 && seg.donor_offset_s.abs() < 0.25),
+            "flanking A + C plateau must merge into one continuous dubbed segment up to extra entry, got {:?}",
+            map.segments
+        );
+
+        // --- Part 2: Explicit 0.75s ambient gap before an `extra` block (speech 4s later) ---
+        // Even if a real 0.75s negative-delta ambient gap exists at [12.00..12.75] followed by
+        // a 3.75s dubbed tail [12.75..16.50] and extra [16.50..26.50] (speech starts at 20.50),
+        // rendered output must maintain continuous acoustics across [11.5..21.5s] with ZERO mute hole.
+        let dir = tempfile::tempdir().unwrap();
+        let m_path = dir.path().join("m_lead.wav");
+        let d_path = dir.path().join("d_lead.wav");
+        let o_path = dir.path().join("o_lead.wav");
+        write_f32_mono_wav(&m_path, sr, &master);
+        write_f32_mono_wav(&d_path, sr, &donor);
+
+        let mut cfg = test_splice_cfg();
+        cfg.fill_extended_scenes = true;
+        cfg.allow_reordered_scenes = true;
+        cfg.smooth_gaps = true;
+        cfg.gap_fill_margin_s = 0.6;
+        cfg.gap_fill_max_ratio = 1.1;
+        cfg.gap_fill_silence_fade_ms = 30;
+        cfg.silence_db = -35.0;
+        cfg.speech_db = -34.0;
+        cfg.master_recap_source = Some(MasterRecapSource {
+            master_file: m_path,
+            master_anchor_track: 0,
+            master_channels: Some(1),
+        });
+
+        let adj_split = vec![
+            AdjSegment {
+                master_start_s: 0.0,
+                master_end_s: 12.0,
+                donor_offset_s: 0.75,
+            },
+            AdjSegment {
+                master_start_s: 12.75,
+                master_end_s: 16.5,
+                donor_offset_s: 0.0,
+            },
+            AdjSegment {
+                master_start_s: 26.5,
+                master_end_s: 38.0,
+                donor_offset_s: -10.0,
+            },
+        ];
+        let mut r_in = WavStreamReader::open(&d_path).unwrap();
+        let w_out = WavStreamWriter::create(&o_path, float_spec(1, sr), master.len() as u64).unwrap();
+        let (_filled, ivs) = render_and_fill_streaming_to_sink_with_fades_and_intro(
+            &mut r_in,
+            w_out,
+            &adj_split,
+            &[],
+            38.0,
+            0.0,
+            38.0,
+            None,
+            0.010,
+            &cfg,
+            dir.path(),
+            1,
+        )
+        .unwrap();
+        assert!(
+            ivs.iter().any(|iv| iv.kind == "ambience") && ivs.iter().any(|iv| iv.kind == "extra"),
+            "expected both `ambience` bridge [12.0..12.75] and `extra` [16.5..26.5], got {ivs:?}"
+        );
+        let out_pcm = wav::read_interleaved_f32(&o_path).unwrap();
+        let min_db = min_50ms_db(&out_pcm.samples, 11.5, 21.5);
+        assert!(
+            min_db > -60.0,
+            "transition from dubbed segment through ambient bridge into extra (speech 4s later) must have zero mute hole, got min 50ms = {min_db:.1} dBFS"
+        );
+
+        // Also verify direct contiguous fusion (`ambient_bridge` directly touching `extra` with 0 gap between):
+        let mut zones = vec![MasterRecapZone {
+            gap_start_frame: 12 * s as i64,
+            gap_end_frame: (12.75 * sr as f64) as i64,
+            boundary_idx: Some(0),
+            left_cf_frames: 400,
+            right_cf_frames: 400,
+            left_seg_idx: Some(0),
+            right_seg_idx: Some(1),
+            gain_db: 0.0,
+            reason: "ambient_bridge",
+            handled: false,
+        }];
+        let extra_z = MasterRecapZone {
+            gap_start_frame: (12.75 * sr as f64) as i64,
+            gap_end_frame: 22 * s as i64,
+            boundary_idx: Some(1),
+            left_cf_frames: 400,
+            right_cf_frames: 400,
+            left_seg_idx: Some(1),
+            right_seg_idx: Some(2),
+            gain_db: 0.0,
+            reason: "extended_scene_gap",
+            handled: false,
+        };
+        assert!(push_or_merge_master_fill_zone(&mut zones, extra_z));
+        assert_eq!(zones.len(), 1, "contiguous ambient_bridge + extra must fuse into 1 continuous Master zone");
+        assert_eq!(zones[0].gap_start_frame, 12 * s as i64);
+        assert_eq!(zones[0].gap_end_frame, 22 * s as i64);
+        assert_eq!(zones[0].interval_kind(), "extra");
     }
 }
