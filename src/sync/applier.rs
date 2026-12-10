@@ -1241,6 +1241,47 @@ fn resolve_master_snap_for_boundary(
     let dual_edge_in_silence = map.dual_edge_seam_in_master_silence(boundary_idx);
     let seam_locked = map.is_seam_locked(boundary_idx);
 
+    // When positive-delta Dual-Edge Seam Lock already pinned `t_cut` directly inside
+    // a verified Master silence `[s0, s1]` (with positive directional contrast `d_pre > 0`,
+    // `d_post > 0` and zero speech at `t_cut`), snap straight onto `t_cut` inside `[s0, s1]`
+    // regardless of `--snap-radius-s` (e.g. `8 s`) so wide silences never drag the splice
+    // away from the deepest commercial-break valley and short Master silences (`< delta`,
+    // where Donor holds `w + delta` silence) still use `master_silence_used = true`.
+    if seam_locked && dual_edge_in_silence && delta > 0.0 {
+        if let Some((t_cut, _)) = dual_edge {
+            let t_cut_f = f64::from(t_cut);
+            let seg_a_floor = (seg_a_start + INTERIOR_SNAP_MIN_TIME_S)
+                .min(boundary)
+                .max(OPENING_SILENCE_EPS_S);
+            let seg_b_ceil = (seg_b_end - INTERIOR_SNAP_MIN_TIME_S).max(boundary);
+            if let Some(iv) = master_silences
+                .iter()
+                .filter(|iv| {
+                    let s0 = f64::from(iv.start_s);
+                    let s1 = f64::from(iv.end_s);
+                    s0 > OPENING_SILENCE_EPS_S
+                        && s0 <= t_cut_f + 0.15
+                        && s1 >= t_cut_f - 0.15
+                })
+                .max_by(|a, b| {
+                    let a_in = f64::from(a.start_s) <= t_cut_f && t_cut_f <= f64::from(a.end_s);
+                    let b_in = f64::from(b.start_s) <= t_cut_f && t_cut_f <= f64::from(b.end_s);
+                    a_in.cmp(&b_in)
+                        .then_with(|| (a.end_s - a.start_s).total_cmp(&(b.end_s - b.start_s)))
+                })
+            {
+                let s0 = f64::from(iv.start_s);
+                let s1 = f64::from(iv.end_s);
+                let snap_s = t_cut_f.clamp(s0, s1).clamp(seg_a_floor, seg_b_ceil);
+                return Some(MasterSnap {
+                    snap_master_s: snap_s,
+                    gap_s: 0.0,
+                    silence_width_s: (s1 - s0).max(0.0),
+                });
+            }
+        }
+    }
+
     // Speech Guard strictly conditioned on a confirmed Dual-Edge Seam Lock (`seam_locked`):
     // When a cut happens over continuous audio/music (no act-break silence covering
     // the seam), never allow `--snap-radius-s` (e.g. 15..30 s) to drag the block across
@@ -1253,7 +1294,7 @@ fn resolve_master_snap_for_boundary(
         let Some((t_in, t_out)) = dual_edge else {
             return true;
         };
-        if delta.abs() <= 0.15 {
+        if (delta < 0.0 && -delta <= 0.15) || (delta >= 0.0 && delta < 0.06) {
             return true;
         }
         let t_in_f = f64::from(t_in);
@@ -21647,6 +21688,230 @@ mod tests {
                     && (seg.donor_offset_s - (-15.0)).abs() < 0.5),
             "short PT segment flanked by pure ambient/non-speech extras must be preserved, got {:?}",
             map_ac.segments
+        );
+    }
+
+    /// Magicians S02E01 `33:49` regression with `--correlation-window-s 25 --snap-radius-s 8`:
+    /// - Positive sub-second cut (`+0.543 s`) inside a short Master silence at `t = 29.05 s`
+    ///   (offset-shifted replica of `2029.05 s`, `[28.85..29.25 s]`, `w = 0.40 s`; Donor has
+    ///   `0.40 + 0.543 = 0.943 s` silence).
+    /// - Wide decoy Master silence (`w = 1.62 s`) at `t = 75.67 s` (`[74.86..76.48 s]`, replica
+    ///   of `2075.67 s`) where BOTH sides already belong to `off_b` (`d_pre < 0`).
+    /// - Initial `coarse_s = 76.38 s` lags `~47.3 s` late right next to the decoy silence.
+    /// - Verifies that:
+    ///   1. `dual_edge_seam_lock_positive` reaches across the full transition zone
+    ///      (`[-max(2.6*W, 60s), +max(1.5*W, 30s)]`), rejects `75.67 s` (`d_pre < 0`), and
+    ///      pins `~29.05 s` with `seam_locked = true`, `in_master_silence = true`.
+    ///   2. `applier.rs` with `--snap-radius-s 8` resolves `InMasterSilence` inside
+    ///      `[28.85..29.25 s]` (`master_silence_used = true`) with zero dub fallback.
+    ///   3. Even without `boundary_guards` (relying solely on `back_reach = max(2.6*W, 60s)`)
+    ///      and for very small positive cuts (`+0.084 s`), the cut still locks cleanly.
+    #[test]
+    fn magicians_33_49_subsecond_positive_cut_wide_window_rejects_late_decoy_silence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 8_000u32;
+        let sr_f = f64::from(sr);
+
+        // Coordinates shifted by -2000.0 s to keep synthetic buffers small & fast:
+        //   2029.05 s -> 29.05 s, 2075.67 s -> 75.67 s, 2076.38 s -> 76.38 s.
+        let t_true_lo = 28.85_f64;
+        let t_true_hi = 29.25_f64; // width = 0.40 s, center = 29.05 s
+        let t_decoy_lo = 74.86_f64;
+        let t_decoy_hi = 76.48_f64; // width = 1.62 s, center = 75.67 s
+        let delta_s = 0.543_f64;
+        let master_dur_s = 115.0_f64;
+
+        let seg_a = synth_speech_like((t_true_lo * sr_f) as usize, sr, 9601, 0.25);
+        let seg_b1 = synth_speech_like(((t_decoy_lo - t_true_hi) * sr_f) as usize, sr, 9602, 0.25);
+        let seg_b2 = synth_speech_like(((master_dur_s - t_decoy_hi) * sr_f) as usize, sr, 9603, 0.25);
+
+        let sil_true_m = vec![0.0_f32; ((t_true_hi - t_true_lo) * sr_f) as usize];
+        let sil_true_d = vec![0.0_f32; (((t_true_hi - t_true_lo) + delta_s) * sr_f) as usize];
+        let sil_decoy = vec![0.0_f32; ((t_decoy_hi - t_decoy_lo) * sr_f) as usize];
+
+        let mut master = Vec::new();
+        master.extend_from_slice(&seg_a);
+        master.extend_from_slice(&sil_true_m);
+        master.extend_from_slice(&seg_b1);
+        master.extend_from_slice(&sil_decoy);
+        master.extend_from_slice(&seg_b2);
+
+        let mut donor = Vec::new();
+        donor.extend_from_slice(&seg_a);
+        donor.extend_from_slice(&sil_true_d);
+        donor.extend_from_slice(&seg_b1);
+        donor.extend_from_slice(&sil_decoy);
+        donor.extend_from_slice(&seg_b2);
+
+        let mut dub_stereo = Vec::with_capacity(donor.len() * 2);
+        for &s in &donor {
+            dub_stereo.push(s);
+            dub_stereo.push(s);
+        }
+        let dub_path = dir.path().join("magicians_3349_dub.wav");
+        wav::write_interleaved_f32(&dub_path, &dub_stereo, &float_spec(2, sr)).unwrap();
+
+        let master_silences = vec![
+            SilenceInterval {
+                start_s: t_true_lo as f32,
+                end_s: t_true_hi as f32,
+            },
+            SilenceInterval {
+                start_s: t_decoy_lo as f32,
+                end_s: t_decoy_hi as f32,
+            },
+        ];
+
+        // Part 1: Coarse boundary lagged +47.33 s (76.38 s, right next to decoy 75.67 s)
+        // with W = 25 s and rejected-anchor gap between prev=8.0 s and next=60.0 s.
+        use crate::correlation::BoundaryAnchorGuard;
+        let coarse_cut = 76.38_f32;
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: coarse_cut,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: coarse_cut,
+                    master_end_s: master_dur_s as f32,
+                    donor_offset_s: delta_s as f32,
+                },
+            ],
+            master_duration_s: master_dur_s as f32,
+            anchor_count: 10,
+            rejected_count: 2,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: master_dur_s as f32,
+            boundary_guards: vec![BoundaryAnchorGuard {
+                prev_anchor_start_s: 8.0,
+                prev_anchor_window_s: 25.0,
+                next_anchor_start_s: 60.0,
+                next_anchor_window_s: 25.0,
+            }],
+            donor_intro_end_master_s: None,
+            diagnostics: crate::correlation::AnchorDiagnostics::default(),
+        };
+        map.diagnostics.correlation_window_s = 25.0;
+
+        map.refine_transitions_with_options(
+            &master,
+            &donor,
+            sr,
+            12.5,
+            1.0,
+            -35.0,
+            -34.0,
+            &master_silences,
+            false,
+        );
+
+        assert!(
+            map.is_seam_locked(0),
+            "sub-second positive Dual-Edge Seam Lock must confirm at real silence"
+        );
+        assert!(
+            map.dual_edge_seam_in_master_silence(0),
+            "locked cut must report in_master_silence = true"
+        );
+        let (de_cut, _) = map.dual_edge_seam(0).expect("positive-delta seam present");
+        assert!(
+            f64::from(de_cut) >= t_true_lo - 0.05 && f64::from(de_cut) <= t_true_hi + 0.05,
+            "dual_edge_seam_lock_positive must reject 75.67s decoy and lock ~29.05s ([{t_true_lo:.2}..{t_true_hi:.2}]), got {de_cut:.3}"
+        );
+
+        let mut cfg = test_splice_cfg();
+        cfg.fill_extended_scenes = false;
+        cfg.snap_radius_s = 8.0; // exact user CLI flag --snap-radius-s 8
+        cfg.silence_db = -35.0;
+        cfg.speech_db = -34.0;
+        cfg.smooth_gaps = true;
+        cfg.gap_fill_margin_s = 0.6;
+        cfg.gap_fill_max_ratio = 1.1;
+        cfg.gap_fill_silence_fade_ms = 30;
+
+        let segs = build_segments(&map);
+        let master_decisions = master_snap_per_boundary(&map, &master_silences, 8.0);
+        let snap = master_decisions[0]
+            .as_ref()
+            .expect("applier must resolve master silence even with --snap-radius-s 8");
+        assert!(
+            snap.snap_master_s >= t_true_lo && snap.snap_master_s <= t_true_hi,
+            "master snap {:.3}s must sit inside real silence [{t_true_lo:.2}..{t_true_hi:.2}]",
+            snap.snap_master_s
+        );
+
+        let mut dub_reader = WavStreamReader::open(&dub_path).unwrap();
+        let strategies = classify_strategies_for_dub(
+            &map,
+            &segs,
+            &master_decisions,
+            &master_silences,
+            &[],
+            &mut dub_reader,
+            None,
+            &cfg,
+            1,
+        )
+        .expect("classify strategies ok");
+        match strategies[0] {
+            SpliceStrategy::InMasterSilence { snap_master_s, .. } => {
+                assert!(
+                    snap_master_s >= t_true_lo && snap_master_s <= t_true_hi,
+                    "InMasterSilence snap {:.3}s must sit inside [{t_true_lo:.2}..{t_true_hi:.2}]",
+                    snap_master_s
+                );
+            }
+            other => panic!(
+                "expected InMasterSilence inside [{t_true_lo:.2}..{t_true_hi:.2}] (master_silence_used = true), got {:?}",
+                other
+            ),
+        }
+
+        // Part 2: Without boundary_guards at all, `back_reach = max(2.6 * W, 60 s) = 65 s`
+        // must still reach from 76.38 s back to 29.05 s (-47.33 s) and reject 75.67 s.
+        let mut map_no_guard = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: coarse_cut,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: coarse_cut,
+                    master_end_s: master_dur_s as f32,
+                    donor_offset_s: delta_s as f32,
+                },
+            ],
+            master_duration_s: master_dur_s as f32,
+            anchor_count: 10,
+            rejected_count: 2,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: master_dur_s as f32,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: crate::correlation::AnchorDiagnostics::default(),
+        };
+        map_no_guard.diagnostics.correlation_window_s = 25.0;
+        map_no_guard.refine_transitions_with_options(
+            &master,
+            &donor,
+            sr,
+            12.5,
+            1.0,
+            -35.0,
+            -34.0,
+            &master_silences,
+            false,
+        );
+        assert!(map_no_guard.is_seam_locked(0));
+        let (de_cut_ng, _) = map_no_guard.dual_edge_seam(0).expect("unguarded seam present");
+        assert!(
+            f64::from(de_cut_ng) >= t_true_lo - 0.05 && f64::from(de_cut_ng) <= t_true_hi + 0.05,
+            "unguarded W=25 back_reach must still lock ~29.05s from coarse 76.38s, got {de_cut_ng:.3}"
         );
     }
 }

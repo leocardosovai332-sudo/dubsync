@@ -656,6 +656,28 @@ impl OffsetMap {
                 next_anchor_start_s: first_b.master_time_s,
                 next_anchor_window_s: first_b.effective_window_s(correlation_window_s),
             });
+
+            // When rejected/outlier/low-conf windows create an asymmetric gap between
+            // the last confirmed Segment-A anchor and the first confirmed Segment-B
+            // anchor, center `coarse_s` in the middle of the uncertain gap instead of
+            // leaving it biased against `first_b` or `last_a`.
+            let last_a_center =
+                last_a.master_time_s + last_a.effective_window_s(correlation_window_s) * 0.5;
+            let first_b_center =
+                first_b.master_time_s + first_b.effective_window_s(correlation_window_s) * 0.5;
+            if first_b_center > last_a_center {
+                let cur_b = segments[i].master_end_s;
+                let gap_mid = (0.5 * (last_a_center + first_b_center)).min(master_duration_s);
+                if gap_mid > segments[i].master_start_s
+                    && gap_mid < segments[i + 1].master_end_s
+                    && ((cur_b - gap_mid).abs() > 0.25 * correlation_window_s.max(4.0)
+                        || cur_b < last_a_center
+                        || cur_b > first_b_center)
+                {
+                    segments[i].master_end_s = gap_mid;
+                    segments[i + 1].master_start_s = gap_mid;
+                }
+            }
         }
 
         // Anchor at master_time T correlated content over [T, T + window]. The first kept
@@ -1622,21 +1644,24 @@ impl OffsetMap {
             // Universal Dual-Edge Seam Lock (both standard and --fill-extended-scenes):
             // - For delta_s < -0.15 (Master gap L = -delta_s, continuous Donor):
             //   pin [t_in, t_in + L] to 5 ms precision across an expanded asymmetric bracket
-            //   [-max(2.2 * W, 45s), +max(1.5 * W, 30s)] covering wide-window lag, extended
-            //   back to the last reliable pre-cut anchor with `-W` margin. In standard mode
-            //   (`!fill_extended_scenes`), enforces an internal-RMS silence gate so active
-            //   scene audio can never lock `seam_locked = true`.
-            // - For delta_s > +0.15 (Donor extra L = +delta_s, continuous Master):
-            //   pin exact t_cut in Master to 5 ms precision across the same expanded bracket.
+            //   [-max(2.6 * W, 60s), +max(1.5 * W, 30s)] covering wide-window lag and
+            //   rejected-anchor gaps, extended back to `[prev_anchor_start - W .. next_anchor_end + W]`.
+            //   In standard mode (`!fill_extended_scenes`), enforces an internal-RMS silence
+            //   gate so active scene audio can never lock `seam_locked = true`.
+            // - For delta_s >= +0.06 (Donor extra L = +delta_s, continuous Master):
+            //   pin exact t_cut in Master to 5 ms precision across the same expanded bracket,
+            //   with waveform-first directional contrast (`d_pre`, `d_post`) and explicit
+            //   Master silence candidate probing for sub-second cuts.
             // - If neither confirms, refine t_end_a and t_start_b acoustically when needed,
             //   leaving seam_locked = false so Speech Guard never blocks --snap-radius-s.
             let mut dual_edge_seam_s: Option<(f32, f32)> = None;
             let mut seam_in_master_silence = false;
             let mut seam_has_active_speech = false;
             let mut seam_locked = false;
-            let back_reach = (2.2 * corr_win_s).max(45.0).max(scaled_half_bracket_s);
+            let back_reach = (2.6 * corr_win_s).max(60.0).max(scaled_half_bracket_s);
             let fwd_reach = (1.5 * corr_win_s).max(30.0).max(scaled_half_bracket_s);
             let wide_half = back_reach;
+            let mut pos_search_bounds: Option<(f32, f32)> = None;
             if delta_s < -0.15 {
                 let l_s = -delta_s;
                 let max_t_in = (seg_hi_bound - l_s).max(seg_lo_bound);
@@ -1698,6 +1723,8 @@ impl OffsetMap {
                         score = format!("{:.3}", de.score),
                         corr_pre = format!("{:.3}", de.corr_pre),
                         corr_post = format!("{:.3}", de.corr_post),
+                        d_pre = format!("{:+.3}", de.d_pre),
+                        d_post = format!("{:+.3}", de.d_post),
                         corr_in_left = format!("{:.3}", de.corr_in_left),
                         corr_in_right = format!("{:.3}", de.corr_in_right),
                         inside_p85_db = format!("{:.1}", de.inside_p85_db),
@@ -1705,7 +1732,7 @@ impl OffsetMap {
                         "dual-edge seam lock pinned negative-delta seam"
                     );
                 }
-            } else if delta_s > 0.15 {
+            } else if delta_s >= 0.06 {
                 let mut t_cut_lo = (original - back_reach).max(seg_lo_bound);
                 let mut t_cut_hi = (original + fwd_reach).min(seg_hi_bound);
                 if let Some(g) = guard {
@@ -1720,6 +1747,7 @@ impl OffsetMap {
                     t_cut_lo = t_cut_lo.min((fb - corr_win_s.max(15.0)).max(seg_lo_bound));
                     t_cut_hi = t_cut_hi.max((fb + 15.0).min(seg_hi_bound));
                 }
+                pos_search_bounds = Some((t_cut_lo, t_cut_hi));
                 if let Some(de) = dual_edge_seam_lock_positive(
                     master,
                     donor,
@@ -1748,6 +1776,8 @@ impl OffsetMap {
                         score = format!("{:.3}", de.score),
                         corr_pre = format!("{:.3}", de.corr_pre),
                         corr_post = format!("{:.3}", de.corr_post),
+                        d_pre = format!("{:+.3}", de.d_pre),
+                        d_post = format!("{:+.3}", de.d_post),
                         corr_in_left = format!("{:.3}", de.corr_in_left),
                         corr_in_right = format!("{:.3}", de.corr_in_right),
                         in_master_silence = de.in_master_silence,
@@ -1798,22 +1828,53 @@ impl OffsetMap {
             }
 
             if !seam_locked {
-                if let (Some(la), Some(fb)) = (zone_last_a, zone_first_b) {
-                    if fb - la >= NEUTRAL_GAP_MIN_S {
-                        if let Some(valley_s) = find_silence_valley_in_zone(
-                            master,
-                            sample_rate,
-                            la,
-                            fb,
-                            delta_s,
-                            silence_db,
-                            master_silences,
-                            seg_lo_bound,
-                            seg_hi_bound,
-                        ) {
-                            chosen_boundary = Some(valley_s);
-                            if subframe_refined.is_some_and(|sr| (sr - valley_s).abs() > 0.75) {
-                                subframe_refined = None;
+                let mut directional_pos_used = false;
+                if delta_s > 0.0 {
+                    let (fb_lo, fb_hi) = pos_search_bounds.unwrap_or((
+                        (original - back_reach).max(seg_lo_bound),
+                        (original + fwd_reach).min(seg_hi_bound),
+                    ));
+                    if let Some((t_sil, s0, s1)) = find_directional_positive_silence_fallback(
+                        master,
+                        donor,
+                        sample_rate,
+                        fb_lo,
+                        fb_hi,
+                        off_a,
+                        off_b,
+                        donor_scale_ratio,
+                        quiet_floor_db,
+                        silence_db,
+                        speech_db,
+                        master_silences,
+                    ) {
+                        chosen_boundary = Some(t_sil);
+                        zone_last_a = Some(s0);
+                        zone_first_b = Some(s1);
+                        if subframe_refined.is_some_and(|sr| (sr - t_sil).abs() > 0.75) {
+                            subframe_refined = None;
+                        }
+                        directional_pos_used = true;
+                    }
+                }
+                if !directional_pos_used {
+                    if let (Some(la), Some(fb)) = (zone_last_a, zone_first_b) {
+                        if fb - la >= NEUTRAL_GAP_MIN_S {
+                            if let Some(valley_s) = find_silence_valley_in_zone(
+                                master,
+                                sample_rate,
+                                la,
+                                fb,
+                                delta_s,
+                                silence_db,
+                                master_silences,
+                                seg_lo_bound,
+                                seg_hi_bound,
+                            ) {
+                                chosen_boundary = Some(valley_s);
+                                if subframe_refined.is_some_and(|sr| (sr - valley_s).abs() > 0.75) {
+                                    subframe_refined = None;
+                                }
                             }
                         }
                     }
@@ -2259,7 +2320,7 @@ impl OffsetMap {
             let mut seam_has_active_speech = false;
             let mut independent_edges = true;
 
-            if delta_s > 0.15 && (m_start_b - m_end_a) <= 10.0 {
+            if delta_s >= 0.06 && (m_start_b - m_end_a) <= 10.0 {
                 let pos_lo = (m_end_a.min(orig_end_a) - 4.0)
                     .max(seg_a.master_start_s + 0.5)
                     .max((-off_a).max(min_b_phys));
@@ -5488,6 +5549,8 @@ struct DualEdgeSeamResult {
     score: f32,
     corr_pre: f32,
     corr_post: f32,
+    d_pre: f32,
+    d_post: f32,
     corr_in_left: f32,
     corr_in_right: f32,
     inside_p85_db: f32,
@@ -5712,10 +5775,11 @@ fn dual_edge_seam_lock(
 }
 
 /// Symmetric Dual-Edge Seam Lock for a positive-delta Donor extra/bumper
-/// (`L = off_b - off_a > 0.15`) where Master is continuous across `t_cut`:
-/// pins the exact `t_cut` where `[t_cut - 2s .. t_cut]` correlates at `off_a`
-/// and `[t_cut .. t_cut + 2s]` correlates at `off_b` while cross-offset leakage
-/// diverges on both sides.
+/// (`L = off_b - off_a >= 0.06`) where Master is continuous across `t_cut`:
+/// pins the exact `t_cut` where active audio before `t_cut` correlates strongly at
+/// `off_a` (with positive directional contrast `d_pre = score_pre(A) - score_pre(B)`)
+/// and active audio after `t_cut` correlates strongly at `off_b` (with positive
+/// directional contrast `d_post = score_post(B) - score_post(A)`).
 #[allow(clippy::too_many_arguments)]
 fn dual_edge_seam_lock_positive(
     master: &[f32],
@@ -5731,7 +5795,7 @@ fn dual_edge_seam_lock_positive(
     speech_db: f32,
     master_silences: &[crate::audio::vad::SilenceInterval],
 ) -> Option<DualEdgeSeamResult> {
-    if off_b - off_a <= 0.15 {
+    if off_b - off_a < 0.06 {
         return None;
     }
     dual_edge_seam_lock_impl(
@@ -5754,8 +5818,10 @@ fn dual_edge_seam_lock_positive(
 }
 
 /// Shared O(N) 10 ms prefix-sum + 5 ms fine Dual-Edge Seam Lock combining
-/// phase-sensitive waveform correlation with calibrated `10 ms` RMS envelope
-/// correlation (robust to 5.1->mono phase dispersion).
+/// band-filtered waveform primacy for sub-second jumps (`|delta_s| < 2.0 s`),
+/// calibrated `10 ms` RMS envelope fallback for phase-dispersed codecs,
+/// mandatory signed directional contrast (`d_pre`, `d_post`), and explicit
+/// Master silence candidate probing.
 #[allow(clippy::too_many_arguments)]
 fn dual_edge_seam_lock_impl(
     master: &[f32],
@@ -5780,6 +5846,9 @@ fn dual_edge_seam_lock_impl(
     if !is_positive && l_s <= 0.15 {
         return None;
     }
+    let abs_delta = (off_b - off_a).abs();
+    let is_subsecond = abs_delta < 2.0;
+
     let sr_f64 = f64::from(sample_rate);
     let sr = sample_rate as f32;
     let master_dur_s = master.len() as f32 / sr;
@@ -5813,10 +5882,40 @@ fn dual_edge_seam_lock_impl(
     let inv_ratio = 1.0 / donor_scale_ratio;
     let quiet_msq = 10.0_f64.powf(f64::from(quiet_floor_db) / 10.0);
 
-    // Quick micro-lag polish (±3 samples) on outer matching regions so minor fractional
-    // lag jitter never depresses signed waveform correlation.
+    // Quick micro-lag polish (±6 samples = ±0.375 ms at 16 kHz) on strictly outer
+    // matching regions so minor fractional lag or codec filter group-delay jitter
+    // never depresses signed waveform correlation.
     let step_coarse = (sample_rate / 8_000).max(1) as usize;
     let edge_samps = (edge_w_s * sr).round() as usize;
+    let eval_polish_corr = |m0: usize, off: f32| -> (f32, f64) {
+        if is_subsecond {
+            let (r_hp, hp_msq, raw_msq) = corr_at_lag_hp_with_energy(
+                master,
+                donor,
+                m0,
+                off,
+                sample_rate,
+                is_scaled,
+                donor_scale_ratio,
+                edge_samps,
+                step_coarse,
+            );
+            if raw_msq >= quiet_msq && hp_msq >= quiet_msq * 0.15 && r_hp.is_finite() {
+                return (r_hp, raw_msq);
+            }
+        }
+        corr_at_lag_with_energy(
+            master,
+            donor,
+            m0,
+            off,
+            sample_rate,
+            is_scaled,
+            donor_scale_ratio,
+            edge_samps,
+            step_coarse,
+        )
+    };
     let polish_lag_multi = |probes: &[f32], base_off: f32| -> (i64, f32) {
         let mut best_dlag = 0i64;
         let mut best_r = 0.0_f32;
@@ -5828,37 +5927,20 @@ fn dual_edge_seam_lock_impl(
             if m0 + edge_samps > master.len() {
                 continue;
             }
-            let (r0, msq0) = corr_at_lag_with_energy(
-                master,
-                donor,
-                m0,
-                base_off,
-                sample_rate,
-                is_scaled,
-                donor_scale_ratio,
-                edge_samps,
-                step_coarse,
-            );
-            if msq0 >= quiet_msq && r0.is_finite() && r0.abs() > best_r {
+            let (r0, msq0) = eval_polish_corr(m0, base_off);
+            if msq0 < quiet_msq {
+                continue;
+            }
+            if r0.is_finite() && r0.abs() > best_r {
                 best_r = r0.abs();
                 best_dlag = 0;
             }
-            if best_r >= 0.50 {
+            if best_r >= 0.85 {
                 continue;
             }
-            for dlag in [-1_i64, 1, -2, 2, -3, 3] {
+            for dlag in [-1_i64, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6] {
                 let off_adj = base_off + (dlag as f64 / sr_f64) as f32;
-                let (r, msq) = corr_at_lag_with_energy(
-                    master,
-                    donor,
-                    m0,
-                    off_adj,
-                    sample_rate,
-                    is_scaled,
-                    donor_scale_ratio,
-                    edge_samps,
-                    step_coarse,
-                );
+                let (r, msq) = eval_polish_corr(m0, off_adj);
                 if msq >= quiet_msq && r.is_finite() && r.abs() > best_r + 0.02 {
                     best_r = r.abs();
                     best_dlag = dlag;
@@ -5869,13 +5951,17 @@ fn dual_edge_seam_lock_impl(
     };
     let probes_a = [
         (t_in_lo - edge_w_s).max(0.0),
-        (t_in_lo - 2.0 * edge_w_s).max(0.0),
-        (t_in_lo + 0.25 * (t_in_hi - t_in_lo) - edge_w_s).max(0.0),
+        (t_in_lo - 2.5 * edge_w_s).max(0.0),
+        (t_in_lo - 5.0 * edge_w_s).max(0.0),
+        t_in_lo.min((master_dur_s - edge_w_s).max(0.0)),
     ];
     let probes_b = [
         (t_in_hi + l_s).min((master_dur_s - edge_w_s).max(0.0)),
-        (t_in_hi + l_s + edge_w_s).min((master_dur_s - edge_w_s).max(0.0)),
-        (t_in_lo + 0.75 * (t_in_hi - t_in_lo) + l_s).min((master_dur_s - edge_w_s).max(0.0)),
+        (t_in_hi + l_s + 1.5 * edge_w_s).min((master_dur_s - edge_w_s).max(0.0)),
+        (t_in_hi + l_s + 4.0 * edge_w_s).min((master_dur_s - edge_w_s).max(0.0)),
+        (t_in_hi + l_s - edge_w_s)
+            .max(t_in_lo + l_s)
+            .min((master_dur_s - edge_w_s).max(0.0)),
     ];
     let (dlag_a, probe_ra) = polish_lag_multi(&probes_a, off_a);
     let (dlag_b, probe_rb) = polish_lag_multi(&probes_b, off_b);
@@ -5908,6 +5994,31 @@ fn dual_edge_seam_lock_impl(
     let mut p_aba = vec![0.0_f64; nb + 1];
     let mut p_bb = vec![0.0_f64; nb + 1];
     let mut p_abb = vec![0.0_f64; nb + 1];
+    let mut p_aa_hp = if is_subsecond {
+        vec![0.0_f64; nb + 1]
+    } else {
+        Vec::new()
+    };
+    let mut p_ba_hp = if is_subsecond {
+        vec![0.0_f64; nb + 1]
+    } else {
+        Vec::new()
+    };
+    let mut p_aba_hp = if is_subsecond {
+        vec![0.0_f64; nb + 1]
+    } else {
+        Vec::new()
+    };
+    let mut p_bb_hp = if is_subsecond {
+        vec![0.0_f64; nb + 1]
+    } else {
+        Vec::new()
+    };
+    let mut p_abb_hp = if is_subsecond {
+        vec![0.0_f64; nb + 1]
+    } else {
+        Vec::new()
+    };
     let mut m_env = vec![0.0_f32; nb];
     let mut da_env = vec![0.0_f32; nb];
     let mut db_env = vec![0.0_f32; nb];
@@ -5920,6 +6031,16 @@ fn dual_edge_seam_lock_impl(
     let inv_pts = 1.0 / pts_per_bin.max(1) as f64;
     let donor_len_i = donor.len() as i64;
 
+    let eff_sr = sr_f64 / step_coarse as f64;
+    let hp_fc = 220.0_f64.min(0.08 * eff_sr);
+    let hp_alpha = 1.0 / (1.0 + std::f64::consts::TAU * hp_fc / eff_sr);
+    let mut m_hp_y = 0.0_f64;
+    let mut m_prev_x = 0.0_f64;
+    let mut da_hp_y = 0.0_f64;
+    let mut da_prev_x = 0.0_f64;
+    let mut db_hp_y = 0.0_f64;
+    let mut db_prev_x = 0.0_f64;
+
     for k in 0..nb {
         let s0 = region_lo_samp + k * bin_samps;
         let mut aa = 0.0_f64;
@@ -5927,31 +6048,70 @@ fn dual_edge_seam_lock_impl(
         let mut aba = 0.0_f64;
         let mut bb = 0.0_f64;
         let mut abb = 0.0_f64;
+        let mut aa_hp = 0.0_f64;
+        let mut ba_hp = 0.0_f64;
+        let mut aba_hp = 0.0_f64;
+        let mut bb_hp = 0.0_f64;
+        let mut abb_hp = 0.0_f64;
         let mut j = 0usize;
         if is_scaled {
             while j < bin_samps {
                 let m_idx = s0 + j;
                 let a = f64::from(master[m_idx]);
                 aa += a * a;
+                let a_hp = if is_subsecond {
+                    m_hp_y = hp_alpha * (m_hp_y + a - m_prev_x);
+                    m_prev_x = a;
+                    aa_hp += m_hp_y * m_hp_y;
+                    m_hp_y
+                } else {
+                    0.0
+                };
                 let da_pos = (m_idx as f64 + off_a_samps_f) * inv_ratio;
                 if da_pos >= 0.0 {
                     let di = da_pos.floor() as usize;
                     if di + 1 < donor.len() {
                         let frac = da_pos - di as f64;
-                        let v = f64::from(donor[di]) * (1.0 - frac) + f64::from(donor[di + 1]) * frac;
+                        let v = f64::from(donor[di]) * (1.0 - frac)
+                            + f64::from(donor[di + 1]) * frac;
                         ba += v * v;
                         aba += a * v;
+                        if is_subsecond {
+                            da_hp_y = hp_alpha * (da_hp_y + v - da_prev_x);
+                            da_prev_x = v;
+                            ba_hp += da_hp_y * da_hp_y;
+                            aba_hp += a_hp * da_hp_y;
+                        }
+                    } else if is_subsecond {
+                        da_hp_y = 0.0;
+                        da_prev_x = 0.0;
                     }
+                } else if is_subsecond {
+                    da_hp_y = 0.0;
+                    da_prev_x = 0.0;
                 }
                 let db_pos = (m_idx as f64 + off_b_samps_f) * inv_ratio;
                 if db_pos >= 0.0 {
                     let di = db_pos.floor() as usize;
                     if di + 1 < donor.len() {
                         let frac = db_pos - di as f64;
-                        let v = f64::from(donor[di]) * (1.0 - frac) + f64::from(donor[di + 1]) * frac;
+                        let v = f64::from(donor[di]) * (1.0 - frac)
+                            + f64::from(donor[di + 1]) * frac;
                         bb += v * v;
                         abb += a * v;
+                        if is_subsecond {
+                            db_hp_y = hp_alpha * (db_hp_y + v - db_prev_x);
+                            db_prev_x = v;
+                            bb_hp += db_hp_y * db_hp_y;
+                            abb_hp += a_hp * db_hp_y;
+                        }
+                    } else if is_subsecond {
+                        db_hp_y = 0.0;
+                        db_prev_x = 0.0;
                     }
+                } else if is_subsecond {
+                    db_hp_y = 0.0;
+                    db_prev_x = 0.0;
                 }
                 j += step_coarse;
             }
@@ -5960,17 +6120,43 @@ fn dual_edge_seam_lock_impl(
                 let m_idx = s0 + j;
                 let a = f64::from(master[m_idx]);
                 aa += a * a;
+                let a_hp = if is_subsecond {
+                    m_hp_y = hp_alpha * (m_hp_y + a - m_prev_x);
+                    m_prev_x = a;
+                    aa_hp += m_hp_y * m_hp_y;
+                    m_hp_y
+                } else {
+                    0.0
+                };
                 let da_i = m_idx as i64 + lag_a_i;
                 if da_i >= 0 && da_i < donor_len_i {
                     let v = f64::from(donor[da_i as usize]);
                     ba += v * v;
                     aba += a * v;
+                    if is_subsecond {
+                        da_hp_y = hp_alpha * (da_hp_y + v - da_prev_x);
+                        da_prev_x = v;
+                        ba_hp += da_hp_y * da_hp_y;
+                        aba_hp += a_hp * da_hp_y;
+                    }
+                } else if is_subsecond {
+                    da_hp_y = 0.0;
+                    da_prev_x = 0.0;
                 }
                 let db_i = m_idx as i64 + lag_b_i;
                 if db_i >= 0 && db_i < donor_len_i {
                     let v = f64::from(donor[db_i as usize]);
                     bb += v * v;
                     abb += a * v;
+                    if is_subsecond {
+                        db_hp_y = hp_alpha * (db_hp_y + v - db_prev_x);
+                        db_prev_x = v;
+                        bb_hp += db_hp_y * db_hp_y;
+                        abb_hp += a_hp * db_hp_y;
+                    }
+                } else if is_subsecond {
+                    db_hp_y = 0.0;
+                    db_prev_x = 0.0;
                 }
                 j += step_coarse;
             }
@@ -5980,28 +6166,51 @@ fn dual_edge_seam_lock_impl(
         p_aba[k + 1] = p_aba[k] + aba;
         p_bb[k + 1] = p_bb[k] + bb;
         p_abb[k + 1] = p_abb[k] + abb;
+        if is_subsecond {
+            p_aa_hp[k + 1] = p_aa_hp[k] + aa_hp;
+            p_ba_hp[k + 1] = p_ba_hp[k] + ba_hp;
+            p_aba_hp[k + 1] = p_aba_hp[k] + aba_hp;
+            p_bb_hp[k + 1] = p_bb_hp[k] + bb_hp;
+            p_abb_hp[k + 1] = p_abb_hp[k] + abb_hp;
+        }
         m_env[k] = (aa * inv_pts).sqrt() as f32;
         da_env[k] = (ba * inv_pts).sqrt() as f32;
         db_env[k] = (bb * inv_pts).sqrt() as f32;
     }
 
-    let prefer_env = probe_ra < 0.25 || probe_rb < 0.25;
+    let prefer_env = !is_subsecond && (probe_ra < 0.25 || probe_rb < 0.25);
 
     let wave_corr_range = |k0: usize, k1: usize, use_a: bool| -> f32 {
         if k1 <= k0 || k1 > nb {
             return 0.0;
         }
-        let saa = p_aa[k1] - p_aa[k0];
+        let saa_raw = p_aa[k1] - p_aa[k0];
         let total_pts = ((k1 - k0) * pts_per_bin).max(1) as f64;
-        if saa / total_pts < quiet_msq {
+        if saa_raw / total_pts < quiet_msq {
             return 0.0;
+        }
+        if is_subsecond {
+            let saa_hp = p_aa_hp[k1] - p_aa_hp[k0];
+            if saa_hp / total_pts >= quiet_msq * 0.15 {
+                let (sbb, sab) = if use_a {
+                    (p_ba_hp[k1] - p_ba_hp[k0], p_aba_hp[k1] - p_aba_hp[k0])
+                } else {
+                    (p_bb_hp[k1] - p_bb_hp[k0], p_abb_hp[k1] - p_abb_hp[k0])
+                };
+                let denom = (saa_hp * sbb).sqrt();
+                return if denom < 1e-12 {
+                    0.0
+                } else {
+                    (sab / denom).abs().min(1.0) as f32
+                };
+            }
         }
         let (sbb, sab) = if use_a {
             (p_ba[k1] - p_ba[k0], p_aba[k1] - p_aba[k0])
         } else {
             (p_bb[k1] - p_bb[k0], p_abb[k1] - p_abb[k0])
         };
-        let denom = (saa * sbb).sqrt();
+        let denom = (saa_raw * sbb).sqrt();
         if denom < 1e-12 {
             0.0
         } else {
@@ -6023,8 +6232,36 @@ fn dual_edge_seam_lock_impl(
         ((r - 0.30).max(0.0) * 1.15).min(1.0)
     };
 
+    // Apples-to-apples `(score_a, score_b)` evaluation:
+    // - For sub-second jumps (`|delta_s| < 2.0 s`), waveform correlation takes strict
+    //   primacy whenever at least one offset achieves `>= 0.22`; 10 ms RMS envelope is
+    //   used strictly as a secondary fallback when waveform is weak on BOTH offsets.
+    // - For larger jumps (`|delta_s| >= 2.0 s`), combines waveform and calibrated envelope.
+    let side_pair_bins = |k0: usize, k1: usize| -> (f32, f32) {
+        let wa = wave_corr_range(k0, k1, true);
+        let wb = wave_corr_range(k0, k1, false);
+        if is_subsecond {
+            if wa.max(wb) >= 0.22 {
+                return (wa, wb);
+            }
+            let ea = env_corr_cal(k0, k1, true);
+            let eb = env_corr_cal(k0, k1, false);
+            if ea.max(eb) >= 0.30 {
+                (ea, eb)
+            } else {
+                (wa, wb)
+            }
+        } else {
+            (
+                wa.max(env_corr_cal(k0, k1, true)),
+                wb.max(env_corr_cal(k0, k1, false)),
+            )
+        }
+    };
+
     let corr_range = |k0: usize, k1: usize, use_a: bool| -> f32 {
-        wave_corr_range(k0, k1, use_a).max(env_corr_cal(k0, k1, use_a))
+        let (sa, sb) = side_pair_bins(k0, k1);
+        if use_a { sa } else { sb }
     };
 
     let k_lo = (((t_in_lo - region_lo_s) / bin_s).ceil().max(edge_bins as f32)) as usize;
@@ -6066,16 +6303,39 @@ fn dual_edge_seam_lock_impl(
         20.0 * (*p85).max(1e-6).log10()
     };
 
-    // Sweep every 10 ms bin in O(1), keeping the top 2 distinct local peaks (>= 1.0 s apart).
-    let mut best1: Option<(f32, usize)> = None;
-    let mut best2: Option<(f32, usize)> = None;
+    let directional_passes = |d_pre: f32, d_post: f32, strict: bool| -> bool {
+        if is_subsecond {
+            if strict {
+                (d_pre >= 0.06 && d_post >= 0.06)
+                    || (d_pre >= -0.02 && d_post >= -0.02 && (d_pre + d_post) >= 0.35)
+            } else {
+                (d_pre >= 0.03 && d_post >= 0.03)
+                    || (d_pre >= -0.03 && d_post >= -0.03 && (d_pre + d_post) >= 0.25)
+            }
+        } else if strict {
+            (d_pre >= 0.04 && d_post >= 0.04)
+                || (d_pre >= -0.03 && d_post >= -0.03 && (d_pre + d_post) >= 0.25)
+        } else {
+            d_pre >= -0.05 && d_post >= -0.05 && (d_pre + d_post) >= 0.12
+        }
+    };
+
+    // Sweep every 10 ms bin in O(1), keeping the top 3 distinct local peaks (>= 1.0 s apart).
+    let mut top_peaks: Vec<(f32, usize)> = Vec::with_capacity(4);
     let sep_bins = (1.0 / bin_s).round() as usize;
 
     for k in k_lo..=k_hi {
         let k_out = k + l_bins;
-        let c_pre = corr_range(k - edge_bins, k, true);
-        let c_post = corr_range(k_out, k_out + edge_bins, false);
+        let (c_pre_a, c_pre_b) = side_pair_bins(k - edge_bins, k);
+        let (c_post_a, c_post_b) = side_pair_bins(k_out, k_out + edge_bins);
+        let c_pre = c_pre_a;
+        let c_post = c_post_b;
         if c_pre < 0.15 || c_post < 0.15 {
+            continue;
+        }
+        let d_pre = c_pre_a - c_pre_b;
+        let d_post = c_post_b - c_post_a;
+        if !directional_passes(d_pre, d_post, false) {
             continue;
         }
         let p85_db = inside_p85_bins(k, k_out);
@@ -6096,20 +6356,30 @@ fn dual_edge_seam_lock_impl(
         } else {
             0.0
         };
-        let score =
-            (c_pre + c_post) + 0.45 * (c_near_pre + c_near_post) - 0.60 * (c_in_l + c_in_r)
-                + sil_bonus;
+        let contrast_bonus = if is_subsecond {
+            0.75 * (d_pre + d_post)
+        } else {
+            0.25 * (d_pre + d_post)
+        };
+        let score = (c_pre + c_post)
+            + contrast_bonus
+            + 0.45 * (c_near_pre + c_near_post)
+            - 0.60 * (c_in_l + c_in_r)
+            + sil_bonus;
 
-        if best1.map_or(true, |(s, _)| score > s) {
-            if let Some(prev) = best1 {
-                if k.abs_diff(prev.1) >= sep_bins && best2.map_or(true, |(s2, _)| prev.0 > s2) {
-                    best2 = Some(prev);
-                }
+        if let Some(existing) = top_peaks.iter_mut().find(|(_, pk)| k.abs_diff(*pk) < sep_bins) {
+            if score > existing.0 {
+                *existing = (score, k);
             }
-            best1 = Some((score, k));
-        } else if let Some((_, k1)) = best1 {
-            if k.abs_diff(k1) >= sep_bins && best2.map_or(true, |(s2, _)| score > s2) {
-                best2 = Some((score, k));
+        } else if top_peaks.len() < 3 {
+            top_peaks.push((score, k));
+        } else if let Some((min_idx, &(min_s, _))) = top_peaks
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
+        {
+            if score > min_s {
+                top_peaks[min_idx] = (score, k);
             }
         }
     }
@@ -6137,7 +6407,26 @@ fn dual_edge_seam_lock_impl(
         if require_silent_interior && p85_db > sil_gate_db {
             return None;
         }
-        let eval_win = |start: usize, win: usize, off: f32| -> f32 {
+        let eval_win_wave = |start: usize, win: usize, off: f32| -> f32 {
+            if is_subsecond {
+                let (r_hp, hp_msq, raw_msq) = corr_at_lag_hp_with_energy(
+                    master,
+                    donor,
+                    start,
+                    off,
+                    sample_rate,
+                    is_scaled,
+                    donor_scale_ratio,
+                    win,
+                    step_coarse,
+                );
+                if raw_msq < quiet_msq {
+                    return 0.0;
+                }
+                if hp_msq >= quiet_msq * 0.15 && r_hp.is_finite() {
+                    return r_hp.abs().min(1.0);
+                }
+            }
             let (r, msq) = corr_at_lag_with_energy(
                 master,
                 donor,
@@ -6155,54 +6444,95 @@ fn dual_edge_seam_lock_impl(
                 r.abs().min(1.0)
             }
         };
-        let mut c_pre = eval_win(m_in - edge_samps, edge_samps, off_a_eff);
-        let mut c_post = eval_win(m_out, edge_samps, off_b_eff);
-        let mut c_near_pre = eval_win(m_in - near_samps, near_samps, off_a_eff);
-        let mut c_near_post = eval_win(m_out, near_samps, off_b_eff);
+        let k = ((t_in_s - region_lo_s) / bin_s)
+            .round()
+            .clamp(edge_bins as f32, nb.saturating_sub(edge_bins) as f32) as usize;
+        let k_out = ((t_out_s - region_lo_s) / bin_s)
+            .round()
+            .clamp(edge_bins as f32, nb.saturating_sub(edge_bins) as f32) as usize;
+
+        let eval_fine_pair =
+            |start: usize, win: usize, b0: usize, b1: usize| -> (f32, f32) {
+                let wa = eval_win_wave(start, win, off_a_eff);
+                let wb = eval_win_wave(start, win, off_b_eff);
+                if is_subsecond {
+                    if wa.max(wb) >= 0.22 {
+                        return (wa, wb);
+                    }
+                    let ea = env_corr_cal(b0, b1, true);
+                    let eb = env_corr_cal(b0, b1, false);
+                    if ea.max(eb) >= 0.30 {
+                        (ea, eb)
+                    } else {
+                        (wa, wb)
+                    }
+                } else if prefer_env || wa.max(wb) < 0.30 {
+                    (wa.max(env_corr_cal(b0, b1, true)), wb.max(env_corr_cal(b0, b1, false)))
+                } else {
+                    (wa, wb)
+                }
+            };
+
+        let (c_pre_a, c_pre_b) =
+            eval_fine_pair(m_in - edge_samps, edge_samps, k - edge_bins, k);
+        let (c_post_a, c_post_b) =
+            eval_fine_pair(m_out, edge_samps, k_out, k_out + edge_bins);
+        let c_pre = c_pre_a;
+        let c_post = c_post_b;
+        let d_pre = c_pre_a - c_pre_b;
+        let d_post = c_post_b - c_post_a;
+        if !directional_passes(d_pre, d_post, true) {
+            return None;
+        }
+
+        let (c_near_pre, _) = eval_fine_pair(
+            m_in - near_samps,
+            near_samps,
+            k.saturating_sub(near_bins),
+            k,
+        );
+        let (_, c_near_post) = eval_fine_pair(
+            m_out,
+            near_samps,
+            k_out,
+            (k_out + near_bins).min(nb),
+        );
         let eff_in = if is_positive {
             inner_samps.min(master.len() - m_in).min(m_in)
         } else {
             inner_samps.min(m_out - m_in)
         };
-        let mut c_in_l = eval_win(m_in, eff_in, off_a_eff);
-        let mut c_in_r = eval_win(m_out - eff_in, eff_in, off_b_eff);
-
-        if prefer_env || c_pre < 0.30 || c_post < 0.30 {
-            let k = ((t_in_s - region_lo_s) / bin_s)
-                .round()
-                .clamp(edge_bins as f32, nb.saturating_sub(edge_bins) as f32)
-                as usize;
-            let k_out = ((t_out_s - region_lo_s) / bin_s)
-                .round()
-                .clamp(edge_bins as f32, nb.saturating_sub(edge_bins) as f32)
-                as usize;
-            c_pre = c_pre.max(env_corr_cal(k - edge_bins, k, true));
-            c_post = c_post.max(env_corr_cal(k_out, k_out + edge_bins, false));
-            c_near_pre = c_near_pre.max(env_corr_cal(k.saturating_sub(near_bins), k, true));
-            c_near_post = c_near_post.max(env_corr_cal(k_out, (k_out + near_bins).min(nb), false));
-            let (in_l_hi, in_r_lo) = if is_positive {
-                ((k + inner_bins).min(nb), k_out.saturating_sub(inner_bins))
-            } else {
-                ((k + inner_bins).min(k_out), k_out.saturating_sub(inner_bins).max(k))
-            };
-            c_in_l = c_in_l.max(env_corr_cal(k, in_l_hi, true));
-            c_in_r = c_in_r.max(env_corr_cal(in_r_lo, k_out, false));
-        }
+        let (in_l_hi, in_r_lo) = if is_positive {
+            ((k + inner_bins).min(nb), k_out.saturating_sub(inner_bins))
+        } else {
+            ((k + inner_bins).min(k_out), k_out.saturating_sub(inner_bins).max(k))
+        };
+        let (c_in_l, _) = eval_fine_pair(m_in, eff_in, k, in_l_hi);
+        let (_, c_in_r) = eval_fine_pair(m_out - eff_in, eff_in, in_r_lo, k_out);
 
         let sil_bonus = if require_silent_interior {
             0.55 + ((sil_gate_db - p85_db).clamp(0.0, 24.0) / 24.0) * 0.25
         } else {
             0.0
         };
-        let score =
-            (c_pre + c_post) + 0.45 * (c_near_pre + c_near_post) - 0.60 * (c_in_l + c_in_r)
-                + sil_bonus;
+        let contrast_bonus = if is_subsecond {
+            0.75 * (d_pre + d_post)
+        } else {
+            0.25 * (d_pre + d_post)
+        };
+        let score = (c_pre + c_post)
+            + contrast_bonus
+            + 0.45 * (c_near_pre + c_near_post)
+            - 0.60 * (c_in_l + c_in_r)
+            + sil_bonus;
         Some(DualEdgeSeamResult {
             t_in_s,
             t_out_s,
             score,
             corr_pre: c_pre,
             corr_post: c_post,
+            d_pre,
+            d_post,
             corr_in_left: c_in_l,
             corr_in_right: c_in_r,
             inside_p85_db: p85_db,
@@ -6210,14 +6540,8 @@ fn dual_edge_seam_lock_impl(
         })
     };
 
-    let mut peaks: Vec<usize> = Vec::with_capacity(2);
-    if let Some((_, k1)) = best1 {
-        peaks.push(k1);
-    }
-    if let Some((_, k2)) = best2 {
-        peaks.push(k2);
-    }
-    for peak_k in peaks {
+    top_peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for &(_, peak_k) in &top_peaks {
         let center_s = region_lo_s + peak_k as f32 * bin_s;
         let f_lo = (center_s - DUAL_EDGE_FINE_RADIUS_S).max(t_in_lo);
         let f_hi = (center_s + DUAL_EDGE_FINE_RADIUS_S).min(t_in_hi);
@@ -6232,18 +6556,15 @@ fn dual_edge_seam_lock_impl(
         }
     }
 
-    // Standard-mode wide act-break silence check:
-    // When a Master commercial black screen `[s0, s1]` is wider than `L + 2.0 s`
-    // (because Donor also contains a shorter commercial-break silence of `w - L` s,
-    // e.g. Jericho 17:06 with 7.74 s Master silence vs 4.76 s delta), no single
-    // `[t_in, t_in + L]` touches active audio on both sides simultaneously within 2 s.
-    // Verify `off_a` immediately before `s0` (`[s0 - 2s .. s0]`) and `off_b` immediately
-    // after `s1` (`[s1 .. s1 + 2s]`) and center `[t_in, t_out]` inside `[s0, s1]`
-    // (which algebraically centers it in Donor's silence simultaneously!).
+    // Stage 3: Explicit Master silence candidate evaluation for BOTH:
+    // - Standard-mode wide negative-delta black screens (`require_silent_interior`), AND
+    // - Positive-delta cuts (`is_positive`, including sub-second commercial breaks where
+    //   an act-break silence separates Scene A and Scene B by > 2 s so Stage 1/2 fixed
+    //   windows fall inside silence).
     let speech_msq = 10.0_f64.powf(f64::from(speech_db) / 10.0);
-    let edge_has_speech = |t_s: f32| -> bool {
-        let lo = ((t_s - 0.25).max(0.0) * sr).round() as usize;
-        let hi = (((t_s + 0.25) * sr).round() as usize).min(master.len());
+    let edge_has_speech = |t_s: f32, half_win_s: f32| -> bool {
+        let lo = ((t_s - half_win_s).max(0.0) * sr).round() as usize;
+        let hi = (((t_s + half_win_s) * sr).round() as usize).min(master.len());
         if hi <= lo {
             return false;
         }
@@ -6266,7 +6587,7 @@ fn dual_edge_seam_lock_impl(
             if t_in_cand < iv.start_s - 0.25 || t_out_cand > iv.end_s + 0.25 {
                 continue;
             }
-            if edge_has_speech(t_in_cand) || edge_has_speech(t_out_cand) {
+            if edge_has_speech(t_in_cand, 0.25) || edge_has_speech(t_out_cand, 0.25) {
                 continue;
             }
             let p85_db = measure_interior_p85_db(master, sample_rate, t_in_cand, t_out_cand);
@@ -6278,68 +6599,152 @@ fn dual_edge_seam_lock_impl(
             if pre_t < 0.0 || post_t + edge_w_s > master_dur_s {
                 continue;
             }
-            let c_pre = eval_edge_match_score(
+            let (c_pre, c_pre_wrong) = eval_directional_pair_at(
                 master,
                 donor,
                 sample_rate,
                 pre_t,
                 edge_w_s,
                 off_a_eff,
-                donor_scale_ratio,
-                quiet_msq,
-            )
-            .unwrap_or(0.0);
-            let c_pre_wrong = eval_edge_match_score(
-                master,
-                donor,
-                sample_rate,
-                pre_t,
-                edge_w_s,
                 off_b_eff,
+                is_subsecond,
                 donor_scale_ratio,
                 quiet_msq,
             )
-            .unwrap_or(0.0);
-            let c_post = eval_edge_match_score(
-                master,
-                donor,
-                sample_rate,
-                post_t,
-                edge_w_s,
-                off_b_eff,
-                donor_scale_ratio,
-                quiet_msq,
-            )
-            .unwrap_or(0.0);
-            let c_post_wrong = eval_edge_match_score(
+            .unwrap_or((0.0, 0.0));
+            let (c_post_wrong, c_post) = eval_directional_pair_at(
                 master,
                 donor,
                 sample_rate,
                 post_t,
                 edge_w_s,
                 off_a_eff,
+                off_b_eff,
+                is_subsecond,
                 donor_scale_ratio,
                 quiet_msq,
             )
-            .unwrap_or(0.0);
-            if c_pre < 0.25
-                || c_post < 0.25
-                || c_pre <= c_pre_wrong + 0.10
-                || c_post <= c_post_wrong + 0.10
-            {
+            .unwrap_or((0.0, 0.0));
+            let d_pre = c_pre - c_pre_wrong;
+            let d_post = c_post - c_post_wrong;
+            if c_pre < 0.25 || c_post < 0.25 || d_pre <= 0.10 || d_post <= 0.10 {
                 continue;
             }
             let sil_bonus = 0.55 + ((sil_gate_db - p85_db).clamp(0.0, 24.0) / 24.0) * 0.25;
-            let cand_score = (c_pre + c_post) + 0.25 * (c_pre + c_post) + sil_bonus;
+            let contrast_bonus = if is_subsecond {
+                0.75 * (d_pre + d_post)
+            } else {
+                0.25 * (d_pre + d_post)
+            };
+            let cand_score = (c_pre + c_post) + contrast_bonus + 0.25 * (c_pre + c_post) + sil_bonus;
             let cand = DualEdgeSeamResult {
                 t_in_s: t_in_cand,
                 t_out_s: t_out_cand,
                 score: cand_score,
                 corr_pre: c_pre,
                 corr_post: c_post,
+                d_pre,
+                d_post,
                 corr_in_left: 0.0,
                 corr_in_right: 0.0,
                 inside_p85_db: p85_db,
+                in_master_silence: true,
+            };
+            if best_fine.map_or(true, |b| cand.score > b.score) {
+                best_fine = Some(cand);
+            }
+        }
+    } else if is_positive {
+        let probe_w_s = if is_subsecond { 2.5_f32 } else { edge_w_s };
+        let active_db = quiet_floor_db.max(silence_db - 6.0);
+        let active_msq = 10.0_f64.powf(f64::from(active_db) / 10.0);
+
+        for iv in master_silences {
+            if iv.start_s <= 0.15 {
+                continue;
+            }
+            let w = iv.end_s - iv.start_s;
+            if w < 0.12 || w > 45.0 {
+                continue;
+            }
+            if iv.end_s < t_in_lo - 1.5 || iv.start_s > t_in_hi + 1.5 {
+                continue;
+            }
+
+            let valley_win = abs_delta.clamp(0.25, 1.50).min(w * 0.65).max(0.10);
+            let (raw_valley_s, valley_db) =
+                deepest_silence_valley_in_span(master, sample_rate, iv.start_s, iv.end_s, valley_win);
+            let t_cut_cand = raw_valley_s.clamp(t_in_lo, t_in_hi);
+            if t_cut_cand < iv.start_s - 0.15 || t_cut_cand > iv.end_s + 0.15 {
+                continue;
+            }
+            let speech_half = (w * 0.35).clamp(0.03, 0.05);
+            if edge_has_speech(t_cut_cand, speech_half) {
+                continue;
+            }
+
+            let Some((c_pre_a, c_pre_b)) = probe_active_directional_pair(
+                master,
+                donor,
+                sample_rate,
+                iv.start_s,
+                probe_w_s,
+                true,
+                6.0,
+                off_a_eff,
+                off_b_eff,
+                is_subsecond,
+                donor_scale_ratio,
+                active_msq,
+                quiet_msq,
+            ) else {
+                continue;
+            };
+            let Some((c_post_a, c_post_b)) = probe_active_directional_pair(
+                master,
+                donor,
+                sample_rate,
+                iv.end_s,
+                probe_w_s,
+                false,
+                6.0,
+                off_a_eff,
+                off_b_eff,
+                is_subsecond,
+                donor_scale_ratio,
+                active_msq,
+                quiet_msq,
+            ) else {
+                continue;
+            };
+            let c_pre = c_pre_a;
+            let c_post = c_post_b;
+            let d_pre = c_pre_a - c_pre_b;
+            let d_post = c_post_b - c_post_a;
+            if c_pre < 0.25 || c_post < 0.25 || !directional_passes(d_pre, d_post, true) {
+                continue;
+            }
+
+            let depth_bonus =
+                ((f64::from(silence_db) - valley_db).clamp(0.0, 40.0) / 40.0) as f32 * 0.25;
+            let sil_bonus = 0.55 + depth_bonus;
+            let contrast_bonus = if is_subsecond {
+                0.75 * (d_pre + d_post)
+            } else {
+                0.40 * (d_pre + d_post)
+            };
+            let cand_score = (c_pre + c_post) + contrast_bonus + 0.30 * (c_pre + c_post) + sil_bonus;
+            let cand = DualEdgeSeamResult {
+                t_in_s: t_cut_cand,
+                t_out_s: t_cut_cand,
+                score: cand_score,
+                corr_pre: c_pre,
+                corr_post: c_post,
+                d_pre,
+                d_post,
+                corr_in_left: 0.0,
+                corr_in_right: 0.0,
+                inside_p85_db: valley_db as f32,
                 in_master_silence: true,
             };
             if best_fine.map_or(true, |b| cand.score > b.score) {
@@ -6350,10 +6755,13 @@ fn dual_edge_seam_lock_impl(
 
     let mut chosen = best_fine?;
 
-    // Acceptance gate: both outer edges must genuinely correlate AND both internal
-    // edges must diverge (rejecting repetitive end-credits music loops where one
-    // internal edge still matches with high correlation).
+    // Stage 4: Acceptance gate — both outer edges must correlate, signed directional
+    // contrast must prove A on the left and B on the right, and both internal edges
+    // must diverge (rejecting repetitive music loops and same-offset decoy pauses).
     if chosen.corr_pre < 0.25 || chosen.corr_post < 0.25 || chosen.score < 0.55 {
+        return None;
+    }
+    if !directional_passes(chosen.d_pre, chosen.d_post, true) {
         return None;
     }
     let left_diverges = chosen.corr_in_left < chosen.corr_pre - 0.08 && chosen.corr_in_left < 0.65;
@@ -6364,17 +6772,24 @@ fn dual_edge_seam_lock_impl(
 
     // Check whether `[t_in, t_out]` sits cleanly inside an act-break master silence
     // with zero active speech (`>= speech_db`) across the edges.
-    let covered_by_silence = if is_positive {
-        master_silences.iter().any(|iv| {
-            iv.start_s <= chosen.t_in_s + 0.15 && iv.end_s >= chosen.t_in_s - 0.15
-        })
+    if is_positive {
+        let covering = master_silences.iter().find(|iv| {
+            iv.start_s > 0.15
+                && iv.start_s <= chosen.t_in_s + 0.15
+                && iv.end_s >= chosen.t_in_s - 0.15
+        });
+        chosen.in_master_silence = covering.is_some_and(|iv| {
+            let half = ((iv.end_s - iv.start_s) * 0.35).clamp(0.03, 0.05);
+            !edge_has_speech(chosen.t_in_s, half)
+        });
     } else {
-        master_silences.iter().any(|iv| {
+        let covered_by_silence = master_silences.iter().any(|iv| {
             iv.start_s <= chosen.t_in_s + 0.25 && iv.end_s >= chosen.t_out_s - 0.25
-        })
-    };
-    chosen.in_master_silence =
-        covered_by_silence && !edge_has_speech(chosen.t_in_s) && !edge_has_speech(chosen.t_out_s);
+        });
+        chosen.in_master_silence = covered_by_silence
+            && !edge_has_speech(chosen.t_in_s, 0.25)
+            && !edge_has_speech(chosen.t_out_s, 0.25);
+    }
 
     // Standard-mode internal energy gate (`!fill_extended_scenes` and `delta_s < -0.15`):
     // Prohibit marking `seam_locked = true` on a candidate whose interior contains active
@@ -6388,6 +6803,630 @@ fn dual_edge_seam_lock_impl(
     }
 
     Some(chosen)
+}
+
+/// 1-pole high-pass (`fc ~ 220 Hz`) normalized waveform cross-correlation of
+/// `master[master_start..+window]` against `donor` at `offset_s`. Suppresses
+/// LFE/bass downmix phase mismatch and low-frequency periodic drones so sub-second
+/// cuts discriminate cleanly between `off_a` and `off_b`.
+/// Returns `(signed_corr, hp_master_msq, raw_master_msq)`.
+#[allow(clippy::too_many_arguments)]
+fn corr_at_lag_hp_with_energy(
+    master: &[f32],
+    donor: &[f32],
+    master_start: usize,
+    offset_s: f32,
+    sample_rate: u32,
+    is_scaled: bool,
+    donor_scale_ratio: f64,
+    window: usize,
+    step: usize,
+) -> (f32, f64, f64) {
+    if master_start + window > master.len() || donor.len() < 2 || window == 0 {
+        return (f32::NEG_INFINITY, 0.0, 0.0);
+    }
+    let step = step.max(1);
+    let eff_sr = f64::from(sample_rate) / step as f64;
+    let hp_fc = 220.0_f64.min(0.08 * eff_sr);
+    let hp_alpha = 1.0 / (1.0 + std::f64::consts::TAU * hp_fc / eff_sr);
+
+    let mut saa_raw = 0.0_f64;
+    let mut saa_hp = 0.0_f64;
+    let mut m_hp_y = 0.0_f64;
+    let mut m_prev_x = 0.0_f64;
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < window {
+        let a = f64::from(master[master_start + i]);
+        saa_raw += a * a;
+        m_hp_y = hp_alpha * (m_hp_y + a - m_prev_x);
+        m_prev_x = a;
+        saa_hp += m_hp_y * m_hp_y;
+        count += 1;
+        i += step;
+    }
+    if count == 0 {
+        return (f32::NEG_INFINITY, 0.0, 0.0);
+    }
+    let raw_msq = saa_raw / count as f64;
+    let hp_msq = saa_hp / count as f64;
+    if saa_hp <= 1e-12 {
+        return (0.0, hp_msq, raw_msq);
+    }
+
+    let eval_lag = |dlag: i64| -> Option<f32> {
+        let mut mh = 0.0_f64;
+        let mut mp = 0.0_f64;
+        let mut dh = 0.0_f64;
+        let mut dp = 0.0_f64;
+        let mut sab = 0.0_f64;
+        let mut sbb = 0.0_f64;
+        if is_scaled {
+            let inv_ratio = 1.0 / donor_scale_ratio;
+            let off_samps = f64::from(offset_s) * f64::from(sample_rate) + dlag as f64;
+            let start_d = (master_start as f64 + off_samps) * inv_ratio;
+            let end_d = ((master_start + window - 1) as f64 + off_samps) * inv_ratio;
+            if start_d < 0.0 || end_d < 0.0 || (end_d.ceil() as usize) >= donor.len() {
+                return None;
+            }
+            let mut j = 0usize;
+            while j < window {
+                let a = f64::from(master[master_start + j]);
+                mh = hp_alpha * (mh + a - mp);
+                mp = a;
+                let d = ((master_start + j) as f64 + off_samps) * inv_ratio;
+                let idx = d.floor() as usize;
+                let frac = d - idx as f64;
+                let b = f64::from(donor[idx]) * (1.0 - frac) + f64::from(donor[idx + 1]) * frac;
+                dh = hp_alpha * (dh + b - dp);
+                dp = b;
+                sab += mh * dh;
+                sbb += dh * dh;
+                j += step;
+            }
+        } else {
+            let lag_samps = (f64::from(offset_s) * f64::from(sample_rate)).round() as i64 + dlag;
+            let d_start_i = master_start as i64 + lag_samps;
+            if d_start_i < 0 {
+                return None;
+            }
+            let d_start = d_start_i as usize;
+            if d_start + window > donor.len() {
+                return None;
+            }
+            let mut j = 0usize;
+            while j < window {
+                let a = f64::from(master[master_start + j]);
+                mh = hp_alpha * (mh + a - mp);
+                mp = a;
+                let b = f64::from(donor[d_start + j]);
+                dh = hp_alpha * (dh + b - dp);
+                dp = b;
+                sab += mh * dh;
+                sbb += dh * dh;
+                j += step;
+            }
+        }
+        let denom = (saa_hp * sbb).sqrt();
+        Some(if denom < 1e-12 {
+            0.0
+        } else {
+            (sab / denom) as f32
+        })
+    };
+
+    let Some(mut best_r) = eval_lag(0) else {
+        return (f32::NEG_INFINITY, hp_msq, raw_msq);
+    };
+    if best_r.abs() < 0.35 {
+        for dlag in [-2_i64, 2_i64] {
+            if let Some(r) = eval_lag(dlag) {
+                if r.abs() > best_r.abs() {
+                    best_r = r;
+                }
+            }
+        }
+    }
+    (best_r, hp_msq, raw_msq)
+}
+
+/// Evaluate `(score_a, score_b)` on Master `[t_s .. t_s + win_s]` using an
+/// apples-to-apples modality:
+/// - For `is_subsecond` (`|delta_s| < 2.0 s`), gives strict primacy to vocal-band
+///   high-passed waveform correlation whenever either offset achieves `>= 0.22`,
+///   using calibrated `10 ms` RMS envelope correlation strictly as a secondary
+///   tie-breaker when waveform correlation is weak on BOTH offsets.
+/// - For larger jumps (`>= 2.0 s`), combines waveform and calibrated envelope.
+#[allow(clippy::too_many_arguments)]
+fn eval_directional_pair_at(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    t_s: f32,
+    win_s: f32,
+    off_a: f32,
+    off_b: f32,
+    is_subsecond: bool,
+    donor_scale_ratio: f64,
+    quiet_msq: f64,
+) -> Option<(f32, f32)> {
+    let sr = f64::from(sample_rate);
+    let win_samps = (f64::from(win_s) * sr).round() as usize;
+    let m0 = (f64::from(t_s) * sr).round() as usize;
+    if win_samps < 160 || m0 + win_samps > master.len() || donor.len() < 2 {
+        return None;
+    }
+    let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
+    let step = (sample_rate / 8_000).max(1) as usize;
+
+    let (wa, wb, raw_msq) = if is_subsecond {
+        let (ra_hp, hp_msq, r_msq) = corr_at_lag_hp_with_energy(
+            master,
+            donor,
+            m0,
+            off_a,
+            sample_rate,
+            is_scaled,
+            donor_scale_ratio,
+            win_samps,
+            step,
+        );
+        if r_msq < quiet_msq {
+            return None;
+        }
+        if hp_msq >= quiet_msq * 0.15 {
+            let (rb_hp, _, _) = corr_at_lag_hp_with_energy(
+                master,
+                donor,
+                m0,
+                off_b,
+                sample_rate,
+                is_scaled,
+                donor_scale_ratio,
+                win_samps,
+                step,
+            );
+            let sa = if ra_hp.is_finite() {
+                ra_hp.abs().min(1.0)
+            } else {
+                0.0
+            };
+            let sb = if rb_hp.is_finite() {
+                rb_hp.abs().min(1.0)
+            } else {
+                0.0
+            };
+            (sa, sb, r_msq)
+        } else {
+            let (ra, _) = corr_at_lag_with_energy(
+                master,
+                donor,
+                m0,
+                off_a,
+                sample_rate,
+                is_scaled,
+                donor_scale_ratio,
+                win_samps,
+                step,
+            );
+            let (rb, _) = corr_at_lag_with_energy(
+                master,
+                donor,
+                m0,
+                off_b,
+                sample_rate,
+                is_scaled,
+                donor_scale_ratio,
+                win_samps,
+                step,
+            );
+            (
+                if ra.is_finite() { ra.abs().min(1.0) } else { 0.0 },
+                if rb.is_finite() { rb.abs().min(1.0) } else { 0.0 },
+                r_msq,
+            )
+        }
+    } else {
+        let (ra, r_msq) = corr_at_lag_with_energy(
+            master,
+            donor,
+            m0,
+            off_a,
+            sample_rate,
+            is_scaled,
+            donor_scale_ratio,
+            win_samps,
+            step,
+        );
+        if r_msq < quiet_msq {
+            return None;
+        }
+        let (rb, _) = corr_at_lag_with_energy(
+            master,
+            donor,
+            m0,
+            off_b,
+            sample_rate,
+            is_scaled,
+            donor_scale_ratio,
+            win_samps,
+            step,
+        );
+        (
+            if ra.is_finite() { ra.abs().min(1.0) } else { 0.0 },
+            if rb.is_finite() { rb.abs().min(1.0) } else { 0.0 },
+            r_msq,
+        )
+    };
+    if raw_msq < quiet_msq {
+        return None;
+    }
+
+    if is_subsecond && wa.max(wb) >= 0.22 {
+        return Some((wa, wb));
+    }
+    if !is_subsecond && wa >= 0.45 && wb >= 0.45 {
+        return Some((wa, wb));
+    }
+
+    // 10 ms RMS envelope Pearson fallback (evaluated identically for both offsets).
+    let bin_samps = (0.010 * sr).round().max(16.0) as usize;
+    let nb = win_samps / bin_samps;
+    if nb < 8 {
+        return Some((wa, wb));
+    }
+    let inv_ratio = 1.0 / donor_scale_ratio;
+    let off_a_samps = f64::from(off_a) * sr;
+    let off_b_samps = f64::from(off_b) * sr;
+    let mut m_e = Vec::with_capacity(nb);
+    let mut da_e = Vec::with_capacity(nb);
+    let mut db_e = Vec::with_capacity(nb);
+    let mut a_ok = true;
+    let mut b_ok = true;
+    for b in 0..nb {
+        let s0 = m0 + b * bin_samps;
+        let mut ms = 0.0_f64;
+        let mut das = 0.0_f64;
+        let mut dbs = 0.0_f64;
+        let mut cnt = 0usize;
+        let mut j = 0usize;
+        while j < bin_samps {
+            let a = f64::from(master[s0 + j]);
+            ms += a * a;
+            if a_ok {
+                let d_pos = ((s0 + j) as f64 + off_a_samps) * inv_ratio;
+                if d_pos < 0.0 || (d_pos as usize) + 1 >= donor.len() {
+                    a_ok = false;
+                } else {
+                    let d_idx = d_pos as usize;
+                    let frac = d_pos - d_idx as f64;
+                    let dv =
+                        f64::from(donor[d_idx]) * (1.0 - frac) + f64::from(donor[d_idx + 1]) * frac;
+                    das += dv * dv;
+                }
+            }
+            if b_ok {
+                let d_pos = ((s0 + j) as f64 + off_b_samps) * inv_ratio;
+                if d_pos < 0.0 || (d_pos as usize) + 1 >= donor.len() {
+                    b_ok = false;
+                } else {
+                    let d_idx = d_pos as usize;
+                    let frac = d_pos - d_idx as f64;
+                    let dv =
+                        f64::from(donor[d_idx]) * (1.0 - frac) + f64::from(donor[d_idx + 1]) * frac;
+                    dbs += dv * dv;
+                }
+            }
+            cnt += 1;
+            j += step;
+        }
+        let inv_c = 1.0 / cnt.max(1) as f64;
+        m_e.push((ms * inv_c).sqrt() as f32);
+        da_e.push((das * inv_c).sqrt() as f32);
+        db_e.push((dbs * inv_c).sqrt() as f32);
+    }
+    let cal_env = |env: &[f32], ok: bool| -> f32 {
+        if !ok {
+            return 0.0;
+        }
+        let r = env_pearson(&m_e, env);
+        if is_subsecond {
+            ((r - 0.35).max(0.0) * 1.25).min(1.0)
+        } else {
+            ((r - 0.45).max(0.0) * 1.40).min(1.0)
+        }
+    };
+    let ea = cal_env(&da_e, a_ok);
+    let eb = cal_env(&db_e, b_ok);
+    if is_subsecond {
+        if ea.max(eb) >= 0.30 {
+            Some((ea, eb))
+        } else {
+            Some((wa, wb))
+        }
+    } else {
+        Some((wa.max(ea), wb.max(eb)))
+    }
+}
+
+/// Probe active audio immediately outside a silence edge (`edge_s`), skipping any
+/// immediately-adjacent quiet stretch (up to `max_skip_s`) so directional contrast
+/// is measured on genuinely active audio on both sides of the candidate cut.
+#[allow(clippy::too_many_arguments)]
+fn probe_active_directional_pair(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    edge_s: f32,
+    probe_w_s: f32,
+    search_left: bool,
+    max_skip_s: f32,
+    off_a: f32,
+    off_b: f32,
+    is_subsecond: bool,
+    donor_scale_ratio: f64,
+    active_msq: f64,
+    quiet_msq: f64,
+) -> Option<(f32, f32)> {
+    let sr = sample_rate as f32;
+    let master_dur_s = master.len() as f32 / sr;
+    let win_s = probe_w_s.clamp(1.2, 3.5);
+    let step_s = 0.5_f32;
+    let mut skip = 0.0_f32;
+    let mut best_quiet: Option<(f64, f32)> = None;
+
+    while skip <= max_skip_s + 1e-4 {
+        let t0 = if search_left {
+            edge_s - skip - win_s
+        } else {
+            edge_s + skip
+        };
+        if t0 < 0.0 || t0 + win_s > master_dur_s {
+            break;
+        }
+        let s0 = (t0 * sr).round() as usize;
+        let s1 = ((t0 + win_s) * sr).round().min(master.len() as f32) as usize;
+        if s1 <= s0 + 32 {
+            break;
+        }
+        let dec = (sample_rate / 4_000).max(1) as usize;
+        let mut sq = 0.0_f64;
+        let mut cnt = 0usize;
+        let mut j = s0;
+        while j < s1 {
+            let v = f64::from(master[j]);
+            sq += v * v;
+            cnt += 1;
+            j += dec;
+        }
+        let msq = sq / cnt.max(1) as f64;
+        if msq >= active_msq {
+            return eval_directional_pair_at(
+                master,
+                donor,
+                sample_rate,
+                t0,
+                win_s,
+                off_a,
+                off_b,
+                is_subsecond,
+                donor_scale_ratio,
+                quiet_msq,
+            );
+        }
+        if msq >= quiet_msq && best_quiet.map_or(true, |(prev_msq, _)| msq > prev_msq) {
+            best_quiet = Some((msq, t0));
+        }
+        skip += step_s;
+    }
+
+    let (_, best_t0) = best_quiet?;
+    eval_directional_pair_at(
+        master,
+        donor,
+        sample_rate,
+        best_t0,
+        win_s,
+        off_a,
+        off_b,
+        is_subsecond,
+        donor_scale_ratio,
+        quiet_msq,
+    )
+}
+
+/// Find the deepest contiguous RMS valley center inside `[lo_s, hi_s]` at `50 ms`
+/// bin resolution. For flat silences (`max_db - min_db < 4 dB`), returns the exact
+/// midpoint; for wide silences containing a deeper digital black screen, returns the
+/// center of the longest contiguous minimum-dB plateau so two separated dips never
+/// average onto an active hump between them.
+fn deepest_silence_valley_in_span(
+    master: &[f32],
+    sample_rate: u32,
+    lo_s: f32,
+    hi_s: f32,
+    win_s: f32,
+) -> (f32, f64) {
+    let mid = 0.5 * (lo_s + hi_s);
+    if sample_rate == 0 || master.is_empty() || hi_s <= lo_s + 0.05 {
+        return (mid, -120.0);
+    }
+    let sr = f64::from(sample_rate);
+    let bin_s = 0.05_f32;
+    let span = hi_s - lo_s;
+    let nb = ((span / bin_s).floor() as usize).max(1);
+    let w_bins = ((win_s / bin_s).round() as usize).clamp(1, nb);
+    let mut b_db = Vec::with_capacity(nb);
+    let mut min_db = f64::INFINITY;
+    let mut max_db = f64::NEG_INFINITY;
+    for k in 0..nb {
+        let a = ((f64::from(lo_s + k as f32 * bin_s) * sr).round().max(0.0) as usize)
+            .min(master.len());
+        let b = ((f64::from((lo_s + (k + 1) as f32 * bin_s).min(hi_s)) * sr)
+            .round()
+            .max(0.0) as usize)
+            .min(master.len());
+        let db = if b > a {
+            let msq: f64 = master[a..b]
+                .iter()
+                .map(|&x| f64::from(x) * f64::from(x))
+                .sum::<f64>()
+                / (b - a) as f64;
+            10.0 * msq.max(1e-12).log10()
+        } else {
+            -120.0
+        };
+        min_db = min_db.min(db);
+        max_db = max_db.max(db);
+        b_db.push(db);
+    }
+    if max_db - min_db < 4.0 || nb <= w_bins {
+        let mean = b_db.iter().sum::<f64>() / b_db.len().max(1) as f64;
+        return (mid, mean);
+    }
+    let mut prefix = Vec::with_capacity(nb + 1);
+    prefix.push(0.0_f64);
+    for &d in &b_db {
+        prefix.push(prefix.last().unwrap() + d);
+    }
+    let n_win = nb - w_bins + 1;
+    let mut win_means = Vec::with_capacity(n_win);
+    let mut best_mean = f64::INFINITY;
+    for k in 0..n_win {
+        let m = (prefix[k + w_bins] - prefix[k]) / w_bins as f64;
+        if m < best_mean {
+            best_mean = m;
+        }
+        win_means.push(m);
+    }
+    // Select the longest contiguous plateau within `best_mean + 0.5 dB`.
+    let mut best_run = (0usize, 0usize); // (lo, hi) inclusive
+    let mut cur_lo: Option<usize> = None;
+    for (k, &m) in win_means.iter().enumerate() {
+        if m <= best_mean + 0.5 {
+            if cur_lo.is_none() {
+                cur_lo = Some(k);
+            }
+            if let Some(lo) = cur_lo {
+                if (k - lo) >= (best_run.1 - best_run.0) && (k - lo > best_run.1 - best_run.0 || best_run == (0, 0) && win_means[0] > best_mean + 0.5) {
+                    best_run = (lo, k);
+                }
+            }
+        } else {
+            cur_lo = None;
+        }
+    }
+    let mid_k = 0.5 * (best_run.0 + best_run.1) as f32;
+    let center = (lo_s + (mid_k + 0.5 * w_bins as f32) * bin_s).clamp(lo_s, hi_s);
+    (center, best_mean)
+}
+
+/// Unlocked fallback for positive-delta cuts (`seam_locked == false`): searches
+/// Master silences inside `[lo_s, hi_s]` and selects the strongest candidate that
+/// satisfies strictly positive directional contrast (`d_pre > 0` and `d_post > 0`),
+/// preventing fallback snaps from ever choosing a late decoy pause where `d_pre < 0`.
+#[allow(clippy::too_many_arguments)]
+fn find_directional_positive_silence_fallback(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    lo_s: f32,
+    hi_s: f32,
+    off_a: f32,
+    off_b: f32,
+    donor_scale_ratio: f64,
+    quiet_floor_db: f32,
+    silence_db: f32,
+    speech_db: f32,
+    master_silences: &[crate::audio::vad::SilenceInterval],
+) -> Option<(f32, f32, f32)> {
+    if sample_rate == 0 || master.is_empty() || donor.len() < 2 || off_b <= off_a {
+        return None;
+    }
+    let abs_delta = off_b - off_a;
+    let is_subsecond = abs_delta < 2.0;
+    let quiet_msq = 10.0_f64.powf(f64::from(quiet_floor_db) / 10.0);
+    let active_msq = 10.0_f64.powf(f64::from(quiet_floor_db.max(silence_db - 6.0)) / 10.0);
+    let speech_msq = 10.0_f64.powf(f64::from(speech_db) / 10.0);
+    let sr = sample_rate as f32;
+    let probe_w_s = if is_subsecond { 2.5_f32 } else { DUAL_EDGE_OUTER_W_S };
+
+    let mut best: Option<(f32, f32, f32, f32)> = None; // (score, t_cut, s0, s1)
+    for iv in master_silences {
+        if iv.start_s <= 0.15 {
+            continue;
+        }
+        let w = iv.end_s - iv.start_s;
+        if w < 0.12 || w > 45.0 {
+            continue;
+        }
+        if iv.end_s < lo_s || iv.start_s > hi_s {
+            continue;
+        }
+        let valley_win = abs_delta.clamp(0.25, 1.50).min(w * 0.65).max(0.10);
+        let (raw_t, valley_db) =
+            deepest_silence_valley_in_span(master, sample_rate, iv.start_s, iv.end_s, valley_win);
+        let t_cut = raw_t.clamp(lo_s, hi_s);
+        let half = (w * 0.35).clamp(0.03, 0.05);
+        let s0_idx = ((t_cut - half).max(0.0) * sr).round() as usize;
+        let s1_idx = (((t_cut + half) * sr).round() as usize).min(master.len());
+        if s1_idx > s0_idx {
+            let msq: f64 = master[s0_idx..s1_idx]
+                .iter()
+                .map(|&x| f64::from(x) * f64::from(x))
+                .sum::<f64>()
+                / (s1_idx - s0_idx) as f64;
+            if msq >= speech_msq {
+                continue;
+            }
+        }
+        let Some((pa, pb)) = probe_active_directional_pair(
+            master,
+            donor,
+            sample_rate,
+            iv.start_s,
+            probe_w_s,
+            true,
+            6.0,
+            off_a,
+            off_b,
+            is_subsecond,
+            donor_scale_ratio,
+            active_msq,
+            quiet_msq,
+        ) else {
+            continue;
+        };
+        let Some((qa, qb)) = probe_active_directional_pair(
+            master,
+            donor,
+            sample_rate,
+            iv.end_s,
+            probe_w_s,
+            false,
+            6.0,
+            off_a,
+            off_b,
+            is_subsecond,
+            donor_scale_ratio,
+            active_msq,
+            quiet_msq,
+        ) else {
+            continue;
+        };
+        let d_pre = pa - pb;
+        let d_post = qb - qa;
+        if d_pre <= 0.02 || d_post <= 0.02 {
+            continue;
+        }
+        let depth_bonus =
+            ((f64::from(silence_db) - valley_db).clamp(0.0, 40.0) / 40.0) as f32 * 0.25;
+        let score = (pa + qb) + 0.75 * (d_pre + d_post) + depth_bonus;
+        if best.map_or(true, |(bs, _, _, _)| score > bs) {
+            best = Some((score, t_cut, iv.start_s, iv.end_s));
+        }
+    }
+    best.map(|(_, t_cut, s0, s1)| (t_cut, s0, s1))
 }
 
 /// Evaluate combined local waveform + `10 ms` RMS envelope correlation at
