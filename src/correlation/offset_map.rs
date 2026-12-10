@@ -159,6 +159,10 @@ pub struct BoundaryTransitionZone {
     /// Master silence (act break) without active speech across the seam.
     #[serde(default)]
     pub seam_in_master_silence: bool,
+    /// True when a Dual-Edge locked negative-delta Master insertion `[t_in, t_out]`
+    /// contains confirmed active vocal speech (distinct from steady room-tone/music).
+    #[serde(default)]
+    pub seam_has_active_speech: bool,
     /// True only when Dual-Edge Seam Lock positively confirmed strong pre/post
     /// correlation and internal divergence across the pinned seam. Speech Guard
     /// (`±250 ms` micro-snap) is strictly conditioned on `seam_locked == true`.
@@ -1050,6 +1054,15 @@ impl OffsetMap {
             .is_some_and(|z| z.seam_locked)
     }
 
+    /// Returns `true` when boundary `boundary_idx` has a Dual-Edge locked
+    /// negative-delta insertion whose interior contains confirmed active speech.
+    pub fn dual_edge_seam_has_active_speech(&self, boundary_idx: usize) -> bool {
+        self.diagnostics
+            .transition_zones
+            .get(boundary_idx)
+            .is_some_and(|z| z.seam_locked && z.seam_has_active_speech)
+    }
+
     /// Returns `true` when interior boundary `boundary_idx` has independently
     /// refined edges (discontinuous Donor: reordered or substituted scene) so
     /// its true Master gap is `W_gap = segments[i+1].master_start_s - segments[i].master_end_s`.
@@ -1104,6 +1117,7 @@ impl OffsetMap {
             first_b_s,
             dual_edge_seam_s: prev.dual_edge_seam_s,
             seam_in_master_silence: prev.seam_in_master_silence,
+            seam_has_active_speech: prev.seam_has_active_speech,
             seam_locked: prev.seam_locked,
             independent_edges: prev.independent_edges,
         };
@@ -1128,6 +1142,7 @@ impl OffsetMap {
             first_b_s: Some(t_out_s),
             dual_edge_seam_s: Some((t_in_s, t_out_s)),
             seam_in_master_silence,
+            seam_has_active_speech: false,
             seam_locked: true,
             independent_edges: false,
         };
@@ -1151,6 +1166,7 @@ impl OffsetMap {
             first_b_s: Some(first_b_s),
             dual_edge_seam_s: None,
             seam_in_master_silence: false,
+            seam_has_active_speech: false,
             seam_locked: false,
             independent_edges: true,
         };
@@ -1605,28 +1621,41 @@ impl OffsetMap {
 
             // Universal Dual-Edge Seam Lock (both standard and --fill-extended-scenes):
             // - For delta_s < -0.15 (Master gap L = -delta_s, continuous Donor):
-            //   pin [t_in, t_in + L] to 5 ms precision across wide bracket ±max(W, 25s).
+            //   pin [t_in, t_in + L] to 5 ms precision across an expanded asymmetric bracket
+            //   [-max(2.2 * W, 45s), +max(1.5 * W, 30s)] covering wide-window lag, extended
+            //   back to the last reliable pre-cut anchor with `-W` margin. In standard mode
+            //   (`!fill_extended_scenes`), enforces an internal-RMS silence gate so active
+            //   scene audio can never lock `seam_locked = true`.
             // - For delta_s > +0.15 (Donor extra L = +delta_s, continuous Master):
-            //   pin exact t_cut in Master to 5 ms precision across wide bracket ±max(W, 25s).
+            //   pin exact t_cut in Master to 5 ms precision across the same expanded bracket.
             // - If neither confirms, refine t_end_a and t_start_b acoustically when needed,
             //   leaving seam_locked = false so Speech Guard never blocks --snap-radius-s.
             let mut dual_edge_seam_s: Option<(f32, f32)> = None;
             let mut seam_in_master_silence = false;
+            let mut seam_has_active_speech = false;
             let mut seam_locked = false;
-            let wide_half = corr_win_s.max(25.0).max(scaled_half_bracket_s);
+            let back_reach = (2.2 * corr_win_s).max(45.0).max(scaled_half_bracket_s);
+            let fwd_reach = (1.5 * corr_win_s).max(30.0).max(scaled_half_bracket_s);
+            let wide_half = back_reach;
             if delta_s < -0.15 {
                 let l_s = -delta_s;
-                let mut t_in_lo = (original - wide_half - l_s).max(seg_lo_bound);
-                let mut t_in_hi = (original + wide_half).min(seg_hi_bound - l_s);
+                let max_t_in = (seg_hi_bound - l_s).max(seg_lo_bound);
+                let mut t_in_lo = (original - back_reach - l_s).max(seg_lo_bound);
+                let mut t_in_hi = (original + fwd_reach).min(max_t_in);
+                if let Some(g) = guard {
+                    t_in_lo = t_in_lo.min((g.prev_anchor_start_s - corr_win_s).max(seg_lo_bound));
+                    t_in_hi = t_in_hi.max((g.next_anchor_end_s() + corr_win_s).min(max_t_in));
+                }
                 if let Some(la) = zone_last_a {
-                    t_in_lo = t_in_lo.min((la - 15.0).max(seg_lo_bound));
-                    t_in_hi = t_in_hi.max((la + 15.0).min(seg_hi_bound - l_s));
+                    t_in_lo = t_in_lo.min((la - corr_win_s.max(15.0)).max(seg_lo_bound));
+                    t_in_hi = t_in_hi.max((la + 15.0).min(max_t_in));
                 }
                 if let Some(fb) = zone_first_b {
                     let est_in = fb - l_s;
-                    t_in_lo = t_in_lo.min((est_in - 15.0).max(seg_lo_bound));
-                    t_in_hi = t_in_hi.max((est_in + 15.0).min(seg_hi_bound - l_s));
+                    t_in_lo = t_in_lo.min((est_in - corr_win_s.max(15.0)).max(seg_lo_bound));
+                    t_in_hi = t_in_hi.max((est_in + 15.0).min(max_t_in));
                 }
+                let require_silent_interior = !fill_extended_scenes;
                 if let Some(de) = dual_edge_seam_lock(
                     master,
                     donor,
@@ -1637,12 +1666,25 @@ impl OffsetMap {
                     off_b,
                     donor_scale_ratio,
                     quiet_floor_db,
+                    silence_db,
                     speech_db,
                     master_silences,
+                    require_silent_interior,
                 ) {
                     let seam_center = de.t_in_s + 0.5 * l_s;
                     dual_edge_seam_s = Some((de.t_in_s, de.t_out_s));
                     seam_in_master_silence = de.in_master_silence;
+                    seam_has_active_speech = if fill_extended_scenes {
+                        interval_has_active_speech(
+                            master,
+                            sample_rate,
+                            de.t_in_s,
+                            de.t_out_s,
+                            speech_db,
+                        )
+                    } else {
+                        false
+                    };
                     seam_locked = true;
                     chosen_boundary = Some(seam_center);
                     subframe_refined = Some(seam_center);
@@ -1658,19 +1700,24 @@ impl OffsetMap {
                         corr_post = format!("{:.3}", de.corr_post),
                         corr_in_left = format!("{:.3}", de.corr_in_left),
                         corr_in_right = format!("{:.3}", de.corr_in_right),
+                        inside_p85_db = format!("{:.1}", de.inside_p85_db),
                         in_master_silence = de.in_master_silence,
                         "dual-edge seam lock pinned negative-delta seam"
                     );
                 }
             } else if delta_s > 0.15 {
-                let mut t_cut_lo = (original - wide_half).max(seg_lo_bound);
-                let mut t_cut_hi = (original + wide_half).min(seg_hi_bound);
+                let mut t_cut_lo = (original - back_reach).max(seg_lo_bound);
+                let mut t_cut_hi = (original + fwd_reach).min(seg_hi_bound);
+                if let Some(g) = guard {
+                    t_cut_lo = t_cut_lo.min((g.prev_anchor_start_s - corr_win_s).max(seg_lo_bound));
+                    t_cut_hi = t_cut_hi.max((g.next_anchor_end_s() + corr_win_s).min(seg_hi_bound));
+                }
                 if let Some(la) = zone_last_a {
-                    t_cut_lo = t_cut_lo.min((la - 15.0).max(seg_lo_bound));
+                    t_cut_lo = t_cut_lo.min((la - corr_win_s.max(15.0)).max(seg_lo_bound));
                     t_cut_hi = t_cut_hi.max((la + 15.0).min(seg_hi_bound));
                 }
                 if let Some(fb) = zone_first_b {
-                    t_cut_lo = t_cut_lo.min((fb - 15.0).max(seg_lo_bound));
+                    t_cut_lo = t_cut_lo.min((fb - corr_win_s.max(15.0)).max(seg_lo_bound));
                     t_cut_hi = t_cut_hi.max((fb + 15.0).min(seg_hi_bound));
                 }
                 if let Some(de) = dual_edge_seam_lock_positive(
@@ -1683,6 +1730,7 @@ impl OffsetMap {
                     off_b,
                     donor_scale_ratio,
                     quiet_floor_db,
+                    silence_db,
                     speech_db,
                     master_silences,
                 ) {
@@ -1777,6 +1825,7 @@ impl OffsetMap {
                 first_b_s: zone_first_b,
                 dual_edge_seam_s,
                 seam_in_master_silence,
+                seam_has_active_speech,
                 seam_locked,
                 independent_edges: false,
             };
@@ -2109,6 +2158,62 @@ impl OffsetMap {
                 false,
             );
 
+            // Before accepting a short/medium `W_gap` (`< 15 s`), check whether extending
+            // `off_a` forward or `off_b` backward across a brief quiet pause (`<= 2.5 s`)
+            // reconnects with matching dubbed audio inside `[m_end_a .. m_start_b]`.
+            if m_start_b - m_end_a >= 0.20 && m_start_b - m_end_a < 15.0 {
+                let bridged_a = grow_across_brief_pause(
+                    master,
+                    donor,
+                    sample_rate,
+                    off_a,
+                    donor_scale_ratio,
+                    quiet_floor_db,
+                    speech_db,
+                    m_end_a,
+                    m_start_b.min(grow_a_limit),
+                    true,
+                );
+                if bridged_a > m_end_a + 0.05 {
+                    m_end_a = grow_segment_edge_outward(
+                        master,
+                        donor,
+                        sample_rate,
+                        off_a,
+                        donor_scale_ratio,
+                        quiet_floor_db,
+                        bridged_a,
+                        grow_a_limit,
+                        true,
+                    );
+                }
+                let bridged_b = grow_across_brief_pause(
+                    master,
+                    donor,
+                    sample_rate,
+                    off_b,
+                    donor_scale_ratio,
+                    quiet_floor_db,
+                    speech_db,
+                    m_start_b,
+                    m_end_a.max(grow_b_limit),
+                    false,
+                );
+                if bridged_b < m_start_b - 0.05 {
+                    m_start_b = grow_segment_edge_outward(
+                        master,
+                        donor,
+                        sample_rate,
+                        off_b,
+                        donor_scale_ratio,
+                        quiet_floor_db,
+                        bridged_b,
+                        grow_b_limit,
+                        false,
+                    );
+                }
+            }
+
             // If independent edges crossed (direct cut), solve the exact crossing
             // via 2-hypothesis A-vs-B discrimination so `m_end_a == m_start_b`.
             if m_end_a > m_start_b {
@@ -2139,15 +2244,59 @@ impl OffsetMap {
             }
 
             // Check Donor continuity and test Dual-Edge Seam Lock BEFORE falling back
-            // to independent `W_gap`: never skip Dual-Edge solely because raw pre-refinement
-            // `donor_gap_s > 0.35 s` (quiet music/foley before a pure insertion).
+            // to independent `W_gap`:
+            // - For `delta_s > +0.15` (Donor jumped forward — extra footage in WEB-DL cut
+            //   from Blu-ray, continuous Master): run `dual_edge_seam_lock_positive` in
+            //   `[m_end_a - 4s .. m_start_b + 4s]`; if a single `t_cut` matches `off_a`
+            //   immediately before and `off_b` immediately after, close `W_gap = 0` to
+            //   eliminate false short English `extra` flashes.
+            // - For `delta_s < -0.20` (continuous Donor across a Master insertion): run
+            //   `dual_edge_seam_lock` and measure whether the locked interior has active speech.
             let donor_gap_s = ((m_start_b + off_b) - (m_end_a + off_a)).abs();
             let raw_gap_s = (orig_start_b - orig_end_a).max(m_start_b - m_end_a);
             let mut dual_edge_seam_s: Option<(f32, f32)> = None;
             let mut seam_in_master_silence = false;
+            let mut seam_has_active_speech = false;
             let mut independent_edges = true;
 
-            if fill_extended_scenes && delta_s < -0.20 && raw_gap_s >= (-delta_s - 0.35) {
+            if delta_s > 0.15 && (m_start_b - m_end_a) <= 10.0 {
+                let pos_lo = (m_end_a.min(orig_end_a) - 4.0)
+                    .max(seg_a.master_start_s + 0.5)
+                    .max((-off_a).max(min_b_phys));
+                let pos_hi = (m_start_b.max(orig_start_b) + 4.0)
+                    .min(seg_b.master_end_s - 0.5)
+                    .min(max_a_phys.min(donor_dur_logical_s - off_b));
+                if pos_hi > pos_lo + 0.1 {
+                    if let Some(de) = dual_edge_seam_lock_positive(
+                        master,
+                        donor,
+                        sample_rate,
+                        pos_lo,
+                        pos_hi,
+                        off_a,
+                        off_b,
+                        donor_scale_ratio,
+                        quiet_floor_db,
+                        silence_db,
+                        speech_db,
+                        master_silences,
+                    ) {
+                        dual_edge_seam_s = Some((de.t_in_s, de.t_in_s));
+                        seam_in_master_silence = de.in_master_silence;
+                        independent_edges = false;
+                        m_end_a = de.t_in_s;
+                        m_start_b = de.t_in_s;
+                        tracing::info!(
+                            boundary = i,
+                            t_cut_s = format!("{:.3}", de.t_in_s),
+                            donor_extra_s = format!("{:.3}", delta_s),
+                            score = format!("{:.3}", de.score),
+                            in_master_silence = de.in_master_silence,
+                            "non-linear positive-delta boundary locked via dual-edge seam lock (W_gap = 0)"
+                        );
+                    }
+                }
+            } else if fill_extended_scenes && delta_s < -0.20 && raw_gap_s >= (-delta_s - 0.35) {
                 let l_s = -delta_s;
                 let t_in_lo = (m_end_a.min(orig_end_a) - 6.0).max(seg_a.master_start_s + 0.5);
                 let t_in_hi = (m_start_b.max(orig_start_b) - l_s + 6.0)
@@ -2163,11 +2312,20 @@ impl OffsetMap {
                         off_b,
                         donor_scale_ratio,
                         quiet_floor_db,
+                        silence_db,
                         speech_db,
                         master_silences,
+                        false,
                     ) {
                         dual_edge_seam_s = Some((de.t_in_s, de.t_out_s));
                         seam_in_master_silence = de.in_master_silence;
+                        seam_has_active_speech = interval_has_active_speech(
+                            master,
+                            sample_rate,
+                            de.t_in_s,
+                            de.t_out_s,
+                            speech_db,
+                        );
                         independent_edges = false;
                         m_end_a = de.t_in_s;
                         m_start_b = de.t_out_s;
@@ -2177,6 +2335,7 @@ impl OffsetMap {
                             t_out_s = format!("{:.3}", de.t_out_s),
                             extra_dur_s = format!("{:.3}", l_s),
                             score = format!("{:.3}", de.score),
+                            has_active_speech = seam_has_active_speech,
                             in_master_silence = de.in_master_silence,
                             "non-linear continuous-donor boundary locked via dual-edge seam lock"
                         );
@@ -2186,28 +2345,18 @@ impl OffsetMap {
 
             if independent_edges {
                 let w_gap = (m_start_b - m_end_a).max(0.0);
-                let gap_is_quiet_no_speech = if delta_s > 0.0 && w_gap >= 0.80 && w_gap < 2.5 {
-                    let g0 = ((f64::from(m_end_a) * f64::from(sample_rate)).round() as usize)
-                        .min(master.len());
-                    let g1 = ((f64::from(m_start_b) * f64::from(sample_rate)).round() as usize)
-                        .min(master.len());
-                    let frame_samps = (0.100 * f64::from(sample_rate)).round().max(1.0) as usize;
-                    let quiet_thresh_msq = 10.0_f64.powf(f64::from(speech_db - 4.0) / 10.0);
-                    g1 > g0
-                        && master[g0..g1].chunks(frame_samps).all(|chunk| {
-                            let msq = chunk
-                                .iter()
-                                .map(|&s| f64::from(s) * f64::from(s))
-                                .sum::<f64>()
-                                / chunk.len().max(1) as f64;
-                            msq < quiet_thresh_msq
-                        })
+                let donor_discontinuous = ((m_start_b + off_b) - (m_end_a + off_a)).abs() > 0.50;
+                let close_discontinuous_micro_gap =
+                    w_gap < 0.80 || (w_gap < 2.0 && (delta_s >= -0.35 || donor_discontinuous));
+                let gap_is_quiet_no_speech = if delta_s > 0.0 && w_gap >= 2.0 && w_gap < 2.5 {
+                    !interval_has_active_speech(master, sample_rate, m_end_a, m_start_b, speech_db)
                 } else {
                     false
                 };
-                if w_gap < 0.80 || gap_is_quiet_no_speech {
-                    // Direct Dub -> Dub cut (linear or reordered): collapse micro-gap (< 0.80 s)
-                    // or quiet positive-delta room-tone pause (< 2.5 s) onto the local ±200 ms RMS valley.
+                if close_discontinuous_micro_gap || gap_is_quiet_no_speech {
+                    // Direct Dub -> Dub cut (linear or reordered): collapse discontinuous
+                    // micro-gaps (< 2.0 s when delta >= 0 or Donor is discontinuous) onto
+                    // the local ±200 ms RMS valley with equal-power crossfade.
                     let mid = 0.5 * (m_end_a + m_start_b);
                     let cut = local_rms_valley_micro_snap(
                         master,
@@ -2257,6 +2406,7 @@ impl OffsetMap {
                 first_b_s: Some(m_start_b),
                 dual_edge_seam_s,
                 seam_in_master_silence,
+                seam_has_active_speech,
                 seam_locked: dual_edge_seam_s.is_some(),
                 independent_edges,
             };
@@ -2277,12 +2427,14 @@ impl OffsetMap {
         }
 
         // One-shot post-refinement local neighborhood rescue: Stage-B overhang trimming may
-        // expose 2..45 s gaps near neighbor offsets that were narrower before refinement.
+        // expose 2..45 s gaps near neighbor offsets (or ±60 s for short/medium < 15 s gaps)
+        // that were narrower before refinement.
         if allow_post_rescue {
             let needs_post_rescue = self.segments.windows(2).any(|w| {
                 let gap = w[1].master_start_s - w[0].master_end_s;
-                (2.0..=45.0).contains(&gap)
-                    && (w[1].donor_offset_s - w[0].donor_offset_s).abs() <= 25.0
+                let off_span = (w[1].donor_offset_s - w[0].donor_offset_s).abs();
+                ((2.0..=45.0).contains(&gap) && off_span <= 25.0)
+                    || ((2.0..15.0).contains(&gap) && off_span <= 60.0)
             });
             if needs_post_rescue {
                 let rescue_cfg = super::global_map::GlobalMapConfig {
@@ -2320,11 +2472,18 @@ impl OffsetMap {
             }
         }
 
-        // Prune isolated tiny PT islands squeezed between unmapped blocks, then
-        // re-run Same-Offset Bridge Healing so outward-grown gaps stay seamless in PT.
+        // Speech-oriented anti-chatter consolidation + isolated micro-island pruning +
+        // Same-Offset Bridge Healing:
+        // 1. Prune tiny isolated PT islands squeezed between unmapped blocks.
+        // 2. When `fill_extended_scenes == true`, prevent rapid voice ping-pong
+        //    (`EN speech <-> short PT (< 4.5s) or fragmented micro-cluster (< 3.5s) <-> EN speech`
+        //    in `< 15 s`): keep a short PT island ONLY if it has high continuous GCC-PHAT
+        //    waveform correlation and zero internal micro-jumps; otherwise absorb it into one
+        //    continuous English `extra` block. Never absorb PT segments flanked by pure
+        //    ambient/non-speech extras (preserving `04:28..05:18`) or long scenes (`23:38..25:27`).
         let before_prune = self.segments.len();
         if before_prune > 1 {
-            let mut pruned = Vec::with_capacity(before_prune);
+            let mut keep = vec![true; before_prune];
             for (idx, seg) in self.segments.iter().enumerate() {
                 let dur = seg.master_end_s - seg.master_start_s;
                 let prev_gap = if idx > 0 {
@@ -2332,7 +2491,7 @@ impl OffsetMap {
                 } else {
                     seg.master_start_s
                 };
-                let next_gap = if idx + 1 < self.segments.len() {
+                let next_gap = if idx + 1 < before_prune {
                     self.segments[idx + 1].master_start_s - seg.master_end_s
                 } else {
                     master_dur_s - seg.master_end_s
@@ -2340,48 +2499,209 @@ impl OffsetMap {
                 if (dur < 2.0 && prev_gap >= 0.80 && next_gap >= 0.80)
                     || (dur < 4.5 && prev_gap >= 6.0 && next_gap >= 6.0)
                 {
-                    continue;
+                    keep[idx] = false;
                 }
-                pruned.push(*seg);
             }
-            if !pruned.is_empty() {
-                let (healed, bridges_after) = super::global_map::heal_same_offset_bridges(
-                    &pruned,
-                    master,
-                    donor,
-                    sample_rate,
-                    donor_scale_ratio,
-                    silence_db,
-                    speech_db,
-                );
-                if pruned.len() < before_prune || bridges_after > 0 {
-                    let old_zones = std::mem::take(&mut self.diagnostics.transition_zones);
-                    self.segments = healed;
-                    let nb = self.segments.len().saturating_sub(1);
-                    self.diagnostics.transition_zones = (0..nb)
-                        .map(|idx| {
-                            let a_end = self.segments[idx].master_end_s;
-                            let b_start = self.segments[idx + 1].master_start_s;
-                            if let Some(prev) = old_zones.iter().find(|z| {
-                                z.last_a_s.is_some_and(|la| (la - a_end).abs() < 0.05)
-                                    && z.first_b_s.is_some_and(|fb| (fb - b_start).abs() < 0.05)
-                            }) {
-                                *prev
-                            } else {
-                                BoundaryTransitionZone {
-                                    last_a_s: Some(a_end),
-                                    first_b_s: Some(b_start),
-                                    dual_edge_seam_s: None,
-                                    seam_in_master_silence: false,
-                                    seam_locked: false,
-                                    independent_edges: true,
-                                }
-                            }
+
+            if fill_extended_scenes {
+                let mut cur_segs: Vec<Segment> = self
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, &s)| keep[idx].then_some(s))
+                    .collect();
+                if cur_segs.len() >= 3 {
+                    let n = cur_segs.len();
+                    let mut speech_keep = vec![true; n];
+                    // Identify gap[g] = [cur_segs[g].master_end_s .. cur_segs[g+1].master_start_s]
+                    // that form active-speech English `extra` blocks (`>= 1.8 s`).
+                    let is_speech_extra_gap = |g0: f32, g1: f32| -> bool {
+                        let w = g1 - g0;
+                        w >= 1.80
+                            && interval_has_active_speech(master, sample_rate, g0, g1, speech_db)
+                    };
+                    let gap_is_extra: Vec<bool> = (0..n - 1)
+                        .map(|g| cur_segs[g + 1].master_start_s - cur_segs[g].master_end_s >= 1.80)
+                        .collect();
+                    let gap_is_speech_extra: Vec<bool> = (0..n - 1)
+                        .map(|g| {
+                            is_speech_extra_gap(
+                                cur_segs[g].master_end_s,
+                                cur_segs[g + 1].master_start_s,
+                            )
                         })
                         .collect();
+
+                    let mut run_start = 1usize;
+                    while run_start + 1 < n {
+                        if !gap_is_extra[run_start - 1] {
+                            run_start += 1;
+                            continue;
+                        }
+                        let mut run_end = run_start;
+                        while run_end + 1 < n && !gap_is_extra[run_end] {
+                            run_end += 1;
+                        }
+                        if run_end + 1 < n
+                            && gap_is_speech_extra[run_start - 1]
+                            && gap_is_speech_extra[run_end]
+                        {
+                            let left_gap_dur =
+                                cur_segs[run_start].master_start_s - cur_segs[run_start - 1].master_end_s;
+                            let right_gap_dur =
+                                cur_segs[run_end + 1].master_start_s - cur_segs[run_end].master_end_s;
+                            let run_span =
+                                cur_segs[run_end].master_end_s - cur_segs[run_start].master_start_s;
+                            let rapid_switch =
+                                left_gap_dur < 15.0 && right_gap_dur < 15.0 && run_span < 12.0;
+
+                            if rapid_switch {
+                                if run_start == run_end {
+                                    // Single short PT island (< 4.5 s) between two English speech extras:
+                                    // retain ONLY if continuous full-rate GCC-PHAT waveform confirms it.
+                                    let seg = cur_segs[run_start];
+                                    if seg.master_end_s - seg.master_start_s < 4.5
+                                        && !super::global_map::verify_segment_gcc_phat_continuous(
+                                            master,
+                                            donor,
+                                            sample_rate,
+                                            donor_scale_ratio,
+                                            seg,
+                                        )
+                                    {
+                                        speech_keep[run_start] = false;
+                                        tracing::info!(
+                                            start_s = format!("{:.2}", seg.master_start_s),
+                                            end_s = format!("{:.2}", seg.master_end_s),
+                                            offset_s = format!("{:+.2}", seg.donor_offset_s),
+                                            "anti-chatter absorbed unconfirmed short PT island between English speech extras"
+                                        );
+                                    }
+                                } else {
+                                    // Fragmented cluster of micro-segments (< 3.5 s each) with internal
+                                    // micro-jumps squeezed between two English speech extras.
+                                    let all_micro = (run_start..=run_end).all(|k| {
+                                        cur_segs[k].master_end_s - cur_segs[k].master_start_s < 3.5
+                                    });
+                                    let has_micro_jumps = (run_start..run_end).any(|k| {
+                                        (cur_segs[k + 1].donor_offset_s
+                                            - cur_segs[k].donor_offset_s)
+                                            .abs()
+                                            > 0.25
+                                    });
+                                    if all_micro && has_micro_jumps {
+                                        for slot in &mut speech_keep[run_start..=run_end] {
+                                            *slot = false;
+                                        }
+                                        tracing::info!(
+                                            start_s = format!("{:.2}", cur_segs[run_start].master_start_s),
+                                            end_s = format!("{:.2}", cur_segs[run_end].master_end_s),
+                                            count = run_end - run_start + 1,
+                                            "anti-chatter absorbed fragmented PT micro-cluster between English speech extras"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        run_start = run_end + 1;
+                    }
+
+                    cur_segs = cur_segs
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(idx, s)| speech_keep[idx].then_some(s))
+                        .collect();
+                }
+
+                if !cur_segs.is_empty() {
+                    let (healed, bridges_after) = super::global_map::heal_same_offset_bridges(
+                        &cur_segs,
+                        master,
+                        donor,
+                        sample_rate,
+                        donor_scale_ratio,
+                        silence_db,
+                        speech_db,
+                    );
+                    if cur_segs.len() < before_prune || bridges_after > 0 {
+                        let old_zones = std::mem::take(&mut self.diagnostics.transition_zones);
+                        self.segments = healed;
+                        let nb = self.segments.len().saturating_sub(1);
+                        self.diagnostics.transition_zones = (0..nb)
+                            .map(|idx| {
+                                let a_end = self.segments[idx].master_end_s;
+                                let b_start = self.segments[idx + 1].master_start_s;
+                                if let Some(prev) = old_zones.iter().find(|z| {
+                                    z.last_a_s.is_some_and(|la| (la - a_end).abs() < 0.05)
+                                        && z.first_b_s.is_some_and(|fb| (fb - b_start).abs() < 0.05)
+                                }) {
+                                    *prev
+                                } else {
+                                    BoundaryTransitionZone {
+                                        last_a_s: Some(a_end),
+                                        first_b_s: Some(b_start),
+                                        dual_edge_seam_s: None,
+                                        seam_in_master_silence: false,
+                                        seam_has_active_speech: false,
+                                        seam_locked: false,
+                                        independent_edges: true,
+                                    }
+                                }
+                            })
+                            .collect();
+                    }
+                }
+            } else {
+                let pruned: Vec<Segment> = self
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, &s)| keep[idx].then_some(s))
+                    .collect();
+                if !pruned.is_empty() {
+                    let (healed, bridges_after) = super::global_map::heal_same_offset_bridges(
+                        &pruned,
+                        master,
+                        donor,
+                        sample_rate,
+                        donor_scale_ratio,
+                        silence_db,
+                        speech_db,
+                    );
+                    if pruned.len() < before_prune || bridges_after > 0 {
+                        let old_zones = std::mem::take(&mut self.diagnostics.transition_zones);
+                        self.segments = healed;
+                        let nb = self.segments.len().saturating_sub(1);
+                        self.diagnostics.transition_zones = (0..nb)
+                            .map(|idx| {
+                                let a_end = self.segments[idx].master_end_s;
+                                let b_start = self.segments[idx + 1].master_start_s;
+                                if let Some(prev) = old_zones.iter().find(|z| {
+                                    z.last_a_s.is_some_and(|la| (la - a_end).abs() < 0.05)
+                                        && z.first_b_s.is_some_and(|fb| (fb - b_start).abs() < 0.05)
+                                }) {
+                                    *prev
+                                } else {
+                                    BoundaryTransitionZone {
+                                        last_a_s: Some(a_end),
+                                        first_b_s: Some(b_start),
+                                        dual_edge_seam_s: None,
+                                        seam_in_master_silence: false,
+                                        seam_has_active_speech: false,
+                                        seam_locked: false,
+                                        independent_edges: true,
+                                    }
+                                }
+                            })
+                            .collect();
+                    }
                 }
             }
         }
+
+        // Recompute reordered-scene diagnostics after non-linear refinement & consolidation.
+        self.diagnostics.reordered_scenes =
+            super::global_map::detect_reordered_scenes(&self.segments, donor_scale_ratio);
 
         // Keep valid_master_start_s / valid_master_end_s aligned with refined outer edges.
         if let Some(first) = self.segments.first() {
@@ -5170,6 +5490,7 @@ struct DualEdgeSeamResult {
     corr_post: f32,
     corr_in_left: f32,
     corr_in_right: f32,
+    inside_p85_db: f32,
     in_master_silence: bool,
 }
 
@@ -5212,6 +5533,143 @@ fn env_pearson(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// Measure the 85th-percentile short-frame (`20 ms`) RMS in dBFS inside
+/// `[t_in_s + margin .. t_out_s - margin]` (trimming `150 ms` on each side when
+/// the span exceeds `350 ms` so boundary fade edges never taint the interior).
+fn measure_interior_p85_db(master: &[f32], sample_rate: u32, t_in_s: f32, t_out_s: f32) -> f32 {
+    if sample_rate == 0 || master.is_empty() || t_out_s <= t_in_s {
+        return -120.0;
+    }
+    let span = t_out_s - t_in_s;
+    let trim = if span > 0.35 {
+        0.15
+    } else if span > 0.12 {
+        0.05
+    } else {
+        0.0
+    };
+    let sr = f64::from(sample_rate);
+    let s0 = ((f64::from(t_in_s + trim) * sr).round().max(0.0) as usize).min(master.len());
+    let s1 = ((f64::from(t_out_s - trim) * sr).round().max(0.0) as usize).min(master.len());
+    if s1 <= s0 {
+        return -120.0;
+    }
+    let frame_samps = ((0.020 * sr).round().max(16.0) as usize).min(s1 - s0);
+    let n_frames = (s1 - s0) / frame_samps;
+    if n_frames == 0 {
+        let msq: f64 = master[s0..s1]
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            / (s1 - s0) as f64;
+        return (10.0 * msq.max(1e-12).log10()) as f32;
+    }
+    let mut rms_vals = Vec::with_capacity(n_frames);
+    for f in 0..n_frames {
+        let a = s0 + f * frame_samps;
+        let b = a + frame_samps;
+        let msq: f64 = master[a..b]
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            / frame_samps as f64;
+        rms_vals.push(msq.sqrt() as f32);
+    }
+    let idx = ((rms_vals.len() - 1) * 85) / 100;
+    let (_, p85, _) = rms_vals.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+    20.0 * (*p85).max(1e-6).log10()
+}
+
+/// Detect whether Master `[t_start_s .. t_end_s]` contains genuine active vocal speech
+/// (as opposed to silence, steady room tone, or unmodulated low-frequency ambient/music).
+///
+/// Uses a fast 1-pole vocal bandpass (`~300..3400 Hz`, clamped below Nyquist) over `50 ms`
+/// frames (calibrated on native `-downmix mono` 5.1->1.0 anchor PCM), requiring:
+/// - Relevant fraction of frames `>= speech_db` (`>= 10%` and `>= 200 ms`),
+/// - Vocal-band active frames (`rms_db >= speech_db && voc_ratio >= 0.25`, `>= 8%`),
+/// - Peak vocal-band energy `voc_max_db >= speech_db + 1.0 dB`, AND
+/// - Syllabic vocal envelope modulation (`p90(voc_db) - p10(voc_db) >= 9.0 dB`).
+pub(crate) fn interval_has_active_speech(
+    master: &[f32],
+    sample_rate: u32,
+    t_start_s: f32,
+    t_end_s: f32,
+    speech_db: f32,
+) -> bool {
+    if sample_rate == 0 || master.is_empty() || t_end_s - t_start_s < 0.25 {
+        return false;
+    }
+    let sr = f64::from(sample_rate);
+    let s0 = ((f64::from(t_start_s) * sr).round().max(0.0) as usize).min(master.len());
+    let s1 = ((f64::from(t_end_s) * sr).round().max(0.0) as usize).min(master.len());
+    let frame_samps = (0.050 * sr).round().max(32.0) as usize;
+    if s1 <= s0 + frame_samps {
+        return false;
+    }
+
+    // 1-pole HP (~300 Hz) + 1-pole LP (~3400 Hz, clamped to 0.42*sr for low-rate tests).
+    let hp_fc = 300.0_f64.min(0.15 * sr);
+    let lp_fc = 3400.0_f64.min(0.42 * sr);
+    let hp_alpha = 1.0 / (1.0 + std::f64::consts::TAU * hp_fc / sr);
+    let lp_dt = std::f64::consts::TAU * lp_fc / sr;
+    let lp_alpha = lp_dt / (1.0 + lp_dt);
+
+    let mut hp_y = 0.0_f64;
+    let mut prev_x = 0.0_f64;
+    let mut lp_y = 0.0_f64;
+
+    let n_frames = (s1 - s0) / frame_samps;
+    let mut speech_frames = 0usize;
+    let mut voc_speech_frames = 0usize;
+    let mut voc_dbs = Vec::with_capacity(n_frames);
+
+    for f in 0..n_frames {
+        let a = s0 + f * frame_samps;
+        let b = a + frame_samps;
+        let mut tot_sq = 0.0_f64;
+        let mut voc_sq = 0.0_f64;
+        for &raw in &master[a..b] {
+            let x = f64::from(raw);
+            tot_sq += x * x;
+            hp_y = hp_alpha * (hp_y + x - prev_x);
+            prev_x = x;
+            lp_y += lp_alpha * (hp_y - lp_y);
+            voc_sq += lp_y * lp_y;
+        }
+        let inv_n = 1.0 / frame_samps as f64;
+        let tot_msq = tot_sq * inv_n;
+        let voc_msq = voc_sq * inv_n;
+        let rms_db = 10.0 * tot_msq.max(1e-12).log10();
+        let voc_db = 10.0 * voc_msq.max(1e-12).log10();
+        let voc_ratio = voc_msq / tot_msq.max(1e-12);
+        if rms_db >= f64::from(speech_db) {
+            speech_frames += 1;
+            if voc_ratio >= 0.25 {
+                voc_speech_frames += 1;
+            }
+        }
+        voc_dbs.push(voc_db as f32);
+    }
+
+    if voc_dbs.len() < 3 {
+        return false;
+    }
+    let nf = n_frames as f64;
+    let speech_frac = speech_frames as f64 / nf;
+    let voc_speech_frac = voc_speech_frames as f64 / nf;
+    voc_dbs.sort_by(|a, b| a.total_cmp(b));
+    let p10 = voc_dbs[((voc_dbs.len() - 1) * 10) / 100];
+    let p90 = voc_dbs[((voc_dbs.len() - 1) * 90) / 100];
+    let voc_max = *voc_dbs.last().unwrap_or(&-120.0);
+    let voc_dyn_db = p90 - p10;
+
+    speech_frac >= 0.10
+        && speech_frames >= 4
+        && voc_speech_frac >= 0.08
+        && voc_max >= speech_db + 1.0
+        && voc_dyn_db >= 9.0
+}
+
 /// Dual-Edge Seam Lock for a negative-delta Master gap `[t_in, t_in + L]`
 /// (`L = off_a - off_b > 0.15`) with continuous Donor.
 #[allow(clippy::too_many_arguments)]
@@ -5225,8 +5683,10 @@ fn dual_edge_seam_lock(
     off_b: f32,
     donor_scale_ratio: f64,
     quiet_floor_db: f32,
+    silence_db: f32,
     speech_db: f32,
     master_silences: &[crate::audio::vad::SilenceInterval],
+    require_silent_interior: bool,
 ) -> Option<DualEdgeSeamResult> {
     let l_s = off_a - off_b;
     if l_s <= 0.15 {
@@ -5244,8 +5704,10 @@ fn dual_edge_seam_lock(
         false,
         donor_scale_ratio,
         quiet_floor_db,
+        silence_db,
         speech_db,
         master_silences,
+        require_silent_interior,
     )
 }
 
@@ -5265,6 +5727,7 @@ fn dual_edge_seam_lock_positive(
     off_b: f32,
     donor_scale_ratio: f64,
     quiet_floor_db: f32,
+    silence_db: f32,
     speech_db: f32,
     master_silences: &[crate::audio::vad::SilenceInterval],
 ) -> Option<DualEdgeSeamResult> {
@@ -5283,8 +5746,10 @@ fn dual_edge_seam_lock_positive(
         true,
         donor_scale_ratio,
         quiet_floor_db,
+        silence_db,
         speech_db,
         master_silences,
+        false,
     )
 }
 
@@ -5304,8 +5769,10 @@ fn dual_edge_seam_lock_impl(
     is_positive: bool,
     donor_scale_ratio: f64,
     quiet_floor_db: f32,
+    silence_db: f32,
     speech_db: f32,
     master_silences: &[crate::audio::vad::SilenceInterval],
+    require_silent_interior: bool,
 ) -> Option<DualEdgeSeamResult> {
     if sample_rate == 0 || master.is_empty() || donor.len() < 2 {
         return None;
@@ -5568,6 +6035,37 @@ fn dual_edge_seam_lock_impl(
         return None;
     }
 
+    let sil_gate_db = silence_db + 3.0;
+    let mut p85_scratch: Vec<f32> = Vec::with_capacity(l_bins.max(32));
+    let mut inside_p85_bins = |k_in: usize, k_out: usize| -> f32 {
+        if is_positive || k_out <= k_in || k_out > nb {
+            return -120.0;
+        }
+        let span = k_out - k_in;
+        let trim = if span > 35 {
+            15
+        } else if span > 12 {
+            5
+        } else {
+            0
+        };
+        let lo = (k_in + trim).min(k_out);
+        let hi = k_out.saturating_sub(trim).max(lo);
+        let slice = if hi > lo {
+            &m_env[lo..hi]
+        } else {
+            &m_env[k_in..k_out]
+        };
+        if slice.is_empty() {
+            return -120.0;
+        }
+        p85_scratch.clear();
+        p85_scratch.extend_from_slice(slice);
+        let idx = ((p85_scratch.len() - 1) * 85) / 100;
+        let (_, p85, _) = p85_scratch.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+        20.0 * (*p85).max(1e-6).log10()
+    };
+
     // Sweep every 10 ms bin in O(1), keeping the top 2 distinct local peaks (>= 1.0 s apart).
     let mut best1: Option<(f32, usize)> = None;
     let mut best2: Option<(f32, usize)> = None;
@@ -5580,6 +6078,10 @@ fn dual_edge_seam_lock_impl(
         if c_pre < 0.15 || c_post < 0.15 {
             continue;
         }
+        let p85_db = inside_p85_bins(k, k_out);
+        if require_silent_interior && p85_db > sil_gate_db {
+            continue;
+        }
         let c_near_pre = corr_range(k - near_bins, k, true);
         let c_near_post = corr_range(k_out, k_out + near_bins, false);
         let (in_l_hi, in_r_lo) = if is_positive {
@@ -5589,7 +6091,14 @@ fn dual_edge_seam_lock_impl(
         };
         let c_in_l = corr_range(k, in_l_hi, true);
         let c_in_r = corr_range(in_r_lo, k_out, false);
-        let score = (c_pre + c_post) + 0.45 * (c_near_pre + c_near_post) - 0.60 * (c_in_l + c_in_r);
+        let sil_bonus = if require_silent_interior {
+            0.55 + ((sil_gate_db - p85_db).clamp(0.0, 24.0) / 24.0) * 0.25
+        } else {
+            0.0
+        };
+        let score =
+            (c_pre + c_post) + 0.45 * (c_near_pre + c_near_post) - 0.60 * (c_in_l + c_in_r)
+                + sil_bonus;
 
         if best1.map_or(true, |(s, _)| score > s) {
             if let Some(prev) = best1 {
@@ -5605,8 +6114,6 @@ fn dual_edge_seam_lock_impl(
         }
     }
 
-    let first_peak = best1?;
-
     // Stage 2: Fine 5 ms refinement around top Stage-1 peak(s).
     let mut best_fine: Option<DualEdgeSeamResult> = None;
     let near_samps = (near_w_s * sr).round().max(16.0) as usize;
@@ -5620,6 +6127,14 @@ fn dual_edge_seam_lock_impl(
             return None;
         }
         if !is_positive && m_out <= m_in {
+            return None;
+        }
+        let p85_db = if is_positive {
+            -120.0
+        } else {
+            measure_interior_p85_db(master, sample_rate, t_in_s, t_out_s)
+        };
+        if require_silent_interior && p85_db > sil_gate_db {
             return None;
         }
         let eval_win = |start: usize, win: usize, off: f32| -> f32 {
@@ -5674,7 +6189,14 @@ fn dual_edge_seam_lock_impl(
             c_in_r = c_in_r.max(env_corr_cal(in_r_lo, k_out, false));
         }
 
-        let score = (c_pre + c_post) + 0.45 * (c_near_pre + c_near_post) - 0.60 * (c_in_l + c_in_r);
+        let sil_bonus = if require_silent_interior {
+            0.55 + ((sil_gate_db - p85_db).clamp(0.0, 24.0) / 24.0) * 0.25
+        } else {
+            0.0
+        };
+        let score =
+            (c_pre + c_post) + 0.45 * (c_near_pre + c_near_post) - 0.60 * (c_in_l + c_in_r)
+                + sil_bonus;
         Some(DualEdgeSeamResult {
             t_in_s,
             t_out_s,
@@ -5683,14 +6205,18 @@ fn dual_edge_seam_lock_impl(
             corr_post: c_post,
             corr_in_left: c_in_l,
             corr_in_right: c_in_r,
+            inside_p85_db: p85_db,
             in_master_silence: false,
         })
     };
 
-    let peaks: Vec<usize> = match best2 {
-        Some((_, k2)) => vec![first_peak.1, k2],
-        None => vec![first_peak.1],
-    };
+    let mut peaks: Vec<usize> = Vec::with_capacity(2);
+    if let Some((_, k1)) = best1 {
+        peaks.push(k1);
+    }
+    if let Some((_, k2)) = best2 {
+        peaks.push(k2);
+    }
     for peak_k in peaks {
         let center_s = region_lo_s + peak_k as f32 * bin_s;
         let f_lo = (center_s - DUAL_EDGE_FINE_RADIUS_S).max(t_in_lo);
@@ -5702,6 +6228,122 @@ fn dual_edge_seam_lock_impl(
                 if best_fine.map_or(true, |b| res.score > b.score) {
                     best_fine = Some(res);
                 }
+            }
+        }
+    }
+
+    // Standard-mode wide act-break silence check:
+    // When a Master commercial black screen `[s0, s1]` is wider than `L + 2.0 s`
+    // (because Donor also contains a shorter commercial-break silence of `w - L` s,
+    // e.g. Jericho 17:06 with 7.74 s Master silence vs 4.76 s delta), no single
+    // `[t_in, t_in + L]` touches active audio on both sides simultaneously within 2 s.
+    // Verify `off_a` immediately before `s0` (`[s0 - 2s .. s0]`) and `off_b` immediately
+    // after `s1` (`[s1 .. s1 + 2s]`) and center `[t_in, t_out]` inside `[s0, s1]`
+    // (which algebraically centers it in Donor's silence simultaneously!).
+    let speech_msq = 10.0_f64.powf(f64::from(speech_db) / 10.0);
+    let edge_has_speech = |t_s: f32| -> bool {
+        let lo = ((t_s - 0.25).max(0.0) * sr).round() as usize;
+        let hi = (((t_s + 0.25) * sr).round() as usize).min(master.len());
+        if hi <= lo {
+            return false;
+        }
+        let sum_sq: f64 = master[lo..hi].iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        sum_sq / (hi - lo) as f64 >= speech_msq
+    };
+
+    if require_silent_interior {
+        for iv in master_silences {
+            let w = iv.end_s - iv.start_s;
+            if w < l_s - 0.25 || w > l_s + 15.0 {
+                continue;
+            }
+            if iv.start_s < t_in_lo - 1.5 || iv.end_s > t_in_hi + l_s + 1.5 {
+                continue;
+            }
+            let excess = (w - l_s).max(0.0);
+            let t_in_cand = (iv.start_s + 0.5 * excess).clamp(t_in_lo, t_in_hi);
+            let t_out_cand = t_in_cand + l_s;
+            if t_in_cand < iv.start_s - 0.25 || t_out_cand > iv.end_s + 0.25 {
+                continue;
+            }
+            if edge_has_speech(t_in_cand) || edge_has_speech(t_out_cand) {
+                continue;
+            }
+            let p85_db = measure_interior_p85_db(master, sample_rate, t_in_cand, t_out_cand);
+            if p85_db > sil_gate_db {
+                continue;
+            }
+            let pre_t = iv.start_s - edge_w_s;
+            let post_t = iv.end_s;
+            if pre_t < 0.0 || post_t + edge_w_s > master_dur_s {
+                continue;
+            }
+            let c_pre = eval_edge_match_score(
+                master,
+                donor,
+                sample_rate,
+                pre_t,
+                edge_w_s,
+                off_a_eff,
+                donor_scale_ratio,
+                quiet_msq,
+            )
+            .unwrap_or(0.0);
+            let c_pre_wrong = eval_edge_match_score(
+                master,
+                donor,
+                sample_rate,
+                pre_t,
+                edge_w_s,
+                off_b_eff,
+                donor_scale_ratio,
+                quiet_msq,
+            )
+            .unwrap_or(0.0);
+            let c_post = eval_edge_match_score(
+                master,
+                donor,
+                sample_rate,
+                post_t,
+                edge_w_s,
+                off_b_eff,
+                donor_scale_ratio,
+                quiet_msq,
+            )
+            .unwrap_or(0.0);
+            let c_post_wrong = eval_edge_match_score(
+                master,
+                donor,
+                sample_rate,
+                post_t,
+                edge_w_s,
+                off_a_eff,
+                donor_scale_ratio,
+                quiet_msq,
+            )
+            .unwrap_or(0.0);
+            if c_pre < 0.25
+                || c_post < 0.25
+                || c_pre <= c_pre_wrong + 0.10
+                || c_post <= c_post_wrong + 0.10
+            {
+                continue;
+            }
+            let sil_bonus = 0.55 + ((sil_gate_db - p85_db).clamp(0.0, 24.0) / 24.0) * 0.25;
+            let cand_score = (c_pre + c_post) + 0.25 * (c_pre + c_post) + sil_bonus;
+            let cand = DualEdgeSeamResult {
+                t_in_s: t_in_cand,
+                t_out_s: t_out_cand,
+                score: cand_score,
+                corr_pre: c_pre,
+                corr_post: c_post,
+                corr_in_left: 0.0,
+                corr_in_right: 0.0,
+                inside_p85_db: p85_db,
+                in_master_silence: true,
+            };
+            if best_fine.map_or(true, |b| cand.score > b.score) {
+                best_fine = Some(cand);
             }
         }
     }
@@ -5722,16 +6364,6 @@ fn dual_edge_seam_lock_impl(
 
     // Check whether `[t_in, t_out]` sits cleanly inside an act-break master silence
     // with zero active speech (`>= speech_db`) across the edges.
-    let speech_msq = 10.0_f64.powf(f64::from(speech_db) / 10.0);
-    let edge_has_speech = |t_s: f32| -> bool {
-        let lo = ((t_s - 0.25).max(0.0) * sr).round() as usize;
-        let hi = (((t_s + 0.25) * sr).round() as usize).min(master.len());
-        if hi <= lo {
-            return false;
-        }
-        let sum_sq: f64 = master[lo..hi].iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-        sum_sq / (hi - lo) as f64 >= speech_msq
-    };
     let covered_by_silence = if is_positive {
         master_silences.iter().any(|iv| {
             iv.start_s <= chosen.t_in_s + 0.15 && iv.end_s >= chosen.t_in_s - 0.15
@@ -5743,6 +6375,17 @@ fn dual_edge_seam_lock_impl(
     };
     chosen.in_master_silence =
         covered_by_silence && !edge_has_speech(chosen.t_in_s) && !edge_has_speech(chosen.t_out_s);
+
+    // Standard-mode internal energy gate (`!fill_extended_scenes` and `delta_s < -0.15`):
+    // Prohibit marking `seam_locked = true` on a candidate whose interior contains active
+    // Master audio (`inside_p85_db > silence_db + 3.0`, or outside Master silence with active
+    // interior energy). This guarantees Speech Guard never pins a mute hole into an active scene.
+    if require_silent_interior
+        && (chosen.inside_p85_db > sil_gate_db
+            || (!chosen.in_master_silence && chosen.inside_p85_db > silence_db))
+    {
+        return None;
+    }
 
     Some(chosen)
 }
@@ -5854,6 +6497,78 @@ fn eval_edge_match_score(
     // scores cleanly above the edge threshold.
     let env_calibrated = ((env_score - 0.45).max(0.0) * 1.40).min(1.0);
     Some(wave_score.max(env_calibrated))
+}
+
+/// Peek across a brief quiet/non-speech pause (`<= 2.5 s`) beyond `edge_s` toward
+/// `limit_s` to see if `offset_s` reconnects with strong matching audio (`>= 0.30`
+/// over `>= 0.80 s`). Returns the reconnected timestamp or `edge_s` if not found.
+#[allow(clippy::too_many_arguments)]
+fn grow_across_brief_pause(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    offset_s: f32,
+    donor_scale_ratio: f64,
+    quiet_floor_db: f32,
+    speech_db: f32,
+    edge_s: f32,
+    limit_s: f32,
+    grow_forward: bool,
+) -> f32 {
+    if sample_rate == 0 || master.is_empty() || donor.len() < 2 {
+        return edge_s;
+    }
+    let max_pause_s = 2.5_f32;
+    let probe_win_s = 1.20_f32;
+    let quiet_msq = 10.0_f64.powf(f64::from(quiet_floor_db) / 10.0);
+    let step_s = 0.25_f32;
+    let mut skip = 0.50_f32;
+    while skip <= max_pause_s {
+        let cand_t = if grow_forward {
+            edge_s + skip
+        } else {
+            edge_s - skip
+        };
+        if (grow_forward && cand_t + probe_win_s > limit_s)
+            || (!grow_forward && cand_t - probe_win_s < limit_s)
+        {
+            break;
+        }
+        let (p0, p1) = if grow_forward {
+            (edge_s, cand_t)
+        } else {
+            (cand_t, edge_s)
+        };
+        // Never skip across active unmatched speech.
+        if interval_has_active_speech(master, sample_rate, p0, p1, speech_db) {
+            break;
+        }
+        let win_start = if grow_forward {
+            cand_t
+        } else {
+            cand_t - probe_win_s
+        };
+        if let Some(score) = eval_edge_match_score(
+            master,
+            donor,
+            sample_rate,
+            win_start,
+            probe_win_s,
+            offset_s,
+            donor_scale_ratio,
+            quiet_msq,
+        ) {
+            if score >= 0.45 {
+                return if grow_forward {
+                    cand_t + probe_win_s
+                } else {
+                    cand_t - probe_win_s
+                };
+            }
+        }
+        skip += step_s;
+    }
+    edge_s
 }
 
 /// Outward Region Growing (`50 ms` step, `0.85 s` combined waveform + `10 ms` envelope
