@@ -1149,7 +1149,19 @@ fn master_silence_search_bounds(
         .min(boundary)
         .max(OPENING_SILENCE_EPS_S);
     let seg_b_ceil = (seg_b_end - INTERIOR_SNAP_MIN_TIME_S).max(boundary);
-    let (guard_lo, guard_hi) = snap_search_bounds(map, boundary_idx, radius);
+    let (mut guard_lo, mut guard_hi) = snap_search_bounds(map, boundary_idx, radius);
+    if map.is_seam_locked(boundary_idx) && !map.dual_edge_seam_in_master_silence(boundary_idx) {
+        if let Some((t_cut, _)) = map.dual_edge_seam(boundary_idx) {
+            let t_cut_f = f64::from(t_cut);
+            guard_lo = guard_lo.max(t_cut_f - DUAL_EDGE_MICRO_SNAP_RADIUS_S);
+            guard_hi = guard_hi.min(t_cut_f + DUAL_EDGE_MICRO_SNAP_RADIUS_S);
+            if guard_lo > guard_hi {
+                let c = t_cut_f.clamp(OPENING_SILENCE_EPS_S, f64::from(map.master_duration_s));
+                guard_lo = c;
+                guard_hi = c;
+            }
+        }
+    }
 
     let (mut lo, mut hi) = if delta > 0.0 {
         let max_back = radius.min(delta + MASTER_SNAP_BACK_MARGIN_S);
@@ -1224,40 +1236,83 @@ fn resolve_master_snap_for_boundary(
     let tz = map.transition_zone(boundary_idx);
     let dual_edge = map.dual_edge_seam(boundary_idx);
     let dual_edge_in_silence = map.dual_edge_seam_in_master_silence(boundary_idx);
+    let seam_locked = map.is_seam_locked(boundary_idx);
 
-    // Speech Guard for Dual-Edge locked extended scenes (`delta < -1.0`):
+    // Speech Guard strictly conditioned on a confirmed Dual-Edge Seam Lock (`seam_locked`):
     // When a cut happens over continuous audio/music (no act-break silence covering
-    // `t_in`), never allow `--snap-radius-s` (e.g. 15 s) to drag the block across
-    // active speech into an unrelated distant silence. Only accept a Master silence
-    // that genuinely covers `t_in` (or lies within ±0.25 s of `[t_in, t_out]`).
+    // the seam), never allow `--snap-radius-s` (e.g. 15..30 s) to drag the block across
+    // active speech into an unrelated distant silence. When `seam_locked == false` (coarse
+    // grid boundary), allow `--snap-radius-s` to find the real act-break silence.
     let allow_dual_edge_snap = |snap: MasterSnap| -> bool {
+        if !seam_locked {
+            return true;
+        }
         let Some((t_in, t_out)) = dual_edge else {
             return true;
         };
-        if delta >= -1.0 {
+        if delta.abs() <= 0.15 {
             return true;
         }
         let t_in_f = f64::from(t_in);
         let t_out_f = f64::from(t_out);
-        let dual_center = t_in_f + 0.5 * abs_delta;
+        let dual_center = if delta < 0.0 {
+            t_in_f + 0.5 * abs_delta
+        } else {
+            t_in_f
+        };
         if (snap.snap_master_s - dual_center).abs() <= 0.25 {
             return true;
         }
         if !dual_edge_in_silence {
             return false;
         }
-        // Even on an act-break silence, require the snapped silence interval to cover `t_in`.
+        // Even on an act-break silence, require the snapped silence interval to cover the seam.
         master_silences.iter().any(|iv| {
             let s0 = f64::from(iv.start_s);
             let s1 = f64::from(iv.end_s);
-            snap.snap_master_s >= s0 - 0.05
-                && snap.snap_master_s <= s1 + 0.05
-                && s0 <= t_in_f + 0.25
-                && s1 >= t_out_f - 0.25
+            if delta < 0.0 {
+                snap.snap_master_s >= s0 - 0.05
+                    && snap.snap_master_s <= s1 + 0.05
+                    && s0 <= t_in_f + 0.25
+                    && s1 >= t_out_f - 0.25
+            } else {
+                snap.snap_master_s >= s0 - 0.05
+                    && snap.snap_master_s <= s1 + 0.05
+                    && s0 <= t_in_f + 0.15
+                    && s1 >= t_in_f - 0.15
+            }
         })
     };
 
-    let (search_lo, search_hi) = master_silence_search_bounds(map, boundary_idx, delta, radius);
+    let (mut search_lo, mut search_hi) =
+        master_silence_search_bounds(map, boundary_idx, delta, radius);
+    // When `seam_locked == false` on a wide correlation window (>= 15 s) with `delta <= 0`,
+    // relax the half-window center clamp to the outer anchor bounds so `--snap-radius-s`
+    // can locate a black-screen silence straddled by wide anchors.
+    let relax_wide_guard = !seam_locked
+        && delta <= 0.0
+        && map
+            .boundary_guards
+            .get(boundary_idx)
+            .is_some_and(|g| g.prev_anchor_window_s >= 15.0 || g.next_anchor_window_s >= 15.0);
+    if relax_wide_guard {
+        if let Some(g) = map.boundary_guards.get(boundary_idx) {
+            let seg_a_floor = (seg_a_start + INTERIOR_SNAP_MIN_TIME_S)
+                .min(boundary)
+                .max(OPENING_SILENCE_EPS_S);
+            let seg_b_ceil = (seg_b_end - INTERIOR_SNAP_MIN_TIME_S).max(boundary);
+            let wide_lo = (boundary - radius)
+                .max(seg_a_floor)
+                .max(f64::from(g.prev_anchor_start_s) + ANCHOR_GUARD_MARGIN_S)
+                .min(boundary);
+            let wide_hi = (boundary + radius)
+                .min(seg_b_ceil)
+                .min(f64::from(g.next_anchor_end_s()) - ANCHOR_GUARD_MARGIN_S)
+                .max(boundary);
+            search_lo = search_lo.min(wide_lo);
+            search_hi = search_hi.max(wide_hi);
+        }
+    }
     if let Some(snap) = best_master_silence(
         boundary,
         delta,
@@ -1275,7 +1330,9 @@ fn resolve_master_snap_for_boundary(
         return None;
     }
 
-    if abs_delta < RESCUE_MIN_JUMP_S || (dual_edge.is_some() && !dual_edge_in_silence) {
+    if abs_delta < RESCUE_MIN_JUMP_S
+        || (seam_locked && dual_edge.is_some() && !dual_edge_in_silence)
+    {
         return None;
     }
 
@@ -1306,8 +1363,17 @@ fn resolve_master_snap_for_boundary(
     };
     if delta <= 0.0 {
         if let Some(g) = map.boundary_guards.get(boundary_idx) {
-            let anchor_lo = (g.prev_anchor_center_s() as f64 + ANCHOR_GUARD_MARGIN_S).min(boundary);
-            let anchor_hi = (g.next_anchor_center_s() as f64 - ANCHOR_GUARD_MARGIN_S).max(boundary);
+            let (anchor_lo, anchor_hi) = if relax_wide_guard {
+                (
+                    (f64::from(g.prev_anchor_start_s) + ANCHOR_GUARD_MARGIN_S).min(boundary),
+                    (f64::from(g.next_anchor_end_s()) - ANCHOR_GUARD_MARGIN_S).max(boundary),
+                )
+            } else {
+                (
+                    (g.prev_anchor_center_s() as f64 + ANCHOR_GUARD_MARGIN_S).min(boundary),
+                    (g.next_anchor_center_s() as f64 - ANCHOR_GUARD_MARGIN_S).max(boundary),
+                )
+            };
             rescue_lo = rescue_lo.max(anchor_lo);
             rescue_hi = rescue_hi.min(anchor_hi);
         }
@@ -2190,7 +2256,7 @@ fn classify_strategies_for_dub<R: PcmFrameSource>(
             let m_start_b = segs[i + 1].master_start_s;
             let w_gap = (m_start_b - m_end_a).max(0.0);
             let snap = 0.5 * (m_end_a + m_start_b);
-            let gap_s = if w_gap < NON_LINEAR_MIN_EXTRA_GAP_S {
+            let gap_s = if w_gap < NON_LINEAR_INDEPENDENT_MIN_EXTRA_GAP_S {
                 0.0
             } else {
                 w_gap
@@ -2227,7 +2293,7 @@ fn classify_strategies_for_dub<R: PcmFrameSource>(
             continue;
         }
 
-        if cfg.fill_extended_scenes && delta < -1.0 {
+        if delta < -0.15 && map.is_seam_locked(i) {
             if let Some((t_in, t_out)) = map.dual_edge_seam(i) {
                 let strat = select_dual_edge_guarded_strategy(
                     map,
@@ -2332,7 +2398,19 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
     speech_sq: f64,
     track_id: u32,
 ) -> Result<SpliceStrategy> {
-    let (guard_lo, guard_hi) = snap_search_bounds(map, boundary_idx, radius);
+    let (mut guard_lo, mut guard_hi) = snap_search_bounds(map, boundary_idx, radius);
+    if map.is_seam_locked(boundary_idx) && !map.dual_edge_seam_in_master_silence(boundary_idx) {
+        if let Some((t_cut, _)) = map.dual_edge_seam(boundary_idx) {
+            let t_cut_f = f64::from(t_cut);
+            guard_lo = guard_lo.max(t_cut_f - DUAL_EDGE_MICRO_SNAP_RADIUS_S);
+            guard_hi = guard_hi.min(t_cut_f + DUAL_EDGE_MICRO_SNAP_RADIUS_S);
+            if guard_lo > guard_hi {
+                let c = t_cut_f.clamp(OPENING_SILENCE_EPS_S, f64::from(map.master_duration_s));
+                guard_lo = c;
+                guard_hi = c;
+            }
+        }
+    }
     let sr = dub_reader.sample_rate().max(1) as f64;
     let half_cf = xfade_s.max(POS_MIN_SEAM_WINDOW_S) * 0.5;
 
@@ -2885,7 +2963,19 @@ fn select_negative_delta_dub_cut<S: PcmFrameSource>(
     silence_lin: f64,
     speech_lin: f64,
 ) -> Result<Option<f64>> {
-    let (guard_lo, guard_hi) = snap_search_bounds(map, boundary_idx, radius);
+    let (mut guard_lo, mut guard_hi) = snap_search_bounds(map, boundary_idx, radius);
+    if map.is_seam_locked(boundary_idx) && !map.dual_edge_seam_in_master_silence(boundary_idx) {
+        if let Some((t_cut, _)) = map.dual_edge_seam(boundary_idx) {
+            let t_cut_f = f64::from(t_cut);
+            guard_lo = guard_lo.max(t_cut_f - DUAL_EDGE_MICRO_SNAP_RADIUS_S);
+            guard_hi = guard_hi.min(t_cut_f + DUAL_EDGE_MICRO_SNAP_RADIUS_S);
+            if guard_lo > guard_hi {
+                let c = t_cut_f.clamp(OPENING_SILENCE_EPS_S, f64::from(map.master_duration_s));
+                guard_lo = c;
+                guard_hi = c;
+            }
+        }
+    }
     let sr = dub_reader.sample_rate().max(1) as f64;
     let max_span = radius.min(DUB_NEG_RADIUS_S);
     let min_safe_t = OPENING_SILENCE_EPS_S + gap_s * 0.5;
@@ -4150,8 +4240,10 @@ impl MasterRecapZone {
 
 /// Minimum genuine unmapped Master gap (`W_gap = m_start_{k+1} - m_end_k`) in
 /// non-linear active-interval mode before routing to `extra` / silence instead of
-/// a direct `Dub -> Dub` re-seek cut (`0.20 s`).
+/// a direct `Dub -> Dub` re-seek cut (`0.20 s`), and stricter threshold (`0.80 s`)
+/// for discontinuous independent edges without Dual-Edge confirmation.
 const NON_LINEAR_MIN_EXTRA_GAP_S: f64 = 0.20;
+const NON_LINEAR_INDEPENDENT_MIN_EXTRA_GAP_S: f64 = 0.80;
 
 /// Detect whether `segments` represents a non-linear active-interval timeline
 /// (reordered scenes, delayed opening start, or substituted scenes where `W_gap`
@@ -8266,7 +8358,7 @@ impl<'a> MultiSegStreamState<'a> {
             let m_start_b = self.orig_segments[i + 1].master_start_s;
             let w_gap = (m_start_b - m_end_a).max(0.0);
             let snap = 0.5 * (m_end_a + m_start_b);
-            let gap_s = if w_gap < NON_LINEAR_MIN_EXTRA_GAP_S {
+            let gap_s = if w_gap < NON_LINEAR_INDEPENDENT_MIN_EXTRA_GAP_S {
                 0.0
             } else {
                 w_gap
@@ -8351,7 +8443,9 @@ impl<'a> MultiSegStreamState<'a> {
                     self.track_id,
                 )?
             }
-        } else if self.cfg.fill_extended_scenes && delta < -1.0 && self.map.dual_edge_seam(i).is_some()
+        } else if delta < -0.15
+            && self.map.is_seam_locked(i)
+            && self.map.dual_edge_seam(i).is_some()
         {
             let (t_in, t_out) = self.map.dual_edge_seam(i).unwrap();
             let dual_center = f64::from(t_in) + 0.5 * abs_delta;
@@ -20371,6 +20465,530 @@ mod tests {
         assert!(
             (extra_dur_s - 30.0).abs() < 1.5,
             "authorized extra duration must match W_gap ~30s (got {extra_dur_s:.2}s)"
+        );
+    }
+
+    /// Standard-mode Jericho `10:34` regression:
+    /// - `-4.0s` commercial cut across a `4.8s` black-screen Master silence (`44.0..48.8s`)
+    /// - Post-cut active soundtrack (`48.8..80.0s`) has phase-decorrelated waveform between
+    ///   Master (5.1->mono) and Donor (2.0), keeping waveform corr < 0.25 while 10ms envelope
+    ///   correlation remains high (> 0.85)
+    /// - Initial coarse boundary sits `> 10s` late (`58.0s`) right over the active soundtrack
+    /// - Even with `fill_extended_scenes = false`, Dual-Edge Seam Lock pins the black screen,
+    ///   and `apply_to_dubs` absorbs `-4.0s` inside `[44.0..48.8s]` with zero mute hole over
+    ///   the soundtrack near `54..62s`.
+    #[test]
+    fn standard_mode_jericho_dual_edge_pins_black_screen_without_music_mute() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 8_000u32;
+        let sr_f = f64::from(sr);
+        let t_in_true = 44.0_f64;
+        let master_sil_len = 4.8_f64;
+        let t_out_true = t_in_true + master_sil_len; // 48.8 s
+        let donor_pause_len = 0.8_f64; // delta_s = -4.0 s
+        let post_len = 32.0_f64;
+        let master_dur_s = t_out_true + post_len;
+
+        let pre_audio = synth_speech_like((t_in_true * sr_f) as usize, sr, 9101, 0.25);
+
+        // Phase-shifted 5.1->mono vs 2.0 soundtrack sharing the same rich 10ms temporal envelope.
+        let n_post = (post_len * sr_f) as usize;
+        let mut rng_a = 0x1122_3344_5566_7788_u64;
+        let mut rng_b = 0x99AA_BBCC_DDEE_FF00_u64;
+        let next_u = |state: &mut u64| -> f32 {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((*state >> 32) as i32) as f32 / (i32::MAX as f32)
+        };
+        let mut post_master = Vec::with_capacity(n_post);
+        let mut post_donor = Vec::with_capacity(n_post);
+        for i in 0..n_post {
+            let t = i as f32 / sr as f32;
+            let env = (0.18
+                + 0.42 * (0.5 + 0.5 * (std::f32::consts::TAU * 2.3 * t).sin())
+                + 0.40 * (0.5 + 0.5 * (std::f32::consts::TAU * 4.7 * t + 0.9).cos()))
+                * if ((t * 2.8) as usize) % 3 == 0 { 1.0 } else { 0.45 };
+            let shared_low = 0.14 * (std::f32::consts::TAU * 110.0 * t).sin();
+            let na = next_u(&mut rng_a);
+            let nb = next_u(&mut rng_b);
+            post_master.push(0.24 * env * (shared_low + 0.86 * na));
+            post_donor.push(0.24 * env * (shared_low + 0.86 * nb));
+        }
+
+        let mut master = Vec::with_capacity((master_dur_s * sr_f) as usize);
+        master.extend_from_slice(&pre_audio);
+        master.extend(std::iter::repeat_n(0.0_f32, (master_sil_len * sr_f) as usize));
+        master.extend_from_slice(&post_master);
+
+        let mut donor = Vec::with_capacity(((t_in_true + donor_pause_len + post_len) * sr_f) as usize);
+        donor.extend_from_slice(&pre_audio);
+        donor.extend(std::iter::repeat_n(0.0_f32, (donor_pause_len * sr_f) as usize));
+        donor.extend_from_slice(&post_donor);
+
+        let mut dub_stereo = Vec::with_capacity(donor.len() * 2);
+        for &s in &donor {
+            dub_stereo.push(s);
+            dub_stereo.push(s);
+        }
+        let dub_path = dir.path().join("jericho_dub.wav");
+        wav::write_interleaved_f32(&dub_path, &dub_stereo, &float_spec(2, sr)).unwrap();
+
+        let master_silences = vec![SilenceInterval {
+            start_s: t_in_true as f32,
+            end_s: t_out_true as f32,
+        }];
+
+        use crate::correlation::BoundaryAnchorGuard;
+        // Coarse boundary deliberately shifted > 10 s late (58.0 s, inside soundtrack!).
+        let coarse_cut = 58.0_f32;
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: coarse_cut,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: coarse_cut,
+                    master_end_s: master_dur_s as f32,
+                    donor_offset_s: -4.0,
+                },
+            ],
+            master_duration_s: master_dur_s as f32,
+            anchor_count: 8,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: master_dur_s as f32,
+            boundary_guards: vec![BoundaryAnchorGuard {
+                prev_anchor_start_s: 33.0,
+                prev_anchor_window_s: 25.0,
+                next_anchor_start_s: 58.0,
+                next_anchor_window_s: 25.0,
+            }],
+            donor_intro_end_master_s: None,
+            diagnostics: crate::correlation::AnchorDiagnostics::default(),
+        };
+
+        map.refine_transitions_with_options(
+            &master,
+            &donor,
+            sr,
+            12.5,
+            1.0,
+            -45.0,
+            -28.0,
+            &master_silences,
+            false, // standard mode!
+        );
+
+        assert!(
+            map.is_seam_locked(0),
+            "standard mode must confirm Dual-Edge Seam Lock via waveform+envelope"
+        );
+        assert!(
+            map.dual_edge_seam_in_master_silence(0),
+            "Dual-Edge seam must land inside Master black-screen silence [44.0..48.8s]"
+        );
+        let (de_in, de_out) = map.dual_edge_seam(0).expect("seam coordinates present");
+        assert!(
+            de_in >= 43.8 && de_out <= 49.0,
+            "pinned seam [{de_in:.3}..{de_out:.3}] must stay inside [43.8..49.0s]"
+        );
+
+        let dubs = vec![ExtractedDub {
+            donor_index: 1,
+            wav: dub_path,
+        }];
+        let mut cfg = test_splice_cfg();
+        cfg.fill_extended_scenes = false;
+        cfg.snap_radius_s = 15.0;
+        cfg.silence_db = -45.0;
+        cfg.speech_db = -28.0;
+        cfg.smooth_gaps = true;
+
+        let synced = apply_to_dubs(&dubs, &map, &master_silences, dir.path(), &cfg, &NullReporter)
+            .expect("apply_to_dubs ok");
+        let rendered = wav::read_interleaved_f32(&synced[0].wav).unwrap();
+        let pcm = &rendered.samples;
+
+        let window_rms_db = |t0: f64, t1: f64| -> f64 {
+            let f0 = ((t0 * sr_f) as usize).min(rendered.frames());
+            let f1 = ((t1 * sr_f) as usize).min(rendered.frames());
+            let mut sum = 0.0_f64;
+            let mut n = 0usize;
+            for f in f0..f1 {
+                let s = f64::from(pcm[f * 2]);
+                sum += s * s;
+                n += 1;
+            }
+            let rms = (sum / n.max(1) as f64).sqrt().max(1e-9);
+            20.0 * rms.log10()
+        };
+
+        let black_screen_db = window_rms_db(44.8, 47.8);
+        assert!(
+            black_screen_db < -45.0,
+            "-4.0s gap must sit inside black screen [44.8..47.8s], got {black_screen_db:.1} dBFS"
+        );
+        for t in (54..62).step_by(1) {
+            let seg_db = window_rms_db(t as f64, t as f64 + 0.5);
+            assert!(
+                seg_db > -30.0,
+                "active soundtrack at {t}.0..{t}.5s must NOT be muted (got {seg_db:.1} dBFS)"
+            );
+        }
+    }
+
+    /// Positive-delta Dual-Edge Seam Lock (`delta_s > +0.15s`) + Speech Guard unlock when
+    /// `seam_locked == false`.
+    #[test]
+    fn positive_delta_dual_edge_seam_lock_and_unlocked_speech_guard_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 8_000u32;
+        let sr_f = f64::from(sr);
+        let t_cut_true = 35.0_f64;
+        let donor_extra_s = 5.0_f64;
+
+        let part_a = synth_speech_like((t_cut_true * sr_f) as usize, sr, 9201, 0.25);
+        let donor_extra = synth_speech_like((donor_extra_s * sr_f) as usize, sr, 9203, 0.22);
+        // Active speech right after cut [35.0..43.0], followed by a distant false silence [43.0..49.0].
+        let mut part_b = synth_speech_like((45.0 * sr_f) as usize, sr, 9202, 0.25);
+        let sil_f0 = (8.0 * sr_f) as usize;
+        let sil_f1 = (14.0 * sr_f) as usize;
+        part_b[sil_f0..sil_f1].fill(0.0);
+
+        let mut master = Vec::new();
+        master.extend_from_slice(&part_a);
+        master.extend_from_slice(&part_b);
+
+        let mut donor = Vec::new();
+        donor.extend_from_slice(&part_a);
+        donor.extend_from_slice(&donor_extra);
+        donor.extend_from_slice(&part_b);
+
+        let mut dub_stereo = Vec::with_capacity(donor.len() * 2);
+        for &s in &donor {
+            dub_stereo.push(s);
+            dub_stereo.push(s);
+        }
+        let dub_path = dir.path().join("pos_dual_edge.wav");
+        wav::write_interleaved_f32(&dub_path, &dub_stereo, &float_spec(2, sr)).unwrap();
+
+        let master_silences = vec![SilenceInterval {
+            start_s: 43.0,
+            end_s: 49.0,
+        }];
+
+        use crate::correlation::BoundaryAnchorGuard;
+        let coarse_cut = 46.5_f32;
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: coarse_cut,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: coarse_cut,
+                    master_end_s: 80.0,
+                    donor_offset_s: donor_extra_s as f32,
+                },
+            ],
+            master_duration_s: 80.0,
+            anchor_count: 8,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 80.0,
+            boundary_guards: vec![BoundaryAnchorGuard {
+                prev_anchor_start_s: 21.5,
+                prev_anchor_window_s: 25.0,
+                next_anchor_start_s: 46.5,
+                next_anchor_window_s: 25.0,
+            }],
+            donor_intro_end_master_s: None,
+            diagnostics: crate::correlation::AnchorDiagnostics::default(),
+        };
+
+        map.refine_transitions_with_options(
+            &master,
+            &donor,
+            sr,
+            12.5,
+            1.0,
+            -45.0,
+            -28.0,
+            &master_silences,
+            false,
+        );
+
+        assert!(
+            map.is_seam_locked(0),
+            "positive-delta Dual-Edge Seam Lock must confirm in standard mode"
+        );
+        let (de_cut, _) = map.dual_edge_seam(0).expect("positive-delta seam present");
+        assert!(
+            (f64::from(de_cut) - t_cut_true).abs() < 0.050,
+            "positive-delta seam must lock within 50ms of {t_cut_true:.3}, got {de_cut:.3}"
+        );
+
+        let mut cfg = test_splice_cfg();
+        cfg.fill_extended_scenes = false;
+        cfg.snap_radius_s = 15.0;
+        cfg.silence_db = -45.0;
+        cfg.speech_db = -28.0;
+
+        let segs = build_segments(&map);
+        let master_decisions = master_snap_per_boundary(&map, &master_silences, 15.0);
+        let mut dub_reader = WavStreamReader::open(&dub_path).unwrap();
+        let strategies = classify_strategies_for_dub(
+            &map,
+            &segs,
+            &master_decisions,
+            &master_silences,
+            &[],
+            &mut dub_reader,
+            None,
+            &cfg,
+            1,
+        )
+        .expect("classify strategies ok");
+
+        let chosen_cut = match strategies[0] {
+            SpliceStrategy::InMasterSilence { snap_master_s, .. }
+            | SpliceStrategy::InDubSilence { snap_master_s, .. } => snap_master_s,
+            SpliceStrategy::AtBoundary { .. } => segs[0].master_end_s,
+        };
+        assert!(
+            (chosen_cut - f64::from(de_cut)).abs() <= 0.255,
+            "positive-delta Speech Guard must stay within +-250ms of locked seam {de_cut:.3}, got {chosen_cut:.3}"
+        );
+
+        // Part 2: When seam_locked == false (coarse boundary only, wide 25s anchors),
+        // Speech Guard unlocks and lets snap_radius_s = 15.0 reach the real act-break silence.
+        let unlocked_map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 58.0,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 58.0,
+                    master_end_s: 80.0,
+                    donor_offset_s: -4.0,
+                },
+            ],
+            master_duration_s: 80.0,
+            anchor_count: 8,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 80.0,
+            boundary_guards: vec![BoundaryAnchorGuard {
+                prev_anchor_start_s: 33.0,
+                prev_anchor_window_s: 25.0,
+                next_anchor_start_s: 58.0,
+                next_anchor_window_s: 25.0,
+            }],
+            donor_intro_end_master_s: None,
+            diagnostics: crate::correlation::AnchorDiagnostics::default(),
+        };
+        assert!(!unlocked_map.is_seam_locked(0));
+        let unlocked_snaps = master_snap_per_boundary(
+            &unlocked_map,
+            &[SilenceInterval {
+                start_s: 44.0,
+                end_s: 48.8,
+            }],
+            15.0,
+        );
+        let snap = unlocked_snaps[0]
+            .as_ref()
+            .expect("unlocked coarse boundary with wide 25s anchors must reach [44.0..48.8s] silence");
+        assert!(
+            snap.snap_master_s >= 44.0 && snap.snap_master_s <= 48.8,
+            "unlocked snap must fall inside [44.0..48.8s], got {:.3}",
+            snap.snap_master_s
+        );
+    }
+
+    /// Reordered scene anti-ping-pong test (`23:38..25:27` pattern):
+    /// - Reordered scene (`offset ~ -120s`) separated from episode main timeline
+    /// - Internal `1.2s` quiet pause + `0.40s` micro-shift bridged by Same-Offset Bridge Healing
+    /// - Short `4.5s` dubbed sub-shot at adjacent offset `-112s` rescued by `±25s` local search
+    /// - Truncated outer edges grown outward toward true scene endpoints
+    #[test]
+    fn reordered_scene_local_rescue_outward_grow_and_anti_ping_pong_bridge() {
+        let sr = 4_000u32;
+        let s = sr as usize;
+
+        // Donor layout (120s):
+        //   0..42    : Scene part 1 (matches Master 120..162, offset = -120.0s)
+        //   42..42.8 : Quiet room-tone pause (0.8s, Master has 1.2s -> micro-shift -0.40s)
+        //   42.8..75 : Scene part 2 (matches Master 163.2..195.0, offset = -120.4s)
+        //   75..83   : Donor-only 8s beat
+        //   83..89.5 : Short 6.5s dubbed sub-shot (below 7.5s global block filter, matches Master 195.5..202.0, offset = -112.5s)
+        //   89.5..93 : Donor-only 3.5s
+        //   93..120  : Scene part 3 (matches Master 202.0..229.0, offset = -109.0s)
+        let part1 = synth_speech_like(42 * s, sr, 9301, 0.24);
+        let pause_d = vec![0.0_f32; (0.8 * sr as f64) as usize];
+        let part2 = synth_speech_like((32.2 * sr as f64) as usize, sr, 9302, 0.24);
+        let donor_skip1 = synth_speech_like(8 * s, sr, 9303, 0.22);
+        let subshot_6_5s = synth_speech_like((6.5 * sr as f64) as usize, sr, 9304, 0.25);
+        let donor_skip2 = vec![0.0_f32; (3.5 * sr as f64) as usize];
+        let part3 = synth_speech_like(27 * s, sr, 9305, 0.24);
+
+        let mut donor = Vec::new();
+        donor.extend_from_slice(&part1);
+        donor.extend_from_slice(&pause_d);
+        donor.extend_from_slice(&part2);
+        donor.extend_from_slice(&donor_skip1);
+        donor.extend_from_slice(&subshot_6_5s);
+        donor.extend_from_slice(&donor_skip2);
+        donor.extend_from_slice(&part3);
+
+        let master_intro = synth_speech_like(120 * s, sr, 9401, 0.22);
+        let master_outro = synth_speech_like(33 * s, sr, 9402, 0.22);
+
+        let mut master = Vec::new();
+        master.extend_from_slice(&master_intro);
+        master.extend_from_slice(&part1); // 120.0..162.0
+        master.extend(std::iter::repeat_n(0.0_f32, (1.2 * sr as f64) as usize)); // 162.0..163.2
+        master.extend_from_slice(&part2[..(31.8 * sr as f64) as usize]); // 163.2..195.0 (-120.4s)
+        master.extend(std::iter::repeat_n(0.0_f32, (0.5 * sr as f64) as usize)); // 195.0..195.5
+        master.extend_from_slice(&subshot_6_5s); // 195.5..202.0 (Donor 83.0..89.5 -> -112.5s)
+        master.extend_from_slice(&part3); // 202.0..229.0 (Donor 93.0..120.0 -> -109.0s)
+        master.extend_from_slice(&master_outro);
+
+        let (raw, silent) = crate::correlation::correlate_sliding_with_options(
+            &master,
+            &donor,
+            sr,
+            25.0,
+            12.5,
+            60.0,
+            true,
+            &|_| {},
+        );
+        let outcome = crate::correlation::build_hybrid_non_linear_map(
+            &master,
+            &donor,
+            &raw,
+            &silent,
+            crate::correlation::GlobalMapConfig {
+                sample_rate: sr,
+                frame_rate: 25.0,
+                correlation_window_s: 25.0,
+                max_drift_s: 60.0,
+                max_segment_jump_s: 15.0,
+                min_confidence: 6.0,
+                silence_db: -40.0,
+                speech_db: -30.0,
+                donor_scale_ratio: 1.0,
+                allow_extended_scenes: true,
+            },
+        )
+        .expect("non-linear global mapper recovers reordered scene");
+
+        let mut map = outcome.map;
+        let _ = map.refine_transitions_with_options(
+            &master,
+            &donor,
+            sr,
+            5.0,
+            1.0,
+            -40.0,
+            -30.0,
+            &[],
+            true,
+        );
+
+        let rescued_subshot = map.segments.iter().any(|seg| {
+            seg.master_start_s < 199.0
+                && seg.master_end_s > 196.5
+                && (seg.donor_offset_s - (-112.5)).abs() < 0.8
+        });
+        assert!(
+            rescued_subshot,
+            "local ±25s gap rescue must recover the 4.5s sub-shot around -112.5s; segments={:?}",
+            map.segments
+        );
+
+        let first_seg = map.segments.first().unwrap();
+        let last_seg = map.segments.last().unwrap();
+        assert!(
+            first_seg.master_start_s <= 121.0 && last_seg.master_end_s >= 226.0,
+            "outward edge growing must recover scene edges near [120..227s], got [{:.2}..{:.2}]",
+            first_seg.master_start_s,
+            last_seg.master_end_s
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let dummy_master = dir.path().join("m_reordered.wav");
+        write_f32_mono_wav(&dummy_master, sr, &master[..s]);
+        let mut cfg = test_splice_cfg();
+        cfg.fill_extended_scenes = true;
+        cfg.allow_reordered_scenes = true;
+        cfg.master_recap_source = Some(MasterRecapSource {
+            master_file: dummy_master,
+            master_anchor_track: 0,
+            master_channels: Some(1),
+        });
+        let adj_segs: Vec<AdjSegment> = map
+            .segments
+            .iter()
+            .map(|seg| AdjSegment {
+                master_start_s: f64::from(seg.master_start_s),
+                master_end_s: f64::from(seg.master_end_s),
+                donor_offset_s: f64::from(seg.donor_offset_s),
+            })
+            .collect();
+        let sr_f = f64::from(sr);
+        let seg_frames: Vec<SegFrames> = adj_segs
+            .iter()
+            .map(|seg| {
+                let m_start = (seg.master_start_s * sr_f).round() as i64;
+                let m_end = (seg.master_end_s * sr_f).round() as i64;
+                let donor_start = ((seg.master_start_s + seg.donor_offset_s) * sr_f).round() as i64;
+                SegFrames {
+                    m_start,
+                    m_end,
+                    donor_start,
+                    seg_len: (m_end - m_start).max(0) as usize,
+                    fade_in_frames: 40,
+                    fade_out_frames: 40,
+                    fade_in_hann: false,
+                    fade_out_hann: false,
+                }
+            })
+            .collect();
+        let zones = detect_authorized_master_fill_zones_with_mode(
+            &adj_segs,
+            &seg_frames,
+            master.len(),
+            seg_frames[0].m_start,
+            seg_frames.last().unwrap().m_end,
+            None,
+            sr_f,
+            &cfg,
+            true,
+        );
+        let bogus_extra: Vec<_> = zones
+            .iter()
+            .filter(|z| {
+                z.interval_kind() == "extra"
+                    && z.gap_start_frame >= (121.0 * sr_f) as i64
+                    && z.gap_end_frame <= (226.0 * sr_f) as i64
+                    && (z.gap_end_frame - z.gap_start_frame) as f64 / sr_f >= 1.0
+            })
+            .collect();
+        assert!(
+            bogus_extra.is_empty(),
+            "anti-ping-pong bridge + rescue must avoid spurious >= 1s interior extra holes, got {:?}",
+            bogus_extra
         );
     }
 }

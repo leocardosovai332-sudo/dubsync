@@ -60,10 +60,23 @@ const SUBWIN_DUR_S: f32 = 4.0;
 const SUBWIN_HOP_S: f32 = 2.0;
 /// Maximum offset spread among agreeing sub-windows / clustered windows (`0.20 s`).
 const SUBWIN_AGREE_TOL_S: f32 = 0.20;
-/// Maximum offset difference for Same-Offset Bridge Healing (`0.35 s`).
-const BRIDGE_MAX_OFFSET_DIFF_S: f32 = 0.35;
-/// Maximum gap duration for Same-Offset Bridge Healing (`45.0 s`).
-const BRIDGE_MAX_GAP_S: f32 = 45.0;
+/// Maximum offset difference for Same-Offset Bridge Healing (`0.50 s`).
+const BRIDGE_MAX_OFFSET_DIFF_S: f32 = 0.50;
+/// Maximum offset difference to collapse two bridged segments into one (`0.18 s`).
+/// Differences in `(0.18 s, 0.50 s]` close the Master gap in Portuguese with a direct
+/// cut while preserving each segment's exact offset (avoiding lip-sync drift).
+const BRIDGE_MERGE_OFFSET_DIFF_S: f32 = 0.18;
+/// Maximum gap duration for Same-Offset Bridge Healing (`90.0 s`).
+const BRIDGE_MAX_GAP_S: f32 = 90.0;
+/// Short same-offset gaps (`< 2.5 s`) are unconditionally bridged in Portuguese.
+const BRIDGE_UNCONDITIONAL_GAP_S: f32 = 2.5;
+/// Minimum sustained divergent active speech duration (`2.5 s`) required to reject a bridge.
+const BRIDGE_DIVERGENT_MIN_S: f32 = 2.5;
+/// Local neighborhood gap rescue parameters (`±25 s` around adjacent segment offsets).
+const LOCAL_RESCUE_RADIUS_S: f32 = 25.0;
+const LOCAL_RESCUE_WIN_S: f32 = 2.0;
+const LOCAL_RESCUE_MIN_GAP_S: f32 = 2.0;
+const LOCAL_RESCUE_TARGET_SR: u32 = 4_000;
 /// Minimum matched block duration (`8.0 s`) after clustering.
 const MIN_BLOCK_DUR_S: f32 = 7.5;
 /// Threshold for Hybrid Fast-Path vs Full Global Scan (`90%` non-silent match rate).
@@ -264,8 +277,10 @@ pub fn build_hybrid_non_linear_map(
                 });
             }
 
+            let (rescued_gap_segs, local_rescued) =
+                rescue_local_neighborhood_gaps(&spliced_segments, master, donor, cfg);
             let (healed_segments, bridges_healed) = heal_same_offset_bridges(
-                &spliced_segments,
+                &rescued_gap_segs,
                 master,
                 donor,
                 cfg.sample_rate,
@@ -288,7 +303,7 @@ pub fn build_hybrid_non_linear_map(
             return Ok(GlobalMapOutcome {
                 map,
                 used_full_global_scan: false,
-                orphan_blocks_rescued: orphan_rescued,
+                orphan_blocks_rescued: orphan_rescued + local_rescued,
                 bridges_healed,
                 sliding_match_rate: linear_effective_rate,
             });
@@ -334,8 +349,11 @@ pub fn build_hybrid_non_linear_map(
         })
         .collect();
 
+    let (gap_rescued_segments, local_rescued) =
+        rescue_local_neighborhood_gaps(&raw_segments, master, donor, cfg);
+
     let (healed_segments, bridges_healed) = heal_same_offset_bridges(
-        &raw_segments,
+        &gap_rescued_segments,
         master,
         donor,
         cfg.sample_rate,
@@ -408,6 +426,7 @@ pub fn build_hybrid_non_linear_map(
     tracing::info!(
         segments = map.segments.len(),
         reordered = map.diagnostics.reordered_scenes.len(),
+        local_rescued,
         bridges_healed,
         valid_start_s = format!("{:.1}", valid_start),
         valid_end_s = format!("{:.1}", valid_end),
@@ -417,7 +436,7 @@ pub fn build_hybrid_non_linear_map(
     Ok(GlobalMapOutcome {
         map,
         used_full_global_scan: true,
-        orphan_blocks_rescued: clusters.len(),
+        orphan_blocks_rescued: clusters.len() + local_rescued,
         bridges_healed,
         sliding_match_rate: linear_effective_rate,
     })
@@ -1410,10 +1429,356 @@ fn resolve_overlapping_clusters(mut clusters: Vec<CandidateCluster>) -> Vec<Cand
     out
 }
 
+/// **Local Neighborhood Gap Rescue (`±25 s`)**:
+/// After global Stage A/B finds the main segments, inspect every unmatched
+/// interior gap `[seg[k].master_end_s, seg[k+1].master_start_s]` (`>= 2.2 s`)
+/// using short `2.5 s` windows (`0.50..0.75 s` hop) focused exclusively on
+/// `[offset_k ± 25 s]` and `[offset_{k+1} ± 25 s]`. Rescues short sub-shots
+/// after micro-cuts (`-1160s -> -1152s -> -1147s`) without requiring full-episode
+/// peak-to-second uniqueness or `>= 3` 4 s sub-windows.
+pub fn rescue_local_neighborhood_gaps(
+    segments: &[Segment],
+    master: &[f32],
+    donor: &[f32],
+    cfg: GlobalMapConfig,
+) -> (Vec<Segment>, usize) {
+    if segments.len() < 2 || cfg.sample_rate == 0 || master.is_empty() || donor.len() < 2 {
+        return (segments.to_vec(), 0);
+    }
+
+    let sr = f64::from(cfg.sample_rate);
+    let sr_f32 = cfg.sample_rate as f32;
+    let master_dur_s = master.len() as f32 / sr_f32;
+    let donor_logical_dur_s =
+        ((donor.len() as f64 / sr) * cfg.donor_scale_ratio.max(0.5)) as f32;
+
+    let decim = (cfg.sample_rate / LOCAL_RESCUE_TARGET_SR).max(1) as usize;
+    let dec_sr = (cfg.sample_rate / decim as u32).max(1);
+    let dec_sr_f = dec_sr as f32;
+    let win_samps_full = (f64::from(LOCAL_RESCUE_WIN_S) * sr).round() as usize;
+    let win_samps_dec = win_samps_full / decim;
+    if win_samps_dec < 64 || win_samps_full > master.len() {
+        return (segments.to_vec(), 0);
+    }
+
+    let max_band_span_s = 2.0 * LOCAL_RESCUE_RADIUS_S + LOCAL_RESCUE_WIN_S + 2.0;
+    let max_band_dec = ((max_band_span_s * dec_sr_f).ceil() as usize).max(win_samps_dec + 64);
+    let dec_engine = PhatEngine::new(win_samps_dec, max_band_dec, dec_sr);
+    let mut dec_time = vec![0.0_f32; dec_engine.fft_len()];
+    let mut dec_m_spec = vec![Complex::new(0.0, 0.0); dec_engine.spectrum_len()];
+    let mut dec_d_spec = vec![Complex::new(0.0, 0.0); dec_engine.spectrum_len()];
+    let mut dec_scratch = vec![Complex::new(0.0, 0.0); dec_engine.scratch_len()];
+    let mut m_dec_buf = Vec::with_capacity(win_samps_dec);
+    let mut d_dec_buf = Vec::with_capacity(max_band_dec);
+
+    let full_donor_samps =
+        win_samps_full + 2 * (0.35 * sr).ceil() as usize + 64;
+    let full_engine = PhatEngine::new(win_samps_full, full_donor_samps, cfg.sample_rate);
+    let mut full_ws = full_engine.make_workspace();
+    let mut full_donor_buf = Vec::new();
+
+    #[derive(Clone, Copy)]
+    struct LocalHit {
+        start_s: f32,
+        end_s: f32,
+        offset_s: f32,
+        conf: f32,
+        psr: f32,
+        env_corr: f32,
+    }
+
+    let is_scaled = (cfg.donor_scale_ratio - 1.0).abs() >= 1e-5;
+    let inv_ratio = 1.0 / cfg.donor_scale_ratio.max(0.5);
+
+    let mut out: Vec<Segment> = Vec::with_capacity(segments.len() + 8);
+    let mut rescued_total = 0usize;
+
+    for idx in 0..segments.len() - 1 {
+        out.push(segments[idx]);
+        let gap_start = segments[idx].master_end_s;
+        let gap_end = segments[idx + 1].master_start_s;
+        let gap_dur = gap_end - gap_start;
+        if gap_dur < LOCAL_RESCUE_MIN_GAP_S {
+            continue;
+        }
+        if gap_dur > 45.0
+            && (segments[idx].donor_offset_s - segments[idx + 1].donor_offset_s).abs() > 25.0
+        {
+            continue;
+        }
+
+        let off_a = segments[idx].donor_offset_s;
+        let off_b = segments[idx + 1].donor_offset_s;
+        let bands: Vec<(f32, f32)> = if (off_a - off_b).abs() <= 15.0 {
+            let lo = off_a.min(off_b) - LOCAL_RESCUE_RADIUS_S;
+            let hi = off_a.max(off_b) + LOCAL_RESCUE_RADIUS_S;
+            vec![(lo, hi)]
+        } else {
+            vec![
+                (off_a - LOCAL_RESCUE_RADIUS_S, off_a + LOCAL_RESCUE_RADIUS_S),
+                (off_b - LOCAL_RESCUE_RADIUS_S, off_b + LOCAL_RESCUE_RADIUS_S),
+            ]
+        };
+
+        let scan_lo = (gap_start - 0.50).max(segments[idx].master_start_s).max(0.0);
+        let scan_hi = (gap_end + 0.50)
+            .min(segments[idx + 1].master_end_s)
+            .min(master_dur_s);
+        if scan_hi - scan_lo < LOCAL_RESCUE_WIN_S {
+            continue;
+        }
+
+        let hop_s = if gap_dur <= 30.0 { 0.50_f32 } else { 0.75_f32 };
+        let mut q_times: Vec<f32> = Vec::new();
+        let mut qt = scan_lo;
+        while qt + LOCAL_RESCUE_WIN_S <= scan_hi + 0.05 {
+            q_times.push(qt.min(scan_hi - LOCAL_RESCUE_WIN_S));
+            qt += hop_s;
+        }
+        let last_qt = (scan_hi - LOCAL_RESCUE_WIN_S).max(scan_lo);
+        if q_times
+            .last()
+            .is_none_or(|&prev| last_qt - prev >= hop_s * 0.45)
+        {
+            q_times.push(last_qt);
+        }
+
+        let mut hits: Vec<LocalHit> = Vec::new();
+        for &t in &q_times {
+            let m0 = (f64::from(t) * sr).round() as usize;
+            if m0 + win_samps_full > master.len() {
+                continue;
+            }
+            let m_slice = &master[m0..m0 + win_samps_full];
+            if rms_dbfs(m_slice) < QUERY_SILENCE_FLOOR_DB {
+                continue;
+            }
+
+            m_dec_buf.clear();
+            for chunk in m_slice.chunks_exact(decim) {
+                let sum: f32 = chunk.iter().copied().sum();
+                m_dec_buf.push(sum / decim as f32);
+            }
+            if m_dec_buf.len() < win_samps_dec {
+                continue;
+            }
+            m_dec_buf.truncate(win_samps_dec);
+            dec_engine.prepare_master_spectrum(
+                &m_dec_buf,
+                &mut dec_time,
+                &mut dec_m_spec,
+                &mut dec_scratch,
+            );
+
+            let mut best_hit: Option<LocalHit> = None;
+            for &(off_lo, off_hi) in &bands {
+                let d_lo_s = (t + off_lo).max(0.0);
+                let d_hi_s = (t + LOCAL_RESCUE_WIN_S + off_hi).min(donor_logical_dur_s);
+                if d_hi_s - d_lo_s < LOCAL_RESCUE_WIN_S + 0.05 {
+                    continue;
+                }
+
+                d_dec_buf.clear();
+                if is_scaled {
+                    let dec_step_s = 1.0 / f64::from(dec_sr);
+                    let n_dec = ((f64::from(d_hi_s - d_lo_s)) * f64::from(dec_sr)).floor() as usize;
+                    let max_n = n_dec.min(max_band_dec);
+                    for i in 0..max_n {
+                        let d_phys = (f64::from(d_lo_s) + i as f64 * dec_step_s) * inv_ratio * sr;
+                        if d_phys < 0.0 || (d_phys as usize) + 1 >= donor.len() {
+                            break;
+                        }
+                        let di = d_phys as usize;
+                        let frac = d_phys - di as f64;
+                        d_dec_buf.push(
+                            (f64::from(donor[di]) * (1.0 - frac) + f64::from(donor[di + 1]) * frac)
+                                as f32,
+                        );
+                    }
+                } else {
+                    let d0 = (f64::from(d_lo_s) * sr).round() as usize;
+                    let d1 = ((f64::from(d_hi_s) * sr).round() as usize).min(donor.len());
+                    if d1 <= d0 + win_samps_full {
+                        continue;
+                    }
+                    let capped_end = (d0 + max_band_dec * decim).min(d1);
+                    for chunk in donor[d0..capped_end].chunks_exact(decim) {
+                        let sum: f32 = chunk.iter().copied().sum();
+                        d_dec_buf.push(sum / decim as f32);
+                    }
+                }
+                if d_dec_buf.len() < win_samps_dec {
+                    continue;
+                }
+                if d_dec_buf.len() > max_band_dec {
+                    d_dec_buf.truncate(max_band_dec);
+                }
+
+                let dec_res = dec_engine.locate_with_master_spectrum(
+                    win_samps_dec,
+                    &dec_m_spec,
+                    &d_dec_buf,
+                    &mut dec_time,
+                    &mut dec_d_spec,
+                    &mut dec_scratch,
+                );
+                if !dec_res.confidence.is_finite() || dec_res.confidence < 4.5 {
+                    continue;
+                }
+                let cand_off = d_lo_s + (dec_res.donor_offset_exact / dec_sr_f) - t;
+                let Some((off, conf, psr)) = local_phat_at_offset(
+                    master,
+                    donor,
+                    cfg.sample_rate,
+                    cfg.donor_scale_ratio,
+                    t,
+                    LOCAL_RESCUE_WIN_S,
+                    cand_off,
+                    0.35,
+                    &full_engine,
+                    &mut full_ws,
+                    &mut full_donor_buf,
+                ) else {
+                    continue;
+                };
+                let env_corr = window_10ms_env_corr(
+                    master,
+                    donor,
+                    cfg.sample_rate,
+                    cfg.donor_scale_ratio,
+                    t,
+                    LOCAL_RESCUE_WIN_S,
+                    off,
+                );
+                let ok = (conf >= 12.0 && psr >= 1.50 && env_corr >= 0.25)
+                    || (conf >= 8.5 && psr >= 1.35 && env_corr >= 0.45)
+                    || (conf >= 20.0 && psr >= 1.80 && env_corr >= 0.12);
+                if !ok {
+                    continue;
+                }
+                if best_hit.is_none_or(|b| conf > b.conf) {
+                    best_hit = Some(LocalHit {
+                        start_s: t,
+                        end_s: t + LOCAL_RESCUE_WIN_S,
+                        offset_s: off,
+                        conf,
+                        psr,
+                        env_corr,
+                    });
+                }
+            }
+
+            if let Some(h) = best_hit {
+                hits.push(h);
+            }
+        }
+
+        if hits.is_empty() {
+            continue;
+        }
+
+        // Cluster hits that agree within <= 0.20 s and lie close in time.
+        let mut clusters: Vec<Vec<LocalHit>> = Vec::new();
+        for h in hits {
+            let mut attached = false;
+            for cl in clusters.iter_mut().rev() {
+                let last = cl.last().unwrap();
+                if h.start_s - last.end_s > 2.0 {
+                    break;
+                }
+                let mut offs: Vec<f32> = cl.iter().map(|x| x.offset_s).collect();
+                let med = median_f32(&mut offs);
+                if (h.offset_s - med).abs() <= SUBWIN_AGREE_TOL_S {
+                    cl.push(h);
+                    attached = true;
+                    break;
+                }
+            }
+            if !attached {
+                clusters.push(vec![h]);
+            }
+        }
+
+        let mut local_segs: Vec<Segment> = Vec::new();
+        for cl in clusters {
+            let mut offs: Vec<f32> = cl.iter().map(|x| x.offset_s).collect();
+            let med_off = median_f32(&mut offs);
+            let max_conf = cl.iter().map(|x| x.conf).fold(0.0_f32, f32::max);
+            let max_psr = cl.iter().map(|x| x.psr).fold(0.0_f32, f32::max);
+            let max_env = cl.iter().map(|x| x.env_corr).fold(0.0_f32, f32::max);
+            let near_neighbor =
+                (med_off - off_a).abs() <= 12.0 || (med_off - off_b).abs() <= 12.0;
+
+            let accepted = if cl.len() >= 2 {
+                true
+            } else {
+                max_conf >= 20.0 && max_psr >= 2.00 && max_env >= 0.50 && near_neighbor
+            };
+            if !accepted {
+                continue;
+            }
+
+            let raw_start = cl.first().unwrap().start_s;
+            let raw_end = cl.last().unwrap().end_s;
+            let clamped_start = raw_start
+                .max(gap_start)
+                .max(-med_off);
+            let clamped_end = raw_end
+                .min(gap_end)
+                .min(donor_logical_dur_s - med_off);
+            if clamped_end - clamped_start >= 1.25 {
+                local_segs.push(Segment {
+                    master_start_s: clamped_start,
+                    master_end_s: clamped_end,
+                    donor_offset_s: med_off,
+                });
+            }
+        }
+
+        // Resolve any overlaps among rescued segments inside this gap cleanly.
+        local_segs.sort_by(|a, b| a.master_start_s.total_cmp(&b.master_start_s));
+        let mut clean_local: Vec<Segment> = Vec::with_capacity(local_segs.len());
+        for mut seg in local_segs {
+            if let Some(prev) = clean_local.last_mut() {
+                if seg.master_start_s < prev.master_end_s {
+                    if (seg.donor_offset_s - prev.donor_offset_s).abs() <= 0.25 {
+                        prev.master_end_s = prev.master_end_s.max(seg.master_end_s);
+                        continue;
+                    }
+                    let mid = 0.5 * (prev.master_end_s + seg.master_start_s);
+                    prev.master_end_s = mid;
+                    seg.master_start_s = mid;
+                }
+            }
+            if seg.master_end_s - seg.master_start_s >= 1.0 {
+                clean_local.push(seg);
+            }
+        }
+
+        if !clean_local.is_empty() {
+            rescued_total += clean_local.len();
+            tracing::info!(
+                gap_start_s = format!("{:.2}", gap_start),
+                gap_end_s = format!("{:.2}", gap_end),
+                rescued_segments = clean_local.len(),
+                "local neighborhood (±25s) gap rescue recovered sub-segments"
+            );
+            out.extend(clean_local);
+        }
+    }
+    out.push(*segments.last().unwrap());
+    (out, rescued_total)
+}
+
 /// **Same-Offset Bridge Healing**: merge consecutive matched segments `k` and
-/// `k+1` whose offsets agree within `<= 0.35 s` and whose Master gap is
-/// `<= 45.0 s`, provided the gap does not contain `>= 2.0 s` of loud active
-/// audio (`>= speech_db`) that clearly diverges from the Donor at `mid_offset`.
+/// `k+1` whose offsets agree within `<= 0.50 s` and whose Master gap is
+/// `<= 90.0 s`:
+/// - Short gaps (`< 2.5 s`) are bridged unconditionally in Portuguese.
+/// - Wider gaps (`2.5 .. 90.0 s`) stay bridged across music/pauses unless the gap
+///   contains `>= 2.5 s` of sustained active speech (`>= speech_db`) where both
+///   waveform and `10 ms` envelope correlation fail simultaneously.
+/// - When `<= 0.18 s` offset diff, merges into 1 segment; when `0.18 .. 0.50 s`,
+///   closes the gap with a direct `Dub -> Dub` cut preserving exact offsets.
 pub fn heal_same_offset_bridges(
     segments: &[Segment],
     master: &[f32],
@@ -1432,17 +1797,17 @@ pub fn heal_same_offset_bridges(
     let mut healed = 0usize;
 
     for &next in &segments[1..] {
-        let prev = out.last_mut().unwrap();
-        let off_diff = (next.donor_offset_s - prev.donor_offset_s).abs();
-        let gap_s = next.master_start_s - prev.master_end_s;
+        let prev_idx = out.len() - 1;
+        let off_diff = (next.donor_offset_s - out[prev_idx].donor_offset_s).abs();
+        let gap_s = next.master_start_s - out[prev_idx].master_end_s;
         if off_diff <= BRIDGE_MAX_OFFSET_DIFF_S && gap_s >= -0.05 && gap_s <= BRIDGE_MAX_GAP_S {
-            let prev_dur = (prev.master_end_s - prev.master_start_s).max(1.0);
+            let prev_dur = (out[prev_idx].master_end_s - out[prev_idx].master_start_s).max(1.0);
             let next_dur = (next.master_end_s - next.master_start_s).max(1.0);
             let mid_offset =
-                (prev.donor_offset_s * prev_dur + next.donor_offset_s * next_dur)
+                (out[prev_idx].donor_offset_s * prev_dur + next.donor_offset_s * next_dur)
                     / (prev_dur + next_dur);
 
-            let can_bridge = if gap_s <= 0.5 {
+            let can_bridge = if gap_s < BRIDGE_UNCONDITIONAL_GAP_S {
                 true
             } else {
                 !gap_has_active_divergent_audio(
@@ -1450,7 +1815,7 @@ pub fn heal_same_offset_bridges(
                     donor,
                     sample_rate,
                     donor_scale_ratio,
-                    prev.master_end_s,
+                    out[prev_idx].master_end_s,
                     next.master_start_s,
                     mid_offset,
                     silence_db,
@@ -1459,8 +1824,17 @@ pub fn heal_same_offset_bridges(
             };
 
             if can_bridge {
-                prev.master_end_s = prev.master_end_s.max(next.master_end_s);
-                prev.donor_offset_s = mid_offset;
+                if off_diff <= BRIDGE_MERGE_OFFSET_DIFF_S {
+                    out[prev_idx].master_end_s = out[prev_idx].master_end_s.max(next.master_end_s);
+                    out[prev_idx].donor_offset_s = mid_offset;
+                } else {
+                    let join_t = (0.5 * (out[prev_idx].master_end_s + next.master_start_s))
+                        .clamp(out[prev_idx].master_start_s, next.master_end_s);
+                    out[prev_idx].master_end_s = join_t;
+                    let mut joined = next;
+                    joined.master_start_s = join_t;
+                    out.push(joined);
+                }
                 healed += 1;
                 continue;
             }
@@ -1471,9 +1845,10 @@ pub fn heal_same_offset_bridges(
     (out, healed)
 }
 
-/// Returns `true` if `[gap_start_s, gap_end_s]` contains `>= 2.0 s` of loud
-/// Master audio (`>= speech_db`) that clearly disagrees with Donor at `offset_s`
-/// (either Donor is silent there, or 10 ms RMS envelope correlation is very low).
+/// Returns `true` if `[gap_start_s, gap_end_s]` contains `>= 2.5 s` of sustained
+/// active Master speech (`>= speech_db`) where Donor is silent OR both waveform
+/// correlation (`|r_wave| < 0.18`) and `10 ms` envelope correlation (`< 0.15`)
+/// fail simultaneously at `offset_s`.
 #[allow(clippy::too_many_arguments)]
 fn gap_has_active_divergent_audio(
     master: &[f32],
@@ -1494,6 +1869,7 @@ fn gap_has_active_divergent_audio(
     let mut t = gap_start_s;
     let mut m_env = Vec::with_capacity(100);
     let mut d_env = Vec::with_capacity(100);
+    let wave_step = (sample_rate / 8_000).max(1) as usize;
 
     while t + step_s <= gap_end_s + 0.05 {
         let m_idx = (f64::from(t) * sr).round() as usize;
@@ -1517,18 +1893,42 @@ fn gap_has_active_divergent_audio(
                     // Loud Master speech where Donor is dead silent -> real extra audio!
                     divergent_s += step_s;
                 } else {
-                    // Compare 10 ms RMS envelopes to distinguish matched dialogue/foley
-                    // from a genuinely substituted/different scene.
+                    // Require BOTH waveform AND 10 ms RMS envelope correlation to fail
+                    // before treating active audio as a genuinely different scene.
                     fill_10ms_env(m_slice, env_hop, &mut m_env);
                     fill_10ms_env(d_slice, env_hop, &mut d_env);
-                    let corr = pearson_corr(&m_env, &d_env);
-                    if corr < 0.15 {
+                    let env_corr = pearson_corr(&m_env, &d_env);
+                    let mut wave_corr = 0.0_f32;
+                    for dlag in [-2_isize, -1, 0, 1, 2] {
+                        let ds = d_idx_signed + dlag;
+                        if ds < 0 || (ds as usize) + slice_len > donor.len() {
+                            continue;
+                        }
+                        let d_lag_slice = &donor[ds as usize..ds as usize + slice_len];
+                        let mut saa = 0.0_f64;
+                        let mut sbb = 0.0_f64;
+                        let mut sab = 0.0_f64;
+                        let mut j = 0usize;
+                        while j < slice_len {
+                            let a = f64::from(m_slice[j]);
+                            let b = f64::from(d_lag_slice[j]);
+                            saa += a * a;
+                            sbb += b * b;
+                            sab += a * b;
+                            j += wave_step;
+                        }
+                        let denom = (saa * sbb).sqrt();
+                        if denom > 1e-12 {
+                            wave_corr = wave_corr.max((sab / denom).abs() as f32);
+                        }
+                    }
+                    if wave_corr < 0.18 && env_corr < 0.15 {
                         divergent_s += step_s;
                     }
                 }
             }
         }
-        if divergent_s >= 2.0 {
+        if divergent_s >= BRIDGE_DIVERGENT_MIN_S {
             return true;
         }
         t += step_s;
