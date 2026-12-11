@@ -87,6 +87,22 @@ const LOCAL_RESCUE_REORDERED_MIN_SUBWINS: usize = 3;
 const LOCAL_RESCUE_REORDERED_AGREE_TOL_S: f32 = 0.18;
 /// Tolerance (s) for strict Donor monotonicity in local gap rescue.
 const LOCAL_RESCUE_MONO_TOL_S: f32 = 0.35;
+/// Pure Master insertion threshold: when flanking Donor timestamps advance by
+/// `<= 1.5 s` (`d_next - d_prev <= 1.5 s`), the gap is a pure Master-only insertion
+/// and must remain one unified `extra` block without sub-shot searching.
+const PURE_INSERTION_MAX_DONOR_GAP_S: f32 = 1.5;
+/// Hybrid monotonic gap parameters (`ΔD > 1.5 s`, `ΔM > 4.0 s`): restricted local
+/// search over `[d_prev - 2.0 .. d_next + 2.0]` with `3.5 s` fine sub-windows (`1.0 s` hop).
+const HYBRID_GAP_MIN_MASTER_S: f32 = 4.0;
+const HYBRID_GAP_MAX_MASTER_S: f32 = 65.0;
+const HYBRID_GAP_MAX_OFFSET_SPAN_S: f32 = 35.0;
+const HYBRID_GAP_WIN_S: f32 = 3.5;
+const HYBRID_GAP_HOP_S: f32 = 1.0;
+const HYBRID_GAP_DONOR_MARGIN_S: f32 = 2.0;
+/// Short positive-delta dead-gap rescue (`1.5..4.0 s` gap inside `> 2.0 s` unused Donor).
+const SHORT_POS_GAP_MIN_S: f32 = 1.5;
+const SHORT_POS_GAP_WIN_S: f32 = 1.5;
+const SHORT_POS_GAP_HOP_S: f32 = 0.5;
 /// Minimum matched block duration (`8.0 s`) after clustering.
 const MIN_BLOCK_DUR_S: f32 = 7.5;
 /// Threshold for Hybrid Fast-Path vs Full Global Scan (`90%` non-silent match rate).
@@ -287,8 +303,10 @@ pub fn build_hybrid_non_linear_map(
                 });
             }
 
+            let (filtered_spliced, _) =
+                filter_spurious_distant_reordered_segments(&spliced_segments, master, donor, cfg);
             let (rescued_gap_segs, local_rescued) =
-                rescue_local_neighborhood_gaps(&spliced_segments, master, donor, cfg);
+                rescue_local_neighborhood_gaps(&filtered_spliced, master, donor, cfg);
             let (healed_segments, bridges_healed) = heal_same_offset_bridges(
                 &rescued_gap_segs,
                 master,
@@ -359,8 +377,11 @@ pub fn build_hybrid_non_linear_map(
         })
         .collect();
 
+    let (filtered_segments, _) =
+        filter_spurious_distant_reordered_segments(&raw_segments, master, donor, cfg);
+
     let (gap_rescued_segments, local_rescued) =
-        rescue_local_neighborhood_gaps(&raw_segments, master, donor, cfg);
+        rescue_local_neighborhood_gaps(&filtered_segments, master, donor, cfg);
 
     let (healed_segments, bridges_healed) = heal_same_offset_bridges(
         &gap_rescued_segments,
@@ -1439,7 +1460,445 @@ fn resolve_overlapping_clusters(mut clusters: Vec<CandidateCluster>) -> Vec<Cand
     out
 }
 
-/// **Local Neighborhood Gap Rescue (`±25 s`)**:
+/// Guard against spurious distant reordered rescues (`|jump| > cfg.max_segment_jump_s`)
+/// caused by repetitive music cues, ambient drones, or duplicate Donor matches:
+///
+/// For every segment `S` jumping by more than `cfg.max_segment_jump_s`:
+/// - Evaluates full-rate `3.0 s` GCC-PHAT (`med_conf`, `med_psr`) and `20 ms` RMS
+///   temporal modulation (`max_mod_db = p90 - p20`) across `S`.
+/// - Measures Donor overlap fraction against any strictly longer segment (`dur > 1.25 * dur_S`).
+/// - Evaluates monotonic continuation of the preceding segment (`prev.donor_offset_s`)
+///   across `S`.
+///
+/// Rejects `S` when:
+/// - **Criterion A (Monotonic continuation superior):** continuing `prev` monotonically
+///   achieves strong GCC-PHAT (`cont_med_conf >= 20.0`, `cont_med_psr >= 2.50`) clearly
+///   beating the distant jump (`cont_med_conf > med_conf * 1.50`). When triggered, extends
+///   `prev.master_end_s` forward across its PHAT-confirmed continuation.
+/// - **Criterion B (Weak low-modulation / duplicate-Donor distant jump):** `S` fails
+///   strong waveform/PHAT lock (`med_conf < 12.0 || med_psr < 1.75`) AND exhibits either
+///   low temporal modulation (`max_mod_db < 10.5 dB`, no speech/sharp transients) or
+///   substantial Donor reuse (`donor_overlap_frac >= 0.35`).
+///
+/// Preserves genuine reordered dialogue scenes (`med_conf >> 12`, `med_psr >> 1.75`,
+/// `donor_overlap_frac ≈ 0%`) untouched.
+pub fn filter_spurious_distant_reordered_segments(
+    segments: &[Segment],
+    master: &[f32],
+    donor: &[f32],
+    cfg: GlobalMapConfig,
+) -> (Vec<Segment>, usize) {
+    if segments.len() <= 1 || cfg.sample_rate == 0 || master.is_empty() || donor.len() < 2 {
+        return (segments.to_vec(), 0);
+    }
+
+    let sr = f64::from(cfg.sample_rate);
+    let master_dur_s = master.len() as f32 / cfg.sample_rate as f32;
+    let donor_logical_dur_s =
+        ((donor.len() as f64 / sr) * cfg.donor_scale_ratio.max(0.5)) as f32;
+    let jump_thresh = cfg.max_segment_jump_s.max(10.0);
+
+    let win_s_nom = 3.0_f32;
+    let win_samps_nom = (f64::from(win_s_nom) * sr).round() as usize;
+    let search_r_s = 0.30_f32;
+    let donor_samps_nom = win_samps_nom + 2 * (f64::from(search_r_s) * sr).ceil() as usize + 64;
+    if win_samps_nom < 512 || win_samps_nom > master.len() {
+        return (segments.to_vec(), 0);
+    }
+    let phat = PhatEngine::new(win_samps_nom, donor_samps_nom, cfg.sample_rate);
+    let mut ws = phat.make_workspace();
+    let mut donor_buf = Vec::new();
+
+    let eval_span_phat = |m_start: f32,
+                          m_end: f32,
+                          offset_s: f32,
+                          ws: &mut PhatWorkspace,
+                          donor_buf: &mut Vec<f32>|
+     -> (f32, f32, f32, f32) {
+        let dur = (m_end - m_start).max(0.0);
+        if dur < win_s_nom {
+            return (0.0, 0.0, 0.0, m_start);
+        }
+        let span_hi = (m_start + 20.0).min(m_end).min(master_dur_s);
+        let mut confs: Vec<f32> = Vec::new();
+        let mut psrs: Vec<f32> = Vec::new();
+        let mut max_mod = 0.0_f32;
+        let mut last_confirmed_end = m_start;
+        let mut t = m_start;
+        while t + win_s_nom <= span_hi + 0.05 {
+            let qt = t.min(span_hi - win_s_nom).max(m_start);
+            let m0 = (f64::from(qt) * sr).round() as usize;
+            if m0 + win_samps_nom <= master.len() {
+                let m_slice = &master[m0..m0 + win_samps_nom];
+                max_mod = max_mod.max(window_20ms_dynamic_mod_db(m_slice, cfg.sample_rate));
+                if let Some((off, conf, psr)) = local_phat_at_offset(
+                    master,
+                    donor,
+                    cfg.sample_rate,
+                    cfg.donor_scale_ratio,
+                    qt,
+                    win_s_nom,
+                    offset_s,
+                    search_r_s,
+                    &phat,
+                    ws,
+                    donor_buf,
+                ) {
+                    if (off - offset_s).abs() <= 0.12 {
+                        confs.push(conf);
+                        psrs.push(psr);
+                        if conf >= 20.0 && psr >= 2.50 {
+                            last_confirmed_end = last_confirmed_end.max(qt + win_s_nom);
+                        }
+                    } else {
+                        confs.push(0.0);
+                        psrs.push(1.0);
+                    }
+                }
+            }
+            t += 1.8;
+        }
+        if confs.is_empty() {
+            return (0.0, 0.0, max_mod, last_confirmed_end);
+        }
+        let med_c = median_f32(&mut confs);
+        let med_p = median_f32(&mut psrs);
+        (med_c, med_p, max_mod, last_confirmed_end)
+    };
+
+    // Identify non-backbone (genuinely reordered) segments via weighted LIS on Donor time.
+    // Backbone segments (even after returning from a reordered block with a large jump,
+    // e.g. returning from `23:38..25:25` to `25:34..26:08` at `-309.63s`) must NEVER be
+    // discarded as spurious distant reordered segments.
+    let reordered_indices: std::collections::HashSet<usize> =
+        detect_reordered_scenes(segments, cfg.donor_scale_ratio)
+            .into_iter()
+            .map(|r| r.segment_index)
+            .collect();
+
+    let mut out: Vec<Segment> = Vec::with_capacity(segments.len());
+    let mut rejected = 0usize;
+
+    for (idx, &seg) in segments.iter().enumerate() {
+        let dur = (seg.master_end_s - seg.master_start_s).max(0.0);
+        let prev_seg = out.last().copied();
+        let next_seg = segments.get(idx + 1).copied();
+        let jump_from_prev = prev_seg.map(|p| (seg.donor_offset_s - p.donor_offset_s).abs());
+        let jump_to_next = next_seg.map(|n| (n.donor_offset_s - seg.donor_offset_s).abs());
+        let is_distant_jump = jump_from_prev.is_some_and(|j| j > jump_thresh)
+            || (prev_seg.is_none() && jump_to_next.is_some_and(|j| j > jump_thresh));
+
+        if !reordered_indices.contains(&idx) || !is_distant_jump || dur < win_s_nom {
+            out.push(seg);
+            continue;
+        }
+
+        let (med_c, med_psr, max_mod_db, _) = eval_span_phat(
+            seg.master_start_s,
+            seg.master_end_s,
+            seg.donor_offset_s,
+            &mut ws,
+            &mut donor_buf,
+        );
+
+        // Compute Donor overlap fraction with any strictly longer segment in the map.
+        let seg_d0 = seg.master_start_s + seg.donor_offset_s;
+        let seg_d1 = seg.master_end_s + seg.donor_offset_s;
+        let mut max_donor_ov_frac = 0.0_f32;
+        for (j, other) in segments.iter().enumerate() {
+            if j == idx {
+                continue;
+            }
+            let other_dur = (other.master_end_s - other.master_start_s).max(0.0);
+            if other_dur <= dur * 1.25 {
+                continue;
+            }
+            let od0 = other.master_start_s + other.donor_offset_s;
+            let od1 = other.master_end_s + other.donor_offset_s;
+            let ov = (seg_d1.min(od1) - seg_d0.max(od0)).max(0.0);
+            max_donor_ov_frac = max_donor_ov_frac.max(ov / dur.max(0.1));
+        }
+
+        // Check monotonic continuation from `prev_seg` across `seg` (and any short gap between them).
+        let (cont_med_c, cont_med_psr, cont_end_s) = if let Some(prev) = prev_seg {
+            let cont_start = prev.master_end_s.min(seg.master_start_s);
+            let cont_d0 = cont_start + prev.donor_offset_s;
+            let cont_d1 = seg.master_end_s + prev.donor_offset_s;
+            if cont_d0 >= 0.0 && cont_d1 <= donor_logical_dur_s && seg.master_start_s - prev.master_end_s <= 15.0 {
+                let (cc, cp, _, c_end) = eval_span_phat(
+                    seg.master_start_s,
+                    seg.master_end_s,
+                    prev.donor_offset_s,
+                    &mut ws,
+                    &mut donor_buf,
+                );
+                (cc, cp, c_end)
+            } else {
+                (0.0, 0.0, prev.master_end_s)
+            }
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+
+        let beaten_by_continuation =
+            cont_med_c >= 20.0 && cont_med_psr >= 2.50 && cont_med_c > med_c * 1.50;
+        let heavy_donor_dup_spurious =
+            max_donor_ov_frac >= 0.40 && (med_c < 18.0 || med_psr < 2.20 || max_mod_db < 10.5);
+        let weak_low_mod_spurious = med_c < 10.5 && med_psr < 1.85 && max_mod_db < 10.5;
+
+        if beaten_by_continuation || heavy_donor_dup_spurious || weak_low_mod_spurious {
+            tracing::info!(
+                start_s = format!("{:.2}", seg.master_start_s),
+                end_s = format!("{:.2}", seg.master_end_s),
+                offset_s = format!("{:+.2}", seg.donor_offset_s),
+                med_conf = format!("{:.1}", med_c),
+                med_psr = format!("{:.2}", med_psr),
+                max_mod_db = format!("{:.1}", max_mod_db),
+                donor_overlap_pct = format!("{:.0}%", max_donor_ov_frac * 100.0),
+                cont_med_conf = format!("{:.1}", cont_med_c),
+                beaten_by_continuation,
+                "rejecting spurious distant reordered segment"
+            );
+            if beaten_by_continuation {
+                if let Some(prev_mut) = out.last_mut() {
+                    let max_ext = next_seg
+                        .map(|n| n.master_start_s)
+                        .unwrap_or(master_dur_s)
+                        .min(donor_logical_dur_s - prev_mut.donor_offset_s);
+                    let extended_end = cont_end_s.min(max_ext);
+                    if extended_end > prev_mut.master_end_s + 0.5 {
+                        prev_mut.master_end_s = extended_end;
+                    }
+                }
+            }
+            rejected += 1;
+            continue;
+        }
+
+        out.push(seg);
+    }
+
+    (out, rejected)
+}
+
+/// Measure 20 ms RMS dynamic modulation (`p90 - p20` in dB) of a mono window.
+/// Speech and sharp acoustic transients typically exceed `10..20 dB`, whereas
+/// smooth tonal music swells and steady drones stay below `4..8 dB`.
+fn window_20ms_dynamic_mod_db(slice: &[f32], sample_rate: u32) -> f32 {
+    let hop = ((0.020 * f64::from(sample_rate)).round() as usize).max(16);
+    let n = slice.len() / hop;
+    if n < 10 {
+        return 0.0;
+    }
+    let mut dbs: Vec<f32> = Vec::with_capacity(n);
+    for chunk in slice.chunks_exact(hop) {
+        let sq: f64 = chunk.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        let rms = (sq / hop as f64).sqrt();
+        let db = if rms > 1e-6 {
+            20.0 * (rms as f32).log10()
+        } else {
+            -120.0
+        };
+        dbs.push(db);
+    }
+    dbs.sort_by(|a, b| a.total_cmp(b));
+    let p20 = dbs[(n * 20) / 100];
+    let p90 = dbs[((n * 90) / 100).min(n - 1)];
+    (p90 - p20).max(0.0)
+}
+
+/// Guard against inward over-trimming by raw zero-lag correlation on edges whose
+/// interior still holds strong full-rate GCC-PHAT lock at `offset_s` (e.g. noisy pub
+/// chatter or bass-rumble scenes where `eval_edge_match_score < 0.28` despite crisp
+/// phase-whitened PHAT peaks).
+///
+/// Only restores inward shrinkage (`refined_edge` moved inside `orig_edge`); never
+/// expands outward past `orig_edge`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn restore_phat_confirmed_edge(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    offset_s: f32,
+    donor_scale_ratio: f64,
+    refined_edge_s: f32,
+    orig_edge_s: f32,
+    hard_limit_s: f32,
+    is_end: bool,
+) -> f32 {
+    if sample_rate == 0 || master.is_empty() || donor.len() < 2 {
+        return refined_edge_s;
+    }
+    let shrunk = if is_end {
+        orig_edge_s.min(hard_limit_s) - refined_edge_s
+    } else {
+        refined_edge_s - orig_edge_s.max(hard_limit_s)
+    };
+    if shrunk < 1.20 {
+        return refined_edge_s;
+    }
+
+    let sr = f64::from(sample_rate);
+    let win_s = 2.5_f32.min(shrunk);
+    let win_samps = (f64::from(win_s) * sr).round() as usize;
+    let search_r_s = 0.20_f32;
+    let donor_samps = win_samps + 2 * (f64::from(search_r_s) * sr).ceil() as usize + 64;
+    if win_samps < 512 || win_samps > master.len() {
+        return refined_edge_s;
+    }
+    let phat = PhatEngine::new(win_samps, donor_samps, sample_rate);
+    let mut ws = phat.make_workspace();
+    let mut donor_buf = Vec::new();
+    let master_dur_s = master.len() as f32 / sample_rate as f32;
+
+    let window_confirmed = |qt: f32,
+                            ws: &mut PhatWorkspace,
+                            donor_buf: &mut Vec<f32>|
+     -> bool {
+        if let Some((off, conf, psr)) = local_phat_at_offset(
+            master,
+            donor,
+            sample_rate,
+            donor_scale_ratio,
+            qt,
+            win_s,
+            offset_s,
+            search_r_s,
+            &phat,
+            ws,
+            donor_buf,
+        ) {
+            if (off - offset_s).abs() <= 0.10 {
+                if conf >= 16.0 && psr >= 2.20 {
+                    return true;
+                }
+                if conf >= 10.0 && psr >= 1.50 {
+                    let env_c = window_10ms_env_corr(
+                        master,
+                        donor,
+                        sample_rate,
+                        donor_scale_ratio,
+                        qt,
+                        win_s,
+                        off,
+                    );
+                    if env_c >= 0.14 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    if is_end {
+        let cap = orig_edge_s.min(hard_limit_s).min(master_dur_s);
+        if cap - refined_edge_s < win_s - 0.05 {
+            return refined_edge_s;
+        }
+        // Walk strictly inside `[refined_edge_s .. cap]` (ZERO overlap into the confirmed
+        // side `< refined_edge_s`), stopping after 2 consecutive unconfirmed windows.
+        let mut best = refined_edge_s;
+        let mut misses = 0usize;
+        let mut t = refined_edge_s.max(0.0);
+        while t + win_s <= cap + 0.05 {
+            let qt = t.min((cap - win_s).max(refined_edge_s));
+            if window_confirmed(qt, &mut ws, &mut donor_buf) {
+                best = best.max((qt + win_s).min(cap));
+                misses = 0;
+            } else {
+                misses += 1;
+                if misses >= 2 || best <= refined_edge_s {
+                    break;
+                }
+            }
+            if qt + win_s >= cap - 0.05 {
+                break;
+            }
+            t += 1.0;
+        }
+        best
+    } else {
+        let floor = orig_edge_s.max(hard_limit_s).max(0.0);
+        if refined_edge_s - floor < win_s - 0.05 {
+            return refined_edge_s;
+        }
+        // Walk strictly inside `[floor .. refined_edge_s]` (ZERO overlap into the confirmed
+        // side `> refined_edge_s`), stopping after 2 consecutive unconfirmed windows.
+        let mut best = refined_edge_s;
+        let mut misses = 0usize;
+        let mut t = (refined_edge_s - win_s).max(floor);
+        loop {
+            if window_confirmed(t, &mut ws, &mut donor_buf) {
+                best = best.min(t.max(floor));
+                misses = 0;
+            } else {
+                misses += 1;
+                if misses >= 2 || best >= refined_edge_s {
+                    break;
+                }
+            }
+            if t <= floor + 0.05 {
+                break;
+            }
+            t = (t - 1.0).max(floor);
+        }
+        best
+    }
+}
+
+/// Compute max zero-lag (±2 samples) waveform Pearson |r| over `win_dur_s` at `offset_s`.
+fn window_wave_abs_corr(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    donor_scale_ratio: f64,
+    master_start_s: f32,
+    win_dur_s: f32,
+    offset_s: f32,
+) -> f32 {
+    let sr = f64::from(sample_rate);
+    let win_len = (f64::from(win_dur_s) * sr).round() as usize;
+    let m_idx = (f64::from(master_start_s) * sr).round() as usize;
+    if win_len < 64 || m_idx + win_len > master.len() || donor.len() < 4 {
+        return 0.0;
+    }
+    let inv_ratio = 1.0 / donor_scale_ratio.max(0.5);
+    let off_samps = f64::from(offset_s) * sr;
+    let step = (sample_rate / 8_000).max(1) as usize;
+    let mut best = 0.0_f32;
+    for dlag in [-2_i64, -1, 0, 1, 2] {
+        let mut saa = 0.0_f64;
+        let mut sbb = 0.0_f64;
+        let mut sab = 0.0_f64;
+        let mut j = 0usize;
+        let mut ok = true;
+        while j < win_len {
+            let a = f64::from(master[m_idx + j]);
+            let d_pos = ((m_idx + j) as f64 + off_samps + dlag as f64) * inv_ratio;
+            if d_pos < 0.0 || (d_pos as usize) + 1 >= donor.len() {
+                ok = false;
+                break;
+            }
+            let d_i = d_pos as usize;
+            let frac = d_pos - d_i as f64;
+            let b = f64::from(donor[d_i]) * (1.0 - frac) + f64::from(donor[d_i + 1]) * frac;
+            saa += a * a;
+            sbb += b * b;
+            sab += a * b;
+            j += step;
+        }
+        if ok {
+            let denom = (saa * sbb).sqrt();
+            if denom > 1e-12 {
+                best = best.max((sab / denom).abs() as f32);
+            }
+        }
+    }
+    best
+}
+
+/// **Local Neighborhood Gap Rescue (`±25 s`) + Hybrid Monotonic Sub-Shot Recovery**:
 /// After global Stage A/B finds the main segments, inspect every unmatched
 /// interior gap `[seg[k].master_end_s, seg[k+1].master_start_s]` (`>= 2.2 s`)
 /// using short `2.5 s` windows (`0.50..0.75 s` hop) focused exclusively on
@@ -1507,6 +1966,7 @@ pub fn rescue_local_neighborhood_gaps(
         conf: f32,
         psr: f32,
         env_corr: f32,
+        flank_cont: bool,
     }
 
     #[derive(Clone, Copy)]
@@ -1527,20 +1987,42 @@ pub fn rescue_local_neighborhood_gaps(
         let gap_start = segments[idx].master_end_s;
         let gap_end = segments[idx + 1].master_start_s;
         let gap_dur = gap_end - gap_start;
-        if gap_dur < LOCAL_RESCUE_MIN_GAP_S {
-            continue;
-        }
-        if gap_dur > 45.0
-            && (segments[idx].donor_offset_s - segments[idx + 1].donor_offset_s).abs() > 25.0
-        {
-            continue;
-        }
 
         let off_a = segments[idx].donor_offset_s;
         let off_b = segments[idx + 1].donor_offset_s;
         let prev_donor_end = segments[idx].master_end_s + off_a;
         let next_donor_start = segments[idx + 1].master_start_s + off_b;
-        let neighbors_monotonic = next_donor_start >= prev_donor_end - 0.50;
+        let donor_gap_s = next_donor_start - prev_donor_end;
+        let neighbors_monotonic = donor_gap_s >= -0.50;
+
+        // Pure Master insertion (`ΔD = d_next - d_prev <= 1.5 s` with monotonic Donor):
+        // no unused Donor audio exists inside this gap -> preserve as one unified extra block.
+        if neighbors_monotonic && donor_gap_s <= PURE_INSERTION_MAX_DONOR_GAP_S {
+            continue;
+        }
+
+        let is_short_pos_dead_gap = neighbors_monotonic
+            && gap_dur >= SHORT_POS_GAP_MIN_S
+            && gap_dur < LOCAL_RESCUE_MIN_GAP_S
+            && donor_gap_s > 2.0
+            && (off_a - off_b).abs() <= 20.0;
+
+        let is_hybrid_monotonic_gap = neighbors_monotonic
+            && gap_dur > HYBRID_GAP_MIN_MASTER_S
+            && gap_dur <= HYBRID_GAP_MAX_MASTER_S
+            && donor_gap_s > PURE_INSERTION_MAX_DONOR_GAP_S
+            && donor_gap_s <= gap_dur + 15.0
+            && (off_a - off_b).abs() <= HYBRID_GAP_MAX_OFFSET_SPAN_S;
+
+        if gap_dur < LOCAL_RESCUE_MIN_GAP_S && !is_short_pos_dead_gap {
+            continue;
+        }
+        if gap_dur > 45.0
+            && !is_hybrid_monotonic_gap
+            && (off_a - off_b).abs() > 25.0
+        {
+            continue;
+        }
 
         let build_bands = |radius: f32| -> Vec<(f32, f32)> {
             if (off_a - off_b).abs() <= radius * 0.6 {
@@ -1559,82 +2041,265 @@ pub fn rescue_local_neighborhood_gaps(
         let scan_hi = (gap_end + 0.50)
             .min(segments[idx + 1].master_end_s)
             .min(master_dur_s);
-        if scan_hi - scan_lo < LOCAL_RESCUE_WIN_S {
-            continue;
-        }
+        let mut hits: Vec<LocalHit> = Vec::new();
 
-        let hop_s = if gap_dur <= 30.0 { 0.50_f32 } else { 0.75_f32 };
-        let mut q_times: Vec<f32> = Vec::new();
-        let mut qt = scan_lo;
-        while qt + LOCAL_RESCUE_WIN_S <= scan_hi + 0.05 {
-            q_times.push(qt.min(scan_hi - LOCAL_RESCUE_WIN_S));
-            qt += hop_s;
-        }
-        let last_qt = (scan_hi - LOCAL_RESCUE_WIN_S).max(scan_lo);
-        if q_times
-            .last()
-            .is_none_or(|&prev| last_qt - prev >= hop_s * 0.45)
-        {
-            q_times.push(last_qt);
-        }
+        if !is_short_pos_dead_gap && scan_hi - scan_lo >= LOCAL_RESCUE_WIN_S {
+            let hop_s = if gap_dur <= 30.0 { 0.50_f32 } else { 0.75_f32 };
+            let mut q_times: Vec<f32> = Vec::new();
+            let mut qt = scan_lo;
+            while qt + LOCAL_RESCUE_WIN_S <= scan_hi + 0.05 {
+                q_times.push(qt.min(scan_hi - LOCAL_RESCUE_WIN_S));
+                qt += hop_s;
+            }
+            let last_qt = (scan_hi - LOCAL_RESCUE_WIN_S).max(scan_lo);
+            if q_times
+                .last()
+                .is_none_or(|&prev| last_qt - prev >= hop_s * 0.45)
+            {
+                q_times.push(last_qt);
+            }
 
-        let run_band_pass = |bands: &[(f32, f32)],
-                             engine: &PhatEngine,
-                             band_cap_dec: usize,
-                             time_buf: &mut Vec<f32>,
-                             m_spec_buf: &mut Vec<Complex<f32>>,
-                             d_spec_buf: &mut Vec<Complex<f32>>,
-                             scratch_buf: &mut Vec<Complex<f32>>,
-                             m_dec_buf: &mut Vec<f32>,
-                             d_dec_buf: &mut Vec<f32>,
-                             full_ws: &mut PhatWorkspace,
-                             full_donor_buf: &mut Vec<f32>|
-         -> Vec<LocalHit> {
-            let mut pass_hits: Vec<LocalHit> = Vec::new();
-            for &t in &q_times {
-                let m0 = (f64::from(t) * sr).round() as usize;
-                if m0 + win_samps_full > master.len() {
-                    continue;
-                }
-                let m_slice = &master[m0..m0 + win_samps_full];
-                if rms_dbfs(m_slice) < QUERY_SILENCE_FLOOR_DB {
-                    continue;
-                }
-
-                m_dec_buf.clear();
-                for chunk in m_slice.chunks_exact(decim) {
-                    let sum: f32 = chunk.iter().copied().sum();
-                    m_dec_buf.push(sum / decim as f32);
-                }
-                if m_dec_buf.len() < win_samps_dec {
-                    continue;
-                }
-                m_dec_buf.truncate(win_samps_dec);
-                engine.prepare_master_spectrum(m_dec_buf, time_buf, m_spec_buf, scratch_buf);
-
-                let mut best_hit: Option<LocalHit> = None;
-                for &(off_lo, off_hi) in bands {
-                    let d_lo_s = (t + off_lo).max(0.0);
-                    let d_hi_s = (t + LOCAL_RESCUE_WIN_S + off_hi).min(donor_logical_dur_s);
-                    if d_hi_s - d_lo_s < LOCAL_RESCUE_WIN_S + 0.05 {
+            let run_band_pass = |bands: &[(f32, f32)],
+                                 engine: &PhatEngine,
+                                 band_cap_dec: usize,
+                                 time_buf: &mut Vec<f32>,
+                                 m_spec_buf: &mut Vec<Complex<f32>>,
+                                 d_spec_buf: &mut Vec<Complex<f32>>,
+                                 scratch_buf: &mut Vec<Complex<f32>>,
+                                 m_dec_buf: &mut Vec<f32>,
+                                 d_dec_buf: &mut Vec<f32>,
+                                 full_ws: &mut PhatWorkspace,
+                                 full_donor_buf: &mut Vec<f32>|
+             -> Vec<LocalHit> {
+                let mut pass_hits: Vec<LocalHit> = Vec::new();
+                for &t in &q_times {
+                    let m0 = (f64::from(t) * sr).round() as usize;
+                    if m0 + win_samps_full > master.len() {
+                        continue;
+                    }
+                    let m_slice = &master[m0..m0 + win_samps_full];
+                    if rms_dbfs(m_slice) < QUERY_SILENCE_FLOOR_DB {
                         continue;
                     }
 
-                    d_dec_buf.clear();
+                    m_dec_buf.clear();
+                    for chunk in m_slice.chunks_exact(decim) {
+                        let sum: f32 = chunk.iter().copied().sum();
+                        m_dec_buf.push(sum / decim as f32);
+                    }
+                    if m_dec_buf.len() < win_samps_dec {
+                        continue;
+                    }
+                    m_dec_buf.truncate(win_samps_dec);
+                    engine.prepare_master_spectrum(m_dec_buf, time_buf, m_spec_buf, scratch_buf);
+
+                    let mut best_hit: Option<LocalHit> = None;
+                    for &(off_lo, off_hi) in bands {
+                        let d_lo_s = (t + off_lo).max(0.0);
+                        let d_hi_s = (t + LOCAL_RESCUE_WIN_S + off_hi).min(donor_logical_dur_s);
+                        if d_hi_s - d_lo_s < LOCAL_RESCUE_WIN_S + 0.05 {
+                            continue;
+                        }
+
+                        d_dec_buf.clear();
+                        if is_scaled {
+                            let dec_step_s = 1.0 / f64::from(dec_sr);
+                            let n_dec =
+                                ((f64::from(d_hi_s - d_lo_s)) * f64::from(dec_sr)).floor() as usize;
+                            let max_n = n_dec.min(band_cap_dec);
+                            for i in 0..max_n {
+                                let d_phys =
+                                    (f64::from(d_lo_s) + i as f64 * dec_step_s) * inv_ratio * sr;
+                                if d_phys < 0.0 || (d_phys as usize) + 1 >= donor.len() {
+                                    break;
+                                }
+                                let di = d_phys as usize;
+                                let frac = d_phys - di as f64;
+                                d_dec_buf.push(
+                                    (f64::from(donor[di]) * (1.0 - frac)
+                                        + f64::from(donor[di + 1]) * frac)
+                                        as f32,
+                                );
+                            }
+                        } else {
+                            let d0 = (f64::from(d_lo_s) * sr).round() as usize;
+                            let d1 = ((f64::from(d_hi_s) * sr).round() as usize).min(donor.len());
+                            if d1 <= d0 + win_samps_full {
+                                continue;
+                            }
+                            let capped_end = (d0 + band_cap_dec * decim).min(d1);
+                            for chunk in donor[d0..capped_end].chunks_exact(decim) {
+                                let sum: f32 = chunk.iter().copied().sum();
+                                d_dec_buf.push(sum / decim as f32);
+                            }
+                        }
+                        if d_dec_buf.len() < win_samps_dec {
+                            continue;
+                        }
+                        if d_dec_buf.len() > band_cap_dec {
+                            d_dec_buf.truncate(band_cap_dec);
+                        }
+
+                        let dec_res = engine.locate_with_master_spectrum(
+                            win_samps_dec,
+                            m_spec_buf,
+                            d_dec_buf,
+                            time_buf,
+                            d_spec_buf,
+                            scratch_buf,
+                        );
+                        if !dec_res.confidence.is_finite() || dec_res.confidence < 5.5 {
+                            continue;
+                        }
+                        let cand_off = d_lo_s + (dec_res.donor_offset_exact / dec_sr_f) - t;
+                        let Some((off, conf, psr)) = local_phat_at_offset(
+                            master,
+                            donor,
+                            cfg.sample_rate,
+                            cfg.donor_scale_ratio,
+                            t,
+                            LOCAL_RESCUE_WIN_S,
+                            cand_off,
+                            0.35,
+                            &full_engine,
+                            full_ws,
+                            full_donor_buf,
+                        ) else {
+                            continue;
+                        };
+                        let env_corr = window_10ms_env_corr(
+                            master,
+                            donor,
+                            cfg.sample_rate,
+                            cfg.donor_scale_ratio,
+                            t,
+                            LOCAL_RESCUE_WIN_S,
+                            off,
+                        );
+                        // Require genuine full-rate GCC-PHAT waveform peak significance;
+                        // never accept weak PHAT peaks supported solely by 10 ms RMS envelope.
+                        let ok = (conf >= 14.0 && psr >= 1.60 && env_corr >= 0.20)
+                            || (conf >= 22.0 && psr >= 1.90 && env_corr >= 0.12);
+                        if !ok {
+                            continue;
+                        }
+                        if best_hit.is_none_or(|b| conf > b.conf) {
+                            best_hit = Some(LocalHit {
+                                start_s: t,
+                                end_s: t + LOCAL_RESCUE_WIN_S,
+                                offset_s: off,
+                                conf,
+                                psr,
+                                env_corr,
+                                flank_cont: false,
+                            });
+                        }
+                    }
+
+                    if let Some(h) = best_hit {
+                        pass_hits.push(h);
+                    }
+                }
+                pass_hits
+            };
+
+            let primary_bands = build_bands(LOCAL_RESCUE_RADIUS_S);
+            hits = run_band_pass(
+                &primary_bands,
+                &dec_engine,
+                max_band_dec,
+                &mut dec_time,
+                &mut dec_m_spec,
+                &mut dec_d_spec,
+                &mut dec_scratch,
+                &mut m_dec_buf,
+                &mut d_dec_buf,
+                &mut full_ws,
+                &mut full_donor_buf,
+            );
+
+            // If a short/medium gap (< 15 s) yielded no verified hits within ±25 s, try an
+            // expanded ±60 s GCC-PHAT neighborhood search before giving up on dubbed coverage.
+            if hits.is_empty() && gap_dur < LOCAL_RESCUE_EXTENDED_MAX_GAP_S {
+                let ext = ext_dec.get_or_insert_with(|| {
+                    let ext_span_s =
+                        2.0 * LOCAL_RESCUE_EXTENDED_RADIUS_S + LOCAL_RESCUE_WIN_S + 2.0;
+                    let ext_max_dec =
+                        ((ext_span_s * dec_sr_f).ceil() as usize).max(win_samps_dec + 64);
+                    let engine = PhatEngine::new(win_samps_dec, ext_max_dec, dec_sr);
+                    let time = vec![0.0_f32; engine.fft_len()];
+                    let m_spec = vec![Complex::new(0.0, 0.0); engine.spectrum_len()];
+                    let d_spec = vec![Complex::new(0.0, 0.0); engine.spectrum_len()];
+                    let scratch = vec![Complex::new(0.0, 0.0); engine.scratch_len()];
+                    ExtDecEngine {
+                        engine,
+                        max_band_dec: ext_max_dec,
+                        time,
+                        m_spec,
+                        d_spec,
+                        scratch,
+                    }
+                });
+                let ext_bands = build_bands(LOCAL_RESCUE_EXTENDED_RADIUS_S);
+                hits = run_band_pass(
+                    &ext_bands,
+                    &ext.engine,
+                    ext.max_band_dec,
+                    &mut ext.time,
+                    &mut ext.m_spec,
+                    &mut ext.d_spec,
+                    &mut ext.scratch,
+                    &mut m_dec_buf,
+                    &mut d_dec_buf,
+                    &mut full_ws,
+                    &mut full_donor_buf,
+                );
+            }
+        }
+
+        // Hybrid monotonic fine sub-window pass (`3.5 s` window, `1.0 s` hop) restricted
+        // strictly to `[d_prev - 2.0 .. d_next + 2.0]`: recovers shared dubbed shots and
+        // flanking-offset continuations in noisy/mixed hybrid gaps (e.g. `26:08..27:02`)
+        // while keeping pure Master insertions (`ΔD <= 1.5 s`) untouched and blocking
+        // re-recorded/substituted false hits via waveform verification.
+        if is_hybrid_monotonic_gap {
+            let d_lo_s = (prev_donor_end - HYBRID_GAP_DONOR_MARGIN_S).max(0.0);
+            let d_hi_s = (next_donor_start + HYBRID_GAP_DONOR_MARGIN_S).min(donor_logical_dur_s);
+            let h_win_s = HYBRID_GAP_WIN_S
+                .min((d_hi_s - d_lo_s - 0.10).max(2.0))
+                .min(gap_dur.max(2.0));
+            let h_win_samps = (f64::from(h_win_s) * sr).round() as usize;
+            let h_rad_s = 0.25_f32;
+            let h_donor_samps = h_win_samps + 2 * (f64::from(h_rad_s) * sr).ceil() as usize + 64;
+            if h_win_samps >= 512 && h_win_samps <= master.len() && d_hi_s - d_lo_s >= h_win_s + 0.05
+            {
+                let h_engine = PhatEngine::new(h_win_samps, h_donor_samps, cfg.sample_rate);
+                let mut h_ws = h_engine.make_workspace();
+                let mut h_donor_buf = Vec::new();
+
+                // Optional decimated restricted-Donor engine for intermediate offsets inside `[d_lo .. d_hi]`.
+                let h_win_dec = h_win_samps / decim;
+                let h_band_dec = (((d_hi_s - d_lo_s + 0.5) * dec_sr_f).ceil() as usize)
+                    .max(h_win_dec + 64);
+                let h_dec_opt = if h_win_dec >= 64 && h_band_dec <= 400_000 {
+                    let eng = PhatEngine::new(h_win_dec, h_band_dec, dec_sr);
+                    let tbuf = vec![0.0_f32; eng.fft_len()];
+                    let ms = vec![Complex::new(0.0, 0.0); eng.spectrum_len()];
+                    let ds = vec![Complex::new(0.0, 0.0); eng.spectrum_len()];
+                    let sc = vec![Complex::new(0.0, 0.0); eng.scratch_len()];
+                    // Pre-extract restricted donor slice `[d_lo_s .. d_hi_s]` once per gap.
+                    let mut d_slice_dec = Vec::with_capacity(h_band_dec);
                     if is_scaled {
                         let dec_step_s = 1.0 / f64::from(dec_sr);
-                        let n_dec =
-                            ((f64::from(d_hi_s - d_lo_s)) * f64::from(dec_sr)).floor() as usize;
-                        let max_n = n_dec.min(band_cap_dec);
-                        for i in 0..max_n {
-                            let d_phys =
-                                (f64::from(d_lo_s) + i as f64 * dec_step_s) * inv_ratio * sr;
+                        let n_dec = ((f64::from(d_hi_s - d_lo_s)) * f64::from(dec_sr)).floor() as usize;
+                        for i in 0..n_dec.min(h_band_dec) {
+                            let d_phys = (f64::from(d_lo_s) + i as f64 * dec_step_s) * inv_ratio * sr;
                             if d_phys < 0.0 || (d_phys as usize) + 1 >= donor.len() {
                                 break;
                             }
                             let di = d_phys as usize;
                             let frac = d_phys - di as f64;
-                            d_dec_buf.push(
+                            d_slice_dec.push(
                                 (f64::from(donor[di]) * (1.0 - frac)
                                     + f64::from(donor[di + 1]) * frac)
                                     as f32,
@@ -1643,139 +2308,325 @@ pub fn rescue_local_neighborhood_gaps(
                     } else {
                         let d0 = (f64::from(d_lo_s) * sr).round() as usize;
                         let d1 = ((f64::from(d_hi_s) * sr).round() as usize).min(donor.len());
-                        if d1 <= d0 + win_samps_full {
-                            continue;
-                        }
-                        let capped_end = (d0 + band_cap_dec * decim).min(d1);
-                        for chunk in donor[d0..capped_end].chunks_exact(decim) {
+                        let capped = (d0 + h_band_dec * decim).min(d1);
+                        for chunk in donor[d0..capped].chunks_exact(decim) {
                             let sum: f32 = chunk.iter().copied().sum();
-                            d_dec_buf.push(sum / decim as f32);
+                            d_slice_dec.push(sum / decim as f32);
                         }
                     }
-                    if d_dec_buf.len() < win_samps_dec {
-                        continue;
+                    if d_slice_dec.len() >= h_win_dec {
+                        Some((eng, tbuf, ms, ds, sc, d_slice_dec))
+                    } else {
+                        None
                     }
-                    if d_dec_buf.len() > band_cap_dec {
-                        d_dec_buf.truncate(band_cap_dec);
-                    }
+                } else {
+                    None
+                };
+                let mut h_dec_state = h_dec_opt;
 
-                    let dec_res = engine.locate_with_master_spectrum(
-                        win_samps_dec,
-                        m_spec_buf,
-                        d_dec_buf,
-                        time_buf,
-                        d_spec_buf,
-                        scratch_buf,
-                    );
-                    if !dec_res.confidence.is_finite() || dec_res.confidence < 5.5 {
-                        continue;
-                    }
-                    let cand_off = d_lo_s + (dec_res.donor_offset_exact / dec_sr_f) - t;
-                    let Some((off, conf, psr)) = local_phat_at_offset(
-                        master,
-                        donor,
-                        cfg.sample_rate,
-                        cfg.donor_scale_ratio,
-                        t,
-                        LOCAL_RESCUE_WIN_S,
-                        cand_off,
-                        0.35,
-                        &full_engine,
-                        full_ws,
-                        full_donor_buf,
-                    ) else {
-                        continue;
-                    };
-                    let env_corr = window_10ms_env_corr(
-                        master,
-                        donor,
-                        cfg.sample_rate,
-                        cfg.donor_scale_ratio,
-                        t,
-                        LOCAL_RESCUE_WIN_S,
-                        off,
-                    );
-                    // Require genuine full-rate GCC-PHAT waveform peak significance;
-                    // never accept weak PHAT peaks supported solely by 10 ms RMS envelope.
-                    let ok = (conf >= 14.0 && psr >= 1.60 && env_corr >= 0.20)
-                        || (conf >= 22.0 && psr >= 1.90 && env_corr >= 0.12);
-                    if !ok {
-                        continue;
-                    }
-                    if best_hit.is_none_or(|b| conf > b.conf) {
-                        best_hit = Some(LocalHit {
-                            start_s: t,
-                            end_s: t + LOCAL_RESCUE_WIN_S,
-                            offset_s: off,
-                            conf,
-                            psr,
-                            env_corr,
-                        });
-                    }
-                }
+                let mut qt = gap_start;
+                while qt + h_win_s <= gap_end + 0.15 {
+                    let t = qt.min((gap_end - h_win_s).max(gap_start));
+                    let m0 = (f64::from(t) * sr).round() as usize;
+                    if m0 + h_win_samps <= master.len()
+                        && rms_dbfs(&master[m0..m0 + h_win_samps]) >= QUERY_SILENCE_FLOOR_DB
+                    {
+                        let mut best_h: Option<LocalHit> = None;
 
-                if let Some(h) = best_hit {
-                    pass_hits.push(h);
+                        // 1. Direct full-rate 16 kHz local PHAT probes along flanking offsets `off_a` & `off_b`.
+                        for &flank_off in &[off_a, off_b] {
+                            let d_nom = t + flank_off;
+                            if d_nom < d_lo_s - 0.25 || d_nom + h_win_s > d_hi_s + 0.25 {
+                                continue;
+                            }
+                            if let Some((off, conf, psr)) = local_phat_at_offset(
+                                master,
+                                donor,
+                                cfg.sample_rate,
+                                cfg.donor_scale_ratio,
+                                t,
+                                h_win_s,
+                                flank_off,
+                                h_rad_s,
+                                &h_engine,
+                                &mut h_ws,
+                                &mut h_donor_buf,
+                            ) {
+                                if (off - flank_off).abs() <= 0.20 && conf >= 8.5 && psr >= 1.55 {
+                                    let env_c = window_10ms_env_corr(
+                                        master,
+                                        donor,
+                                        cfg.sample_rate,
+                                        cfg.donor_scale_ratio,
+                                        t,
+                                        h_win_s,
+                                        off,
+                                    );
+                                    if best_h.is_none_or(|b| conf > b.conf) {
+                                        best_h = Some(LocalHit {
+                                            start_s: t,
+                                            end_s: t + h_win_s,
+                                            offset_s: off,
+                                            conf,
+                                            psr,
+                                            env_corr: env_c,
+                                            flank_cont: true,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Restricted `[d_prev - 2s .. d_next + 2s]` intermediate-offset search
+                        //    when neither flanking offset already achieved a strong lock.
+                        if best_h.is_none_or(|b| b.conf < 14.0) {
+                            if let Some((
+                                ref eng,
+                                ref mut tbuf,
+                                ref mut mspec,
+                                ref mut dspec,
+                                ref mut sc,
+                                ref d_slice_dec,
+                            )) = h_dec_state
+                            {
+                                m_dec_buf.clear();
+                                for chunk in master[m0..m0 + h_win_samps].chunks_exact(decim) {
+                                    let sum: f32 = chunk.iter().copied().sum();
+                                    m_dec_buf.push(sum / decim as f32);
+                                }
+                                if m_dec_buf.len() >= h_win_dec {
+                                    m_dec_buf.truncate(h_win_dec);
+                                    eng.prepare_master_spectrum(&m_dec_buf, tbuf, mspec, sc);
+                                    let dec_res = eng.locate_with_master_spectrum(
+                                        h_win_dec,
+                                        mspec,
+                                        d_slice_dec,
+                                        tbuf,
+                                        dspec,
+                                        sc,
+                                    );
+                                    if dec_res.confidence.is_finite() && dec_res.confidence >= 6.0 {
+                                        let cand_off =
+                                            d_lo_s + (dec_res.donor_offset_exact / dec_sr_f) - t;
+                                        if let Some((off, conf, psr)) = local_phat_at_offset(
+                                            master,
+                                            donor,
+                                            cfg.sample_rate,
+                                            cfg.donor_scale_ratio,
+                                            t,
+                                            h_win_s,
+                                            cand_off,
+                                            0.30,
+                                            &h_engine,
+                                            &mut h_ws,
+                                            &mut h_donor_buf,
+                                        ) {
+                                            let is_flank = (off - off_a).abs() <= 0.35
+                                                || (off - off_b).abs() <= 0.35;
+                                            let env_c = window_10ms_env_corr(
+                                                master,
+                                                donor,
+                                                cfg.sample_rate,
+                                                cfg.donor_scale_ratio,
+                                                t,
+                                                h_win_s,
+                                                off,
+                                            );
+                                            let wave_c = if is_flank {
+                                                1.0
+                                            } else {
+                                                window_wave_abs_corr(
+                                                    master,
+                                                    donor,
+                                                    cfg.sample_rate,
+                                                    cfg.donor_scale_ratio,
+                                                    t,
+                                                    h_win_s,
+                                                    off,
+                                                )
+                                            };
+                                            // Non-flanking intermediate offsets must pass BOTH
+                                            // envelope and waveform verification (blocks substituted
+                                            // takes sharing only background music/room ambience).
+                                            let ok_mid = if is_flank {
+                                                conf >= 8.5 && psr >= 1.55
+                                            } else {
+                                                conf >= 16.0
+                                                    && psr >= 1.80
+                                                    && env_c >= 0.25
+                                                    && wave_c >= 0.22
+                                            };
+                                            if ok_mid && best_h.is_none_or(|b| conf > b.conf) {
+                                                best_h = Some(LocalHit {
+                                                    start_s: t,
+                                                    end_s: t + h_win_s,
+                                                    offset_s: off,
+                                                    conf,
+                                                    psr,
+                                                    env_corr: env_c,
+                                                    flank_cont: is_flank,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(h) = best_h {
+                            hits.push(h);
+                        }
+                    }
+                    if t + h_win_s >= gap_end - 0.05 {
+                        break;
+                    }
+                    qt += HYBRID_GAP_HOP_S;
                 }
             }
-            pass_hits
-        };
+        }
 
-        let primary_bands = build_bands(LOCAL_RESCUE_RADIUS_S);
-        let mut hits = run_band_pass(
-            &primary_bands,
-            &dec_engine,
-            max_band_dec,
-            &mut dec_time,
-            &mut dec_m_spec,
-            &mut dec_d_spec,
-            &mut dec_scratch,
-            &mut m_dec_buf,
-            &mut d_dec_buf,
-            &mut full_ws,
-            &mut full_donor_buf,
-        );
+        // Short positive-delta dead-gap rescue (`1.5..3.5 s` gap inside `> 2.0 s` unused Donor,
+        // e.g. missed intermediate shot like `17:11.5..17:14.0` at `-215.19 s` inside `+8.88 s` jump).
+        let run_short_pos_fallback = hits.is_empty()
+            && neighbors_monotonic
+            && gap_dur >= SHORT_POS_GAP_MIN_S
+            && gap_dur < 3.5
+            && donor_gap_s > 2.0
+            && (off_a - off_b).abs() <= 20.0;
+        let mut used_short_pos_pass = false;
+        if is_short_pos_dead_gap || run_short_pos_fallback {
+            used_short_pos_pass = true;
+            let d_lo_s = (prev_donor_end - 1.0).max(0.0);
+            let d_hi_s = (next_donor_start + 1.0).min(donor_logical_dur_s);
+            let s_win_s = SHORT_POS_GAP_WIN_S;
+            let s_win_samps = (f64::from(s_win_s) * sr).round() as usize;
+            let s_win_dec = s_win_samps / decim;
+            let s_band_dec = (((d_hi_s - d_lo_s + 0.5) * dec_sr_f).ceil() as usize)
+                .max(s_win_dec + 64);
+            if s_win_dec >= 64
+                && s_win_samps <= master.len()
+                && d_hi_s - d_lo_s >= s_win_s + 0.10
+                && s_band_dec <= 400_000
+            {
+                let s_dec_eng = PhatEngine::new(s_win_dec, s_band_dec, dec_sr);
+                let mut s_time = vec![0.0_f32; s_dec_eng.fft_len()];
+                let mut s_mspec = vec![Complex::new(0.0, 0.0); s_dec_eng.spectrum_len()];
+                let mut s_dspec = vec![Complex::new(0.0, 0.0); s_dec_eng.spectrum_len()];
+                let mut s_scratch = vec![Complex::new(0.0, 0.0); s_dec_eng.scratch_len()];
+                let s_full_donor = s_win_samps + 2 * (0.30 * sr).ceil() as usize + 64;
+                let s_full_eng = PhatEngine::new(s_win_samps, s_full_donor, cfg.sample_rate);
+                let mut s_full_ws = s_full_eng.make_workspace();
+                let mut s_full_buf = Vec::new();
 
-        // If a short/medium gap (< 15 s) yielded no verified hits within ±25 s, try an
-        // expanded ±60 s GCC-PHAT neighborhood search before giving up on dubbed coverage.
-        if hits.is_empty() && gap_dur < LOCAL_RESCUE_EXTENDED_MAX_GAP_S {
-            let ext = ext_dec.get_or_insert_with(|| {
-                let ext_span_s = 2.0 * LOCAL_RESCUE_EXTENDED_RADIUS_S + LOCAL_RESCUE_WIN_S + 2.0;
-                let ext_max_dec =
-                    ((ext_span_s * dec_sr_f).ceil() as usize).max(win_samps_dec + 64);
-                let engine = PhatEngine::new(win_samps_dec, ext_max_dec, dec_sr);
-                let time = vec![0.0_f32; engine.fft_len()];
-                let m_spec = vec![Complex::new(0.0, 0.0); engine.spectrum_len()];
-                let d_spec = vec![Complex::new(0.0, 0.0); engine.spectrum_len()];
-                let scratch = vec![Complex::new(0.0, 0.0); engine.scratch_len()];
-                ExtDecEngine {
-                    engine,
-                    max_band_dec: ext_max_dec,
-                    time,
-                    m_spec,
-                    d_spec,
-                    scratch,
+                d_dec_buf.clear();
+                if is_scaled {
+                    let dec_step_s = 1.0 / f64::from(dec_sr);
+                    let n_dec = ((f64::from(d_hi_s - d_lo_s)) * f64::from(dec_sr)).floor() as usize;
+                    for i in 0..n_dec.min(s_band_dec) {
+                        let d_phys = (f64::from(d_lo_s) + i as f64 * dec_step_s) * inv_ratio * sr;
+                        if d_phys < 0.0 || (d_phys as usize) + 1 >= donor.len() {
+                            break;
+                        }
+                        let di = d_phys as usize;
+                        let frac = d_phys - di as f64;
+                        d_dec_buf.push(
+                            (f64::from(donor[di]) * (1.0 - frac) + f64::from(donor[di + 1]) * frac)
+                                as f32,
+                        );
+                    }
+                } else {
+                    let d0 = (f64::from(d_lo_s) * sr).round() as usize;
+                    let d1 = ((f64::from(d_hi_s) * sr).round() as usize).min(donor.len());
+                    let capped = (d0 + s_band_dec * decim).min(d1);
+                    for chunk in donor[d0..capped].chunks_exact(decim) {
+                        let sum: f32 = chunk.iter().copied().sum();
+                        d_dec_buf.push(sum / decim as f32);
+                    }
                 }
-            });
-            let ext_bands = build_bands(LOCAL_RESCUE_EXTENDED_RADIUS_S);
-            hits = run_band_pass(
-                &ext_bands,
-                &ext.engine,
-                ext.max_band_dec,
-                &mut ext.time,
-                &mut ext.m_spec,
-                &mut ext.d_spec,
-                &mut ext.scratch,
-                &mut m_dec_buf,
-                &mut d_dec_buf,
-                &mut full_ws,
-                &mut full_donor_buf,
-            );
+
+                if d_dec_buf.len() >= s_win_dec {
+                    let mut qt = (gap_start - 0.25).max(0.0);
+                    let hi = (gap_end + 0.25).min(master_dur_s);
+                    while qt + s_win_s <= hi + 0.05 {
+                        let t = qt.min((hi - s_win_s).max(0.0));
+                        let m0 = (f64::from(t) * sr).round() as usize;
+                        if m0 + s_win_samps <= master.len()
+                            && rms_dbfs(&master[m0..m0 + s_win_samps]) >= QUERY_SILENCE_FLOOR_DB
+                        {
+                            m_dec_buf.clear();
+                            for chunk in master[m0..m0 + s_win_samps].chunks_exact(decim) {
+                                let sum: f32 = chunk.iter().copied().sum();
+                                m_dec_buf.push(sum / decim as f32);
+                            }
+                            if m_dec_buf.len() >= s_win_dec {
+                                m_dec_buf.truncate(s_win_dec);
+                                s_dec_eng.prepare_master_spectrum(
+                                    &m_dec_buf,
+                                    &mut s_time,
+                                    &mut s_mspec,
+                                    &mut s_scratch,
+                                );
+                                let dec_res = s_dec_eng.locate_with_master_spectrum(
+                                    s_win_dec,
+                                    &s_mspec,
+                                    &d_dec_buf,
+                                    &mut s_time,
+                                    &mut s_dspec,
+                                    &mut s_scratch,
+                                );
+                                if dec_res.confidence.is_finite() && dec_res.confidence >= 6.0 {
+                                    let cand_off =
+                                        d_lo_s + (dec_res.donor_offset_exact / dec_sr_f) - t;
+                                    if let Some((off, conf, psr)) = local_phat_at_offset(
+                                        master,
+                                        donor,
+                                        cfg.sample_rate,
+                                        cfg.donor_scale_ratio,
+                                        t,
+                                        s_win_s,
+                                        cand_off,
+                                        0.30,
+                                        &s_full_eng,
+                                        &mut s_full_ws,
+                                        &mut s_full_buf,
+                                    ) {
+                                        let env_c = window_10ms_env_corr(
+                                            master,
+                                            donor,
+                                            cfg.sample_rate,
+                                            cfg.donor_scale_ratio,
+                                            t,
+                                            s_win_s,
+                                            off,
+                                        );
+                                        if conf >= 24.0 && psr >= 2.50 && env_c >= 0.20 {
+                                            hits.push(LocalHit {
+                                                start_s: t,
+                                                end_s: t + s_win_s,
+                                                offset_s: off,
+                                                conf,
+                                                psr,
+                                                env_corr: env_c,
+                                                flank_cont: false,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if t + s_win_s >= hi - 0.05 {
+                            break;
+                        }
+                        qt += SHORT_POS_GAP_HOP_S;
+                    }
+                }
+            }
         }
 
         if hits.is_empty() {
             continue;
         }
+        hits.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
 
         // Cluster hits that agree within <= 0.20 s and lie close in time.
         let mut clusters: Vec<Vec<LocalHit>> = Vec::new();
@@ -1806,10 +2657,20 @@ pub fn rescue_local_neighborhood_gaps(
             let max_conf = cl.iter().map(|x| x.conf).fold(0.0_f32, f32::max);
             let max_psr = cl.iter().map(|x| x.psr).fold(0.0_f32, f32::max);
             let max_env = cl.iter().map(|x| x.env_corr).fold(0.0_f32, f32::max);
+            let mut env_vals: Vec<f32> = cl.iter().map(|x| x.env_corr).collect();
+            let med_env = median_f32(&mut env_vals);
             let near_neighbor =
                 (med_off - off_a).abs() <= 12.0 || (med_off - off_b).abs() <= 12.0;
+            let matches_flank =
+                (med_off - off_a).abs() <= 0.35 || (med_off - off_b).abs() <= 0.35;
+            let flank_hits = cl.iter().filter(|x| x.flank_cont).count();
 
-            let accepted = if cl.len() >= 2 {
+            let accepted = if used_short_pos_pass {
+                (cl.len() >= 2 && max_conf >= 24.0 && max_psr >= 2.50)
+                    || (cl.len() == 1 && max_conf >= 35.0 && max_psr >= 3.50 && max_env >= 0.40)
+            } else if cl.len() >= 3 && matches_flank && flank_hits >= 3 {
+                max_conf >= 10.5 && max_psr >= 2.0 && med_env >= 0.12
+            } else if cl.len() >= 2 {
                 max_conf >= 14.0 && max_psr >= 1.60
             } else {
                 max_conf >= 24.0 && max_psr >= 2.10 && max_env >= 0.40 && near_neighbor
@@ -2210,7 +3071,34 @@ fn gap_has_active_divergent_audio(
                         }
                     }
                     if wave_corr < 0.18 && env_corr < 0.15 {
-                        divergent_s += step_s;
+                        // Also check ±0.35 s lag-tolerant 2.0 s envelope correlation to avoid
+                        // breaking genuine same-offset scenes with small ADR / edit micro-jitter.
+                        let mut lag_env_best = env_corr;
+                        let win2_len = (2.0 * sr).round() as usize;
+                        if m_idx + win2_len <= master.len() {
+                            let mut m_env2 = Vec::with_capacity(200);
+                            let mut d_env2 = Vec::with_capacity(200);
+                            fill_10ms_env(&master[m_idx..m_idx + win2_len], env_hop, &mut m_env2);
+                            for lag_ms in (-350_isize..=350).step_by(50) {
+                                let lag_samps = ((lag_ms as f64 / 1000.0) * sr).round() as isize;
+                                let ds = d_idx_signed + lag_samps;
+                                if ds < 0 || (ds as usize) + win2_len > donor.len() {
+                                    continue;
+                                }
+                                fill_10ms_env(
+                                    &donor[ds as usize..ds as usize + win2_len],
+                                    env_hop,
+                                    &mut d_env2,
+                                );
+                                lag_env_best = lag_env_best.max(pearson_corr(&m_env2, &d_env2));
+                                if lag_env_best >= 0.25 {
+                                    break;
+                                }
+                            }
+                        }
+                        if lag_env_best < 0.25 {
+                            divergent_s += step_s;
+                        }
                     }
                 }
             }
@@ -2512,5 +3400,241 @@ fn pearson_corr(a: &[f32], b: &[f32]) -> f32 {
         0.0
     } else {
         (num / denom) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    fn speech_like_signal(rng: &mut StdRng, sr: u32, dur_s: f32) -> Vec<f32> {
+        let n = (dur_s * sr as f32).round() as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f32 / sr as f32;
+            // Syllable-cadence modulation (~3 Hz words + 0.55 Hz clause pauses)
+            // so 20 ms RMS dynamic modulation (p90 - p10) is >= 14 dB like real speech.
+            let clause = if (t * 0.55) % 1.0 < 0.72 { 1.0 } else { 0.05 };
+            let syl = (0.15 + 0.85 * (std::f32::consts::PI * 2.8 * t).sin().powi(2)) * clause;
+            out.push(rng.gen_range(-0.45_f32..0.45) * syl);
+        }
+        out
+    }
+
+    fn low_mod_drone(sr: u32, dur_s: f32, base_hz: f32) -> Vec<f32> {
+        let n = (dur_s * sr as f32).round() as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f32 / sr as f32;
+            let env = 0.20 + 0.02 * (2.0 * std::f32::consts::PI * 0.4 * t).sin();
+            let s = (2.0 * std::f32::consts::PI * base_hz * t).sin()
+                + 0.4 * (2.0 * std::f32::consts::PI * (base_hz * 1.5) * t).sin();
+            out.push(s * env * 0.5);
+        }
+        out
+    }
+
+    /// Hybrid monotonic gap (`ΔD > 1.5 s` and `ΔM > 4.0 s`, e.g. 26:08..27:02) must
+    /// rescue shared dubbed sub-blocks inside `[d_prev .. d_next]`, while a pure Master
+    /// insertion (`ΔD <= 1.5 s`, e.g. 05:22..07:14 or 50:14..50:28) must stay unified.
+    #[test]
+    fn hybrid_monotonic_gap_rescues_dubbed_subblock_while_pure_insertion_stays_unified() {
+        let sr = 16_000u32;
+        let mut rng = StdRng::seed_from_u64(0x2608_2702);
+
+        let a = speech_like_signal(&mut rng, sr, 20.0);
+        let extra1 = speech_like_signal(&mut rng, sr, 6.0);
+        let shared_mid = speech_like_signal(&mut rng, sr, 12.0);
+        let extra2 = speech_like_signal(&mut rng, sr, 4.0);
+        let b = speech_like_signal(&mut rng, sr, 20.0);
+
+        let cfg = GlobalMapConfig {
+            sample_rate: sr,
+            frame_rate: 25.0,
+            correlation_window_s: 25.0,
+            max_drift_s: 60.0,
+            max_segment_jump_s: 15.0,
+            min_confidence: 6.0,
+            silence_db: -35.0,
+            speech_db: -34.0,
+            donor_scale_ratio: 1.0,
+            allow_extended_scenes: true,
+        };
+
+        // Case A: Pure Master insertion (`ΔD = 0.0 s <= 1.5 s`):
+        // Master = [A (0..20) | extra1+extra2 (20..30) | B (30..50)], Donor = [A (0..20) | B (20..40)].
+        let mut master_pure = Vec::new();
+        master_pure.extend_from_slice(&a);
+        master_pure.extend_from_slice(&extra1);
+        master_pure.extend_from_slice(&extra2);
+        master_pure.extend_from_slice(&b);
+        let mut donor_pure = Vec::new();
+        donor_pure.extend_from_slice(&a);
+        donor_pure.extend_from_slice(&b);
+        let pure_segs = vec![
+            Segment {
+                master_start_s: 0.0,
+                master_end_s: 20.0,
+                donor_offset_s: 0.0,
+            },
+            Segment {
+                master_start_s: 30.0,
+                master_end_s: 50.0,
+                donor_offset_s: -10.0,
+            },
+        ];
+        let (pure_out, pure_rescued) =
+            rescue_local_neighborhood_gaps(&pure_segs, &master_pure, &donor_pure, cfg);
+        assert_eq!(
+            pure_rescued, 0,
+            "pure Master insertion (ΔD = 0 <= 1.5s) must stay one unified block, got {pure_out:?}"
+        );
+        assert_eq!(pure_out.len(), 2);
+
+        // Case B: Hybrid monotonic gap (`ΔD = 12.0 s > 1.5 s`, `ΔM = 22.0 s > 4.0 s`):
+        // Master = [A (0..20) | extra1 (20..26) | shared_mid (26..38) | extra2 (38..42) | B (42..62)]
+        // Donor  = [A (0..20) | shared_mid (20..32) | B (32..52)] -> shared_mid has offset -6.0s!
+        let mut master_hyb = Vec::new();
+        master_hyb.extend_from_slice(&a);
+        master_hyb.extend_from_slice(&extra1);
+        master_hyb.extend_from_slice(&shared_mid);
+        master_hyb.extend_from_slice(&extra2);
+        master_hyb.extend_from_slice(&b);
+        let mut donor_hyb = Vec::new();
+        donor_hyb.extend_from_slice(&a);
+        donor_hyb.extend_from_slice(&shared_mid);
+        donor_hyb.extend_from_slice(&b);
+        let hyb_segs = vec![
+            Segment {
+                master_start_s: 0.0,
+                master_end_s: 20.0,
+                donor_offset_s: 0.0,
+            },
+            Segment {
+                master_start_s: 42.0,
+                master_end_s: 62.0,
+                donor_offset_s: -10.0,
+            },
+        ];
+        let (hyb_out, hyb_rescued) =
+            rescue_local_neighborhood_gaps(&hyb_segs, &master_hyb, &donor_hyb, cfg);
+        assert!(
+            hyb_rescued >= 1 && hyb_out.len() >= 3,
+            "hybrid monotonic gap (ΔD = 12s) must rescue shared dubbed sub-block, got {hyb_out:?}"
+        );
+        let rescued_mid = hyb_out
+            .iter()
+            .find(|s| (s.donor_offset_s - (-6.0)).abs() < 0.25)
+            .expect("expected rescued sub-block at offset -6.0s");
+        assert!(
+            rescued_mid.master_start_s >= 23.5 && rescued_mid.master_end_s <= 40.5,
+            "raw rescued sub-block must bracket [26..38s] within 1 sub-window before edge refinement, got {rescued_mid:?}"
+        );
+        assert!(
+            rescued_mid.master_end_s - rescued_mid.master_start_s >= 8.0,
+            "rescued sub-block should cover the bulk of the 12s shared scene, got {rescued_mid:?}"
+        );
+    }
+
+    /// Distant reordered jump with low-modulation stationary score / heavy Donor overlap
+    /// (modeled on Drummer Girl 39:18 `-1216s` false cello match) must be rejected,
+    /// while a genuine reordered dialogue scene (modeled on 23:38..25:25) is preserved.
+    #[test]
+    fn spurious_distant_reordered_low_modulation_jump_rejected_while_real_dialogue_reordered_preserved()
+    {
+        let sr = 16_000u32;
+        let mut rng = StdRng::seed_from_u64(0x3915_1216);
+
+        let backbone_a_lead = speech_like_signal(&mut rng, sr, 20.0);
+        let drone_shared = low_mod_drone(sr, 15.0, 146.8);
+        let backbone_a_tail = speech_like_signal(&mut rng, sr, 25.0);
+        let backbone_b = speech_like_signal(&mut rng, sr, 50.0);
+        let reordered_real = speech_like_signal(&mut rng, sr, 20.0);
+        let extra_pad = speech_like_signal(&mut rng, sr, 15.0);
+
+        // Donor layout (185 s):
+        //   [0..60]   = backbone_a (with `drone_shared` at D 20..35)
+        //   [60..110] = backbone_b
+        //   [110..150]= filler
+        //   [150..170]= reordered_real (unique Donor audio!)
+        let mut donor = Vec::new();
+        donor.extend_from_slice(&backbone_a_lead);
+        donor.extend_from_slice(&drone_shared);
+        donor.extend_from_slice(&backbone_a_tail);
+        donor.extend_from_slice(&backbone_b);
+        donor.extend_from_slice(&speech_like_signal(&mut rng, sr, 40.0));
+        donor.extend_from_slice(&reordered_real);
+        donor.extend_from_slice(&extra_pad);
+
+        // Master layout (145 s):
+        //   [0..60]   = backbone_a      (off = 0.0 -> D 0..60)
+        //   [60..80]  = reordered_real  (off = +90.0 -> D 150..170, REAL reordered dialogue!)
+        //   [80..95]  = drone_shared    (off = -60.0 -> D 20..35, SPURIOUS distant low-mod duplicate!)
+        //   [95..145] = backbone_b      (off = -35.0 -> D 60..110)
+        let mut master = Vec::new();
+        master.extend_from_slice(&backbone_a_lead);
+        master.extend_from_slice(&drone_shared);
+        master.extend_from_slice(&backbone_a_tail);
+        master.extend_from_slice(&reordered_real);
+        master.extend_from_slice(&drone_shared);
+        master.extend_from_slice(&backbone_b);
+
+        let raw_segs = vec![
+            Segment {
+                master_start_s: 0.0,
+                master_end_s: 60.0,
+                donor_offset_s: 0.0,
+            },
+            Segment {
+                master_start_s: 60.0,
+                master_end_s: 80.0,
+                donor_offset_s: 90.0,
+            },
+            Segment {
+                master_start_s: 80.0,
+                master_end_s: 95.0,
+                donor_offset_s: -60.0,
+            },
+            Segment {
+                master_start_s: 95.0,
+                master_end_s: 145.0,
+                donor_offset_s: -35.0,
+            },
+        ];
+
+        let cfg = GlobalMapConfig {
+            sample_rate: sr,
+            frame_rate: 25.0,
+            correlation_window_s: 25.0,
+            max_drift_s: 60.0,
+            max_segment_jump_s: 15.0,
+            min_confidence: 6.0,
+            silence_db: -35.0,
+            speech_db: -34.0,
+            donor_scale_ratio: 1.0,
+            allow_extended_scenes: true,
+        };
+
+        let (filtered, dropped) =
+            filter_spurious_distant_reordered_segments(&raw_segs, &master, &donor, cfg);
+        assert_eq!(
+            dropped, 1,
+            "expected exactly 1 spurious low-modulation/duplicate reordered segment dropped, got {filtered:?}"
+        );
+        assert!(
+            !filtered
+                .iter()
+                .any(|s| (s.donor_offset_s - (-60.0)).abs() < 1.0),
+            "spurious low-modulation duplicate-Donor segment (-60s) must be dropped"
+        );
+        assert!(
+            filtered
+                .iter()
+                .any(|s| (s.donor_offset_s - 90.0).abs() < 1.0),
+            "genuine reordered dialogue scene (+90s) must be preserved, got {filtered:?}"
+        );
+        assert_eq!(filtered.len(), 3);
     }
 }

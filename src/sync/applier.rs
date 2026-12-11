@@ -3897,7 +3897,7 @@ fn render_and_fill_streaming_to_sink_with_fades_and_intro<S: PcmBlockSink>(
             &mut recap_zones,
             source,
             reader,
-            &seg_frames,
+            &mut seg_frames,
             total_frames,
             valid_lo_frame,
             valid_hi_frame,
@@ -4065,6 +4065,7 @@ fn render_and_fill_streaming_to_sink_with_fades_and_intro<S: PcmBlockSink>(
                     && src_start >= 0
                     && (src_start as u64) >= donor_total_frames
                     && seg_idx + 1 == seg_frames.len()
+                    && cfg.fill_extended_scenes
                     && cfg.fill_recap_from_master
                     && cfg.master_recap_source.is_some()
                 {
@@ -4368,7 +4369,8 @@ fn detect_opening_master_fill_zone(
     sr: f64,
     cfg: &SpliceConfig,
 ) -> Option<MasterRecapZone> {
-    if !cfg.fill_recap_from_master
+    if !cfg.fill_extended_scenes
+        || !cfg.fill_recap_from_master
         || cfg.master_recap_source.is_none()
         || segments.is_empty()
         || seg_frames.is_empty()
@@ -5623,6 +5625,214 @@ fn measure_speech_transient_margin_s(
     0.0
 }
 
+const DUB_SPEECH_TAIL_MAX_EXT_S: f64 = 1.20;
+const DUB_SPEECH_TAIL_MASTER_GUARD_S: f64 = 0.08;
+const DUB_SPEECH_TAIL_MIN_REMAINING_GAP_S: f64 = 0.35;
+
+/// Compute the safe maximum forward extension (seconds) allowed on the exit edge
+/// of `left_seg` entering a Master-fill `extra`/`ambience` zone without duplicating
+/// `right_seg` donor audio or collapsing the Master-fill zone.
+fn compute_max_dub_speech_tail_ext_s(
+    zone: &MasterRecapZone,
+    left_seg: &SegFrames,
+    right_seg_opt: Option<&SegFrames>,
+    total_frames: usize,
+    valid_hi_frame: i64,
+    sr: f64,
+) -> f64 {
+    if sr <= 0.0 {
+        return 0.0;
+    }
+    let gap_rem_s = ((zone.gap_end_frame - zone.gap_start_frame) as f64 / sr
+        - DUB_SPEECH_TAIL_MIN_REMAINING_GAP_S)
+        .max(0.0);
+    let valid_rem_s =
+        ((valid_hi_frame.min(total_frames as i64) - zone.gap_start_frame) as f64 / sr).max(0.0);
+    let mut cap = DUB_SPEECH_TAIL_MAX_EXT_S.min(gap_rem_s).min(valid_rem_s);
+
+    if let Some(right_seg) = right_seg_opt {
+        let donor_t_in = left_seg.donor_start + (zone.gap_start_frame - left_seg.m_start);
+        let right_donor_start = right_seg.donor_start + (zone.gap_end_frame - right_seg.m_start);
+        if right_donor_start >= donor_t_in - (0.10 * sr).round() as i64 {
+            let donor_headroom_s = (right_donor_start - donor_t_in).max(0) as f64 / sr;
+            cap = cap.min(donor_headroom_s);
+        }
+    }
+    if cap >= 0.08 {
+        cap
+    } else {
+        0.0
+    }
+}
+
+/// Protect an active dub voice actor's trailing syllable at a `Dub -> Master` cut
+/// (`t_cand_s`) when the dubbed track (`dub_pcm`) finishes slightly later than the
+/// original English anchor while the Master track is still in quiet ambience/pause.
+///
+/// Returns `Some(extended_t_s)` at the first post-syllable valley in `dub_db`
+/// (bounded by `max_ext_s` and any upcoming Master speech minus a guard margin),
+/// or `None` if no cut-off dub speech tail is present.
+#[allow(clippy::too_many_arguments)]
+fn find_dub_speech_tail_extension_s(
+    dub_db: &[f32],
+    master_db: &[f32],
+    dub_lo_s: f64,
+    master_lo_s: f64,
+    step_s: f64,
+    t_cand_s: f64,
+    max_ext_s: f64,
+    speech_db: f32,
+) -> Option<f64> {
+    if max_ext_s < 0.08 || step_s <= 0.0 || dub_db.is_empty() || master_db.is_empty() {
+        return None;
+    }
+    let sample_env = |env: &[f32], lo_s: f64, t: f64| -> Option<f32> {
+        let idx = ((t - lo_s) / step_s).round() as isize;
+        if idx < 0 || (idx as usize) >= env.len() {
+            None
+        } else {
+            Some(env[idx as usize])
+        }
+    };
+
+    // 1. Verify dub_pcm is actively speaking across `t_cand_s` and continues past it.
+    let mut dub_across_max = f32::NEG_INFINITY;
+    let mut t = t_cand_s - 0.075;
+    while t <= t_cand_s + 0.090 + 1e-6 {
+        if let Some(v) = sample_env(dub_db, dub_lo_s, t) {
+            dub_across_max = dub_across_max.max(v);
+        }
+        t += step_s;
+    }
+    let mut dub_after_max = f32::NEG_INFINITY;
+    let mut t = t_cand_s;
+    while t <= t_cand_s + 0.120 + 1e-6 {
+        if let Some(v) = sample_env(dub_db, dub_lo_s, t) {
+            dub_after_max = dub_after_max.max(v);
+        }
+        t += step_s;
+    }
+    if dub_across_max < speech_db || dub_after_max < speech_db - 2.0 {
+        return None;
+    }
+
+    // 2. Verify Master is NOT actively speaking right after `t_cand_s` (quiet pause/ambience).
+    //    Start at `t_cand_s + VALLEY_WIN_S` so the 30 ms RMS window never smears the final
+    //    English syllable ending AT `t_cand_s` into the post-cut pause check.
+    let mut master_at_cut_max = f32::NEG_INFINITY;
+    let mut t = t_cand_s + VALLEY_WIN_S;
+    while t <= t_cand_s + 0.150 + 1e-6 {
+        if let Some(v) = sample_env(master_db, master_lo_s, t) {
+            master_at_cut_max = master_at_cut_max.max(v);
+        }
+        t += step_s;
+    }
+    if !master_at_cut_max.is_finite() || master_at_cut_max >= speech_db {
+        return None;
+    }
+
+    // 3. Cap extension before Master's next sustained active speech (>= 45 ms).
+    let mut eff_max_ext_s = max_ext_s;
+    let mut m_speech_run = 0usize;
+    let mut m_speech_start_t = t_cand_s + max_ext_s;
+    let mut t = t_cand_s + VALLEY_WIN_S;
+    while t <= t_cand_s + max_ext_s + 1e-6 {
+        if let Some(v) = sample_env(master_db, master_lo_s, t) {
+            if v >= speech_db {
+                if m_speech_run == 0 {
+                    m_speech_start_t = t;
+                }
+                m_speech_run += 1;
+                if m_speech_run >= 3 {
+                    eff_max_ext_s = eff_max_ext_s
+                        .min((m_speech_start_t - DUB_SPEECH_TAIL_MASTER_GUARD_S - t_cand_s).max(0.0));
+                    break;
+                }
+            } else {
+                m_speech_run = 0;
+            }
+        }
+        t += step_s;
+    }
+    if eff_max_ext_s < 0.08 {
+        return None;
+    }
+
+    // 4. Walk forward in `dub_db` to the first post-syllable valley.
+    let deep_valley_db = (speech_db - 6.0).min(-40.0);
+    let soft_valley_db = speech_db - 4.0;
+    let end_t = t_cand_s + eff_max_ext_s;
+
+    let mut deep_run = 0usize;
+    let mut soft_run = 0usize;
+    let mut valley_onset_t: Option<f64> = None;
+    let mut best_dip_t = t_cand_s;
+    let mut best_dip_db = f32::INFINITY;
+
+    let mut t = t_cand_s + 0.045;
+    while t <= end_t + 1e-6 {
+        let Some(v) = sample_env(dub_db, dub_lo_s, t) else {
+            break;
+        };
+        if t >= t_cand_s + 0.12 && v < best_dip_db {
+            best_dip_db = v;
+            best_dip_t = t;
+        }
+        if v <= deep_valley_db {
+            deep_run += 1;
+        } else {
+            deep_run = 0;
+        }
+        if v <= soft_valley_db {
+            soft_run += 1;
+        } else {
+            soft_run = 0;
+        }
+        // Require a genuine post-word pause (>= 120 ms deep / >= 150 ms soft) rather than
+        // a 30..80 ms intra-word voiceless plosive closure (/p/, /t/, /k/ inside e.g. "austríaco").
+        let deep_needed = (0.120 / step_s).round().max(2.0) as usize;
+        let soft_needed = (0.150 / step_s).round().max(3.0) as usize;
+        if deep_run >= deep_needed || soft_run >= soft_needed {
+            let run_len = if deep_run >= deep_needed {
+                deep_run
+            } else {
+                soft_run
+            };
+            valley_onset_t = Some((t - (run_len - 1) as f64 * step_s).max(t_cand_s + 0.045));
+            break;
+        }
+        t += step_s;
+    }
+
+    if let Some(onset_t) = valley_onset_t {
+        let search_hi = (onset_t + 0.15).min(end_t);
+        let mut best_t = onset_t;
+        let mut best_db = f32::INFINITY;
+        let mut s = onset_t;
+        while s <= search_hi + 1e-6 {
+            if let Some(v) = sample_env(dub_db, dub_lo_s, s) {
+                if v < best_db {
+                    best_db = v;
+                    best_t = s;
+                }
+            }
+            s += step_s;
+        }
+        return (best_t > t_cand_s + 0.04).then_some(best_t);
+    }
+
+    // Fallback when background music keeps floor slightly above soft_valley_db:
+    // accept a clear >= 6 dB dip relative to the voice peak at `t_cand_s`.
+    if best_dip_db.is_finite()
+        && dub_across_max - best_dip_db >= 6.0
+        && best_dip_t > t_cand_s + 0.04
+    {
+        Some(best_dip_t)
+    } else {
+        None
+    }
+}
+
 /// Select adaptive equal-power crossfade duration (seconds) from `free_margin_s`:
 /// - Continuous ambience/music (`free_margin_s >= 70 ms`): widens to `90..130 ms`
 ///   (nominal `110 ms`, bounded by available speech-free margin and `max_avail_s`).
@@ -5924,7 +6134,7 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
     zone: &mut MasterRecapZone,
     source: &MasterRecapSource,
     reader: &mut R,
-    seg_frames: &[SegFrames],
+    seg_frames: &mut [SegFrames],
     total_frames: usize,
     valid_lo_frame: i64,
     valid_hi_frame: i64,
@@ -5944,7 +6154,8 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
 
     // 1. Optional left edge (`Dub -> Master`, entering an extended mid-episode scene).
     if let Some(left_idx) = zone.left_seg_idx {
-        if let Some(left_seg) = seg_frames.get(left_idx) {
+        if let Some(left_seg) = seg_frames.get(left_idx).copied() {
+            let right_seg_opt = zone.right_seg_idx.and_then(|idx| seg_frames.get(idx).copied());
             let t_cand = zone.gap_start_frame as f64 / sr;
             let seg_lo_frame = left_seg
                 .m_start
@@ -5957,34 +6168,82 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
             let donor_t_in = left_seg.donor_start + (zone.gap_start_frame - left_seg.m_start);
 
             if is_extra {
-                // Anchor extended scene strictly at the Dual-Edge / guarded seam `t_in`
-                // so we never duplicate Segment B dub audio. Read `[t_in - 10s .. t_in]`
-                // in one forward pass for both pre-neighbor RMS and local adaptive xfade.
+                // Anchor extended scene at the Dual-Edge / guarded seam `t_in`, while
+                // probing up to `max_tail_ext_s` (<= 1.2 s) forward in `dub_pcm` so an
+                // active dub voice actor's final syllable is never clipped mid-word while
+                // the Master is in pause/ambience.
+                let max_tail_ext_s = compute_max_dub_speech_tail_ext_s(
+                    zone,
+                    &left_seg,
+                    right_seg_opt.as_ref(),
+                    total_frames,
+                    valid_hi_frame,
+                    sr,
+                );
                 let env_back_s = 0.50_f64.min((t_cand - seg_lo_s).max(0.0));
                 let env_lo_frame = (zone.gap_start_frame - (env_back_s * sr).round() as i64)
                     .max(seg_lo_frame);
                 let donor_env_lo = left_seg.donor_start + (env_lo_frame - left_seg.m_start);
+                let donor_env_hi = donor_t_in + (max_tail_ext_s * sr).round() as i64;
                 let dub_db = read_pcm_source_envelope_and_rms(
                     reader,
                     sr,
                     Some((donor_rms_pre_lo, donor_t_in)),
-                    if donor_t_in > donor_env_lo {
-                        Some((donor_env_lo, donor_t_in))
+                    if donor_env_hi > donor_env_lo {
+                        Some((donor_env_lo, donor_env_hi))
                     } else {
                         None
                     },
                     &mut dub_rms_acc,
                 )?;
                 let m_lo_s = (t_cand - 0.50).max(0.0);
-                let m_hi_s = (t_cand + 0.50).min(zone.gap_end_frame as f64 / sr);
+                let m_hi_s = (t_cand + max_tail_ext_s + 0.50).min(zone.gap_end_frame as f64 / sr);
                 let master_db = read_master_rms_envelope_db(source, m_lo_s, m_hi_s - m_lo_s);
+
+                let mut t_eff = t_cand;
+                if max_tail_ext_s >= 0.08 && !dub_db.is_empty() {
+                    if let Some(ref mdb) = master_db {
+                        if let Some(ext_s) = find_dub_speech_tail_extension_s(
+                            &dub_db,
+                            mdb,
+                            env_lo_frame as f64 / sr,
+                            m_lo_s,
+                            VALLEY_STEP_S,
+                            t_cand,
+                            max_tail_ext_s,
+                            cfg.speech_db,
+                        ) {
+                            let new_gap_start = (ext_s * sr).round().clamp(
+                                zone.gap_start_frame as f64,
+                                (zone.gap_end_frame - 1).max(zone.gap_start_frame) as f64,
+                            ) as i64;
+                            if new_gap_start > zone.gap_start_frame {
+                                zone.gap_start_frame = new_gap_start;
+                                if let Some(ls) = seg_frames.get_mut(left_idx) {
+                                    if new_gap_start > ls.m_end {
+                                        ls.m_end = new_gap_start;
+                                        ls.seg_len = (ls.m_end - ls.m_start).max(0) as usize;
+                                    }
+                                }
+                                t_eff = new_gap_start as f64 / sr;
+                                tracing::info!(
+                                    track = track_id,
+                                    orig_start_s = format!("{:.3}", t_cand),
+                                    extended_start_s = format!("{:.3}", t_eff),
+                                    ext_ms = format!("{:.0}", (t_eff - t_cand) * 1000.0),
+                                    "extended dub exit edge across active dub speech tail into post-syllable valley"
+                                );
+                            }
+                        }
+                    }
+                }
 
                 let out_margin = if !dub_db.is_empty() {
                     measure_speech_transient_margin_s(
                         &dub_db,
                         env_lo_frame as f64 / sr,
                         VALLEY_STEP_S,
-                        t_cand,
+                        t_eff,
                         cfg.speech_db,
                         false,
                     )
@@ -5998,7 +6257,7 @@ fn refine_master_fill_zone_with_source<R: PcmFrameSource>(
                             mdb,
                             m_lo_s,
                             VALLEY_STEP_S,
-                            t_cand,
+                            t_eff,
                             cfg.speech_db,
                             true,
                         )
@@ -6302,7 +6561,7 @@ fn refine_all_master_fill_zones_sorted_by_donor<R: PcmFrameSource>(
     zones: &mut [MasterRecapZone],
     source: &MasterRecapSource,
     reader: &mut R,
-    seg_frames: &[SegFrames],
+    seg_frames: &mut [SegFrames],
     total_frames: usize,
     valid_lo_frame: i64,
     valid_hi_frame: i64,
@@ -6328,6 +6587,7 @@ fn refine_all_master_fill_zones_sorted_by_donor<R: PcmFrameSource>(
         win_start_s: f64,
         win_end_s: f64,
         min_gap_end_s: f64,
+        max_tail_ext_s: f64,
     }
 
     let mut plans: Vec<EdgeReadPlan> = Vec::with_capacity(zones.len() * 2);
@@ -6339,6 +6599,7 @@ fn refine_all_master_fill_zones_sorted_by_donor<R: PcmFrameSource>(
 
         if let Some(left_idx) = zone.left_seg_idx {
             if let Some(left_seg) = seg_frames.get(left_idx) {
+                let right_seg_opt = zone.right_seg_idx.and_then(|idx| seg_frames.get(idx));
                 let t_cand = zone.gap_start_frame as f64 / sr;
                 let seg_lo_frame = left_seg
                     .m_start
@@ -6353,16 +6614,30 @@ fn refine_all_master_fill_zones_sorted_by_donor<R: PcmFrameSource>(
                 let donor_t_in =
                     left_seg.donor_start + (zone.gap_start_frame - left_seg.m_start);
 
+                let max_tail_ext_s = if is_extra {
+                    compute_max_dub_speech_tail_ext_s(
+                        zone,
+                        left_seg,
+                        right_seg_opt,
+                        total_frames,
+                        valid_hi_frame,
+                        sr,
+                    )
+                } else {
+                    0.0
+                };
+
                 let (env_range, env_lo_s, win_start_s, win_end_s) = if is_extra {
                     let env_back_s = 0.50_f64.min((t_cand - seg_lo_s).max(0.0));
                     let env_lo_frame = (zone.gap_start_frame - (env_back_s * sr).round() as i64)
                         .max(seg_lo_frame);
                     let donor_env_lo = left_seg.donor_start + (env_lo_frame - left_seg.m_start);
+                    let donor_env_hi = donor_t_in + (max_tail_ext_s * sr).round() as i64;
                     (
-                        (donor_t_in > donor_env_lo).then_some((donor_env_lo, donor_t_in)),
+                        (donor_env_hi > donor_env_lo).then_some((donor_env_lo, donor_env_hi)),
                         env_lo_frame as f64 / sr,
                         seg_lo_s,
-                        t_cand,
+                        t_cand + max_tail_ext_s,
                     )
                 } else {
                     let max_start_s =
@@ -6403,6 +6678,7 @@ fn refine_all_master_fill_zones_sorted_by_donor<R: PcmFrameSource>(
                     win_start_s,
                     win_end_s,
                     min_gap_end_s: 0.0,
+                    max_tail_ext_s,
                 });
             }
         }
@@ -6476,6 +6752,7 @@ fn refine_all_master_fill_zones_sorted_by_donor<R: PcmFrameSource>(
                     win_start_s,
                     win_end_s,
                     min_gap_end_s,
+                    max_tail_ext_s: 0.0,
                 });
             }
         }
@@ -6524,14 +6801,56 @@ fn refine_all_master_fill_zones_sorted_by_donor<R: PcmFrameSource>(
             let t_cand = zone.gap_start_frame as f64 / sr;
             if plan.is_extra {
                 let m_lo_s = (t_cand - 0.50).max(0.0);
-                let m_hi_s = (t_cand + 0.50).min(zone.gap_end_frame as f64 / sr);
+                let m_hi_s = (t_cand + plan.max_tail_ext_s + 0.50)
+                    .min(zone.gap_end_frame as f64 / sr);
                 let master_db = read_master_rms_envelope_db(source, m_lo_s, m_hi_s - m_lo_s);
+
+                let mut t_eff = t_cand;
+                if plan.max_tail_ext_s >= 0.08 && !dub_db.is_empty() {
+                    if let Some(ref mdb) = master_db {
+                        if let Some(ext_s) = find_dub_speech_tail_extension_s(
+                            dub_db,
+                            mdb,
+                            plan.env_lo_s,
+                            m_lo_s,
+                            VALLEY_STEP_S,
+                            t_cand,
+                            plan.max_tail_ext_s,
+                            cfg.speech_db,
+                        ) {
+                            let new_gap_start = (ext_s * sr).round().clamp(
+                                zone.gap_start_frame as f64,
+                                (zone.gap_end_frame - 1).max(zone.gap_start_frame) as f64,
+                            ) as i64;
+                            if new_gap_start > zone.gap_start_frame {
+                                zone.gap_start_frame = new_gap_start;
+                                if let Some(left_idx) = zone.left_seg_idx {
+                                    if let Some(ls) = seg_frames.get_mut(left_idx) {
+                                        if new_gap_start > ls.m_end {
+                                            ls.m_end = new_gap_start;
+                                            ls.seg_len = (ls.m_end - ls.m_start).max(0) as usize;
+                                        }
+                                    }
+                                }
+                                t_eff = new_gap_start as f64 / sr;
+                                tracing::info!(
+                                    track = track_id,
+                                    orig_start_s = format!("{:.3}", t_cand),
+                                    extended_start_s = format!("{:.3}", t_eff),
+                                    ext_ms = format!("{:.0}", (t_eff - t_cand) * 1000.0),
+                                    "extended dub exit edge across active dub speech tail into post-syllable valley"
+                                );
+                            }
+                        }
+                    }
+                }
+
                 let out_margin = if !dub_db.is_empty() {
                     measure_speech_transient_margin_s(
                         dub_db,
                         plan.env_lo_s,
                         VALLEY_STEP_S,
-                        t_cand,
+                        t_eff,
                         cfg.speech_db,
                         false,
                     )
@@ -6545,7 +6864,7 @@ fn refine_all_master_fill_zones_sorted_by_donor<R: PcmFrameSource>(
                             mdb,
                             m_lo_s,
                             VALLEY_STEP_S,
-                            t_cand,
+                            t_eff,
                             cfg.speech_db,
                             true,
                         )
@@ -7066,7 +7385,11 @@ fn try_stream_post_eof_master_tail_with_threads<S: PcmBlockSink>(
     let sr = f64::from(sample_rate.max(1));
     let total_frames = (end_frame - start_frame).max(0) as usize;
     let duration_s = total_frames as f64 / sr;
-    if !cfg.fill_recap_from_master || duration_s < MASTER_FILL_MIN_GAP_S || total_frames == 0 {
+    if !cfg.fill_extended_scenes
+        || !cfg.fill_recap_from_master
+        || duration_s < MASTER_FILL_MIN_GAP_S
+        || total_frames == 0
+    {
         return Ok(None);
     }
 
@@ -8317,7 +8640,8 @@ impl<'a> MultiSegStreamState<'a> {
     }
 
     fn maybe_detect_case_a_recap(&mut self) -> Result<()> {
-        if !self.cfg.fill_recap_from_master
+        if !self.cfg.fill_extended_scenes
+            || !self.cfg.fill_recap_from_master
             || self.cfg.master_recap_source.is_none()
             || self.total_frames == 0
         {
@@ -8342,7 +8666,7 @@ impl<'a> MultiSegStreamState<'a> {
         if self.worst_case_min_seg_end_s(0) < gap_end_s + 4.0 * max_cf_s + 0.05 {
             self.finalize_boundary_jit(0, 0)?;
         }
-        let compact = self.compact_seg_frames();
+        let mut compact = self.compact_seg_frames();
         if let Some(mut z) = detect_opening_master_fill_zone(
             &self.segments,
             &compact,
@@ -8353,7 +8677,7 @@ impl<'a> MultiSegStreamState<'a> {
             self.cfg,
         ) {
             if let Some(ref source) = self.cfg.master_recap_source {
-                if let Some(sf0) = compact.first() {
+                if let Some(sf0) = compact.first().copied() {
                     let t_cand = z.gap_end_frame as f64 / self.sr;
                     let t_donor0 = ((sf0.m_start - sf0.donor_start) as f64 / self.sr).max(0.0);
                     let win_start_s = (t_cand - VALLEY_BACK_S).max(t_donor0).max(0.0);
@@ -8366,7 +8690,7 @@ impl<'a> MultiSegStreamState<'a> {
                             &mut z,
                             source,
                             &mut seq,
-                            &compact,
+                            &mut compact,
                             self.total_frames,
                             self.valid_lo_frame,
                             self.valid_hi_frame,
@@ -8470,7 +8794,7 @@ impl<'a> MultiSegStreamState<'a> {
                 .unwrap_or(0)
                 .max(cur_block_start);
             if let Some(ref source) = self.cfg.master_recap_source {
-                let compact = self.compact_seg_frames();
+                let mut compact = self.compact_seg_frames();
                 let seg_lo_frame = sf_a.m_start.max(self.valid_lo_frame).max(prev_end);
                 let rms_pre_lo_frame =
                     (z.gap_start_frame - (MASTER_RMS_NEIGHBOR_S * self.sr).round() as i64)
@@ -8487,7 +8811,7 @@ impl<'a> MultiSegStreamState<'a> {
                         &mut one_zone,
                         source,
                         &mut seq,
-                        &compact,
+                        &mut compact,
                         self.total_frames,
                         self.valid_lo_frame,
                         self.valid_hi_frame,
@@ -8495,6 +8819,9 @@ impl<'a> MultiSegStreamState<'a> {
                         self.cfg,
                         self.track_id,
                     );
+                    if let Some(updated_left) = compact.get(left_c).copied() {
+                        self.seg_frames[i] = Some(updated_left);
+                    }
                     z = one_zone.into_iter().next().unwrap();
                 }
             }
@@ -9718,6 +10045,7 @@ fn render_multi_segment_from_windowed_pipe<S: PcmBlockSink>(
                         }
                     } else if eof_reached
                         && seg_idx + 1 == state.seg_frames.len()
+                        && cfg.fill_extended_scenes
                         && cfg.fill_recap_from_master
                         && cfg.master_recap_source.is_some()
                     {
@@ -11757,7 +12085,7 @@ fn build_parallel_opus_timeline_plan(
                 &mut recap_zones,
                 source,
                 reader,
-                &seg_frames,
+                &mut seg_frames,
                 total_frames as usize,
                 valid_lo_frame,
                 valid_hi_frame,
@@ -12108,6 +12436,7 @@ fn render_parallel_opus_block_range<S: PcmBlockSink>(
                                 }
                             }
                         } else if seg_idx + 1 == plan.seg_frames.len()
+                            && cfg.fill_extended_scenes
                             && cfg.fill_recap_from_master
                             && cfg.master_recap_source.is_some()
                         {
@@ -15588,6 +15917,7 @@ mod tests {
         }];
         let mut cfg = test_splice_cfg();
         cfg.smooth_gaps = true;
+        cfg.fill_extended_scenes = true;
         cfg.fill_recap_from_master = true;
         cfg.master_recap_source = Some(MasterRecapSource {
             master_file: master_path.clone(),
@@ -17650,6 +17980,7 @@ mod tests {
 
         let mut cfg = test_splice_cfg();
         cfg.smooth_gaps = false;
+        cfg.fill_extended_scenes = true;
         cfg.fill_recap_from_master = true;
         cfg.keep_tail = true;
         cfg.master_recap_source = Some(MasterRecapSource {
@@ -17996,6 +18327,7 @@ mod tests {
         let mut cfg = test_splice_cfg();
         cfg.crossfade_ms = 10; // Normal Dub <-> Dub stays 10 ms!
         cfg.speech_db = -34.0;
+        cfg.fill_extended_scenes = true;
         cfg.fill_recap_from_master = true;
         cfg.smooth_gaps = false;
         cfg.master_recap_source = Some(MasterRecapSource {
@@ -19201,10 +19533,16 @@ mod tests {
         )
         .expect("render default");
 
-        // Opening recap MUST be filled (`kind == "recap"`), mid-episode gap MUST have 0 `"extra"`.
-        assert_eq!(intervals_def.len(), 1, "expected only opening recap, got {intervals_def:?}");
-        assert_eq!(intervals_def[0].kind, "recap");
-        assert!((filled_def - 6.0).abs() < 0.05, "expected ~6.0s recap filled, got {filled_def}");
+        // Without `--fill-extended-scenes`, NEITHER opening recap NOR mid-episode gap may
+        // inject Master audio (`Master audio filled: 0.000s`).
+        assert!(
+            intervals_def.is_empty(),
+            "default fill_extended_scenes=false must produce 0 Master-fill intervals, got {intervals_def:?}"
+        );
+        assert!(
+            filled_def.abs() < 1e-6,
+            "expected 0.0s Master audio filled without --fill-extended-scenes, got {filled_def}"
+        );
 
         let pcm_def = wav::read_interleaved_f32(&out_default_wav).expect("read out_default");
         let rms_range = |samples: &[f32], t0: f64, t1: f64| -> f32 {
@@ -19215,15 +19553,16 @@ mod tests {
                 as f32
         };
         assert!(
-            rms_range(&pcm_def.samples, 1.0, 5.0) > 0.15,
-            "opening recap [1..5s] must carry level-matched Master audio"
+            rms_range(&pcm_def.samples, 1.0, 5.0) < 1e-6,
+            "default fill_extended_scenes=false must NOT inject Master audio in opening recap [1..5s]"
         );
         assert!(
             rms_range(&pcm_def.samples, 12.5, 15.5) < 1e-6,
             "default fill_extended_scenes=false must keep mid-episode gap [12.5..15.5s] silent, not English Master audio"
         );
 
-        // Verify RunSummary reports 6.0s recap filled AND 4.0s Total silence inserted.
+        // Verify RunSummary reports 0.0s Master audio filled and 10.0s Total silence inserted
+        // (6.0s lead-in + 4.0s mid-episode gap).
         let map_recap_and_mid = OffsetMap {
             segments: vec![
                 Segment {
@@ -19305,18 +19644,19 @@ mod tests {
             std::time::Instant::now(),
         );
         assert!(
-            (summary_def.total_silence_inserted_s - 4.0).abs() < 0.05,
-            "expected Total silence inserted = 4.0s for unfilled mid-episode gap, got {:.3}s",
+            (summary_def.total_silence_inserted_s - 10.0).abs() < 0.05,
+            "expected Total silence inserted = 10.0s (6s lead-in + 4s mid gap), got {:.3}s",
             summary_def.total_silence_inserted_s
         );
+        assert_eq!(summary_def.master_recap_filled_s, None);
         let lines_def = summary_def.human_lines();
         assert!(
-            lines_def.iter().any(|l| l == "Total silence inserted: 4.000s"),
-            "expected Total silence inserted: 4.000s in {lines_def:?}"
+            lines_def.iter().any(|l| l == "Total silence inserted: 10.000s"),
+            "expected Total silence inserted: 10.000s in {lines_def:?}"
         );
         assert!(
-            lines_def.iter().any(|l| l.contains("[recap ") && !l.contains("extra")),
-            "expected only [recap ...] (no extra) in {lines_def:?}"
+            !lines_def.iter().any(|l| l.contains("[recap ") || l.contains("extra")),
+            "expected zero Master-fill interval annotations in {lines_def:?}"
         );
 
         // 1B. Default (`fill_extended_scenes = false`) with NO opening recap + 4.8s mid-episode gap:
@@ -20265,7 +20605,7 @@ mod tests {
                 donor_offset_s: f64::from(seg.donor_offset_s),
             })
             .collect();
-        let seg_frames: Vec<SegFrames> = adj_segs
+        let mut seg_frames: Vec<SegFrames> = adj_segs
             .iter()
             .map(|seg| {
                 let m_start = (seg.master_start_s * sr_f).round() as i64;
@@ -20360,7 +20700,7 @@ mod tests {
             &mut zones_ext,
             cfg.master_recap_source.as_ref().unwrap(),
             &mut audit_src,
-            &seg_frames,
+            &mut seg_frames,
             total_frames,
             0,
             total_frames as i64,
@@ -22754,5 +23094,326 @@ mod tests {
         assert_eq!(zones[0].gap_start_frame, 12 * s as i64);
         assert_eq!(zones[0].gap_end_frame, 22 * s as i64);
         assert_eq!(zones[0].interval_kind(), "extra");
+    }
+
+    /// Standard mode without `--fill-extended-scenes` must NEVER inject Master audio
+    /// (neither opening `recap` nor post-EOF `tail`, `Master audio filled: 0.000s`),
+    /// even when `--keep-tail` is enabled and `fill_recap_from_master = true`, while
+    /// enabling `--fill-extended-scenes` restores full recap + tail fill cleanly.
+    #[test]
+    fn default_mode_without_fill_extended_scenes_injects_zero_master_recap_and_tail() {
+        if !std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 16_000u32;
+        let channels = 2usize;
+        let master_dur_s = 20.0_f64;
+        let master_frames = (master_dur_s * sr as f64).round() as usize;
+        let mut master_pcm = Vec::with_capacity(master_frames * channels);
+        for f in 0..master_frames {
+            let t = f as f32 / sr as f32;
+            master_pcm.push((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.45);
+            master_pcm.push((2.0 * std::f32::consts::PI * 554.0 * t).cos() * 0.40);
+        }
+        let master_path = dir.path().join("master_recap_tail.wav");
+        wav::write_interleaved_f32(&master_path, &master_pcm, &float_spec(channels as u16, sr))
+            .expect("write master wav");
+
+        // Donor is 10.0 s long; mapped at offset = -6.0 s -> covers Master [6.0 .. 16.0 s],
+        // leaving a 6.0 s opening recap [0..6s] AND a 4.0 s post-EOF tail [16..20s].
+        let donor_frames = 10 * sr as usize;
+        let mut donor_pcm = Vec::with_capacity(donor_frames * channels);
+        for f in 0..donor_frames {
+            let t = f as f32 / sr as f32;
+            donor_pcm.push((2.0 * std::f32::consts::PI * 210.0 * t).sin() * 0.35);
+            donor_pcm.push((2.0 * std::f32::consts::PI * 280.0 * t).cos() * 0.30);
+        }
+        let segs = vec![AdjSegment {
+            master_start_s: 0.0,
+            master_end_s: master_dur_s,
+            donor_offset_s: -6.0,
+        }];
+
+        let mut cfg = test_splice_cfg();
+        cfg.smooth_gaps = false;
+        cfg.keep_tail = true;
+        cfg.fill_recap_from_master = true;
+        cfg.fill_extended_scenes = false;
+        cfg.master_recap_source = Some(MasterRecapSource {
+            master_file: master_path,
+            master_anchor_track: 0,
+            master_channels: None,
+        });
+
+        let (out_std, filled_std) = render_via_stream_with_recap_filled(
+            &donor_pcm,
+            channels as u16,
+            sr,
+            &segs,
+            master_dur_s,
+            6.0,
+            master_dur_s,
+            0.010,
+            &cfg,
+        );
+        assert_eq!(
+            filled_std, 0.0,
+            "standard mode without --fill-extended-scenes must report Master audio filled == 0.0s, got {filled_std:.3}s"
+        );
+        let rms = |t0: f64, t1: f64, buf: &[f32]| -> f32 {
+            let i0 = (t0 * sr as f64) as usize * channels;
+            let i1 = (t1 * sr as f64) as usize * channels;
+            let s = &buf[i0..i1];
+            (s.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / s.len().max(1) as f64)
+                .sqrt() as f32
+        };
+        assert!(
+            rms(1.0, 5.0, &out_std) < 1e-6,
+            "recap [1..5s] must stay silent without --fill-extended-scenes"
+        );
+        assert!(
+            rms(7.0, 15.0, &out_std) > 0.20,
+            "dubbed episode body [7..15s] must remain intact"
+        );
+        assert!(
+            rms(16.5, 19.5, &out_std) < 1e-6,
+            "post-EOF tail [16.5..19.5s] must stay silent without --fill-extended-scenes"
+        );
+
+        // Opting into `--fill-extended-scenes` enables BOTH opening recap and post-EOF tail fill.
+        cfg.fill_extended_scenes = true;
+        let (out_ext, filled_ext) = render_via_stream_with_recap_filled(
+            &donor_pcm,
+            channels as u16,
+            sr,
+            &segs,
+            master_dur_s,
+            6.0,
+            master_dur_s,
+            0.010,
+            &cfg,
+        );
+        assert!(
+            filled_ext >= 9.5,
+            "with --fill-extended-scenes both 6s recap + 4s tail must be filled, got {filled_ext:.3}s"
+        );
+        assert!(rms(1.0, 5.0, &out_ext) > 0.15);
+        assert!(rms(16.5, 19.5, &out_ext) > 0.15);
+    }
+
+    /// Reproduces The Little Drummer Girl `~17:34.335`: when the dubbed actor (`dub_pcm`)
+    /// finishes speaking ~0.50 s after the English-anchor cut while the Master is in pause,
+    /// `find_dub_speech_tail_extension_s` and `refine_all_master_fill_zones_sorted_by_donor`
+    /// extend `zone.gap_start_frame` and `seg_frames[left_idx].m_end` into the post-syllable
+    /// valley without truncating the final word — while leaving pure insertions (`ΔD = 0`)
+    /// and Master-speaking edges untouched.
+    #[test]
+    fn dub_speech_tail_protection_extends_cut_into_post_syllable_valley_without_truncation() {
+        let step_s = VALLEY_STEP_S; // 15 ms
+        let lo_s = 9.50;
+        let n = ((12.0 - lo_s) / step_s).round() as usize;
+        let mut dub_db = vec![-52.0_f32; n];
+        let mut master_db = vec![-46.0_f32; n];
+
+        for i in 0..n {
+            let t = lo_s + i as f64 * step_s;
+            // PT-BR actor finishes word at 10.48 s (0.48 s past EN-anchor cut at 10.00 s),
+            // including a realistic 45 ms voiceless plosive closure (/k/ in "austríaco")
+            // at [10.18..10.225 s] that MUST NOT prematurely terminate the word!
+            if (10.18..=10.225).contains(&t) {
+                dub_db[i] = -48.0;
+            } else if t <= 10.48 {
+                dub_db[i] = -24.0;
+            } else if t <= 10.54 {
+                dub_db[i] = -36.0;
+            } else {
+                dub_db[i] = -52.0;
+            }
+            // Master is quiet room tone (-46 dB) from 10.00..11.20 s, then EN extra speaks.
+            if t >= 11.20 {
+                master_db[i] = -22.0;
+            }
+        }
+
+        // 1. Direct helper: must extend 10.00 s cleanly into post-syllable valley [10.52..10.72 s].
+        let ext = find_dub_speech_tail_extension_s(
+            &dub_db, &master_db, lo_s, lo_s, step_s, 10.00, 1.20, -34.0,
+        )
+        .expect("active dub speech tail during Master pause must extend past 10.00s");
+        assert!(
+            (10.52..=10.75).contains(&ext),
+            "expected post-syllable valley in [10.52..10.75s], got {ext:.3}s"
+        );
+
+        // 2. Negative control A: Master already speaking at 10.00 s -> must NOT extend!
+        let mut master_busy = master_db.clone();
+        for i in 0..n {
+            let t = lo_s + i as f64 * step_s;
+            if (9.95..=10.40).contains(&t) {
+                master_busy[i] = -23.0;
+            }
+        }
+        assert!(
+            find_dub_speech_tail_extension_s(
+                &dub_db,
+                &master_busy,
+                lo_s,
+                lo_s,
+                step_s,
+                10.00,
+                1.20,
+                -34.0,
+            )
+            .is_none(),
+            "must NOT extend dub tail when Master already has concurrent speech at cut"
+        );
+
+        // 3. Negative control B: pure Master insertion (`donor_headroom_s == 0.0`) -> cap == 0.0!
+        let sr_f = 16_000.0;
+        let left_sf = SegFrames {
+            m_start: 0,
+            m_end: (10.0 * sr_f) as i64,
+            donor_start: 0,
+            seg_len: (10.0 * sr_f) as usize,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            fade_in_hann: false,
+            fade_out_hann: false,
+        };
+        let right_pure_sf = SegFrames {
+            m_start: (15.0 * sr_f) as i64,
+            m_end: (25.0 * sr_f) as i64,
+            donor_start: (10.0 * sr_f) as i64, // ΔD = 0!
+            seg_len: (10.0 * sr_f) as usize,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            fade_in_hann: false,
+            fade_out_hann: false,
+        };
+        let zone = MasterRecapZone {
+            gap_start_frame: (10.0 * sr_f) as i64,
+            gap_end_frame: (15.0 * sr_f) as i64,
+            boundary_idx: Some(0),
+            left_cf_frames: 400,
+            right_cf_frames: 400,
+            left_seg_idx: Some(0),
+            right_seg_idx: Some(1),
+            gain_db: 0.0,
+            reason: "extended_scene_gap",
+            handled: false,
+        };
+        assert_eq!(
+            compute_max_dub_speech_tail_ext_s(
+                &zone,
+                &left_sf,
+                Some(&right_pure_sf),
+                (25.0 * sr_f) as usize,
+                (25.0 * sr_f) as i64,
+                sr_f,
+            ),
+            0.0,
+            "pure insertion (ΔD = 0) must cap tail extension at 0.0s to never duplicate right_seg"
+        );
+
+        // 4. End-to-end through `refine_all_master_fill_zones_sorted_by_donor` when Donor has
+        //    headroom (ΔD = 8.0 s, like Drummer Girl 17:34.335): both `zone.gap_start_frame`
+        //    and `seg_frames[0].m_end` must extend into [10.50..10.75 s]!
+        if !std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let sr = 16_000u32;
+        let total_frames = (25 * sr) as usize;
+        let mut master_pcm = vec![0.0_f32; total_frames];
+        for (f, dst) in master_pcm.iter_mut().enumerate() {
+            let t = f as f64 / sr_f;
+            let amp = if (10.00..11.20).contains(&t) {
+                0.005 // -46 dB room tone
+            } else {
+                0.15 // speech
+            };
+            *dst = (2.0 * std::f64::consts::PI * 370.0 * t).sin() as f32 * amp;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let master_wav = dir.path().join("master_tail_guard.wav");
+        write_f32_mono_wav(&master_wav, sr, &master_pcm);
+
+        let donor_frames = (30 * sr) as usize;
+        let mut donor_pcm = vec![0.0_f32; donor_frames];
+        for (f, dst) in donor_pcm.iter_mut().enumerate() {
+            let t = f as f64 / sr_f;
+            let amp = if t <= 10.48 {
+                0.12 // active PT-BR syllable past 10.00 s
+            } else if t < 18.0 {
+                0.0025 // -52 dB valley
+            } else {
+                0.12 // next segment audio at Donor 18..28s
+            };
+            *dst = (2.0 * std::f64::consts::PI * 290.0 * t).sin() as f32 * amp;
+        }
+        let mut seg_frames = vec![
+            left_sf,
+            SegFrames {
+                m_start: (15.0 * sr_f) as i64,
+                m_end: (25.0 * sr_f) as i64,
+                donor_start: (18.0 * sr_f) as i64, // +8s donor headroom!
+                seg_len: (10.0 * sr_f) as usize,
+                fade_in_frames: 0,
+                fade_out_frames: 0,
+                fade_in_hann: false,
+                fade_out_hann: false,
+            },
+        ];
+        let mut zones = vec![zone];
+        let mut cfg = test_splice_cfg();
+        cfg.speech_db = -34.0;
+        cfg.fill_extended_scenes = true;
+        cfg.master_recap_source = Some(MasterRecapSource {
+            master_file: master_wav,
+            master_anchor_track: 0,
+            master_channels: Some(1),
+        });
+        let mut src = MonotonicAuditPcmSource {
+            pcm: donor_pcm,
+            channels: 1,
+            sample_rate: sr,
+            last_read_start: -1,
+            backward_seeks: 0,
+            read_starts: Vec::new(),
+        };
+        refine_all_master_fill_zones_sorted_by_donor(
+            &mut zones,
+            cfg.master_recap_source.as_ref().unwrap(),
+            &mut src,
+            &mut seg_frames,
+            total_frames,
+            0,
+            total_frames as i64,
+            sr_f,
+            &cfg,
+            1,
+        )
+        .expect("refine_all_master_fill_zones_sorted_by_donor");
+        let new_start_s = zones[0].gap_start_frame as f64 / sr_f;
+        let new_seg_end_s = seg_frames[0].m_end as f64 / sr_f;
+        assert!(
+            (10.50..=10.75).contains(&new_start_s),
+            "zone.gap_start_frame must extend past 10.48s word into valley, got {new_start_s:.3}s"
+        );
+        assert!(
+            (new_seg_end_s - new_start_s).abs() < 1e-3,
+            "left seg_frames.m_end ({new_seg_end_s:.3}s) must match extended zone.gap_start_frame ({new_start_s:.3}s)"
+        );
+        assert_eq!(src.backward_seeks, 0, "must preserve strictly monotonic donor scan");
     }
 }

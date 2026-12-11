@@ -277,19 +277,19 @@ pub struct Cli {
     #[arg(long, default_value_t = 10, value_name = "MS")]
     pub crossfade_ms: u32,
 
-    /// Automatically fill an exclusive initial Master recap (lead-in >= 2.0 s at t = 0
-    /// or proven incompatible donor opening intro) using the Master's own anchor audio
-    /// track instead of digital silence. Enabled by default; mid-episode gaps stay
-    /// dubbed silence/gap-fill unless `--fill-extended-scenes` is also passed.
+    /// Allow filling an exclusive initial Master recap (lead-in >= 2.0 s at t = 0 or
+    /// proven incompatible donor opening intro) and post-EOF tail when
+    /// `--fill-extended-scenes` is enabled. Has no effect when `--fill-extended-scenes`
+    /// is omitted (standard mode never injects Master audio into the dub track).
     #[arg(long, action = clap::ArgAction::Set, default_value_t = true, value_name = "BOOL")]
     pub fill_recap_from_master: bool,
 
-    /// Fill long mid-episode negative-delta gaps (extended scenes missing from the donor,
-    /// `delta_s <= -2.0 s`) with the Master's original audio (`extra`). Also activates
-    /// global non-linear scene mapping and reordered-scene rescue automatically.
-    /// Disabled by default: when omitted, only opening `recap` audio uses the Master
-    /// track while mid-episode gaps use standard dub silence / smooth gap-fill; when
-    /// enabled, eligible mid-episode gaps and exclusive tails are filled from the Master.
+    /// Fill exclusive Master audio regions (opening recap, extended mid-episode scenes
+    /// missing from the donor, ambient bridges, and exclusive/post-EOF tails) using the
+    /// Master's original anchor audio track. Also activates global non-linear scene
+    /// mapping and reordered-scene rescue automatically.
+    /// Disabled by default: when omitted, Master audio is NEVER injected into the dub
+    /// track (`Master audio filled: 0.000s`), keeping clean Donor audio / silence.
     #[arg(long)]
     pub fill_extended_scenes: bool,
 

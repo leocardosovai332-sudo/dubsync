@@ -2008,6 +2008,7 @@ impl OffsetMap {
             master_silences,
             fill_extended_scenes,
             true,
+            &[],
         )
     }
 
@@ -2023,6 +2024,7 @@ impl OffsetMap {
         master_silences: &[crate::audio::vad::SilenceInterval],
         fill_extended_scenes: bool,
         allow_post_rescue: bool,
+        tight_pass2_edges: &[bool],
     ) -> Vec<BoundaryTrace> {
         if self.segments.is_empty() || sample_rate == 0 {
             self.diagnostics.transition_zones.clear();
@@ -2131,6 +2133,8 @@ impl OffsetMap {
         let num_boundaries = self.segments.len().saturating_sub(1);
         self.diagnostics.transition_zones = vec![BoundaryTransitionZone::default(); num_boundaries];
         let mut traces = Vec::with_capacity(num_boundaries);
+        let mut deferred_pos_boundaries: Vec<usize> = Vec::new();
+        let quiet_msq = 10.0_f64.powf(f64::from(quiet_floor_db) / 10.0);
 
         for i in 0..num_boundaries {
             let seg_a = self.segments[i];
@@ -2145,12 +2149,24 @@ impl OffsetMap {
 
             // Independently refine m_end_k (where seg_a stops matching) and
             // m_start_{k+1} (where seg_b starts matching). Use a wide search radius
-            // (>= 25 s) so Fast-Path spliced linear segments that initially swallowed
-            // an adjacent exclusive gap (e.g. 12..25 s) always reach the true onset.
-            let edge_radius = 25.0_f32.max(self.correlation_window_s() * 1.1);
-            let a_lo = (orig_end_a - edge_radius).max(seg_a.master_start_s + 1.5);
-            let a_hi = (orig_end_a + edge_radius)
-                .min(orig_start_b + edge_radius)
+            // (>= 25 s) normally so Fast-Path spliced linear segments strip coarse
+            // overhangs cleanly, while using a tighter `4.5 s` radius ONLY on edges
+            // of long segments just reconstructed inside a hybrid monotonic gap
+            // (so pass 2 trims sub-window overhangs without chewing deep into noisy interiors).
+            let wide_edge_radius = 25.0_f32.max(self.correlation_window_s() * 1.1);
+            let edge_radius_a = if tight_pass2_edges.get(i).copied().unwrap_or(false) {
+                4.5_f32
+            } else {
+                wide_edge_radius
+            };
+            let edge_radius_b = if tight_pass2_edges.get(i + 1).copied().unwrap_or(false) {
+                4.5_f32
+            } else {
+                wide_edge_radius
+            };
+            let a_lo = (orig_end_a - edge_radius_a).max(seg_a.master_start_s + 1.5);
+            let a_hi = (orig_end_a + edge_radius_a)
+                .min(orig_start_b + edge_radius_a)
                 .min(seg_b.master_end_s - 1.5)
                 .min(max_a_phys);
             let mut m_end_a = if a_hi - a_lo >= 1.0 {
@@ -2170,11 +2186,11 @@ impl OffsetMap {
                 orig_end_a
             };
 
-            let b_lo = (orig_start_b - edge_radius)
-                .max(orig_end_a - edge_radius)
+            let b_lo = (orig_start_b - edge_radius_b)
+                .max(orig_end_a - edge_radius_b)
                 .max(seg_a.master_start_s + 1.5)
                 .max(min_b_phys);
-            let b_hi = (orig_start_b + edge_radius).min(seg_b.master_end_s - 1.5);
+            let b_hi = (orig_start_b + edge_radius_b).min(seg_b.master_end_s - 1.5);
             let mut m_start_b = if b_hi - b_lo >= 1.0 {
                 refine_single_segment_edge(
                     master,
@@ -2218,6 +2234,37 @@ impl OffsetMap {
                 grow_b_limit,
                 false,
             );
+
+            // Phase-whitened GCC-PHAT inward-shrinkage guard: if raw zero-lag correlation
+            // trimmed a PHAT-confirmed edge inward (e.g. noisy pub chatter or bass rumble),
+            // restore it back up to `orig_end_a` / `orig_start_b` (never expanding outward).
+            // Guard `m_start_b` only on local/monotonic transitions (`|delta_s| <= 45 s`)
+            // so distant reordered entries (e.g. `+152 s` at `38:34..39:02`) keep their
+            // waveform-verified onset where real dialogue/envelope matching starts.
+            m_end_a = super::global_map::restore_phat_confirmed_edge(
+                master,
+                donor,
+                sample_rate,
+                off_a,
+                donor_scale_ratio,
+                m_end_a,
+                orig_end_a,
+                grow_a_limit,
+                true,
+            );
+            if delta_s.abs() <= 45.0 {
+                m_start_b = super::global_map::restore_phat_confirmed_edge(
+                    master,
+                    donor,
+                    sample_rate,
+                    off_b,
+                    donor_scale_ratio,
+                    m_start_b,
+                    orig_start_b,
+                    grow_b_limit,
+                    false,
+                );
+            }
 
             // Before accepting a short/medium `W_gap` (`< 15 s`), check whether extending
             // `off_a` forward or `off_b` backward across a brief quiet pause (`<= 2.5 s`)
@@ -2320,6 +2367,8 @@ impl OffsetMap {
             let mut seam_has_active_speech = false;
             let mut independent_edges = true;
 
+            let mut defer_pos_seam_for_rescue = false;
+
             if delta_s >= 0.06 && (m_start_b - m_end_a) <= 10.0 {
                 let pos_lo = (m_end_a.min(orig_end_a) - 4.0)
                     .max(seg_a.master_start_s + 0.5)
@@ -2342,19 +2391,82 @@ impl OffsetMap {
                         speech_db,
                         master_silences,
                     ) {
-                        dual_edge_seam_s = Some((de.t_in_s, de.t_in_s));
-                        seam_in_master_silence = de.in_master_silence;
-                        independent_edges = false;
-                        m_end_a = de.t_in_s;
-                        m_start_b = de.t_in_s;
-                        tracing::info!(
-                            boundary = i,
-                            t_cut_s = format!("{:.3}", de.t_in_s),
-                            donor_extra_s = format!("{:.3}", delta_s),
-                            score = format!("{:.3}", de.score),
-                            in_master_silence = de.in_master_silence,
-                            "non-linear positive-delta boundary locked via dual-edge seam lock (W_gap = 0)"
-                        );
+                        // On pass 1 with a wide positive Donor jump (`delta_s >= 2.5 s`),
+                        // inspect `[de.t_in_s - 0.50 .. de.t_in_s + 0.50]`: if active speech
+                        // sits right at `de.t_in_s` and fails BOTH flanking offsets (`< 0.22`),
+                        // defer seam locking and open a `1.90 s` rescue bracket so
+                        // `rescue_local_neighborhood_gaps` can recover an intermediate dubbed
+                        // shot (e.g. `17:11.5..17:14.0` at `-215.19 s` inside a `+8.88 s` jump).
+                        let dead_speech_at_cut = allow_post_rescue && delta_s >= 2.5 && {
+                            let probe_lo = (de.t_in_s - 0.50).max(seg_a.master_start_s + 0.5);
+                            let probe_hi = (de.t_in_s + 0.50).min(seg_b.master_end_s - 0.5);
+                            let p0 = ((f64::from(probe_lo) * f64::from(sample_rate)).round()
+                                as usize)
+                                .min(master.len());
+                            let p1 = ((f64::from(probe_hi) * f64::from(sample_rate)).round()
+                                as usize)
+                                .min(master.len());
+                            let probe_rms_db = if p1 > p0 {
+                                let msq = master[p0..p1]
+                                    .iter()
+                                    .map(|&x| f64::from(x) * f64::from(x))
+                                    .sum::<f64>()
+                                    / (p1 - p0) as f64;
+                                10.0 * msq.max(1e-12).log10()
+                            } else {
+                                -120.0
+                            };
+                            let score_a = eval_edge_match_score(
+                                master,
+                                donor,
+                                sample_rate,
+                                probe_lo,
+                                1.0,
+                                off_a,
+                                donor_scale_ratio,
+                                quiet_msq,
+                            );
+                            let score_b = eval_edge_match_score(
+                                master,
+                                donor,
+                                sample_rate,
+                                probe_lo,
+                                1.0,
+                                off_b,
+                                donor_scale_ratio,
+                                quiet_msq,
+                            );
+                            probe_hi > probe_lo + 0.4
+                                && probe_rms_db >= f64::from(quiet_floor_db + 3.0)
+                                && score_a.is_some_and(|s| s < 0.22)
+                                && score_b.is_some_and(|s| s < 0.22)
+                        };
+                        if dead_speech_at_cut {
+                            defer_pos_seam_for_rescue = true;
+                            m_end_a = (de.t_in_s - 0.95).max(seg_a.master_start_s + 1.0);
+                            m_start_b = (de.t_in_s + 0.95).min(seg_b.master_end_s - 1.0);
+                            deferred_pos_boundaries.push(i);
+                            tracing::info!(
+                                boundary = i,
+                                t_cut_s = format!("{:.3}", de.t_in_s),
+                                donor_extra_s = format!("{:.3}", delta_s),
+                                "deferred positive-delta seam lock to check for intermediate dubbed shot"
+                            );
+                        } else {
+                            dual_edge_seam_s = Some((de.t_in_s, de.t_in_s));
+                            seam_in_master_silence = de.in_master_silence;
+                            independent_edges = false;
+                            m_end_a = de.t_in_s;
+                            m_start_b = de.t_in_s;
+                            tracing::info!(
+                                boundary = i,
+                                t_cut_s = format!("{:.3}", de.t_in_s),
+                                donor_extra_s = format!("{:.3}", delta_s),
+                                score = format!("{:.3}", de.score),
+                                in_master_silence = de.in_master_silence,
+                                "non-linear positive-delta boundary locked via dual-edge seam lock (W_gap = 0)"
+                            );
+                        }
                     }
                 }
             } else if fill_extended_scenes && delta_s < -0.20 && raw_gap_s >= (-delta_s - 0.35) {
@@ -2407,9 +2519,13 @@ impl OffsetMap {
             if independent_edges {
                 let w_gap = (m_start_b - m_end_a).max(0.0);
                 let donor_discontinuous = ((m_start_b + off_b) - (m_end_a + off_a)).abs() > 0.50;
-                let close_discontinuous_micro_gap =
-                    w_gap < 0.80 || (w_gap < 2.0 && (delta_s >= -0.35 || donor_discontinuous));
-                let gap_is_quiet_no_speech = if delta_s > 0.0 && w_gap >= 2.0 && w_gap < 2.5 {
+                let close_discontinuous_micro_gap = !defer_pos_seam_for_rescue
+                    && (w_gap < 0.80 || (w_gap < 2.0 && (delta_s >= -0.35 || donor_discontinuous)));
+                let gap_is_quiet_no_speech = if !defer_pos_seam_for_rescue
+                    && delta_s > 0.0
+                    && w_gap >= 2.0
+                    && w_gap < 2.5
+                {
                     !interval_has_active_speech(master, sample_rate, m_end_a, m_start_b, speech_db)
                 } else {
                     false
@@ -2488,16 +2604,46 @@ impl OffsetMap {
         }
 
         // One-shot post-refinement local neighborhood rescue: Stage-B overhang trimming may
-        // expose 2..45 s gaps near neighbor offsets (or ±60 s for short/medium < 15 s gaps)
-        // that were narrower before refinement.
+        // expose 2..45 s gaps near neighbor offsets (or ±60 s for short/medium < 15 s gaps),
+        // hybrid monotonic gaps (ΔM > 4s, ΔD > 1.5s), or deferred short positive-delta dead
+        // gaps (`1.5..4 s`, ΔD > 2s) that were narrower or seam-locked before refinement.
         if allow_post_rescue {
-            let needs_post_rescue = self.segments.windows(2).any(|w| {
-                let gap = w[1].master_start_s - w[0].master_end_s;
-                let off_span = (w[1].donor_offset_s - w[0].donor_offset_s).abs();
-                ((2.0..=45.0).contains(&gap) && off_span <= 25.0)
-                    || ((2.0..15.0).contains(&gap) && off_span <= 60.0)
-            });
+            let needs_post_rescue = !deferred_pos_boundaries.is_empty()
+                || self.segments.windows(2).any(|w| {
+                    let gap = w[1].master_start_s - w[0].master_end_s;
+                    let off_span = (w[1].donor_offset_s - w[0].donor_offset_s).abs();
+                    let d_gap = (w[1].master_start_s + w[1].donor_offset_s)
+                        - (w[0].master_end_s + w[0].donor_offset_s);
+                    ((2.0..=45.0).contains(&gap) && off_span <= 25.0)
+                        || ((2.0..15.0).contains(&gap) && off_span <= 60.0)
+                        || (gap > 4.0
+                            && gap <= 65.0
+                            && d_gap > 1.5
+                            && d_gap <= gap + 15.0
+                            && off_span <= 35.0)
+                        || (gap >= 1.5 && gap < 4.0 && d_gap > 2.0 && off_span <= 20.0)
+                });
             if needs_post_rescue {
+                let hybrid_gap_spans: Vec<(f32, f32)> = self
+                    .segments
+                    .windows(2)
+                    .filter_map(|w| {
+                        let gap = w[1].master_start_s - w[0].master_end_s;
+                        let off_span = (w[1].donor_offset_s - w[0].donor_offset_s).abs();
+                        let d_gap = (w[1].master_start_s + w[1].donor_offset_s)
+                            - (w[0].master_end_s + w[0].donor_offset_s);
+                        if gap >= 15.0
+                            && gap <= 65.0
+                            && d_gap > 1.5
+                            && d_gap <= gap + 15.0
+                            && off_span <= 35.0
+                        {
+                            Some((w[0].master_end_s, w[1].master_start_s))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
                 let rescue_cfg = super::global_map::GlobalMapConfig {
                     sample_rate,
                     frame_rate: 25.0,
@@ -2517,7 +2663,35 @@ impl OffsetMap {
                     rescue_cfg,
                 );
                 if rescued > 0 {
-                    self.segments = rescued_segs;
+                    // Heal same-offset bridges immediately so rescued flanking sub-blocks
+                    // coalesce with their parent segment BEFORE pass-2 edge refinement.
+                    let (healed_rescued, _) = super::global_map::heal_same_offset_bridges(
+                        &rescued_segs,
+                        master,
+                        donor,
+                        sample_rate,
+                        donor_scale_ratio,
+                        silence_db,
+                        speech_db,
+                    );
+                    // Protect long bridge-healed segments (>= 20 s total and >= 15 s newly
+                    // reconstructed INSIDE wide >= 15 s hybrid monotonic gaps, e.g. 26:28..26:58)
+                    // with a tighter `4.5 s` pass-2 edge radius so noisy interiors aren't chewed
+                    // away while shorter gaps (e.g. 04:58..05:09) keep wide pass-2 trimming.
+                    let tight_edges: Vec<bool> = healed_rescued
+                        .iter()
+                        .map(|s| {
+                            let dur = s.master_end_s - s.master_start_s;
+                            let hybrid_overlap_s: f32 = hybrid_gap_spans
+                                .iter()
+                                .map(|&(g0, g1)| {
+                                    (s.master_end_s.min(g1) - s.master_start_s.max(g0)).max(0.0)
+                                })
+                                .sum();
+                            dur >= 20.0 && hybrid_overlap_s >= 15.0
+                        })
+                        .collect();
+                    self.segments = healed_rescued;
                     return self.refine_non_linear_active_intervals_inner(
                         master,
                         donor,
@@ -2528,7 +2702,75 @@ impl OffsetMap {
                         master_silences,
                         fill_extended_scenes,
                         false,
+                        &tight_edges,
                     );
+                }
+            }
+            // If no intermediate shot was rescued, restore positive-delta dual-edge seam lock
+            // on any deferred boundary so behavior is identical to standard seam locking.
+            if !deferred_pos_boundaries.is_empty() {
+                for &i in &deferred_pos_boundaries {
+                    if i + 1 >= self.segments.len() {
+                        continue;
+                    }
+                    let seg_a = self.segments[i];
+                    let seg_b = self.segments[i + 1];
+                    let off_a = seg_a.donor_offset_s;
+                    let off_b = seg_b.donor_offset_s;
+                    let max_a_phys = (donor_dur_logical_s - off_a).min(master_dur_s);
+                    let min_b_phys = (-off_b).max(0.0);
+                    let pos_lo = (seg_a.master_end_s - 4.0)
+                        .max(seg_a.master_start_s + 0.5)
+                        .max((-off_a).max(min_b_phys));
+                    let pos_hi = (seg_b.master_start_s + 4.0)
+                        .min(seg_b.master_end_s - 0.5)
+                        .min(max_a_phys.min(donor_dur_logical_s - off_b));
+                    if pos_hi > pos_lo + 0.1 {
+                        if let Some(de) = dual_edge_seam_lock_positive(
+                            master,
+                            donor,
+                            sample_rate,
+                            pos_lo,
+                            pos_hi,
+                            off_a,
+                            off_b,
+                            donor_scale_ratio,
+                            quiet_floor_db,
+                            silence_db,
+                            speech_db,
+                            master_silences,
+                        ) {
+                            self.segments[i].master_end_s = de.t_in_s;
+                            self.segments[i + 1].master_start_s = de.t_in_s;
+                            if let Some(tz) = self.diagnostics.transition_zones.get_mut(i) {
+                                tz.last_a_s = Some(de.t_in_s);
+                                tz.first_b_s = Some(de.t_in_s);
+                                tz.dual_edge_seam_s = Some((de.t_in_s, de.t_in_s));
+                                tz.seam_in_master_silence = de.in_master_silence;
+                                tz.seam_locked = true;
+                                tz.independent_edges = false;
+                            }
+                            continue;
+                        }
+                    }
+                    let w_gap = (seg_b.master_start_s - seg_a.master_end_s).max(0.0);
+                    if w_gap < 2.0 {
+                        let mid = 0.5 * (seg_a.master_end_s + seg_b.master_start_s);
+                        let cut = local_rms_valley_micro_snap(
+                            master,
+                            sample_rate,
+                            mid,
+                            0.20,
+                            seg_a.master_start_s + 0.5,
+                            seg_b.master_end_s - 0.5,
+                        );
+                        self.segments[i].master_end_s = cut;
+                        self.segments[i + 1].master_start_s = cut;
+                        if let Some(tz) = self.diagnostics.transition_zones.get_mut(i) {
+                            tz.last_a_s = Some(cut);
+                            tz.first_b_s = Some(cut);
+                        }
+                    }
                 }
             }
         }
@@ -3023,6 +3265,12 @@ impl OffsetMap {
             for i in 0..chain.len() - 1 {
                 let prev = chain[i];
                 let next = chain[i + 1];
+                // Directly adjacent confirmed acts already share a clean boundary
+                // (e.g. commercial-break step between preserved acts before `S_main`);
+                // only search across gaps where spurious recap steps were dropped.
+                if (next.master_start_s - prev.master_end_s).abs() <= 0.05 {
+                    continue;
+                }
                 let boundary = find_clean_gap_boundary(
                     master,
                     donor,
@@ -4428,7 +4676,8 @@ fn suppress_unconfirmed_non_linear_symmetric_islands(
     const PLATEAU_TOL_S: f32 = 0.18;
     const MAX_ISLAND_JUMP_S: f32 = 3.0;
     const MAX_ISLAND_DUR_S: f32 = 6.0;
-    const MAX_FLANK_GAP_S: f32 = 2.0;
+    const MAX_FLANK_GAP_S: f32 = 5.0;
+    const MAX_TOTAL_SPAN_S: f32 = 8.5;
 
     let mut merged_count = 0usize;
     let mut i = 0usize;
@@ -4442,6 +4691,7 @@ fn suppress_unconfirmed_non_linear_symmetric_islands(
         let dur_b = (seg_b.master_end_s - seg_b.master_start_s).max(0.0);
         let gap_ab = (seg_b.master_start_s - seg_a.master_end_s).max(0.0);
         let gap_bc = (seg_c.master_start_s - seg_b.master_end_s).max(0.0);
+        let total_span = (seg_c.master_start_s - seg_a.master_end_s).max(0.0);
 
         if plateau_diff <= PLATEAU_TOL_S
             && jump_ab > PLATEAU_TOL_S
@@ -4449,6 +4699,7 @@ fn suppress_unconfirmed_non_linear_symmetric_islands(
             && dur_b < MAX_ISLAND_DUR_S
             && gap_ab < MAX_FLANK_GAP_S
             && gap_bc < MAX_FLANK_GAP_S
+            && total_span <= MAX_TOTAL_SPAN_S
             && !super::global_map::verify_segment_gcc_phat_continuous(
                 master,
                 donor,
@@ -8612,6 +8863,7 @@ fn is_leadin_candidate_confirmed(
 
     let mut cand_anchor_starts: Vec<f32> = Vec::new();
     let mut cand_anchor_centers: Vec<f32> = Vec::new();
+    let mut cand_center_anchors: usize = 0;
     for a in anchors {
         if a.confidence >= min_confidence
             && a.master_time_s >= cand.master_start_s - default_window_s
@@ -8619,10 +8871,16 @@ fn is_leadin_candidate_confirmed(
             && (a.offset_s - cand.donor_offset_s).abs() <= anchor_tol
         {
             let w = a.effective_window_s(default_window_s);
+            let center_m = a.master_time_s + 0.5 * w;
+            if center_m >= cand.master_start_s && center_m <= cand.master_end_s {
+                cand_center_anchors += 1;
+            }
             cand_anchor_starts.push(a.master_time_s + cand.donor_offset_s);
-            cand_anchor_centers.push(a.master_time_s + 0.5 * w + cand.donor_offset_s);
+            cand_anchor_centers.push(center_m + cand.donor_offset_s);
         }
     }
+    let cand_seg_d_lo = cand.master_start_s + cand.donor_offset_s;
+    let cand_seg_d_mid = 0.5 * (cand.master_start_s + cand.master_end_s) + cand.donor_offset_s;
     let cand_d_lo = cand_anchor_starts
         .iter()
         .copied()
@@ -8630,13 +8888,18 @@ fn is_leadin_candidate_confirmed(
     let cand_d_lo = if cand_d_lo.is_finite() {
         cand_d_lo
     } else {
-        cand.master_start_s + cand.donor_offset_s
+        cand_seg_d_lo
+    };
+    let cand_d_lo_eff = if cand_center_anchors >= 3 {
+        cand_seg_d_lo
+    } else {
+        cand_d_lo
     };
     let cand_d_med = if !cand_anchor_centers.is_empty() {
         cand_anchor_centers.sort_by(|a, b| a.total_cmp(b));
         cand_anchor_centers[cand_anchor_centers.len() / 2]
     } else {
-        0.5 * (cand.master_start_s + cand.master_end_s) + cand.donor_offset_s
+        cand_seg_d_mid
     };
     let cand_d_hi = cand.master_end_s + cand.donor_offset_s;
 
@@ -8648,16 +8911,23 @@ fn is_leadin_candidate_confirmed(
     // 2. Discard pre-episode recap matches that collide with / duplicate donor audio
     //    belonging to the body of the dominant episode plateau (`donor_t >= T_entry_donor`,
     //    e.g. a false `+142.9 s` match during a Blu-ray recap before entering `-195.08 s`).
-    //    Real cold opens strictly map into `0 <= donor_t < T_entry_donor` monotonically.
-    let collides_episode_body = cand_d_lo < main_d_hi
-        && (cand_d_lo >= t_entry_donor - 0.5 || cand_d_med >= t_entry_donor + 2.0);
+    //    Real cold opens / earlier acts strictly map into `0 <= donor_t < T_entry_donor`.
+    let collides_episode_body = cand_d_lo_eff < main_d_hi
+        && (cand_d_lo_eff >= t_entry_donor - 0.5 || cand_d_med >= t_entry_donor + 2.0);
     if collides_episode_body && (t_entry_donor <= 45.0 || seg_main.donor_offset_s < -2.0) {
         return false;
     }
 
-    // 3. Enforce monotonic donor timeline among kept pre-episode segments (real cold opens).
+    // 3. Enforce monotonic donor timeline among kept pre-episode segments / earlier acts.
+    //    Compare using the segment's actual donor bounds (`cand_seg_d_lo`, `cand_d_hi`,
+    //    `cand_d_med`) rather than the earliest sliding-window start (`cand_d_lo`, which
+    //    starts up to `default_window_s` earlier), and tolerate commercial-break steps
+    //    (`delta < 0`, e.g. `-37.96 s -> -39.04 s`) where the next act genuinely advances
+    //    into new donor timeline (`cand_d_hi > prev_end + 1.0`).
     if let Some(prev_end) = prev_kept_donor_end {
-        if cand_d_lo < prev_end - 2.0 {
+        let cand_advances_donor =
+            cand_d_hi > prev_end + 1.0 && cand_d_med.max(cand_seg_d_mid) >= prev_end - 2.0;
+        if cand_d_hi <= prev_end + 0.5 || (cand_seg_d_lo < prev_end - 2.0 && !cand_advances_donor) {
             return false;
         }
     }
@@ -10821,6 +11091,136 @@ mod tests {
         assert!(
             (in_d - t_in_true).abs() < 0.030 && (out_d - t_out_true).abs() < 0.030,
             "drifted Dual-Edge seam expected ({t_in_true:.3}, {t_out_true:.3}), got ({in_d:.3}, {out_d:.3})"
+        );
+    }
+
+    /// Reproduces The West Wing S01E15 (`04:04..12:19` plateau at `-39.043 s` before the
+    /// dominant Act 5 segment): a coherent contiguous plateau displaced `~1–2 s` from the
+    /// dominant segment / neighboring acts must be preserved as a valid segment rather than
+    /// collapsed/rejected as outliers, while genuinely noisy recap outliers at `[0..25 s]`
+    /// continue to be rejected.
+    #[test]
+    fn coherent_contiguous_act_plateau_preserved_while_noisy_recap_rejected() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let sr = 4_000u32;
+        let s = sr as usize;
+        let mut rng = StdRng::seed_from_u64(0x0115_3904);
+
+        // Donor (198 s): continuous episode body across Acts 1..3.
+        let donor: Vec<f32> = (0..198 * s).map(|_| rng.gen_range(-0.40_f32..0.40)).collect();
+
+        // Master (226 s):
+        //   [0..25 s]    exclusive uncorrelated recap (outliers!)
+        //   [25..65 s]   Act 1 -> Donor [0..40]    (off = -25.0 s)
+        //   [65..66.2 s] 1.2 s commercial black-silence break
+        //   [66.2..126.2 s] Act 2 -> Donor [40..100] (off = -26.2 s, 60 s plateau!)
+        //   [126.2..127.5 s] 1.3 s commercial black-silence break
+        //   [127.5..225.5 s] Act 3 -> Donor [100..198] (off = -27.5 s, 98 s longest_idx!)
+        let mut master: Vec<f32> = Vec::with_capacity(226 * s);
+        for _ in 0..25 * s {
+            master.push(rng.gen_range(-0.35_f32..0.35)); // exclusive recap
+        }
+        master.extend_from_slice(&donor[0..40 * s]);
+        master.extend(std::iter::repeat(0.0_f32).take((1.2 * s as f32) as usize));
+        master.extend_from_slice(&donor[40 * s..100 * s]);
+        master.extend(std::iter::repeat(0.0_f32).take((1.3 * s as f32) as usize));
+        master.extend_from_slice(&donor[100 * s..198 * s]);
+        let master_dur_s = master.len() as f32 / sr as f32;
+
+        // Build sliding anchors (W = 20 s, hop = 5 s):
+        // noisy bogus recap peaks in 0..15s + clean coherent plateaus on Acts 1, 2, 3.
+        let mut anchors = Vec::new();
+        for (i, &bad_off) in [12.5_f32, -8.3, 41.2, -14.7].iter().enumerate() {
+            anchors.push(AnchorPoint {
+                master_time_s: i as f32 * 5.0,
+                offset_s: bad_off,
+                confidence: 8.5,
+                window_s: 20.0,
+            });
+        }
+        for k in 0..7 {
+            anchors.push(AnchorPoint {
+                master_time_s: 25.0 + k as f32 * 5.0,
+                offset_s: -25.0,
+                confidence: 45.0,
+                window_s: 20.0,
+            });
+        }
+        for k in 0..10 {
+            anchors.push(AnchorPoint {
+                master_time_s: 67.0 + k as f32 * 5.0,
+                offset_s: -26.2,
+                confidence: 48.0,
+                window_s: 20.0,
+            });
+        }
+        for k in 0..16 {
+            anchors.push(AnchorPoint {
+                master_time_s: 128.0 + k as f32 * 5.0,
+                offset_s: -27.5,
+                confidence: 52.0,
+                window_s: 20.0,
+            });
+        }
+        let silent_flags = vec![false; anchors.len()];
+
+        let mut map = OffsetMap::build_with_options(
+            &anchors,
+            &silent_flags,
+            23.976,
+            master_dur_s,
+            20.0,
+            6.0,
+            15.0,
+            false,
+        )
+        .expect("build map");
+        map.collapse_spurious_lead_in_staircase(
+            &master, &donor, sr, &anchors, 23.976, 20.0, 6.0, 1.0,
+        );
+        map.refresh_anchor_diagnostics(&anchors, &silent_flags, 23.976, 20.0, 6.0, 15.0);
+
+        // Recap outliers must be collapsed, leaving ONLY the 3 real acts (-25.0, -26.2, -27.5).
+        assert_eq!(
+            map.segments.len(),
+            3,
+            "all 3 coherent acts must survive lead-in collapse while noisy recap is dropped, got {:?}",
+            map.segments
+        );
+        assert!((map.segments[0].donor_offset_s - (-25.0)).abs() < 0.05);
+        assert!(
+            (map.segments[1].donor_offset_s - (-26.2)).abs() < 0.05,
+            "contiguous mid-episode plateau (-26.2s) must be preserved, got {:?}",
+            map.segments
+        );
+        assert!((map.segments[2].donor_offset_s - (-27.5)).abs() < 0.05);
+
+        // Zero anchors inside Act 2 (`-26.2 s`) may be rejected as outliers;
+        // meanwhile the noisy recap anchors in `[0..15 s]` MUST remain rejected as outliers.
+        let act2_outliers = map
+            .diagnostics
+            .rejected_windows
+            .iter()
+            .filter(|w| {
+                w.reason == RejectedReason::Outlier
+                    && w.measured_offset_s.is_some_and(|o| (o - (-26.2)).abs() < 0.1)
+            })
+            .count();
+        assert_eq!(
+            act2_outliers, 0,
+            "zero coherent Act 2 anchors should be rejected as outliers"
+        );
+        let recap_outliers = map
+            .diagnostics
+            .rejected_windows
+            .iter()
+            .filter(|w| w.reason == RejectedReason::Outlier && w.master_s <= 16.0)
+            .count();
+        assert!(
+            recap_outliers >= 3,
+            "noisy recap outliers in [0..15s] must stay rejected, got {recap_outliers}"
         );
     }
 }

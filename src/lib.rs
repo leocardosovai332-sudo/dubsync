@@ -717,8 +717,10 @@ fn build_run_summary(
         if is_non_linear && first.master_start_s > 0.05 {
             lead_in_silence = lead_in_silence.max(first.master_start_s);
         }
-        if let Some(intro_end) = map.donor_intro_end_master_s {
-            lead_in_silence = lead_in_silence.max(intro_end);
+        if cfg.fill_extended_scenes && cfg.fill_recap_from_master {
+            if let Some(intro_end) = map.donor_intro_end_master_s {
+                lead_in_silence = lead_in_silence.max(intro_end);
+            }
         }
         if lead_in_silence > 0.0 {
             lead_in_silence_s = lead_in_silence.min(map.master_duration_s);
@@ -770,13 +772,35 @@ fn build_run_summary(
             .filter(|iv| iv.kind == "extra" || iv.kind == "ambience")
             .map(|iv| iv.duration_s as f32)
             .sum();
+        // When dub speech-tail protection extends a dubbed segment's exit edge by up to
+        // 1.20 s into an adjacent `extra`/`ambience` gap, `[g0 .. iv.start_s]` is filled
+        // by active PT-BR dubbing (not digital silence!) and `[iv.start_s .. g1]` is filled
+        // by Master audio — credit that extended dub tail so it isn't miscounted as silence.
+        let mut dub_tail_filled: f32 = 0.0;
+        if map.segments.len() >= 2 && (is_non_linear || map.segments.iter().enumerate().any(|(i, _)| i + 1 < map.segments.len() && map.boundary_has_independent_edges(i))) {
+            for i in 0..map.segments.len() - 1 {
+                let g0 = f64::from(map.segments[i].master_end_s);
+                let g1 = f64::from(map.segments[i + 1].master_start_s);
+                if g1 - g0 >= 0.20 {
+                    if let Some(iv) = master_filled_intervals.iter().find(|iv| {
+                        (iv.kind == "extra" || iv.kind == "ambience")
+                            && iv.start_s > g0 + 0.005
+                            && iv.start_s <= g0 + 1.25
+                            && iv.start_s < g1
+                            && iv.end_s >= g1 - 0.15
+                    }) {
+                        dub_tail_filled += (iv.start_s - g0) as f32;
+                    }
+                }
+            }
+        }
         let tail_filled: f32 = master_filled_intervals
             .iter()
             .filter(|iv| iv.kind == "tail")
             .map(|iv| iv.duration_s as f32)
             .sum();
         (lead_in_silence_s - recap_filled).max(0.0)
-            + (interior_silence_s - extra_filled).max(0.0)
+            + (interior_silence_s - extra_filled - dub_tail_filled).max(0.0)
             + (tail_silence_s - tail_filled).max(0.0)
     } else {
         (lead_in_silence_s + interior_silence_s + tail_silence_s - master_recap_filled_s as f32)
@@ -1705,13 +1729,15 @@ fn build_offset_map(
             donor_scale_ratio,
         );
     }
-    map.detect_incompatible_donor_intro(
-        &master_samples,
-        &donor_samples,
-        master_sr,
-        cfg.speech_db,
-        donor_scale_ratio,
-    );
+    if cfg.fill_extended_scenes && cfg.fill_recap_from_master {
+        map.detect_incompatible_donor_intro(
+            &master_samples,
+            &donor_samples,
+            master_sr,
+            cfg.speech_db,
+            donor_scale_ratio,
+        );
+    }
 
     // Master-anchor silence detection (only allocates a few KiB of SilenceInterval
     // structs on the already-loaded mono buffer). Computed right before transition
