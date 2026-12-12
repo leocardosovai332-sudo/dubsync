@@ -12,6 +12,7 @@
 //! [`crate::binpath`] (CREATE_NO_WINDOW on Windows) apply uniformly.
 
 use crate::audio::wav;
+pub use crate::audio::wsola::{can_use_wsola, stretch_wsola_coupled, wsola_params, WSOLA_MAX_RATIO};
 use crate::error::{DubsyncError, Result};
 use hound::WavSpec;
 use std::path::{Path, PathBuf};

@@ -10804,7 +10804,8 @@ fn build_gap_descriptors(
 }
 
 /// Materialise one `--smooth-gaps` patch by reading only its pre/post donor margins
-/// from `reader`, running speech protection, stretching with `rubberband`, and
+/// from `reader`, running speech protection, stretching with coupled WSOLA
+/// (falling back to `rubberband` for extreme ratios or very short margins), and
 /// building the replacement `mix` window.
 fn prepare_gap_patch<R: PcmFrameSource>(
     desc: &GapDescriptor,
@@ -10867,42 +10868,56 @@ fn prepare_gap_patch<R: PcmFrameSource>(
     let target_pre_s = desc.src_pre_s + ext_pre_s;
     let target_post_s = desc.src_post_s + ext_post_s;
 
-    let stretched_pre = match stretch::stretch_to_duration(
-        &pre_slice,
-        channels as u16,
-        sample_rate,
-        target_pre_s,
-        workspace,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(
-                track = track_id,
-                boundary = i,
-                error = %e,
-                "gap-fill: pre-side rubberband failed — leaving silence"
-            );
-            return Ok(None);
+    let src_pre_frames = pre_slice.len() / channels;
+    let target_pre_frames = (target_pre_s * sr).round() as usize;
+    let use_wsola_pre = stretch::can_use_wsola(src_pre_frames, target_pre_frames, sample_rate);
+    let stretched_pre = if use_wsola_pre {
+        stretch::stretch_wsola_coupled(&pre_slice, channels, sample_rate, target_pre_frames)
+    } else {
+        match stretch::stretch_to_duration(
+            &pre_slice,
+            channels as u16,
+            sample_rate,
+            target_pre_s,
+            workspace,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    track = track_id,
+                    boundary = i,
+                    error = %e,
+                    "gap-fill: pre-side rubberband failed — leaving silence"
+                );
+                return Ok(None);
+            }
         }
     };
     drop(pre_slice);
 
-    let stretched_post = match stretch::stretch_to_duration(
-        &post_slice,
-        channels as u16,
-        sample_rate,
-        target_post_s,
-        workspace,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(
-                track = track_id,
-                boundary = i,
-                error = %e,
-                "gap-fill: post-side rubberband failed — leaving silence"
-            );
-            return Ok(None);
+    let src_post_frames = post_slice.len() / channels;
+    let target_post_frames = (target_post_s * sr).round() as usize;
+    let use_wsola_post = stretch::can_use_wsola(src_post_frames, target_post_frames, sample_rate);
+    let stretched_post = if use_wsola_post {
+        stretch::stretch_wsola_coupled(&post_slice, channels, sample_rate, target_post_frames)
+    } else {
+        match stretch::stretch_to_duration(
+            &post_slice,
+            channels as u16,
+            sample_rate,
+            target_post_s,
+            workspace,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    track = track_id,
+                    boundary = i,
+                    error = %e,
+                    "gap-fill: post-side rubberband failed — leaving silence"
+                );
+                return Ok(None);
+            }
         }
     };
     drop(post_slice);
@@ -10982,6 +10997,8 @@ fn prepare_gap_patch<R: PcmFrameSource>(
         gap_s = format!("{:.3}", desc.gap_s),
         stretched_pre_s = format!("{:.3}", stretched_pre_n as f64 / sr),
         stretched_post_s = format!("{:.3}", stretched_post_n as f64 / sr),
+        pre_engine = if use_wsola_pre { "wsola" } else { "rubberband" },
+        post_engine = if use_wsola_post { "wsola" } else { "rubberband" },
         meets,
         "gap-fill: stretched neighbour audio into gap"
     );
