@@ -514,36 +514,12 @@ impl RunSummary {
                 .master_filled_intervals
                 .iter()
                 .map(|iv| {
-                    let base = format!(
+                    format!(
                         "{} {}..{}",
                         iv.kind,
                         format_timestamp_ms(iv.start_s),
                         format_timestamp_ms(iv.end_s)
-                    );
-                    if iv.kind == "extra" {
-                        match (iv.gain_db, iv.left_xfade_ms, iv.right_xfade_ms) {
-                            (Some(g), Some(lx), Some(rx)) => {
-                                format!("{base} ({g:+.1} dB, xfade {lx:.0}/{rx:.0} ms)")
-                            }
-                            (Some(g), _, _) => format!("{base} ({g:+.1} dB)"),
-                            _ => base,
-                        }
-                    } else if let Some(g) = iv.gain_db {
-                        match (iv.left_xfade_ms, iv.right_xfade_ms) {
-                            (Some(lx), Some(rx)) if lx > 0.0 && rx > 0.0 => {
-                                format!("{base} ({g:+.1} dB, xfade {lx:.0}/{rx:.0} ms)")
-                            }
-                            (Some(lx), _) if lx > 0.0 => {
-                                format!("{base} ({g:+.1} dB, xfade {lx:.0} ms)")
-                            }
-                            (_, Some(rx)) if rx > 0.0 => {
-                                format!("{base} ({g:+.1} dB, xfade {rx:.0} ms)")
-                            }
-                            _ => format!("{base} ({g:+.1} dB)"),
-                        }
-                    } else {
-                        base
-                    }
+                    )
                 })
                 .collect();
             out.push(format!(
@@ -1231,6 +1207,60 @@ mod tests {
                 .len(),
             0
         );
+
+        // Case 4: Populated gain_db / xfade fields are omitted from terminal summary
+        //         but preserved intact in the `--report` JSON output.
+        let mut s_with_gain = fake_summary(PathBuf::from("/tmp/out.mkv"));
+        s_with_gain.total_silence_inserted_s = 0.0;
+        s_with_gain.master_recap_filled_s = Some(66.569);
+        s_with_gain.master_filled_intervals = vec![
+            MasterFilledInterval {
+                kind: "recap".to_string(),
+                start_s: 0.0,
+                end_s: 38.169,
+                duration_s: 38.169,
+                gain_db: Some(-3.4),
+                left_xfade_ms: None,
+                right_xfade_ms: Some(120.0),
+            },
+            MasterFilledInterval {
+                kind: "extra".to_string(),
+                start_s: 754.5,
+                end_s: 782.9,
+                duration_s: 28.4,
+                gain_db: Some(4.2),
+                left_xfade_ms: Some(110.0),
+                right_xfade_ms: Some(25.0),
+            },
+        ];
+        let lines_with_gain = s_with_gain.human_lines();
+        let filled_line = lines_with_gain
+            .iter()
+            .find(|l| l.starts_with("Master audio filled:"))
+            .expect("expected Master audio filled line");
+        assert_eq!(
+            filled_line,
+            "Master audio filled: 66.569s [recap 00:00.000..00:38.169, extra 12:34.500..13:02.900]"
+        );
+        assert!(
+            !filled_line.contains("dB") && !filled_line.contains("xfade"),
+            "terminal summary must not print gain/xfade details, got: {filled_line}"
+        );
+        let path_with_gain = dir.path().join("with_gain.json");
+        let report_with_gain = OffsetMapReport::build(s_with_gain, &fake_map(), &[], 30.0);
+        write_report(&path_with_gain, &report_with_gain).unwrap();
+        let parsed_with_gain: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(&path_with_gain).unwrap()).unwrap();
+        let ivs = parsed_with_gain["master_filled_intervals"]
+            .as_array()
+            .expect("master_filled_intervals must be serialized as JSON array");
+        assert_eq!(ivs.len(), 2);
+        assert!((ivs[0]["gain_db"].as_f64().unwrap() - (-3.4)).abs() < 1e-4);
+        assert!(ivs[0].get("left_xfade_ms").is_none());
+        assert!((ivs[0]["right_xfade_ms"].as_f64().unwrap() - 120.0).abs() < 1e-4);
+        assert!((ivs[1]["gain_db"].as_f64().unwrap() - 4.2).abs() < 1e-4);
+        assert!((ivs[1]["left_xfade_ms"].as_f64().unwrap() - 110.0).abs() < 1e-4);
+        assert!((ivs[1]["right_xfade_ms"].as_f64().unwrap() - 25.0).abs() < 1e-4);
     }
 
     #[test]

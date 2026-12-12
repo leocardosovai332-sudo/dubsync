@@ -20277,7 +20277,7 @@ mod tests {
     /// 1. Equal-power weights conserve total energy (`cos^2(u*pi/2) + sin^2(u*pi/2) == 1.0`).
     /// 2. Continuous ambience/music without nearby vocal transient widens to `90..130 ms` (~`110 ms`).
     /// 3. Edge next to a vocal attack (`< 70 ms` margin) dynamically contracts to `18..35 ms` (~`25 ms`).
-    /// 4. `RunSummary::human_lines()` prints `extra` with `MM:SS..MM:SS`, applied dB gain, and in/out xfade ms.
+    /// 4. `RunSummary::human_lines()` prints `extra` with `MM:SS.mmm..MM:SS.mmm` only (gain/xfade stay in JSON).
     #[test]
     fn adaptive_equal_power_crossfade_constant_energy_ambient_vs_vocal_transient() {
         // 1. Constant-energy law across every frame of the crossfade.
@@ -20330,7 +20330,8 @@ mod tests {
             speech_xfade_s * 1000.0
         );
 
-        // 4. Verify `RunSummary::human_lines()` includes dB gain + in/out xfade ms on `extra`.
+        // 4. Verify `MasterFilledInterval` preserves dB gain + in/out xfade ms for JSON,
+        //    while `RunSummary::human_lines()` prints only `kind start..end`.
         let zone = MasterRecapZone {
             gap_start_frame: (754.5 * 48_000.0) as i64,
             gap_end_frame: (782.9 * 48_000.0) as i64,
@@ -20344,6 +20345,9 @@ mod tests {
             handled: true,
         };
         let iv = zone.to_filled_interval(48_000.0, 28.4);
+        assert_eq!(iv.gain_db, Some(4.2));
+        assert_eq!(iv.left_xfade_ms, Some(110.0));
+        assert_eq!(iv.right_xfade_ms, Some(25.0));
         let summary = crate::report::RunSummary {
             master_duration_s: 3600.0,
             master_fps: 25.0,
@@ -20381,9 +20385,9 @@ mod tests {
         let lines = summary.human_lines();
         assert!(
             lines.iter().any(|l| {
-                l.contains("extra 12:34.500..13:02.900 (+4.2 dB, xfade 110/25 ms)")
+                l == "Master audio filled: 28.400s [extra 12:34.500..13:02.900]"
             }),
-            "expected extra summary with timestamp, dB gain, and in/out xfade ms in {lines:?}"
+            "expected concise extra summary without gain/xfade in {lines:?}"
         );
     }
 
