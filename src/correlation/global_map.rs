@@ -225,7 +225,9 @@ pub fn build_hybrid_non_linear_map(
         sliding_non_silent_match_rate(raw_sliding, silent_flags, cfg.min_confidence);
 
     // Try standard linear build first so Fast-Path can preserve exact linear segments.
-    let linear_attempt = OffsetMap::build_with_options(
+    // Pass `monotonic_mode = false` so the monotonic multi-segment round-trip excursion
+    // guard stays strictly scoped to non-reordered modes.
+    let linear_attempt = OffsetMap::build_with_mode(
         raw_sliding,
         silent_flags,
         cfg.frame_rate,
@@ -234,6 +236,7 @@ pub fn build_hybrid_non_linear_map(
         cfg.min_confidence,
         cfg.max_segment_jump_s,
         cfg.allow_extended_scenes,
+        false,
     );
 
     // Check effective coverage of linear map (accounting for outlier rejection too).
