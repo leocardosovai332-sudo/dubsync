@@ -173,16 +173,16 @@ pub struct SpliceConfig {
     /// gap-fill unless `fill_extended_scenes` is explicitly enabled.
     pub fill_recap_from_master: bool,
     /// Opt-in flag (`--fill-extended-scenes`, default `false`): when `true`, fill
-    /// eligible long mid-episode negative-delta gaps (`delta_s <= -2.0 s`, not
-    /// covered by `--gap-fill-max-ratio`) from `master_recap_source` (`extra`).
-    /// When `false` (default), mid-episode gaps never spawn `MasterRecapPipe` and
-    /// use standard dub silence / `--smooth-gaps`.
+    /// eligible mid-episode extended scenes (`extra`/`ambience`) and post-EOF /
+    /// extended tails from `master_recap_source`. When `false` (default), only
+    /// opening `recap` (controlled by `fill_recap_from_master`) may stream Master
+    /// audio; mid-episode gaps and post-EOF tails stay dub silence / `--smooth-gaps`.
     pub fill_extended_scenes: bool,
-    /// Opt-in flag (`--allow-reordered-scenes`, default `false`): enables
-    /// non-linear active-interval mapping and backward donor re-seeks without
+    /// Opt-in flag (`--reordered-scenes`, default `false`): enables global
+    /// non-monotonic active-interval mapping and backward donor re-seeks without
     /// injecting English Master audio into mid-episode gaps (unless
     /// `fill_extended_scenes` is also enabled).
-    pub allow_reordered_scenes: bool,
+    pub reordered_scenes: bool,
     /// Optional `(master_file, master_anchor_track)` descriptor used when
     /// `fill_recap_from_master` is active. When `None` (e.g. unit tests without a
     /// master file), falls back cleanly to digital silence.
@@ -3448,7 +3448,7 @@ fn compute_boundary_fades<R: PcmFrameSource>(
         // an attack starts) reads <= -48 dBFS on both probes and keeps `crossfade_ms` intact.
         let seam0_db = measure_window_db(reader, d0, d0 + probe_s)?;
         let seam1_db = measure_window_db(reader, d1 - probe_s, d1)?;
-        let is_reordered_direct = (d1 - d0) < -0.5 && (cfg.fill_extended_scenes || cfg.allow_reordered_scenes);
+        let is_reordered_direct = (d1 - d0) < -0.5 && cfg.reordered_scenes;
         if is_reordered_direct {
             let seam_max_db = seam0_db.max(seam1_db);
             let eff_s = if seam_max_db > ADAPTIVE_NON_SILENT_SEAM_DB {
@@ -4066,7 +4066,6 @@ fn render_and_fill_streaming_to_sink_with_fades_and_intro<S: PcmBlockSink>(
                     && (src_start as u64) >= donor_total_frames
                     && seg_idx + 1 == seg_frames.len()
                     && cfg.fill_extended_scenes
-                    && cfg.fill_recap_from_master
                     && cfg.master_recap_source.is_some()
                 {
                     // Rule 3b (post-EOF tail): donor audio physically ended while >= 2.0 s
@@ -4324,7 +4323,7 @@ const NON_LINEAR_INDEPENDENT_MIN_EXTRA_GAP_S: f64 = 0.80;
 /// (reordered scenes, delayed opening start, or substituted scenes where `W_gap`
 /// is decoupled from `delta_s`).
 fn is_non_linear_active_segments(segments: &[AdjSegment], cfg: &SpliceConfig) -> bool {
-    if cfg.allow_reordered_scenes {
+    if cfg.reordered_scenes {
         return true;
     }
     if !cfg.fill_extended_scenes {
@@ -4369,8 +4368,7 @@ fn detect_opening_master_fill_zone(
     sr: f64,
     cfg: &SpliceConfig,
 ) -> Option<MasterRecapZone> {
-    if !cfg.fill_extended_scenes
-        || !cfg.fill_recap_from_master
+    if !cfg.fill_recap_from_master
         || cfg.master_recap_source.is_none()
         || segments.is_empty()
         || seg_frames.is_empty()
@@ -7386,7 +7384,6 @@ fn try_stream_post_eof_master_tail_with_threads<S: PcmBlockSink>(
     let total_frames = (end_frame - start_frame).max(0) as usize;
     let duration_s = total_frames as f64 / sr;
     if !cfg.fill_extended_scenes
-        || !cfg.fill_recap_from_master
         || duration_s < MASTER_FILL_MIN_GAP_S
         || total_frames == 0
     {
@@ -8640,23 +8637,36 @@ impl<'a> MultiSegStreamState<'a> {
     }
 
     fn maybe_detect_case_a_recap(&mut self) -> Result<()> {
-        if !self.cfg.fill_extended_scenes
-            || !self.cfg.fill_recap_from_master
+        if !self.cfg.fill_recap_from_master
             || self.cfg.master_recap_source.is_none()
             || self.total_frames == 0
         {
             return Ok(());
         }
-        if self.orig_segments[0].master_start_s > 0.05 {
+        let is_non_linear = self.map.is_non_linear()
+            || is_non_linear_active_segments(&self.orig_segments, self.cfg);
+        if !is_non_linear && self.orig_segments[0].master_start_s > 0.05 {
             return Ok(());
         }
         let m_onset_s = (-self.orig_segments[0].donor_offset_s).max(0.0);
+        let unmapped_open_s = if is_non_linear
+            && self.orig_segments[0].master_start_s >= MASTER_FILL_MIN_GAP_S
+        {
+            Some(self.orig_segments[0].master_start_s.max(m_onset_s))
+        } else {
+            None
+        };
         let intro_end_s = self
             .map
             .donor_intro_end_master_s
             .map(f64::from)
             .filter(|&v| v > m_onset_s + 0.05);
-        let gap_end_s = intro_end_s.unwrap_or(m_onset_s);
+        let gap_end_s = match (intro_end_s, unmapped_open_s) {
+            (Some(t), Some(u)) => t.max(u),
+            (Some(t), None) => t,
+            (None, Some(u)) => u,
+            (None, None) => m_onset_s,
+        };
         if gap_end_s < MASTER_FILL_MIN_GAP_S {
             return Ok(());
         }
@@ -10046,7 +10056,6 @@ fn render_multi_segment_from_windowed_pipe<S: PcmBlockSink>(
                     } else if eof_reached
                         && seg_idx + 1 == state.seg_frames.len()
                         && cfg.fill_extended_scenes
-                        && cfg.fill_recap_from_master
                         && cfg.master_recap_source.is_some()
                     {
                         // Rule 3b (post-EOF tail): donor physically ended with >= 2.0 s
@@ -12437,7 +12446,6 @@ fn render_parallel_opus_block_range<S: PcmBlockSink>(
                             }
                         } else if seg_idx + 1 == plan.seg_frames.len()
                             && cfg.fill_extended_scenes
-                            && cfg.fill_recap_from_master
                             && cfg.master_recap_source.is_some()
                         {
                             // Rule 3b (post-EOF tail inside final block).
@@ -13246,7 +13254,7 @@ mod tests {
             smooth_gaps: true,
             fill_recap_from_master: true,
             fill_extended_scenes: false,
-            allow_reordered_scenes: false,
+            reordered_scenes: false,
             master_recap_source: None,
             gap_fill_margin_s: 1.0,
             speech_db: -25.0,
@@ -18837,7 +18845,7 @@ mod tests {
                 smooth_gaps: false,
                 fill_recap_from_master: false,
                 fill_extended_scenes: false,
-                allow_reordered_scenes: false,
+                reordered_scenes: false,
                 master_recap_source: None,
                 gap_fill_margin_s: 1.0,
                 speech_db: -25.0,
@@ -19533,15 +19541,18 @@ mod tests {
         )
         .expect("render default");
 
-        // Without `--fill-extended-scenes`, NEITHER opening recap NOR mid-episode gap may
-        // inject Master audio (`Master audio filled: 0.000s`).
-        assert!(
-            intervals_def.is_empty(),
-            "default fill_extended_scenes=false must produce 0 Master-fill intervals, got {intervals_def:?}"
+        // Without `--fill-extended-scenes`, default mode (`fill_recap_from_master = true`)
+        // fills ONLY the opening `recap` (`0..6.0s`) and keeps the mid-episode 4.0s gap
+        // as clean dub silence (zero `extra` fill).
+        assert_eq!(
+            intervals_def.len(),
+            1,
+            "default fill_extended_scenes=false must produce ONLY the opening recap interval, got {intervals_def:?}"
         );
+        assert_eq!(intervals_def[0].kind, "recap");
         assert!(
-            filled_def.abs() < 1e-6,
-            "expected 0.0s Master audio filled without --fill-extended-scenes, got {filled_def}"
+            (filled_def - 6.0).abs() < 0.25,
+            "expected ~6.0s opening recap filled in default mode, got {filled_def}"
         );
 
         let pcm_def = wav::read_interleaved_f32(&out_default_wav).expect("read out_default");
@@ -19553,16 +19564,16 @@ mod tests {
                 as f32
         };
         assert!(
-            rms_range(&pcm_def.samples, 1.0, 5.0) < 1e-6,
-            "default fill_extended_scenes=false must NOT inject Master audio in opening recap [1..5s]"
+            rms_range(&pcm_def.samples, 1.0, 5.0) > 0.10,
+            "default mode (fill_recap_from_master=true) must fill opening recap [1..5s] from Master"
         );
         assert!(
             rms_range(&pcm_def.samples, 12.5, 15.5) < 1e-6,
             "default fill_extended_scenes=false must keep mid-episode gap [12.5..15.5s] silent, not English Master audio"
         );
 
-        // Verify RunSummary reports 0.0s Master audio filled and 10.0s Total silence inserted
-        // (6.0s lead-in + 4.0s mid-episode gap).
+        // Verify RunSummary reports ~6.0s Master audio filled (recap only) and 4.0s Total silence
+        // inserted (the mid-episode gap only).
         let map_recap_and_mid = OffsetMap {
             segments: vec![
                 Segment {
@@ -19610,7 +19621,7 @@ mod tests {
             smooth_gaps: false,
             fill_recap_from_master: true,
             fill_extended_scenes: false,
-            allow_reordered_scenes: false,
+            reordered_scenes: false,
             gap_fill_margin_s: 1.0,
             speech_db: -34.0,
             gap_fill_max_ratio: 1.2,
@@ -19644,19 +19655,19 @@ mod tests {
             std::time::Instant::now(),
         );
         assert!(
-            (summary_def.total_silence_inserted_s - 10.0).abs() < 0.05,
-            "expected Total silence inserted = 10.0s (6s lead-in + 4s mid gap), got {:.3}s",
+            (summary_def.total_silence_inserted_s - 4.0).abs() < 0.05,
+            "expected Total silence inserted = 4.0s (mid-episode gap only, recap filled), got {:.3}s",
             summary_def.total_silence_inserted_s
         );
-        assert_eq!(summary_def.master_recap_filled_s, None);
+        assert!(summary_def.master_recap_filled_s.is_some_and(|v| (v - 6.0).abs() < 0.25));
         let lines_def = summary_def.human_lines();
         assert!(
-            lines_def.iter().any(|l| l == "Total silence inserted: 10.000s"),
-            "expected Total silence inserted: 10.000s in {lines_def:?}"
+            lines_def.iter().any(|l| l == "Total silence inserted: 4.000s"),
+            "expected Total silence inserted: 4.000s in {lines_def:?}"
         );
         assert!(
-            !lines_def.iter().any(|l| l.contains("[recap ") || l.contains("extra")),
-            "expected zero Master-fill interval annotations in {lines_def:?}"
+            lines_def.iter().any(|l| l.contains("[recap ") && !l.contains("extra")),
+            "expected recap-only Master-fill annotation without extra in {lines_def:?}"
         );
 
         // 1B. Default (`fill_extended_scenes = false`) with NO opening recap + 4.8s mid-episode gap:
@@ -20634,7 +20645,7 @@ mod tests {
             master_anchor_track: 0,
             master_channels: Some(1),
         });
-        cfg.allow_reordered_scenes = true;
+        cfg.reordered_scenes = true;
         cfg.fill_extended_scenes = false;
 
         // Mode A: `--allow-reordered-scenes` alone -> 0 mid-episode `extra` zones!
@@ -20892,7 +20903,7 @@ mod tests {
         write_f32_mono_wav(&dummy_master, sr, &master[..s]);
         let mut cfg = test_splice_cfg();
         cfg.fill_extended_scenes = true;
-        cfg.allow_reordered_scenes = true;
+        cfg.reordered_scenes = true;
         cfg.keep_tail = false;
         cfg.master_recap_source = Some(MasterRecapSource {
             master_file: dummy_master,
@@ -21095,7 +21106,7 @@ mod tests {
         write_f32_mono_wav(&dummy_master, sr, &master[..s]);
         let mut cfg = test_splice_cfg();
         cfg.fill_extended_scenes = true;
-        cfg.allow_reordered_scenes = true;
+        cfg.reordered_scenes = true;
         cfg.master_recap_source = Some(MasterRecapSource {
             master_file: dummy_master,
             master_anchor_track: 0,
@@ -21614,7 +21625,7 @@ mod tests {
         write_f32_mono_wav(&dummy_master, sr, &master[..s]);
         let mut cfg = test_splice_cfg();
         cfg.fill_extended_scenes = true;
-        cfg.allow_reordered_scenes = true;
+        cfg.reordered_scenes = true;
         cfg.master_recap_source = Some(MasterRecapSource {
             master_file: dummy_master,
             master_anchor_track: 0,
@@ -22037,7 +22048,7 @@ mod tests {
         write_f32_mono_wav(&dummy_wav, sr, &master_pause[..s]);
         let mut cfg = test_splice_cfg();
         cfg.fill_extended_scenes = true;
-        cfg.allow_reordered_scenes = true;
+        cfg.reordered_scenes = true;
         cfg.master_recap_source = Some(MasterRecapSource {
             master_file: dummy_wav,
             master_anchor_track: 0,
@@ -23006,7 +23017,7 @@ mod tests {
 
         let mut cfg = test_splice_cfg();
         cfg.fill_extended_scenes = true;
-        cfg.allow_reordered_scenes = true;
+        cfg.reordered_scenes = true;
         cfg.smooth_gaps = true;
         cfg.gap_fill_margin_s = 0.6;
         cfg.gap_fill_max_ratio = 1.1;
@@ -23096,12 +23107,17 @@ mod tests {
         assert_eq!(zones[0].interval_kind(), "extra");
     }
 
-    /// Standard mode without `--fill-extended-scenes` must NEVER inject Master audio
-    /// (neither opening `recap` nor post-EOF `tail`, `Master audio filled: 0.000s`),
-    /// even when `--keep-tail` is enabled and `fill_recap_from_master = true`, while
-    /// enabling `--fill-extended-scenes` restores full recap + tail fill cleanly.
+    /// Three-mode separation verification:
+    /// 1. Default mode (`fill_recap_from_master = true`, `fill_extended_scenes = false`,
+    ///    `reordered_scenes = false`): fills opening `recap` from Master, keeps post-EOF
+    ///    `tail` silent (no Master tail injection), and keeps mid-episode `extra` OFF.
+    /// 2. Default mode with recap opt-out (`--no-fill-recap` / `--fill-recap-from-master false`):
+    ///    `Master audio filled: 0.000s` (both recap and tail stay silent).
+    /// 3. `--fill-extended-scenes` alone (`reordered_scenes = false`): fills opening `recap`
+    ///    AND post-EOF `tail` (plus mid-episode `extra`) while staying strictly monotonic.
+    /// 4. `--fill-extended-scenes --no-fill-recap`: skips opening `recap`, fills post-EOF `tail`.
     #[test]
-    fn default_mode_without_fill_extended_scenes_injects_zero_master_recap_and_tail() {
+    fn three_modes_recap_default_opt_out_and_extended_tail() {
         if !std::process::Command::new("ffmpeg")
             .arg("-version")
             .output()
@@ -23140,17 +23156,31 @@ mod tests {
             donor_offset_s: -6.0,
         }];
 
+        let rms = |t0: f64, t1: f64, buf: &[f32]| -> f32 {
+            let i0 = (t0 * sr as f64) as usize * channels;
+            let i1 = (t1 * sr as f64) as usize * channels;
+            let s = &buf[i0..i1];
+            (s.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / s.len().max(1) as f64)
+                .sqrt() as f32
+        };
+
+        // 1. Default mode: opening recap ON, post-EOF tail OFF, non-monotonic OFF.
         let mut cfg = test_splice_cfg();
         cfg.smooth_gaps = false;
         cfg.keep_tail = true;
         cfg.fill_recap_from_master = true;
         cfg.fill_extended_scenes = false;
+        cfg.reordered_scenes = false;
         cfg.master_recap_source = Some(MasterRecapSource {
             master_file: master_path,
             master_anchor_track: 0,
             master_channels: None,
         });
 
+        assert!(
+            !is_non_linear_active_segments(&segs, &cfg),
+            "default mode must remain strictly monotonic"
+        );
         let (out_std, filled_std) = render_via_stream_with_recap_filled(
             &donor_pcm,
             channels as u16,
@@ -23162,20 +23192,13 @@ mod tests {
             0.010,
             &cfg,
         );
-        assert_eq!(
-            filled_std, 0.0,
-            "standard mode without --fill-extended-scenes must report Master audio filled == 0.0s, got {filled_std:.3}s"
-        );
-        let rms = |t0: f64, t1: f64, buf: &[f32]| -> f32 {
-            let i0 = (t0 * sr as f64) as usize * channels;
-            let i1 = (t1 * sr as f64) as usize * channels;
-            let s = &buf[i0..i1];
-            (s.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / s.len().max(1) as f64)
-                .sqrt() as f32
-        };
         assert!(
-            rms(1.0, 5.0, &out_std) < 1e-6,
-            "recap [1..5s] must stay silent without --fill-extended-scenes"
+            (5.5..=6.5).contains(&filled_std),
+            "default mode must fill ONLY the ~6s opening recap (NOT the 4s post-EOF tail), got {filled_std:.3}s"
+        );
+        assert!(
+            rms(1.0, 5.0, &out_std) > 0.15,
+            "recap [1..5s] must be filled from Master in default mode"
         );
         assert!(
             rms(7.0, 15.0, &out_std) > 0.20,
@@ -23183,11 +23206,39 @@ mod tests {
         );
         assert!(
             rms(16.5, 19.5, &out_std) < 1e-6,
-            "post-EOF tail [16.5..19.5s] must stay silent without --fill-extended-scenes"
+            "post-EOF tail [16.5..19.5s] must stay clean silence without --fill-extended-scenes"
         );
 
-        // Opting into `--fill-extended-scenes` enables BOTH opening recap and post-EOF tail fill.
+        // 2. Default mode with opt-out (`--no-fill-recap` / `--fill-recap-from-master false`):
+        //    zero Master audio injected anywhere (`Master audio filled: 0.000s`).
+        cfg.fill_recap_from_master = false;
+        let (out_no_recap, filled_no_recap) = render_via_stream_with_recap_filled(
+            &donor_pcm,
+            channels as u16,
+            sr,
+            &segs,
+            master_dur_s,
+            6.0,
+            master_dur_s,
+            0.010,
+            &cfg,
+        );
+        assert_eq!(
+            filled_no_recap, 0.0,
+            "--no-fill-recap in default mode must report Master audio filled == 0.0s, got {filled_no_recap:.3}s"
+        );
+        assert!(rms(1.0, 5.0, &out_no_recap) < 1e-6);
+        assert!(rms(7.0, 15.0, &out_no_recap) > 0.20);
+        assert!(rms(16.5, 19.5, &out_no_recap) < 1e-6);
+
+        // 3. `--fill-extended-scenes` alone (monotonic): enables BOTH opening recap and post-EOF tail.
+        cfg.fill_recap_from_master = true;
         cfg.fill_extended_scenes = true;
+        cfg.reordered_scenes = false;
+        assert!(
+            !is_non_linear_active_segments(&segs, &cfg),
+            "--fill-extended-scenes alone on a monotonic timeline must remain strictly monotonic"
+        );
         let (out_ext, filled_ext) = render_via_stream_with_recap_filled(
             &donor_pcm,
             channels as u16,
@@ -23205,6 +23256,26 @@ mod tests {
         );
         assert!(rms(1.0, 5.0, &out_ext) > 0.15);
         assert!(rms(16.5, 19.5, &out_ext) > 0.15);
+
+        // 4. `--fill-extended-scenes --no-fill-recap`: skips opening recap, fills post-EOF tail.
+        cfg.fill_recap_from_master = false;
+        let (out_ext_no_recap, filled_ext_no_recap) = render_via_stream_with_recap_filled(
+            &donor_pcm,
+            channels as u16,
+            sr,
+            &segs,
+            master_dur_s,
+            6.0,
+            master_dur_s,
+            0.010,
+            &cfg,
+        );
+        assert!(
+            (3.5..=4.5).contains(&filled_ext_no_recap),
+            "--fill-extended-scenes --no-fill-recap must fill ONLY the ~4s tail, got {filled_ext_no_recap:.3}s"
+        );
+        assert!(rms(1.0, 5.0, &out_ext_no_recap) < 1e-6);
+        assert!(rms(16.5, 19.5, &out_ext_no_recap) > 0.15);
     }
 
     /// Reproduces The Little Drummer Girl `~17:34.335`: when the dubbed actor (`dub_pcm`)

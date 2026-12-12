@@ -277,29 +277,34 @@ pub struct Cli {
     #[arg(long, default_value_t = 10, value_name = "MS")]
     pub crossfade_ms: u32,
 
-    /// Allow filling an exclusive initial Master recap (lead-in >= 2.0 s at t = 0 or
-    /// proven incompatible donor opening intro) and post-EOF tail when
-    /// `--fill-extended-scenes` is enabled. Has no effect when `--fill-extended-scenes`
-    /// is omitted (standard mode never injects Master audio into the dub track).
+    /// Automatically fill an exclusive initial Master recap (lead-in >= 2.0 s at t = 0
+    /// or proven incompatible donor opening intro) using the Master's original anchor
+    /// audio track instead of digital silence.
+    /// Default mode (no extra flags): opening recap ON, strictly monotonic sync,
+    /// mid-episode extra scenes OFF, post-EOF Master tail OFF.
+    /// Opt out per episode with `--no-fill-recap` or `--fill-recap-from-master false`.
     #[arg(long, action = clap::ArgAction::Set, default_value_t = true, value_name = "BOOL")]
     pub fill_recap_from_master: bool,
 
-    /// Fill exclusive Master audio regions (opening recap, extended mid-episode scenes
-    /// missing from the donor, ambient bridges, and exclusive/post-EOF tails) using the
-    /// Master's original anchor audio track. Also activates global non-linear scene
-    /// mapping and reordered-scene rescue automatically.
-    /// Disabled by default: when omitted, Master audio is NEVER injected into the dub
-    /// track (`Master audio filled: 0.000s`), keeping clean Donor audio / silence.
+    /// Opt-out shortcut disabling opening Master recap fill for a single episode
+    /// (equivalent to `--fill-recap-from-master false`).
+    #[arg(long)]
+    pub no_fill_recap: bool,
+
+    /// Extended edition mode: fill missing mid-episode extended scenes (`extra`/`ambience`)
+    /// and post-EOF / extended tails using the Master's original anchor audio track
+    /// (in addition to opening recap, unless disabled via `--no-fill-recap`).
+    /// Keeps alignment strictly monotonic (does NOT activate global reordered-scene search).
     #[arg(long)]
     pub fill_extended_scenes: bool,
 
-    /// Enable global non-linear timeline mapping and rescue of reordered / moved scenes
-    /// (including backward donor re-seeks and offsets beyond `--max-drift-s`). Disabled
-    /// by default; automatically enabled when `--fill-extended-scenes` is passed. When
-    /// enabled alone (without `--fill-extended-scenes`), genuine unmapped Master gaps are
-    /// filled with dub silence / smooth gap-fill rather than Master English audio.
-    #[arg(long)]
-    pub allow_reordered_scenes: bool,
+    /// Out-of-order / reordered scenes mode: enable global non-monotonic scene mapping
+    /// and rescue of moved or reordered scenes (including backward donor re-seeks and
+    /// offsets beyond `--max-drift-s`). Works standalone (filling unmapped gaps with dub
+    /// silence / smooth gap-fill) or combined with `--fill-extended-scenes`.
+    /// When omitted, global non-monotonic search is skipped completely.
+    #[arg(long = "reordered-scenes", alias = "allow-reordered-scenes")]
+    pub reordered_scenes: bool,
 
     /// Replace literal silence at segment splices with time-stretched ambient copied
     /// from the neighbouring dub audio (via the bundled `rubberband` CLI). On by
@@ -439,6 +444,12 @@ impl Cli {
             && self.donor_dub_tracks.is_none()
             && self.output_file.is_none()
     }
+
+    /// Effective opening-recap fill policy after combining
+    /// `--fill-recap-from-master <BOOL>` (default `true`) and `--no-fill-recap`.
+    pub fn effective_fill_recap(&self) -> bool {
+        self.fill_recap_from_master && !self.no_fill_recap
+    }
 }
 
 /// Resolved configuration produced after either CLI parsing or the interactive flow.
@@ -468,7 +479,7 @@ pub struct RunConfig {
     pub smooth_gaps: bool,
     pub fill_recap_from_master: bool,
     pub fill_extended_scenes: bool,
-    pub allow_reordered_scenes: bool,
+    pub reordered_scenes: bool,
     pub gap_fill_margin_s: f32,
     pub speech_db: f32,
     pub gap_fill_max_ratio: f32,
@@ -665,15 +676,23 @@ mod tests {
     }
 
     #[test]
-    fn fill_recap_from_master_flag_defaults_true_and_parses_false() {
+    fn fill_recap_from_master_flag_defaults_true_and_supports_opt_out() {
         let default_cli = Cli::parse_from(["dubsync"]);
         assert!(default_cli.fill_recap_from_master);
+        assert!(!default_cli.no_fill_recap);
+        assert!(default_cli.effective_fill_recap());
 
         let disabled_cli = Cli::parse_from(["dubsync", "--fill-recap-from-master", "false"]);
         assert!(!disabled_cli.fill_recap_from_master);
+        assert!(!disabled_cli.effective_fill_recap());
+
+        let no_recap_cli = Cli::parse_from(["dubsync", "--no-fill-recap"]);
+        assert!(no_recap_cli.no_fill_recap);
+        assert!(!no_recap_cli.effective_fill_recap());
 
         let enabled_cli = Cli::parse_from(["dubsync", "--fill-recap-from-master", "true"]);
         assert!(enabled_cli.fill_recap_from_master);
+        assert!(enabled_cli.effective_fill_recap());
     }
 
     #[test]
@@ -683,15 +702,28 @@ mod tests {
 
         let enabled_cli = Cli::parse_from(["dubsync", "--fill-extended-scenes"]);
         assert!(enabled_cli.fill_extended_scenes);
+        assert!(
+            !enabled_cli.reordered_scenes,
+            "--fill-extended-scenes alone must NOT enable --reordered-scenes"
+        );
     }
 
     #[test]
-    fn allow_reordered_scenes_flag_defaults_false_and_parses_true() {
+    fn reordered_scenes_flag_defaults_false_and_parses_standalone_or_combined() {
         let default_cli = Cli::parse_from(["dubsync"]);
-        assert!(!default_cli.allow_reordered_scenes);
+        assert!(!default_cli.reordered_scenes);
 
-        let enabled_cli = Cli::parse_from(["dubsync", "--allow-reordered-scenes"]);
-        assert!(enabled_cli.allow_reordered_scenes);
+        let standalone = Cli::parse_from(["dubsync", "--reordered-scenes"]);
+        assert!(standalone.reordered_scenes);
+        assert!(!standalone.fill_extended_scenes);
+
+        let alias_cli = Cli::parse_from(["dubsync", "--allow-reordered-scenes"]);
+        assert!(alias_cli.reordered_scenes);
+        assert!(!alias_cli.fill_extended_scenes);
+
+        let combined = Cli::parse_from(["dubsync", "--fill-extended-scenes", "--reordered-scenes"]);
+        assert!(combined.fill_extended_scenes);
+        assert!(combined.reordered_scenes);
     }
 
     #[test]

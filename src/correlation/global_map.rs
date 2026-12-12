@@ -1,7 +1,8 @@
 //! Two-stage Global Non-Linear Scene Mapper, Reordered Scene Rescue, and
 //! Same-Offset Bridge Healing (`[5/7]`).
 //!
-//! Activated when `--fill-extended-scenes` or `--allow-reordered-scenes` is enabled:
+//! Activated exclusively when `--reordered-scenes` is enabled (standalone or
+//! combined with `--fill-extended-scenes`):
 //! - **Fast-Path**: when `>= 90%` of non-silent sliding windows match within
 //!   `--max-drift-s`, preserves linear segments and runs global search only on
 //!   orphan (`low-conf` / `outlier` / uncovered edge) spans.

@@ -114,6 +114,12 @@ pub fn init_tracing() {
 pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Result<PathBuf> {
     let started = std::time::Instant::now();
     apply_cfg_overrides(&mut cfg);
+    tracing::info!(
+        recap = cfg.fill_recap_from_master,
+        extended_scenes = cfg.fill_extended_scenes,
+        reordered_scenes = cfg.reordered_scenes,
+        "effective sync mode"
+    );
 
     // Validate codec × donor channel count before doing any work. Catches
     // "ac3 + 7.1 source" upfront so a config typo fails in <1 s instead of
@@ -377,7 +383,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         smooth_gaps: cfg.smooth_gaps,
         fill_recap_from_master: cfg.fill_recap_from_master,
         fill_extended_scenes: cfg.fill_extended_scenes,
-        allow_reordered_scenes: cfg.allow_reordered_scenes,
+        reordered_scenes: cfg.reordered_scenes,
         master_recap_source: Some(sync::applier::MasterRecapSource {
             master_file: cfg.master_file.clone(),
             master_anchor_track: cfg.master_anchor_track,
@@ -717,7 +723,7 @@ fn build_run_summary(
         if is_non_linear && first.master_start_s > 0.05 {
             lead_in_silence = lead_in_silence.max(first.master_start_s);
         }
-        if cfg.fill_extended_scenes && cfg.fill_recap_from_master {
+        if cfg.fill_recap_from_master {
             if let Some(intro_end) = map.donor_intro_end_master_s {
                 lead_in_silence = lead_in_silence.max(intro_end);
             }
@@ -1659,7 +1665,9 @@ fn build_offset_map(
 
     let master_duration_s = master_samples.len() as f32 / master_sr as f32;
     let donor_scale_ratio = detected_drift.map(|d| d.ratio).unwrap_or(1.0);
-    let non_linear_enabled = cfg.fill_extended_scenes || cfg.allow_reordered_scenes;
+    // Global non-monotonic / reordered-scene search is strictly opt-in via `--reordered-scenes`.
+    // Default mode and standalone `--fill-extended-scenes` remain strictly monotonic.
+    let non_linear_enabled = cfg.reordered_scenes;
 
     let (mut map, used_full_global_scan) = if non_linear_enabled {
         let outcome = correlation::build_hybrid_non_linear_map(
@@ -1729,7 +1737,7 @@ fn build_offset_map(
             donor_scale_ratio,
         );
     }
-    if cfg.fill_extended_scenes && cfg.fill_recap_from_master {
+    if cfg.fill_recap_from_master {
         map.detect_incompatible_donor_intro(
             &master_samples,
             &donor_samples,
@@ -1760,7 +1768,7 @@ fn build_offset_map(
         cfg.silence_db,
         cfg.speech_db,
         &master_silences,
-        non_linear_enabled,
+        cfg.fill_extended_scenes,
     );
     if !used_full_global_scan && !map.is_non_linear() {
         map.update_boundary_guards(&raw, master_fps as f32, cfg.correlation_window_s, 6.0);
@@ -2832,7 +2840,7 @@ mod tests {
             smooth_gaps: true,
             fill_recap_from_master: true,
             fill_extended_scenes: false,
-            allow_reordered_scenes: false,
+            reordered_scenes: false,
             gap_fill_margin_s: 1.0,
             speech_db: -35.0,
             gap_fill_max_ratio: 1.2,
@@ -3121,7 +3129,7 @@ mod tests {
                 smooth_gaps: true,
                 fill_recap_from_master: true,
             fill_extended_scenes: false,
-            allow_reordered_scenes: false,
+            reordered_scenes: false,
                 gap_fill_margin_s: 0.5,
                 speech_db: -34.0,
                 gap_fill_max_ratio: 1.1,
@@ -3206,6 +3214,185 @@ mod tests {
         assert_eq!(
             jf["summary"]["total_silence_inserted_s"],
             jc["summary"]["total_silence_inserted_s"]
+        );
+    }
+
+    #[test]
+    fn build_offset_map_separates_default_extended_and_reordered_modes() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let sr = 4_000u32;
+        let s = sr as usize;
+        let make_scene = |seed: u64, dur_s: usize| -> Vec<f32> {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut out = Vec::with_capacity(dur_s * s);
+            for i in 0..dur_s * s {
+                let t = i as f32 / sr as f32;
+                let env = 0.55 + 0.45 * (2.0 * std::f32::consts::PI * 2.7 * t).sin().abs();
+                out.push(rng.gen_range(-0.35_f32..0.35) * env);
+            }
+            out
+        };
+
+        // Donor order: [A(35s), B(35s), C(35s), D(35s)] = 140s
+        // Master order: [A(35s), D(35s), C(35s), B(35s)] = 140s
+        // Swapped scenes D (offset +70s) and B (offset -70s) exceed max_drift_s = 20s.
+        let scene_a = make_scene(0xA101, 35);
+        let scene_b = make_scene(0xB202, 35);
+        let scene_c = make_scene(0xC303, 35);
+        let scene_d = make_scene(0xD404, 35);
+
+        let mut donor = Vec::with_capacity(140 * s);
+        donor.extend_from_slice(&scene_a);
+        donor.extend_from_slice(&scene_b);
+        donor.extend_from_slice(&scene_c);
+        donor.extend_from_slice(&scene_d);
+
+        let mut master = Vec::with_capacity(140 * s);
+        master.extend_from_slice(&scene_a);
+        master.extend_from_slice(&scene_d);
+        master.extend_from_slice(&scene_c);
+        master.extend_from_slice(&scene_b);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = crate::tempdir::Workspace::new(Some(dir.path()), false).expect("ws");
+        let make_cfg = |fill_extended_scenes: bool, reordered_scenes: bool| crate::cli::RunConfig {
+            master_file: dir.path().join("m.mkv"),
+            donor_file: dir.path().join("d.mkv"),
+            master_anchor_track: 1,
+            donor_anchor_track: 1,
+            donor_dub_tracks: vec![2],
+            output_file: dir.path().join("o.mkv"),
+            keep_temp: false,
+            keep_tail: false,
+            include_donor_anchor: false,
+            solo_dub: false,
+            temp_dir: None,
+            threads: Some(2),
+            silence_db: -35.0,
+            silence_min_ms: 120,
+            anchor_rate: sr,
+            correlation_window_s: 16.0,
+            max_drift_s: 20.0,
+            max_segment_jump_s: 15.0,
+            snap_radius_s: 15.0,
+            crossfade_ms: 10,
+            smooth_gaps: true,
+            fill_recap_from_master: true,
+            fill_extended_scenes,
+            reordered_scenes,
+            gap_fill_margin_s: 0.6,
+            speech_db: -34.0,
+            gap_fill_max_ratio: 1.1,
+            gap_fill_silence_fade_ms: 30,
+            pal_pitch_correction: false,
+            keep_pitch: false,
+            anchor_only_validation: false,
+            report_path: None,
+            dub_codec: crate::cli::DubCodec::Opus,
+            dub_bitrate_kbps: None,
+            opus_complexity: 0,
+            fps_mode: crate::cli::FpsMode::Disabled,
+            keep_master_subs: true,
+            include_donor_forced_subs: false,
+            donor_subs_explicit: Vec::new(),
+            no_fused_mux: false,
+        };
+        let reporter = crate::progress::NullReporter;
+
+        // 1. Default mode: strictly monotonic (never activates global non-monotonic search).
+        let (map_default, _, _, _) = super::build_offset_map(
+            &make_cfg(false, false),
+            super::AnchorPcm {
+                master_samples: master.clone(),
+                donor_samples: donor.clone(),
+                sample_rate: sr,
+            },
+            &ws,
+            24.0,
+            false,
+            &reporter,
+        )
+        .expect("default map");
+        assert!(
+            !map_default.is_non_linear(),
+            "default mode must stay strictly monotonic"
+        );
+        assert!(
+            map_default.reordered_scenes().is_empty(),
+            "default mode must not run reordered-scene rescue"
+        );
+
+        // 2. `--fill-extended-scenes` alone: strictly monotonic (skips global non-monotonic search).
+        let (map_ext_only, _, _, _) = super::build_offset_map(
+            &make_cfg(true, false),
+            super::AnchorPcm {
+                master_samples: master.clone(),
+                donor_samples: donor.clone(),
+                sample_rate: sr,
+            },
+            &ws,
+            24.0,
+            false,
+            &reporter,
+        )
+        .expect("extended-only map");
+        assert!(
+            !map_ext_only.is_non_linear(),
+            "--fill-extended-scenes alone must stay strictly monotonic"
+        );
+        assert!(
+            map_ext_only.reordered_scenes().is_empty(),
+            "--fill-extended-scenes alone must not run reordered-scene rescue"
+        );
+
+        // 3. `--reordered-scenes` alone: activates global non-monotonic rescue!
+        let (map_reord_only, _, _, _) = super::build_offset_map(
+            &make_cfg(false, true),
+            super::AnchorPcm {
+                master_samples: master.clone(),
+                donor_samples: donor.clone(),
+                sample_rate: sr,
+            },
+            &ws,
+            24.0,
+            false,
+            &reporter,
+        )
+        .expect("reordered-only map");
+        assert!(
+            map_reord_only.is_non_linear(),
+            "--reordered-scenes alone must activate non-monotonic mapping"
+        );
+        assert!(
+            !map_reord_only.reordered_scenes().is_empty(),
+            "--reordered-scenes alone must rescue swapped scenes, got segs={:?}",
+            map_reord_only.segments
+        );
+
+        // 4. `--fill-extended-scenes --reordered-scenes`: activates non-monotonic rescue!
+        let (map_both, _, _, _) = super::build_offset_map(
+            &make_cfg(true, true),
+            super::AnchorPcm {
+                master_samples: master,
+                donor_samples: donor,
+                sample_rate: sr,
+            },
+            &ws,
+            24.0,
+            false,
+            &reporter,
+        )
+        .expect("combined map");
+        assert!(
+            map_both.is_non_linear(),
+            "--fill-extended-scenes --reordered-scenes must activate non-monotonic mapping"
+        );
+        assert!(
+            !map_both.reordered_scenes().is_empty(),
+            "--fill-extended-scenes --reordered-scenes must rescue swapped scenes, got segs={:?}",
+            map_both.segments
         );
     }
 }

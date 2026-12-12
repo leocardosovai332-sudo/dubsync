@@ -210,6 +210,11 @@ pub struct AnchorDiagnostics {
     /// retained so post-refinement refresh merges cleanly without losing them.
     #[serde(skip)]
     direct_suppressed_jumps: Vec<SuppressedJumpDiag>,
+    /// Master-time ranges `(lo, hi)` of spurious opening/lead-in staircase
+    /// segments collapsed by [`OffsetMap::collapse_spurious_lead_in_staircase`],
+    /// excluded from `suppressed_jumps` diagnostics.
+    #[serde(skip)]
+    collapsed_lead_in_ranges: Vec<(f32, f32)>,
     /// Effective correlation window duration (seconds) used when building or
     /// refining this map, enabling wide-window rescue bounds without changing
     /// downstream signatures.
@@ -226,7 +231,7 @@ pub struct AnchorDiagnostics {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reordered_scenes: Vec<ReorderedSceneDiag>,
     /// True when this map was produced or augmented by the global non-linear
-    /// active-interval mapper (`--fill-extended-scenes` / `--allow-reordered-scenes`).
+    /// active-interval mapper (`--reordered-scenes`).
     #[serde(default)]
     pub non_linear_active_intervals: bool,
 }
@@ -704,6 +709,7 @@ impl OffsetMap {
                 rejected_windows: Vec::new(),
                 suppressed_jumps: Vec::new(),
                 direct_suppressed_jumps,
+                collapsed_lead_in_ranges: Vec::new(),
                 correlation_window_s,
                 transition_zones: Vec::new(),
                 accepted_extended_jumps,
@@ -740,6 +746,32 @@ impl OffsetMap {
         let mut breakdown = RejectedBreakdown::default();
         let mut rejected_windows: Vec<RejectedAnchorDiag> = Vec::new();
         let mut kept_count = 0usize;
+
+        // Opening/recap unmapped zone and any lead-in staircase collapsed by
+        // `collapse_spurious_lead_in_staircase`: anchors inside these zones have
+        // no valid Donor counterpart and must never trigger `Suppressed jumps`.
+        let opening_unmapped_end_s = {
+            let mut end = self.valid_master_start_s.max(0.0);
+            if let Some(first) = self.segments.first() {
+                end = end.max((-first.donor_offset_s).max(0.0));
+                if first.master_start_s > 0.05 {
+                    end = end.max(first.master_start_s);
+                }
+            }
+            if let Some(intro_end) = self.donor_intro_end_master_s {
+                end = end.max(intro_end);
+            }
+            end
+        };
+        let in_opening_or_collapsed_recap = |t_s: f32| -> bool {
+            if opening_unmapped_end_s > 0.05 && t_s < opening_unmapped_end_s + 0.05 {
+                return true;
+            }
+            self.diagnostics
+                .collapsed_lead_in_ranges
+                .iter()
+                .any(|&(lo, hi)| t_s >= lo - 0.05 && t_s <= hi + 0.05)
+        };
 
         enum WindowClass {
             Kept,
@@ -798,27 +830,70 @@ impl OffsetMap {
                     reason: RejectedReason::Outlier,
                     measured_offset_s: Some(a.offset_s),
                 });
-                let active_off = active_segment_offset_at(&self.segments, win_start + 0.5 * win_w)
-                    .unwrap_or(0.0);
-                classes.push(WindowClass::Outlier {
-                    master_s: a.master_time_s,
-                    measured_offset_s: a.offset_s,
-                    active_seg_offset_s: active_off,
-                });
+                if in_opening_or_collapsed_recap(win_start) {
+                    classes.push(WindowClass::NonOutlierRejected);
+                } else {
+                    let active_off =
+                        active_segment_offset_at(&self.segments, win_start + 0.5 * win_w)
+                            .unwrap_or(0.0);
+                    classes.push(WindowClass::Outlier {
+                        master_s: a.master_time_s,
+                        measured_offset_s: a.offset_s,
+                        active_seg_offset_s: active_off,
+                    });
+                }
             }
         }
 
-        // Preserve direct transition-limit suppressions that were not subsequently
-        // adopted by lead-in staircase collapse.
+        // Preserve direct transition-limit suppressions ONLY when they represent a
+        // genuine coherent plateau (`>= OUTLIER_CLUSTER_MIN_WINDOWS` raw agreeing
+        // anchors) outside the opening recap / collapsed lead-in zone whose offset
+        // still diverges from the current active segment by `> max_jump_s`.
+        let pad_s = 2.0 * correlation_window_s.max(10.0);
         let mut suppressed_jumps: Vec<SuppressedJumpDiag> = self
             .diagnostics
             .direct_suppressed_jumps
             .iter()
             .copied()
-            .filter(|ev| {
-                active_segment_offset_at(&self.segments, ev.master_time_s).map_or(true, |seg_off| {
-                    (seg_off - ev.proposed_offset_s).abs() > OUTLIER_CLUSTER_TOL_S
-                })
+            .filter_map(|mut ev| {
+                if ev.window_count < OUTLIER_CLUSTER_MIN_WINDOWS {
+                    return None;
+                }
+                if in_opening_or_collapsed_recap(ev.master_time_s) {
+                    return None;
+                }
+                if ev.master_time_s + ev.proposed_offset_s + correlation_window_s <= 0.0 {
+                    return None;
+                }
+                let seg_off = active_segment_offset_at(&self.segments, ev.master_time_s)?;
+                let delta_s = ev.proposed_offset_s - seg_off;
+                if delta_s.abs() <= max_jump_s {
+                    return None;
+                }
+                let span_hi = ev.master_time_s
+                    + (ev.window_count as f32 + 2.0) * correlation_window_s.max(10.0);
+                let raw_hits = anchors
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, a)| {
+                        let is_silent = silent_flags.get(idx).copied().unwrap_or(false);
+                        !is_silent
+                            && a.master_time_s.is_finite()
+                            && a.offset_s.is_finite()
+                            && a.confidence.is_finite()
+                            && a.confidence >= min_confidence
+                            && !in_opening_or_collapsed_recap(a.master_time_s)
+                            && a.master_time_s >= ev.master_time_s - pad_s
+                            && a.master_time_s <= span_hi
+                            && (a.offset_s - ev.proposed_offset_s).abs() <= OUTLIER_CLUSTER_TOL_S
+                    })
+                    .count();
+                if raw_hits < OUTLIER_CLUSTER_MIN_WINDOWS {
+                    return None;
+                }
+                ev.delta_s = delta_s;
+                ev.window_count = ev.window_count.max(raw_hits);
+                Some(ev)
             })
             .collect();
 
@@ -861,7 +936,9 @@ impl OffsetMap {
                     let mut offs: Vec<f64> = run[j..k].iter().map(|&(_, o, _)| f64::from(o)).collect();
                     let proposed_offset_s = median_f64(&mut offs).unwrap_or(f64::from(run[j].1)) as f32;
                     let delta_s = proposed_offset_s - run[j].2;
-                    if delta_s.abs() > max_jump_s {
+                    if delta_s.abs() > max_jump_s
+                        && master_time_s + proposed_offset_s + correlation_window_s > 0.0
+                    {
                         let pad_s = 2.0 * correlation_window_s.max(10.0);
                         if let Some(existing) = suppressed_jumps.iter_mut().find(|ev| {
                             (ev.proposed_offset_s - proposed_offset_s).abs() <= OUTLIER_CLUSTER_TOL_S
@@ -3189,6 +3266,7 @@ impl OffsetMap {
         // recap matches that reuse episode-body audio (`donor_t >= T_entry_donor`) or
         // have erratic/uncorrelated offsets.
         let mut kept_pre: Vec<Segment> = Vec::new();
+        let mut dropped_ranges: Vec<(f32, f32)> = Vec::new();
         let mut prev_kept_donor_end: Option<f32> = None;
         for &cand in &self.segments[..main_idx] {
             let audit = audit_segment_pcm(master, donor, sample_rate, cand, donor_scale_ratio);
@@ -3213,12 +3291,22 @@ impl OffsetMap {
                     prev_kept_donor_end.map_or(cand_d_end, |p| p.max(cand_d_end)),
                 );
                 kept_pre.push(cand);
+            } else {
+                dropped_ranges.push((cand.master_start_s, cand.master_end_s));
             }
         }
 
         let collapsed = main_idx - kept_pre.len();
         if collapsed == 0 {
             return 0;
+        }
+        self.diagnostics
+            .collapsed_lead_in_ranges
+            .extend(dropped_ranges);
+        if kept_pre.is_empty() {
+            self.diagnostics
+                .collapsed_lead_in_ranges
+                .push((0.0, seg_main.master_start_s));
         }
 
         if kept_pre.is_empty() {
@@ -10771,7 +10859,8 @@ mod tests {
         assert_eq!(rows[0].suggested_max_segment_jump_s, 28);
         assert!(
             crate::report::format_suppressed_jumps_summary_line(&rows)
-                .contains("try --max-segment-jump-s 28")
+                .as_deref()
+                .is_some_and(|line| line.contains("try --max-segment-jump-s 28"))
         );
     }
 
@@ -11221,6 +11310,113 @@ mod tests {
         assert!(
             recap_outliers >= 3,
             "noisy recap outliers in [0..15s] must stay rejected, got {recap_outliers}"
+        );
+        assert!(
+            map.diagnostics.suppressed_jumps.is_empty(),
+            "recap/collapsed-lead-in outliers must produce 0 suppressed jumps, got {:?}",
+            map.diagnostics.suppressed_jumps
+        );
+    }
+
+    /// Item 2 regression test:
+    /// 1. Opening recap outliers (including a clustered 4-window false match inside the
+    ///    unmapped opening recap `[0..39 s]`) and isolated 1–2 window mid-episode outliers
+    ///    MUST produce `0` `suppressed_jumps` (no `Suppressed jumps:` line in terminal).
+    /// 2. A genuine mid-episode jump between coherent plateaus (`>= 3` agreeing windows
+    ///    outside the opening recap) exceeding `--max-segment-jump-s` MUST still be
+    ///    recorded in `suppressed_jumps` and printed in the terminal summary.
+    #[test]
+    fn suppressed_jumps_ignores_recap_and_isolated_outliers_but_keeps_real_plateau_jump() {
+        // Episode with 39 s exclusive opening recap (`offset = -39.0 s`),
+        // 4 clustered bogus recap anchors at `offset = +12.0 s` inside `[0..30 s]`,
+        // plus 2 isolated mid-episode outlier spikes at `t = 400 s` (`-5.0 s`) and `t = 600 s` (`+18.0 s`).
+        let mut anchors = Vec::new();
+        for k in 0..4 {
+            anchors.push(AnchorPoint {
+                master_time_s: k as f32 * 8.0, // 0, 8, 16, 24s — inside opening recap < 39s
+                offset_s: 12.0,
+                confidence: 25.0,
+                window_s: 10.0,
+            });
+        }
+        for k in 0..40 {
+            let t = 40.0 + k as f32 * 20.0;
+            let off = if k == 18 {
+                -5.0 // isolated 1-window outlier (+34s delta > 15s)
+            } else if k == 28 || k == 29 {
+                18.0 // isolated 2-window outlier (+57s delta > 15s)
+            } else {
+                -39.0
+            };
+            anchors.push(AnchorPoint {
+                master_time_s: t,
+                offset_s: off,
+                confidence: 45.0,
+                window_s: 20.0,
+            });
+        }
+        let silent = vec![false; anchors.len()];
+        let map = OffsetMap::build_with_options(
+            &anchors,
+            &silent,
+            23.976,
+            900.0,
+            20.0,
+            6.0,
+            15.0,
+            false,
+        )
+        .expect("build map");
+
+        assert!(
+            map.diagnostics.suppressed_jumps.is_empty(),
+            "recap outliers and 1–2 window isolated outliers must NOT produce suppressed_jumps, got {:?}",
+            map.diagnostics.suppressed_jumps
+        );
+        let rows_zero = crate::report::build_suppressed_jump_rows(&map);
+        assert!(rows_zero.is_empty());
+        assert_eq!(
+            crate::report::format_suppressed_jumps_summary_line(&rows_zero),
+            None,
+            "summary line must be omitted when suppressed_jumps == 0"
+        );
+
+        // Now add a real mid-episode coherent plateau jump (5 agreeing windows at -72.0s,
+        // delta = -33.0s > max_segment_jump_s = 15.0s) starting at t = 720s (outside recap).
+        let mut anchors_real = anchors.clone();
+        for a in &mut anchors_real {
+            if a.master_time_s >= 720.0 && a.master_time_s <= 800.0 {
+                a.offset_s = -72.0;
+            }
+        }
+        let silent_real = vec![false; anchors_real.len()];
+        let map_real = OffsetMap::build_with_options(
+            &anchors_real,
+            &silent_real,
+            23.976,
+            900.0,
+            20.0,
+            6.0,
+            15.0,
+            false,
+        )
+        .expect("build real jump map");
+
+        assert_eq!(
+            map_real.diagnostics.suppressed_jumps.len(),
+            1,
+            "real 5-window coherent plateau jump (-33.0s) above max_jump_s=15 must be recorded, got {:?}",
+            map_real.diagnostics.suppressed_jumps
+        );
+        let ev = map_real.diagnostics.suppressed_jumps[0];
+        assert!((ev.master_time_s - 720.0).abs() <= 20.0);
+        assert!((ev.delta_s - (-33.0)).abs() < 0.25);
+        let rows_real = crate::report::build_suppressed_jump_rows(&map_real);
+        let line = crate::report::format_suppressed_jumps_summary_line(&rows_real)
+            .expect("real suppressed jump must format summary line");
+        assert!(
+            line.contains("Suppressed jumps: 1") && line.contains("try --max-segment-jump-s 38"),
+            "unexpected suppressed jumps summary line: {line}"
         );
     }
 }

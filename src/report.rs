@@ -214,23 +214,21 @@ pub fn format_suppressed_jumps_alert(jumps: &[SuppressedJumpRow]) -> Option<Stri
     ))
 }
 
-/// Format the `Suppressed jumps:` line always emitted in `─── run summary ───`.
-pub fn format_suppressed_jumps_summary_line(jumps: &[SuppressedJumpRow]) -> String {
-    let Some(max_ev) = jumps
+/// Format the `Suppressed jumps:` line emitted in `─── run summary ───`
+/// ONLY when one or more real coherent jumps were suppressed (`None` when `0`).
+pub fn format_suppressed_jumps_summary_line(jumps: &[SuppressedJumpRow]) -> Option<String> {
+    let max_ev = jumps
         .iter()
-        .max_by(|a, b| a.delta_s.abs().total_cmp(&b.delta_s.abs()))
-    else {
-        return "Suppressed jumps: 0".to_string();
-    };
+        .max_by(|a, b| a.delta_s.abs().total_cmp(&b.delta_s.abs()))?;
     let suggested = suggested_max_segment_jump_s(max_ev.delta_s);
-    format!(
+    Some(format!(
         "Suppressed jumps: {} (max {:+.3}s at {} > --max-segment-jump-s {:.1} — try --max-segment-jump-s {})",
         jumps.len(),
         max_ev.delta_s,
         max_ev.timecode,
         max_ev.max_segment_jump_s,
         suggested
-    )
+    ))
 }
 
 /// Build the 0..2 concise diagnostic lines emitted once at the opening of
@@ -468,13 +466,9 @@ impl RunSummary {
             self.rejected_breakdown.low_conf,
             self.rejected_breakdown.outlier,
         ));
-        if self.rejected_anchors > 0 && !self.rejected_windows.is_empty() {
-            out.push(format!(
-                "Rejected at: {}",
-                format_rejected_summary_list(&self.rejected_windows)
-            ));
+        if let Some(sup_line) = format_suppressed_jumps_summary_line(&self.suppressed_jumps) {
+            out.push(sup_line);
         }
-        out.push(format_suppressed_jumps_summary_line(&self.suppressed_jumps));
         out.push(format!("Segments: {}", self.segments));
         if self.reordered_segments > 0 {
             out.push(format!("Reordered segments: {}", self.reordered_segments));
@@ -1339,14 +1333,12 @@ mod tests {
             "unexpected Anchors line: {lines_zero:?}"
         );
         assert!(
-            lines_zero
-                .iter()
-                .any(|l| l == "Rejected at: 06:15 (silent), 14:22 (silent), 29:10 (silent), 39:45 (silent)"),
-            "unexpected Rejected at line: {lines_zero:?}"
+            !lines_zero.iter().any(|l| l.starts_with("Rejected at:")),
+            "terminal summary must omit 'Rejected at:' line, got {lines_zero:?}"
         );
         assert!(
-            lines_zero.iter().any(|l| l == "Suppressed jumps: 0"),
-            "expected 'Suppressed jumps: 0', got {lines_zero:?}"
+            !lines_zero.iter().any(|l| l.starts_with("Suppressed jumps:")),
+            "terminal summary must omit 'Suppressed jumps:' when 0, got {lines_zero:?}"
         );
 
         // Now add a suppressed jump > 15.0s (+22.400s at 18:42 -> suggest 28).

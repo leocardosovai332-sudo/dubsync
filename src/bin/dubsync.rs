@@ -25,6 +25,7 @@ fn main() -> Result<()> {
 }
 
 fn resolve_from_cli(args: Cli) -> Result<RunConfig> {
+    let fill_recap_from_master = args.effective_fill_recap();
     let master_file = args
         .master_file
         .ok_or_else(|| anyhow!("--master-file is required"))?;
@@ -95,9 +96,9 @@ fn resolve_from_cli(args: Cli) -> Result<RunConfig> {
         snap_radius_s: args.snap_radius_s,
         crossfade_ms: args.crossfade_ms,
         smooth_gaps: args.smooth_gaps,
-        fill_recap_from_master: args.fill_recap_from_master,
+        fill_recap_from_master,
         fill_extended_scenes: args.fill_extended_scenes,
-        allow_reordered_scenes: args.allow_reordered_scenes,
+        reordered_scenes: args.reordered_scenes,
         gap_fill_margin_s: args.gap_fill_margin_s,
         speech_db: args.speech_db,
         gap_fill_max_ratio: args.gap_fill_max_ratio,
