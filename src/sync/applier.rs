@@ -9285,6 +9285,94 @@ impl<'a> MultiSegStreamState<'a> {
 
         self.strategies[i] = Some(strat);
         self.log_strategy(i, strat);
+        self.extend_provisional_seg_end_if_needed(i)?;
+        Ok(())
+    }
+
+    /// Extend (or provisionally materialize, for short segments) `self.seg_frames[i].m_end`
+    /// once `self.strategies[i]` is known and boundary `i` is not yet finalized, whenever
+    /// `fade_trigger_m_frame(i)` lies past the current provisional `m_end`.
+    ///
+    /// Without this, any forward snap (`fade_trigger_m_frame(i) > orig_segments[i].master_end_s`)
+    /// leaves `[orig_segments[i].master_end_s .. fade_trigger_m_frame(i))` uncovered by
+    /// `seg_frames`, causing `render_multi_segment_from_windowed_pipe` (`overlap_count == 0`)
+    /// to emit artificial digital silence before `finalize_boundary_jit(i)` fires.
+    ///
+    /// Extending to `trig + 1` (clamped safely to the next segment's original end and valid
+    /// master bounds, without mutating `orig_segments` or `segments`) keeps the raw fast-path
+    /// stopping at `next_trig == trig`, keeps `safe_min_retain_frame(trig)` anchored at `trig`,
+    /// and preserves the `<= ~165 ms` `PinnedDonorSlice` RAM bound.
+    fn extend_provisional_seg_end_if_needed(&mut self, i: usize) -> Result<()> {
+        if i >= self.num_boundaries() || self.boundary_finalized[i] {
+            return Ok(());
+        }
+        let Some(trig) = self.fade_trigger_m_frame(i) else {
+            return Ok(());
+        };
+        if trig <= 0 {
+            return Ok(());
+        }
+        let next_seg_end = (self.orig_segments[i + 1].master_end_s * self.sr).round() as i64;
+        let max_end = next_seg_end
+            .min(self.valid_hi_frame)
+            .min(self.total_frames as i64);
+        let target_end = trig.saturating_add(1).min(max_end);
+
+        if let Some(sf) = self.seg_frames[i].as_mut() {
+            if trig > sf.m_end && target_end > sf.m_end {
+                sf.m_end = target_end;
+                sf.seg_len = (sf.m_end - sf.m_start) as usize;
+            }
+            return Ok(());
+        }
+
+        // Short-segment case: `seg_frames[i]` is still `None` (e.g. boundary `i - 1`
+        // provisionally collapsed `m_end_n <= m_start_n` before boundary `i` snapped forward,
+        // or `resolve_strategy_jit(i)` ran before `apply_finalized_boundary(i - 1)`).
+        // Only materialize once `segments[i].master_start_s` is finalized (`i == 0` or
+        // `boundary_finalized[i - 1]`).
+        if i > 0 && !self.boundary_finalized[i - 1] {
+            return Ok(());
+        }
+        let seg_i = self.segments[i];
+        let mut m_start_i = (seg_i.master_start_s * self.sr).round() as i64;
+        let mut donor_start_i =
+            ((seg_i.master_start_s + seg_i.donor_offset_s) * self.sr).round() as i64;
+        let mut has_neg_lead_in = false;
+        if donor_start_i < 0 {
+            let shift = -donor_start_i;
+            m_start_i = m_start_i.saturating_add(shift);
+            donor_start_i = 0;
+            has_neg_lead_in = true;
+        }
+        if trig > m_start_i && target_end > m_start_i {
+            let (fade_in_frames, fade_in_hann) = if i > 0 {
+                let prev_bf = self.boundary_fades[i - 1]
+                    .unwrap_or_else(|| BoundaryFade::symmetric_sin(self.xfade_s));
+                ((prev_bf.xfade_s * self.sr).round() as usize, prev_bf.use_hann)
+            } else if has_neg_lead_in || donor_start_i > 0 {
+                let probe_frames = (0.020 * self.sr).ceil().max(1.0) as usize;
+                let onset_db =
+                    measure_window_db_frames(self.main_pipe, donor_start_i, probe_frames)?;
+                if onset_db > ADAPTIVE_NON_SILENT_SEAM_DB {
+                    (self.xfade_n, true)
+                } else {
+                    (0, false)
+                }
+            } else {
+                (0, false)
+            };
+            self.seg_frames[i] = Some(SegFrames {
+                m_start: m_start_i,
+                m_end: target_end,
+                donor_start: donor_start_i,
+                seg_len: (target_end - m_start_i) as usize,
+                fade_in_frames,
+                fade_out_frames: 0,
+                fade_in_hann,
+                fade_out_hann: false,
+            });
+        }
         Ok(())
     }
 
@@ -9539,6 +9627,9 @@ impl<'a> MultiSegStreamState<'a> {
                 fade_in_hann: bf.use_hann,
                 fade_out_hann: false,
             });
+        }
+        if i + 1 < self.num_boundaries() {
+            self.extend_provisional_seg_end_if_needed(i + 1)?;
         }
 
         // When the very last interior boundary is finalized, apply `--keep-tail`
@@ -23506,6 +23597,736 @@ mod tests {
             (new_seg_end_s - new_start_s).abs() < 1e-3,
             "left seg_frames.m_end ({new_seg_end_s:.3}s) must match extended zone.gap_start_frame ({new_start_s:.3}s)"
         );
-        assert_eq!(src.backward_seeks, 0, "must preserve strictly monotonic donor scan");
+        assert_eq!(
+            src.backward_seeks, 0,
+            "must preserve strictly monotonic donor scan"
+        );
+    }
+
+    /// Synthesize loud broadband audio (~-15 dBFS, well above default `speech_db = -25 dBFS`)
+    /// outside `silent_windows_s` and digital silence inside `silent_windows_s`.
+    fn synthesize_loud_with_silences(
+        sr: u32,
+        channels: u16,
+        duration_s: f64,
+        silent_windows_s: &[(f64, f64)],
+    ) -> Vec<f32> {
+        let frames = (duration_s * sr as f64).round() as usize;
+        let ch = channels as usize;
+        let mut out = Vec::with_capacity(frames * ch);
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        for f in 0..frames {
+            let t = f as f64 / sr as f64;
+            let is_silent = silent_windows_s
+                .iter()
+                .any(|&(lo, hi)| t >= lo && t < hi);
+            for c in 0..ch {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let white = ((rng >> 33) as f32 / (u32::MAX as f32) - 0.5) * 2.0;
+                let v = if is_silent {
+                    0.0_f32
+                } else {
+                    let tone = (2.0 * std::f64::consts::PI * (340.0 + 40.0 * c as f64) * t).sin()
+                        as f32;
+                    white * 0.22 + tone * 0.14
+                };
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    fn window_rms_db_interleaved(
+        samples: &[f32],
+        sr: u32,
+        channels: usize,
+        lo_s: f64,
+        hi_s: f64,
+    ) -> f64 {
+        let total_frames = samples.len() / channels.max(1);
+        let f0 = ((lo_s * sr as f64).round().max(0.0) as usize).min(total_frames);
+        let f1 = ((hi_s * sr as f64).round().max(0.0) as usize).min(total_frames);
+        if f1 <= f0 {
+            return -120.0;
+        }
+        let slice = &samples[f0 * channels..f1 * channels];
+        let msq = slice
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / slice.len().max(1) as f64;
+        mean_sq_to_db(msq, -120.0)
+    }
+
+    /// Regression test for Bug #1: `delta > 0` (`gap_s == 0.0`) with forward snaps
+    /// (`+0.245 s` and `+3.0 s`) in `render_multi_segment_from_windowed_pipe`.
+    /// Previously `seg_frames[i].m_end` stayed frozen at `orig_segments[i].master_end_s`
+    /// until `fade_trigger_m_frame(i)` (`snap - 50 ms`), causing `overlap_count == 0` to
+    /// inject `snap - 50 ms - boundary` of artificial digital silence (~195 ms / ~2.95 s).
+    #[test]
+    fn multi_segment_forward_snap_positive_delta_no_artificial_silence_bit_exact() {
+        if !has_ffmpeg_for_tests() {
+            eprintln!("skipping forward-snap positive-delta test: ffmpeg not in PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let channels = 2u16;
+
+        // Case A: +0.245 s forward snap with delta = +0.142 s (exact geometry of the bug report).
+        {
+            let samples = synthesize_loud_with_silences(sr, channels, 12.0, &[(4.245, 4.420)]);
+            let src_wav = dir.path().join("src_pos_245ms.wav");
+            wav::write_interleaved_f32(&src_wav, &samples, &float_spec(channels, sr))
+                .expect("write src");
+            let (mka, wav_s16, wav_f32) = mux_wav_to_mka_and_extract_both_formats(
+                dir.path(),
+                "pos_245ms_flac",
+                &src_wav,
+                &["-c:a", "flac"],
+            );
+
+            let map = OffsetMap {
+                segments: vec![
+                    Segment {
+                        master_start_s: 0.0,
+                        master_end_s: 4.0,
+                        donor_offset_s: 0.0,
+                    },
+                    Segment {
+                        master_start_s: 4.0,
+                        master_end_s: 10.0,
+                        donor_offset_s: 0.142,
+                    },
+                ],
+                master_duration_s: 10.0,
+                anchor_count: 20,
+                rejected_count: 0,
+                suppressed_jumps: 0,
+                valid_master_start_s: 0.0,
+                valid_master_end_s: 10.0,
+                boundary_guards: Vec::new(),
+                donor_intro_end_master_s: None,
+                diagnostics: Default::default(),
+            };
+            let mut cfg = test_splice_cfg();
+            cfg.crossfade_ms = 10;
+            cfg.snap_radius_s = 2.0;
+
+            assert_multi_segment_pipe_matches_disk_bit_exact(
+                "fwd_snap_pos_245ms_s16le",
+                &wav_s16,
+                &mka,
+                sr,
+                channels,
+                DubPcmFormat::S16Le,
+                &map,
+                &[],
+                &cfg,
+            );
+            assert_multi_segment_pipe_matches_disk_bit_exact(
+                "fwd_snap_pos_245ms_f32le",
+                &wav_f32,
+                &mka,
+                sr,
+                channels,
+                DubPcmFormat::F32Le,
+                &map,
+                &[],
+                &cfg,
+            );
+
+            // Explicitly assert the cut actually snapped forward by ~+245 ms and that
+            // `[4.005 .. 4.190]` contains continuous active audio (no 195 ms mute hole).
+            let out_dir = dir.path().join("verify_245ms");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let mut cfg_wav = cfg.clone();
+            cfg_wav.direct_encode = None;
+            let synced = apply_to_dubs_multi_segment_pipe_with_pcm(
+                &[DirectPipeDubTrack {
+                    donor_index: 1,
+                    source_path: mka.clone(),
+                    stream_index: 0,
+                    sample_rate: sr,
+                    channels,
+                    remove_source_after: false,
+                }],
+                &map,
+                &[],
+                &out_dir,
+                &cfg_wav,
+                DubPcmFormat::F32Le,
+                None,
+                false,
+                Some(2),
+                &NullReporter,
+            )
+            .expect("verify 245ms pipe");
+            let eff_cut = synced[0].effective_cuts_master_s[0];
+            assert!(
+                (4.20..=4.30).contains(&eff_cut),
+                "expected forward snap around 4.245 s (+0.245 s), got {eff_cut:.4} s"
+            );
+            let out_pcm =
+                crate::audio::wav::read_interleaved_f32(&synced[0].wav).expect("read out wav");
+            let pre_trigger_rms_db =
+                window_rms_db_interleaved(&out_pcm.samples, sr, channels as usize, 4.005, 4.190);
+            assert!(
+                pre_trigger_rms_db > -25.0,
+                "interval [4.005..4.190s] must stay active audio, got {pre_trigger_rms_db:.1} dB"
+            );
+        }
+
+        // Case B: +3.0 s forward snap with delta = +0.50 s (must not create ~2.95 s silence).
+        {
+            let samples = synthesize_loud_with_silences(sr, channels, 14.0, &[(7.00, 7.60)]);
+            let src_wav = dir.path().join("src_pos_3s.wav");
+            wav::write_interleaved_f32(&src_wav, &samples, &float_spec(channels, sr))
+                .expect("write src");
+            let (mka, wav_s16, wav_f32) = mux_wav_to_mka_and_extract_both_formats(
+                dir.path(),
+                "pos_3s_flac",
+                &src_wav,
+                &["-c:a", "flac"],
+            );
+
+            let map = OffsetMap {
+                segments: vec![
+                    Segment {
+                        master_start_s: 0.0,
+                        master_end_s: 4.0,
+                        donor_offset_s: 0.0,
+                    },
+                    Segment {
+                        master_start_s: 4.0,
+                        master_end_s: 12.0,
+                        donor_offset_s: 0.50,
+                    },
+                ],
+                master_duration_s: 12.0,
+                anchor_count: 24,
+                rejected_count: 0,
+                suppressed_jumps: 0,
+                valid_master_start_s: 0.0,
+                valid_master_end_s: 12.0,
+                boundary_guards: Vec::new(),
+                donor_intro_end_master_s: None,
+                diagnostics: Default::default(),
+            };
+            let mut cfg = test_splice_cfg();
+            cfg.crossfade_ms = 10;
+            cfg.snap_radius_s = 5.0;
+
+            assert_multi_segment_pipe_matches_disk_bit_exact(
+                "fwd_snap_pos_3s_s16le",
+                &wav_s16,
+                &mka,
+                sr,
+                channels,
+                DubPcmFormat::S16Le,
+                &map,
+                &[],
+                &cfg,
+            );
+            assert_multi_segment_pipe_matches_disk_bit_exact(
+                "fwd_snap_pos_3s_f32le",
+                &wav_f32,
+                &mka,
+                sr,
+                channels,
+                DubPcmFormat::F32Le,
+                &map,
+                &[],
+                &cfg,
+            );
+
+            let out_dir = dir.path().join("verify_3s");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let mut cfg_wav = cfg.clone();
+            cfg_wav.direct_encode = None;
+            let synced = apply_to_dubs_multi_segment_pipe_with_pcm(
+                &[DirectPipeDubTrack {
+                    donor_index: 1,
+                    source_path: mka,
+                    stream_index: 0,
+                    sample_rate: sr,
+                    channels,
+                    remove_source_after: false,
+                }],
+                &map,
+                &[],
+                &out_dir,
+                &cfg_wav,
+                DubPcmFormat::F32Le,
+                None,
+                false,
+                Some(2),
+                &NullReporter,
+            )
+            .expect("verify 3s pipe");
+            let eff_cut = synced[0].effective_cuts_master_s[0];
+            assert!(
+                (6.90..=7.15).contains(&eff_cut),
+                "expected forward snap around 7.00 s (+3.0 s), got {eff_cut:.4} s"
+            );
+            let out_pcm =
+                crate::audio::wav::read_interleaved_f32(&synced[0].wav).expect("read out wav");
+            let pre_trigger_rms_db =
+                window_rms_db_interleaved(&out_pcm.samples, sr, channels as usize, 4.05, 6.85);
+            assert!(
+                pre_trigger_rms_db > -25.0,
+                "interval [4.05..6.85s] must stay active audio, got {pre_trigger_rms_db:.1} dB"
+            );
+        }
+    }
+
+    /// Regression test for Bug #1: `delta < 0` (`gap_s > 0.0`) with a forward per-dub snap
+    /// far past `orig_segments[0].master_end_s` and `smooth_gaps = false`, ensuring bit-exact
+    /// parity between `render_multi_segment_from_windowed_pipe` and disk rendering.
+    #[test]
+    fn multi_segment_forward_snap_negative_delta_smooth_gaps_false_bit_exact() {
+        if !has_ffmpeg_for_tests() {
+            eprintln!("skipping forward-snap negative-delta test: ffmpeg not in PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let channels = 2u16;
+        // Loud continuous donor audio with a single deep silence pocket at donor [5.40..6.20s]:
+        // for boundary 4.0s (off_a = 0.0, off_b = -0.60, mid_off = -0.30), master t_cut ~ 6.00s
+        // (+2.0s forward!) places d_splice = 5.70s and d_next = 5.40s inside the silence pocket.
+        let samples = synthesize_loud_with_silences(sr, channels, 13.0, &[(5.40, 6.20)]);
+        let src_wav = dir.path().join("src_neg_fwd.wav");
+        wav::write_interleaved_f32(&src_wav, &samples, &float_spec(channels, sr))
+            .expect("write src");
+        let (mka, wav_s16, wav_f32) = mux_wav_to_mka_and_extract_both_formats(
+            dir.path(),
+            "neg_fwd_flac",
+            &src_wav,
+            &["-c:a", "flac"],
+        );
+
+        let map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 4.0,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 4.0,
+                    master_end_s: 12.0,
+                    donor_offset_s: -0.60,
+                },
+            ],
+            master_duration_s: 12.0,
+            anchor_count: 24,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 12.0,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
+        };
+        let mut cfg = test_splice_cfg();
+        cfg.smooth_gaps = false;
+        cfg.crossfade_ms = 10;
+        cfg.snap_radius_s = 3.0;
+
+        assert_multi_segment_pipe_matches_disk_bit_exact(
+            "fwd_snap_neg_delta_nosmooth_s16le",
+            &wav_s16,
+            &mka,
+            sr,
+            channels,
+            DubPcmFormat::S16Le,
+            &map,
+            &[],
+            &cfg,
+        );
+        assert_multi_segment_pipe_matches_disk_bit_exact(
+            "fwd_snap_neg_delta_nosmooth_f32le",
+            &wav_f32,
+            &mka,
+            sr,
+            channels,
+            DubPcmFormat::F32Le,
+            &map,
+            &[],
+            &cfg,
+        );
+
+        let out_dir = dir.path().join("verify_neg_fwd");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let mut cfg_wav = cfg.clone();
+        cfg_wav.direct_encode = None;
+        let synced = apply_to_dubs_multi_segment_pipe_with_pcm(
+            &[DirectPipeDubTrack {
+                donor_index: 1,
+                source_path: mka,
+                stream_index: 0,
+                sample_rate: sr,
+                channels,
+                remove_source_after: false,
+            }],
+            &map,
+            &[],
+            &out_dir,
+            &cfg_wav,
+            DubPcmFormat::F32Le,
+            None,
+            false,
+            Some(2),
+            &NullReporter,
+        )
+        .expect("verify neg fwd pipe");
+        let eff_cut = synced[0].effective_cuts_master_s[0];
+        assert!(
+            eff_cut >= 5.5,
+            "expected forward negative-delta snap >= 5.5 s, got {eff_cut:.4} s"
+        );
+        let out_pcm =
+            crate::audio::wav::read_interleaved_f32(&synced[0].wav).expect("read out wav");
+        let extended_seg0_rms_db =
+            window_rms_db_interleaved(&out_pcm.samples, sr, channels as usize, 4.05, 5.10);
+        assert!(
+            extended_seg0_rms_db > -25.0,
+            "extended seg #0 audio [4.05..5.10s] must stay active, got {extended_seg0_rms_db:.1} dB"
+        );
+    }
+
+    /// Regression test for Bug #1 (short-segment cases):
+    /// - Part A: `resolve_strategy_jit(1)` runs BEFORE `finalize_boundary_jit(0)` (so
+    ///   `seg_frames[1]` is still `None`); `apply_finalized_boundary(0)` must invoke
+    ///   `extend_provisional_seg_end_if_needed(1)` and initialize `seg_frames[1]` with
+    ///   `m_end >= fade_trigger_m_frame(1)`, plus end-to-end 0-bit parity vs disk.
+    /// - Part B: boundary 0 pushes `segments[1].master_start_s` past `orig_segments[1].master_end_s`
+    ///   (provisionally collapsing `seg_frames[1] = None` in `apply_finalized_boundary(0)`),
+    ///   and boundary 1 snaps forward so `extend_provisional_seg_end_if_needed(1)` must
+    ///   materialize `seg_frames[1]` with 0-bit parity vs disk and zero artificial silence.
+    #[test]
+    fn multi_segment_short_segment_resolve_before_prev_finalize_bit_exact() {
+        if !has_ffmpeg_for_tests() {
+            eprintln!("skipping short-segment forward-snap test: ffmpeg not in PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let channels = 2u16;
+
+        // Part A: short seg #1 [4.00 .. 4.80s] (respecting `INTERIOR_SNAP_MIN_TIME_S = 0.5s`):
+        // - Boundary 0 (off_a=0.0, off_b=+0.15) snaps forward to ~4.20s (donor silence [4.20..4.40s]).
+        // - Boundary 1 (off_a=+0.15, off_b=+0.30) snaps forward to ~5.80s (donor silence [5.95..6.20s]).
+        {
+            let samples =
+                synthesize_loud_with_silences(sr, channels, 12.0, &[(4.20, 4.40), (5.95, 6.20)]);
+            let src_wav = dir.path().join("src_short_seg_a.wav");
+            wav::write_interleaved_f32(&src_wav, &samples, &float_spec(channels, sr))
+                .expect("write src");
+            let (mka, wav_s16, wav_f32) = mux_wav_to_mka_and_extract_both_formats(
+                dir.path(),
+                "short_seg_a_flac",
+                &src_wav,
+                &["-c:a", "flac"],
+            );
+
+            let map = OffsetMap {
+                segments: vec![
+                    Segment {
+                        master_start_s: 0.0,
+                        master_end_s: 4.0,
+                        donor_offset_s: 0.0,
+                    },
+                    Segment {
+                        master_start_s: 4.0,
+                        master_end_s: 4.80,
+                        donor_offset_s: 0.15,
+                    },
+                    Segment {
+                        master_start_s: 4.80,
+                        master_end_s: 10.0,
+                        donor_offset_s: 0.30,
+                    },
+                ],
+                master_duration_s: 10.0,
+                anchor_count: 25,
+                rejected_count: 0,
+                suppressed_jumps: 0,
+                valid_master_start_s: 0.0,
+                valid_master_end_s: 10.0,
+                boundary_guards: Vec::new(),
+                donor_intro_end_master_s: None,
+                diagnostics: Default::default(),
+            };
+            let mut cfg = test_splice_cfg();
+            cfg.crossfade_ms = 10;
+            cfg.snap_radius_s = 2.0;
+
+            // Explicitly resolve boundary 1 BEFORE boundary 0 finalizes.
+            {
+                let xfade_s = crossfade_s(&cfg);
+                let master_decisions =
+                    master_snap_per_boundary(&map, &[], cfg.snap_radius_s as f64);
+                let raw_pipe = DonorDubPipe::spawn(
+                    &mka,
+                    0,
+                    sr,
+                    channels,
+                    DubPcmFormat::F32Le,
+                    None,
+                    Some(2),
+                )
+                .expect("spawn raw pipe");
+                let mut main_pipe = WindowedDonorPipe::new(raw_pipe, RESEEK_DONOR_WINDOW_BYTES);
+                let scout_pipe = LazyScoutPipe {
+                    source_path: mka.clone(),
+                    stream_index: 0,
+                    sample_rate: sr,
+                    channels,
+                    pcm_format: DubPcmFormat::F32Le,
+                    audio_filter: None,
+                    decode_threads: Some(2),
+                    pipe: None,
+                };
+                let mut state = MultiSegStreamState::new(
+                    &map,
+                    &[],
+                    master_decisions,
+                    None,
+                    &cfg,
+                    1,
+                    xfade_s,
+                    &mut main_pipe,
+                    scout_pipe,
+                )
+                .expect("create MultiSegStreamState");
+
+                assert!(state.seg_frames[1].is_none());
+                state
+                    .resolve_strategy_jit(1)
+                    .expect("resolve boundary 1 before boundary 0 finalizes");
+                assert!(
+                    state.strategies[1].is_some(),
+                    "boundary 1 strategy must be resolved"
+                );
+                assert!(
+                    state.seg_frames[1].is_none(),
+                    "seg_frames[1] must remain None until boundary 0 finalizes its m_start"
+                );
+
+                state
+                    .finalize_boundary_jit(0, 0)
+                    .expect("finalize boundary 0");
+                let trig1 = state
+                    .fade_trigger_m_frame(1)
+                    .expect("boundary 1 fade trigger");
+                let sf1 = state
+                    .seg_frames[1]
+                    .expect("seg_frames[1] must be constructed with extended provisional m_end");
+                assert!(
+                    sf1.m_end >= trig1,
+                    "provisional seg_frames[1].m_end ({}) must reach fade_trigger_m_frame(1) ({trig1})",
+                    sf1.m_end
+                );
+                assert_eq!(
+                    sf1.seg_len,
+                    (sf1.m_end - sf1.m_start) as usize,
+                    "seg_len must match extended provisional span"
+                );
+                assert!(
+                    (state.orig_segments[1].master_end_s - 4.80).abs() < 1e-6,
+                    "orig_segments must remain unmodified"
+                );
+                state.scout_pipe.close();
+                let _ = main_pipe.close(true);
+            }
+
+            assert_multi_segment_pipe_matches_disk_bit_exact(
+                "short_seg_a_fwd_snap_s16le",
+                &wav_s16,
+                &mka,
+                sr,
+                channels,
+                DubPcmFormat::S16Le,
+                &map,
+                &[],
+                &cfg,
+            );
+            assert_multi_segment_pipe_matches_disk_bit_exact(
+                "short_seg_a_fwd_snap_f32le",
+                &wav_f32,
+                &mka,
+                sr,
+                channels,
+                DubPcmFormat::F32Le,
+                &map,
+                &[],
+                &cfg,
+            );
+
+            let out_dir = dir.path().join("verify_short_seg_a");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let mut cfg_wav = cfg.clone();
+            cfg_wav.direct_encode = None;
+            let synced = apply_to_dubs_multi_segment_pipe_with_pcm(
+                &[DirectPipeDubTrack {
+                    donor_index: 1,
+                    source_path: mka,
+                    stream_index: 0,
+                    sample_rate: sr,
+                    channels,
+                    remove_source_after: false,
+                }],
+                &map,
+                &[],
+                &out_dir,
+                &cfg_wav,
+                DubPcmFormat::F32Le,
+                None,
+                false,
+                Some(2),
+                &NullReporter,
+            )
+            .expect("verify short seg A pipe");
+            assert!(
+                synced[0].effective_cuts_master_s[0] >= 4.18,
+                "boundary 0 should snap forward near 4.20 s, got {:.4} s",
+                synced[0].effective_cuts_master_s[0]
+            );
+            assert!(
+                synced[0].effective_cuts_master_s[1] >= 5.75,
+                "boundary 1 should snap forward near 5.80 s, got {:.4} s",
+                synced[0].effective_cuts_master_s[1]
+            );
+            let out_pcm =
+                crate::audio::wav::read_interleaved_f32(&synced[0].wav).expect("read out wav");
+            let seg1_rms_db =
+                window_rms_db_interleaved(&out_pcm.samples, sr, channels as usize, 4.30, 5.70);
+            assert!(
+                seg1_rms_db > -25.0,
+                "short seg #1 [4.30..5.70s] must contain active audio, got {seg1_rms_db:.1} dB"
+            );
+        }
+
+        // Part B: provisionally collapsed short seg #1 [4.00 .. 4.55s]:
+        // - Boundary 0 (delta=-1.20s, master silence [3.3..4.7s]) sets seg #1 master_start_s = 4.60s
+        //   (> orig_segments[1].master_end_s = 4.55s), leaving `seg_frames[1] == None` after
+        //   `apply_finalized_boundary(0)`.
+        // - Boundary 1 (delta=+0.20s, off_a=-1.20, off_b=-1.00) snaps forward to ~5.40s
+        //   (donor silence [4.20..4.45s]), so `extend_provisional_seg_end_if_needed(1)` must
+        //   materialize `seg_frames[1]` across [4.60 .. ~5.35s] with 0-bit parity vs disk.
+        {
+            let samples = synthesize_loud_with_silences(sr, channels, 12.0, &[(4.20, 4.45)]);
+            let src_wav = dir.path().join("src_short_seg_b.wav");
+            wav::write_interleaved_f32(&src_wav, &samples, &float_spec(channels, sr))
+                .expect("write src");
+            let (mka, wav_s16, wav_f32) = mux_wav_to_mka_and_extract_both_formats(
+                dir.path(),
+                "short_seg_b_flac",
+                &src_wav,
+                &["-c:a", "flac"],
+            );
+
+            let map = OffsetMap {
+                segments: vec![
+                    Segment {
+                        master_start_s: 0.0,
+                        master_end_s: 4.0,
+                        donor_offset_s: 0.0,
+                    },
+                    Segment {
+                        master_start_s: 4.0,
+                        master_end_s: 4.55,
+                        donor_offset_s: -1.20,
+                    },
+                    Segment {
+                        master_start_s: 4.55,
+                        master_end_s: 11.0,
+                        donor_offset_s: -1.00,
+                    },
+                ],
+                master_duration_s: 11.0,
+                anchor_count: 25,
+                rejected_count: 0,
+                suppressed_jumps: 0,
+                valid_master_start_s: 0.0,
+                valid_master_end_s: 11.0,
+                boundary_guards: Vec::new(),
+                donor_intro_end_master_s: None,
+                diagnostics: Default::default(),
+            };
+            let master_silences = vec![SilenceInterval {
+                start_s: 3.3,
+                end_s: 4.7,
+            }];
+            let mut cfg = test_splice_cfg();
+            cfg.smooth_gaps = false;
+            cfg.crossfade_ms = 10;
+            cfg.snap_radius_s = 2.0;
+
+            assert_multi_segment_pipe_matches_disk_bit_exact(
+                "short_seg_b_collapsed_fwd_snap_s16le",
+                &wav_s16,
+                &mka,
+                sr,
+                channels,
+                DubPcmFormat::S16Le,
+                &map,
+                &master_silences,
+                &cfg,
+            );
+            assert_multi_segment_pipe_matches_disk_bit_exact(
+                "short_seg_b_collapsed_fwd_snap_f32le",
+                &wav_f32,
+                &mka,
+                sr,
+                channels,
+                DubPcmFormat::F32Le,
+                &map,
+                &master_silences,
+                &cfg,
+            );
+
+            let out_dir = dir.path().join("verify_short_seg_b");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let mut cfg_wav = cfg.clone();
+            cfg_wav.direct_encode = None;
+            let synced = apply_to_dubs_multi_segment_pipe_with_pcm(
+                &[DirectPipeDubTrack {
+                    donor_index: 1,
+                    source_path: mka,
+                    stream_index: 0,
+                    sample_rate: sr,
+                    channels,
+                    remove_source_after: false,
+                }],
+                &map,
+                &master_silences,
+                &out_dir,
+                &cfg_wav,
+                DubPcmFormat::F32Le,
+                None,
+                false,
+                Some(2),
+                &NullReporter,
+            )
+            .expect("verify short seg B pipe");
+            assert!(
+                synced[0].effective_cuts_master_s[1] >= 5.35,
+                "boundary 1 should snap forward near 5.40 s, got {:.4} s",
+                synced[0].effective_cuts_master_s[1]
+            );
+            let out_pcm =
+                crate::audio::wav::read_interleaved_f32(&synced[0].wav).expect("read out wav");
+            let seg1_rms_db =
+                window_rms_db_interleaved(&out_pcm.samples, sr, channels as usize, 4.65, 5.30);
+            assert!(
+                seg1_rms_db > -25.0,
+                "resurrected short seg #1 [4.65..5.30s] must contain active audio, got {seg1_rms_db:.1} dB"
+            );
+        }
     }
 }
