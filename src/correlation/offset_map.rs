@@ -2093,6 +2093,351 @@ impl OffsetMap {
         traces
     }
 
+    /// Post-refinement monotonic pass suppressing unanchored short symmetric offset
+    /// excursions (`m ∈ {1, 2}` intermediate segments) whose boundaries have NO
+    /// qualifying master silence (`best_master_silence_for_boundary` /
+    /// `dual_edge_seam_in_master_silence`) and whose intermediate PCM fails to
+    /// decisively beat the flanking plateau(s).
+    ///
+    /// Runs strictly on linear/monotonic maps (`!self.is_non_linear()`) right after
+    /// [`Self::refine_transitions_with_options`] and before `update_boundary_guards` /
+    /// `refresh_anchor_diagnostics`, reusing the in-RAM anchor PCM (`O(1)` extra RAM):
+    /// - **Case A (full collapse, `|offset_C - offset_A| <= plateau_tol`):**
+    ///   collapses `A + B_1..B_m + C` (`exc_dur <= 2.0 * eff_window_s`) into one
+    ///   continuous segment with `merged_plateau_offset` unless any intermediate
+    ///   segment is positively confirmed by PCM over the outer plateau.
+    /// - **Case B (micro-island absorption, `m == 1`, `exc_dur < 15.0 s`,
+    ///   `plateau_tol < |offset_C - offset_A| <= 0.25 s`):**
+    ///   never merges `A` with `C`; absorbs only `B` into whichever neighbor (`A` or `C`)
+    ///   scores higher on `B`'s PCM span, preserving the real `A -> C` cut.
+    /// - After any merge/absorption, coalesces adjacent segments whose offsets differ
+    ///   by `<= frame_threshold` (`1.0 / frame_rate`).
+    ///
+    /// Keeps all parallel per-boundary vectors (`transition_zones`, `boundary_guards`,
+    /// `accepted_extended_jumps`) strictly aligned without inflating `suppressed_jumps`.
+    /// Returns the number of removed segments (`0` when unchanged).
+    #[allow(clippy::too_many_arguments)]
+    pub fn suppress_post_refinement_unanchored_symmetric_islands(
+        &mut self,
+        master: &[f32],
+        donor: &[f32],
+        sample_rate: u32,
+        anchors: &[AnchorPoint],
+        frame_rate: f32,
+        correlation_window_s: f32,
+        min_confidence: f32,
+        donor_scale_ratio: f64,
+        master_silences: &[crate::audio::vad::SilenceInterval],
+        snap_radius_s: f32,
+    ) -> usize {
+        if self.is_non_linear()
+            || self.segments.len() < 3
+            || master.is_empty()
+            || donor.len() < 2
+            || sample_rate == 0
+        {
+            return 0;
+        }
+
+        let frame_threshold = 1.0 / frame_rate.max(1.0);
+        let plateau_tol = frame_threshold.max(0.05);
+        let eff_window_s = if correlation_window_s > 0.0 && correlation_window_s.is_finite() {
+            correlation_window_s
+        } else {
+            self.correlation_window_s().max(10.0)
+        };
+        let max_unanchored_dur_s = POST_REFINE_UNANCHORED_MAX_DUR_WIN_MULT * eff_window_s;
+        let mut total_removed = 0usize;
+
+        loop {
+            let mut changed_any = false;
+
+            'excursion: for excursion_len in 1..=2usize {
+                let mut i = 0usize;
+                while i + excursion_len + 1 < self.segments.len() {
+                    let j = i + excursion_len + 1;
+                    let seg_a = self.segments[i];
+                    let seg_c = self.segments[j];
+                    let plateau_diff = (seg_c.donor_offset_s - seg_a.donor_offset_s).abs();
+                    if plateau_diff > SYMMETRIC_ISLAND_PLATEAU_TOL_S {
+                        i += 1;
+                        continue;
+                    }
+
+                    let exc_start_s = self.segments[i + 1].master_start_s;
+                    let exc_end_s = self.segments[j - 1].master_end_s;
+                    let exc_dur_s = (exc_end_s - exc_start_s).max(0.0);
+                    let dur_a = (seg_a.master_end_s - seg_a.master_start_s).max(0.0);
+                    let dur_c = (seg_c.master_end_s - seg_c.master_start_s).max(0.0);
+
+                    // Neighbor stability guard: flanking plateaus must dominate the excursion.
+                    if dur_a + dur_c < 2.0 * exc_dur_s {
+                        i += 1;
+                        continue;
+                    }
+
+                    // Absolute master-silence shield: if ANY of the `m + 1` boundaries
+                    // has a qualifying master silence, preserve the excursion untouched.
+                    let has_master_silence = (i..j).any(|b| {
+                        self.dual_edge_seam_in_master_silence(b)
+                            || crate::sync::applier::best_master_silence_for_boundary(
+                                self,
+                                b,
+                                master_silences,
+                                f64::from(snap_radius_s),
+                            )
+                            .is_some()
+                    });
+                    if has_master_silence {
+                        i += 1;
+                        continue;
+                    }
+
+                    if plateau_diff <= plateau_tol {
+                        // Case A: Full collapse (`A + B_1..B_m + C`) into 1 continuous segment.
+                        if exc_dur_s > max_unanchored_dur_s {
+                            i += 1;
+                            continue;
+                        }
+                        let merged_offset = compute_post_refine_merged_offset(
+                            anchors,
+                            min_confidence,
+                            seg_a,
+                            seg_c,
+                            eff_window_s,
+                            plateau_tol,
+                        );
+
+                        let any_confirmed = ((i + 1)..j).any(|k| {
+                            pcm_confirms_segment_over_ref(
+                                master,
+                                donor,
+                                sample_rate,
+                                self.segments[k],
+                                merged_offset,
+                                donor_scale_ratio,
+                            )
+                        });
+                        if any_confirmed {
+                            i += 1;
+                            continue;
+                        }
+
+                        let old_len = self.segments.len();
+                        let removed_boundary_times: Vec<f32> =
+                            (i..j).map(|b| self.segments[b].master_end_s).collect();
+
+                        tracing::info!(
+                            mode = "full_collapse",
+                            excursion_segments = excursion_len,
+                            excursion_start_s = format!("{:.3}", exc_start_s),
+                            excursion_end_s = format!("{:.3}", exc_end_s),
+                            excursion_duration_s = format!("{:.2}", exc_dur_s),
+                            plateau_a_offset_s = format!("{:+.4}", seg_a.donor_offset_s),
+                            plateau_c_offset_s = format!("{:+.4}", seg_c.donor_offset_s),
+                            merged_offset_s = format!("{:+.4}", merged_offset),
+                            "suppressing unanchored post-refinement symmetric island — merging into continuous plateau"
+                        );
+
+                        self.segments[i] = Segment {
+                            master_start_s: seg_a.master_start_s,
+                            master_end_s: seg_c.master_end_s,
+                            donor_offset_s: merged_offset,
+                        };
+                        self.segments.drain((i + 1)..=j);
+                        if self.diagnostics.transition_zones.len() == old_len - 1 {
+                            self.diagnostics.transition_zones.drain(i..j);
+                        }
+                        if self.boundary_guards.len() == old_len - 1 {
+                            self.boundary_guards.drain(i..j);
+                        }
+                        prune_accepted_extended_jumps(
+                            &mut self.diagnostics.accepted_extended_jumps,
+                            &removed_boundary_times,
+                        );
+                        total_removed += excursion_len + 1;
+                        total_removed += self.coalesce_adjacent_segments_within_threshold(
+                            anchors,
+                            min_confidence,
+                            eff_window_s,
+                            frame_threshold,
+                            plateau_tol,
+                        );
+                        changed_any = true;
+                        break 'excursion;
+                    } else if excursion_len == 1 && exc_dur_s < POST_REFINE_MICRO_ISLAND_MAX_DUR_S
+                    {
+                        // Case B: Micro-island absorption (`plateau_tol < |C - A| <= 0.25 s`).
+                        // Absorb only `B` into the better-matching neighbor (`A` or `C`),
+                        // preserving the real `A -> C` boundary.
+                        let seg_b = self.segments[i + 1];
+                        let beats_a = pcm_confirms_segment_over_ref(
+                            master,
+                            donor,
+                            sample_rate,
+                            seg_b,
+                            seg_a.donor_offset_s,
+                            donor_scale_ratio,
+                        );
+                        let beats_c = pcm_confirms_segment_over_ref(
+                            master,
+                            donor,
+                            sample_rate,
+                            seg_b,
+                            seg_c.donor_offset_s,
+                            donor_scale_ratio,
+                        );
+                        if beats_a && beats_c {
+                            i += 1;
+                            continue;
+                        }
+
+                        let audit_on_a = audit_segment_pcm(
+                            master,
+                            donor,
+                            sample_rate,
+                            Segment {
+                                donor_offset_s: seg_a.donor_offset_s,
+                                ..seg_b
+                            },
+                            donor_scale_ratio,
+                        );
+                        let audit_on_c = audit_segment_pcm(
+                            master,
+                            donor,
+                            sample_rate,
+                            Segment {
+                                donor_offset_s: seg_c.donor_offset_s,
+                                ..seg_b
+                            },
+                            donor_scale_ratio,
+                        );
+                        let score_a = post_refine_neighbor_pcm_score(&audit_on_a);
+                        let score_c = post_refine_neighbor_pcm_score(&audit_on_c);
+                        let absorb_into_a = score_a >= score_c;
+
+                        let old_len = self.segments.len();
+                        let removed_boundary_times = [
+                            self.segments[i].master_end_s,
+                            self.segments[i + 1].master_end_s,
+                        ];
+
+                        tracing::info!(
+                            mode = "micro_island_absorb",
+                            absorbed_into = if absorb_into_a { "prev" } else { "next" },
+                            island_start_s = format!("{:.3}", seg_b.master_start_s),
+                            island_end_s = format!("{:.3}", seg_b.master_end_s),
+                            island_duration_s = format!("{:.2}", exc_dur_s),
+                            island_offset_s = format!("{:+.4}", seg_b.donor_offset_s),
+                            prev_offset_s = format!("{:+.4}", seg_a.donor_offset_s),
+                            next_offset_s = format!("{:+.4}", seg_c.donor_offset_s),
+                            score_prev = format!("{:.3}", score_a),
+                            score_next = format!("{:.3}", score_c),
+                            "absorbing unanchored post-refinement micro-island into best-matching neighbor"
+                        );
+
+                        if absorb_into_a {
+                            self.segments[i].master_end_s = seg_b.master_end_s;
+                        } else {
+                            self.segments[i + 2].master_start_s = seg_b.master_start_s;
+                        }
+                        self.segments.remove(i + 1);
+                        if self.diagnostics.transition_zones.len() == old_len - 1 {
+                            self.diagnostics.transition_zones[i] =
+                                BoundaryTransitionZone::default();
+                            self.diagnostics.transition_zones.remove(i + 1);
+                        }
+                        if self.boundary_guards.len() == old_len - 1 {
+                            let g_ab = self.boundary_guards[i];
+                            let g_bc = self.boundary_guards[i + 1];
+                            self.boundary_guards[i] = BoundaryAnchorGuard {
+                                prev_anchor_start_s: g_ab.prev_anchor_start_s,
+                                prev_anchor_window_s: g_ab.prev_anchor_window_s,
+                                next_anchor_start_s: g_bc.next_anchor_start_s,
+                                next_anchor_window_s: g_bc.next_anchor_window_s,
+                            };
+                            self.boundary_guards.remove(i + 1);
+                        }
+                        prune_accepted_extended_jumps(
+                            &mut self.diagnostics.accepted_extended_jumps,
+                            &removed_boundary_times,
+                        );
+                        total_removed += 1;
+                        total_removed += self.coalesce_adjacent_segments_within_threshold(
+                            anchors,
+                            min_confidence,
+                            eff_window_s,
+                            frame_threshold,
+                            plateau_tol,
+                        );
+                        changed_any = true;
+                        break 'excursion;
+                    }
+
+                    i += 1;
+                }
+            }
+
+            if !changed_any {
+                break;
+            }
+        }
+
+        total_removed
+    }
+
+    /// Coalesce any adjacent segments whose offset difference fell within
+    /// `<= frame_threshold` after a post-refinement merge or absorption, keeping
+    /// all boundary-indexed vectors (`transition_zones`, `boundary_guards`,
+    /// `accepted_extended_jumps`) strictly synchronized.
+    fn coalesce_adjacent_segments_within_threshold(
+        &mut self,
+        anchors: &[AnchorPoint],
+        min_confidence: f32,
+        eff_window_s: f32,
+        frame_threshold: f32,
+        plateau_tol: f32,
+    ) -> usize {
+        let mut coalesced = 0usize;
+        let mut k = 0usize;
+        while k + 1 < self.segments.len() {
+            let seg_a = self.segments[k];
+            let seg_b = self.segments[k + 1];
+            if (seg_b.donor_offset_s - seg_a.donor_offset_s).abs() <= frame_threshold {
+                let old_len = self.segments.len();
+                let removed_boundary_t = seg_a.master_end_s;
+                let merged_offset = compute_post_refine_merged_offset(
+                    anchors,
+                    min_confidence,
+                    seg_a,
+                    seg_b,
+                    eff_window_s,
+                    plateau_tol,
+                );
+                self.segments[k] = Segment {
+                    master_start_s: seg_a.master_start_s,
+                    master_end_s: seg_b.master_end_s,
+                    donor_offset_s: merged_offset,
+                };
+                self.segments.remove(k + 1);
+                if self.diagnostics.transition_zones.len() == old_len - 1 {
+                    self.diagnostics.transition_zones.remove(k);
+                }
+                if self.boundary_guards.len() == old_len - 1 {
+                    self.boundary_guards.remove(k);
+                }
+                prune_accepted_extended_jumps(
+                    &mut self.diagnostics.accepted_extended_jumps,
+                    &[removed_boundary_t],
+                );
+                coalesced += 1;
+            } else {
+                k += 1;
+            }
+        }
+        coalesced
+    }
+
     /// Selective Dual-Edge Seam Lock + Independent Edge Refinement for non-linear
     /// active intervals `[m_start_k, m_end_k, offset_k]`:
     /// - Tightens outer opening/closing edges (`seg[0].master_start_s` and
@@ -5016,6 +5361,119 @@ fn filter_isolated_terminal_anchor_jump(
         discarded += 1;
     }
     discarded
+}
+
+/// Maximum excursion duration (in multiples of `eff_window_s`) eligible for
+/// post-refinement full collapse when unanchored in master silences.
+const POST_REFINE_UNANCHORED_MAX_DUR_WIN_MULT: f32 = 2.0;
+
+/// Maximum refined duration (seconds) of a 1-segment micro-island eligible for
+/// neighbor absorption when flanking offsets differ by `(plateau_tol, 0.25 s]`.
+const POST_REFINE_MICRO_ISLAND_MAX_DUR_S: f32 = 15.0;
+
+/// Minimum median waveform correlation margin over the outer plateau required
+/// to confirm an unanchored post-refinement island via PCM.
+const POST_REFINE_PCM_WAVE_MARGIN: f64 = 0.08;
+
+/// Minimum envelope correlation margin over the outer plateau required to
+/// confirm an unanchored post-refinement island under phase-dispersed codecs.
+const POST_REFINE_PCM_ENV_MARGIN: f64 = 0.15;
+
+fn compute_post_refine_merged_offset(
+    anchors: &[AnchorPoint],
+    min_confidence: f32,
+    seg_a: Segment,
+    seg_c: Segment,
+    default_window_s: f32,
+    plateau_tol: f32,
+) -> f32 {
+    if !anchors.is_empty() {
+        let mut kept_a = Vec::new();
+        let mut kept_c = Vec::new();
+        for &a in anchors {
+            if !a.master_time_s.is_finite()
+                || !a.offset_s.is_finite()
+                || !a.confidence.is_finite()
+                || a.confidence < min_confidence
+            {
+                continue;
+            }
+            let center = a.master_time_s + a.effective_window_s(default_window_s) * 0.5;
+            if center >= seg_a.master_start_s
+                && center <= seg_a.master_end_s
+                && (a.offset_s - seg_a.donor_offset_s).abs() <= plateau_tol
+            {
+                kept_a.push(a);
+            } else if center >= seg_c.master_start_s
+                && center <= seg_c.master_end_s
+                && (a.offset_s - seg_c.donor_offset_s).abs() <= plateau_tol
+            {
+                kept_c.push(a);
+            }
+        }
+        if !kept_a.is_empty() || !kept_c.is_empty() {
+            return merged_plateau_offset(
+                &kept_a,
+                seg_a.donor_offset_s,
+                &kept_c,
+                seg_c.donor_offset_s,
+                plateau_tol,
+                kept_a.len(),
+                kept_c.len(),
+            );
+        }
+    }
+    let dur_a = (seg_a.master_end_s - seg_a.master_start_s).max(0.5);
+    let dur_c = (seg_c.master_end_s - seg_c.master_start_s).max(0.5);
+    (seg_a.donor_offset_s * dur_a + seg_c.donor_offset_s * dur_c) / (dur_a + dur_c)
+}
+
+fn pcm_confirms_segment_over_ref(
+    master: &[f32],
+    donor: &[f32],
+    sample_rate: u32,
+    seg: Segment,
+    ref_offset_s: f32,
+    donor_scale_ratio: f64,
+) -> bool {
+    let audit_seg = audit_segment_pcm(master, donor, sample_rate, seg, donor_scale_ratio);
+    let audit_ref = audit_segment_pcm(
+        master,
+        donor,
+        sample_rate,
+        Segment {
+            donor_offset_s: ref_offset_s,
+            ..seg
+        },
+        donor_scale_ratio,
+    );
+
+    let wave_wins = audit_seg.passes_fast_pcm()
+        && audit_seg.med_abs_r >= audit_ref.med_abs_r + POST_REFINE_PCM_WAVE_MARGIN;
+    let env_wins = audit_seg.passes_envelope_pcm()
+        && audit_seg.env_r >= audit_ref.env_r + POST_REFINE_PCM_ENV_MARGIN;
+    wave_wins || env_wins
+}
+
+fn post_refine_neighbor_pcm_score(audit: &SegmentPcmAudit) -> f64 {
+    if audit.active_blocks == 0 {
+        return -1.0;
+    }
+    audit.med_abs_r + 0.35 * audit.p75_abs_r + 0.25 * audit.env_r.max(0.0)
+}
+
+fn prune_accepted_extended_jumps(
+    accepted: &mut Vec<AcceptedExtendedJumpDiag>,
+    removed_boundary_times: &[f32],
+) {
+    if accepted.is_empty() || removed_boundary_times.is_empty() {
+        return;
+    }
+    accepted.retain(|ext| {
+        !removed_boundary_times
+            .iter()
+            .any(|&bt| (ext.master_time_s - bt).abs() <= 1.0)
+    });
 }
 
 /// Suppress short unconfirmed symmetric offset islands (`A -> B -> C`) in non-linear
@@ -12144,5 +12602,501 @@ mod tests {
         );
         assert!((perm_map.segments[0].donor_offset_s - (-2.675)).abs() < 0.01);
         assert!((perm_map.segments[1].donor_offset_s - 1.100).abs() < 0.01);
+    }
+
+    fn make_modulated_broadband(len: usize, sr: u32, seed: u64) -> Vec<f32> {
+        let mut state = seed;
+        let sr_f = sr as f32;
+        (0..len)
+            .map(|i| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = (((state >> 32) as i32) as f32) / (i32::MAX as f32);
+                let t = i as f32 / sr_f;
+                // Modulate amplitude over 1.3 s so both waveform and 0.25 s envelope correlate.
+                let env = 0.25 + 0.20 * (2.0 * std::f32::consts::PI * 0.77 * t).sin();
+                u * env
+            })
+            .collect()
+    }
+
+    fn make_shifted_donor(master: &[f32], sr: u32, offset_s: f32) -> Vec<f32> {
+        let off_samps = (f64::from(offset_s) * f64::from(sr)).round() as i64;
+        let out_len = (master.len() as i64 + off_samps.max(0) + sr as i64).max(1) as usize;
+        let mut donor = vec![0.0_f32; out_len];
+        for (m_idx, &v) in master.iter().enumerate() {
+            let d_idx = m_idx as i64 + off_samps;
+            if d_idx >= 0 && (d_idx as usize) < donor.len() {
+                donor[d_idx as usize] = v;
+            }
+        }
+        donor
+    }
+
+    /// Post-refinement Guard (1):
+    /// False 2-step island without master silences mirroring the real-world case
+    /// (`-0.049 -> -0.105 [39.3s] -> -0.400 [7.0s] -> -0.045` at 25 fps, PCM coherent
+    /// with `-0.047 s`) MUST collapse to 1 clean continuous segment, keeping parallel
+    /// boundary vectors synchronized and `suppressed_jumps == 0`.
+    /// Also verifies that a downstream real boundary outside the collapsed island
+    /// preserves its `transition_zones` and `boundary_guards` alignment intact.
+    #[test]
+    fn post_refinement_collapses_false_two_step_island_without_master_silence() {
+        let sr = 4_000u32;
+        let total_s = 300.0_f32;
+        let n = (total_s * sr as f32) as usize;
+        let master = make_modulated_broadband(n, sr, 0x2500_0047);
+        let donor = make_shifted_donor(&master, sr, -0.047);
+
+        let b0 = 100.0_f32;
+        let b1 = 139.3_f32; // seg #1 = 39.3 s
+        let b2 = 146.3_f32; // seg #2 = 7.0 s (pair #1+#2 = 46.3 s)
+
+        let make_guard = |t: f32| BoundaryAnchorGuard {
+            prev_anchor_start_s: t - 20.0,
+            prev_anchor_window_s: 30.0,
+            next_anchor_start_s: t + 5.0,
+            next_anchor_window_s: 30.0,
+        };
+
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: b0,
+                    donor_offset_s: -0.049,
+                },
+                Segment {
+                    master_start_s: b0,
+                    master_end_s: b1,
+                    donor_offset_s: -0.105,
+                },
+                Segment {
+                    master_start_s: b1,
+                    master_end_s: b2,
+                    donor_offset_s: -0.400,
+                },
+                Segment {
+                    master_start_s: b2,
+                    master_end_s: total_s,
+                    donor_offset_s: -0.045,
+                },
+            ],
+            master_duration_s: total_s,
+            anchor_count: 20,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: total_s,
+            boundary_guards: vec![make_guard(b0), make_guard(b1), make_guard(b2)],
+            donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics {
+                correlation_window_s: 30.0,
+                transition_zones: vec![BoundaryTransitionZone::default(); 3],
+                ..AnchorDiagnostics::default()
+            },
+        };
+
+        let removed = map.suppress_post_refinement_unanchored_symmetric_islands(
+            &master,
+            &donor,
+            sr,
+            &[],
+            25.0,
+            30.0,
+            6.0,
+            1.0,
+            &[],
+            30.0,
+        );
+
+        assert_eq!(removed, 3, "expected 3 segments removed to collapse 4 -> 1");
+        assert_eq!(
+            map.segments.len(),
+            1,
+            "2-step false island without master silence must collapse to 1 segment, got {:?}",
+            map.segments
+        );
+        assert_eq!(map.segments[0].master_start_s, 0.0);
+        assert_eq!(map.segments[0].master_end_s, total_s);
+        assert!(
+            (map.segments[0].donor_offset_s - (-0.047)).abs() < 0.005,
+            "merged offset expected near -0.047s, got {}",
+            map.segments[0].donor_offset_s
+        );
+        assert!(map.boundary_guards.is_empty());
+        assert!(map.diagnostics.transition_zones.is_empty());
+        assert_eq!(map.suppressed_jumps, 0);
+
+        // Verify downstream boundary alignment when a real 5th segment follows at t = 240 s.
+        let b3 = 240.0_f32;
+        let sentinel_guard = BoundaryAnchorGuard {
+            prev_anchor_start_s: 220.0,
+            prev_anchor_window_s: 30.0,
+            next_anchor_start_s: 245.0,
+            next_anchor_window_s: 30.0,
+        };
+        let sentinel_zone = BoundaryTransitionZone {
+            last_a_s: Some(239.5),
+            first_b_s: Some(240.5),
+            dual_edge_seam_s: Some((239.5, 240.5)),
+            seam_in_master_silence: true,
+            seam_has_active_speech: false,
+            seam_locked: true,
+            independent_edges: false,
+        };
+        let mut map_with_tail = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: b0,
+                    donor_offset_s: -0.049,
+                },
+                Segment {
+                    master_start_s: b0,
+                    master_end_s: b1,
+                    donor_offset_s: -0.105,
+                },
+                Segment {
+                    master_start_s: b1,
+                    master_end_s: b2,
+                    donor_offset_s: -0.400,
+                },
+                Segment {
+                    master_start_s: b2,
+                    master_end_s: b3,
+                    donor_offset_s: -0.045,
+                },
+                Segment {
+                    master_start_s: b3,
+                    master_end_s: total_s,
+                    donor_offset_s: -1.500,
+                },
+            ],
+            master_duration_s: total_s,
+            anchor_count: 20,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: total_s,
+            boundary_guards: vec![make_guard(b0), make_guard(b1), make_guard(b2), sentinel_guard],
+            donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics {
+                correlation_window_s: 30.0,
+                transition_zones: vec![
+                    BoundaryTransitionZone::default(),
+                    BoundaryTransitionZone::default(),
+                    BoundaryTransitionZone::default(),
+                    sentinel_zone,
+                ],
+                ..AnchorDiagnostics::default()
+            },
+        };
+        let _ = map_with_tail.suppress_post_refinement_unanchored_symmetric_islands(
+            &master,
+            &donor,
+            sr,
+            &[],
+            25.0,
+            30.0,
+            6.0,
+            1.0,
+            &[],
+            30.0,
+        );
+        assert_eq!(map_with_tail.segments.len(), 2);
+        assert_eq!(map_with_tail.boundary_guards.len(), 1);
+        assert_eq!(map_with_tail.diagnostics.transition_zones.len(), 1);
+        assert_eq!(
+            map_with_tail.boundary_guards[0].next_anchor_start_s,
+            sentinel_guard.next_anchor_start_s
+        );
+        assert_eq!(map_with_tail.diagnostics.transition_zones[0], sentinel_zone);
+    }
+
+    /// Post-refinement Guard (2):
+    /// Real short scene anchored in big master silences (`29.9 s`, `+0.516 s / -0.570 s`
+    /// and exact return `+0.516 s / -0.516 s`, anchored in `3.08 s` and `1.68 s` silences)
+    /// MUST be preserved intact even when PCM does NOT confirm the shifted offset.
+    #[test]
+    fn post_refinement_preserves_short_scene_anchored_in_master_silences() {
+        let sr = 4_000u32;
+        let total_s = 260.0_f32;
+        let n = (total_s * sr as f32) as usize;
+        let master = make_modulated_broadband(n, sr, 0x511E_0C01);
+        // Deliberately align donor at 0.0 s everywhere so the middle segment FAILS PCM!
+        let donor = make_shifted_donor(&master, sr, 0.0);
+
+        let b0 = 100.0_f32;
+        let b1 = 129.9_f32; // 29.9 s scene
+        let silences = vec![
+            crate::audio::vad::SilenceInterval {
+                start_s: b0 - 1.54,
+                end_s: b0 + 1.54, // 3.08 s
+            },
+            crate::audio::vad::SilenceInterval {
+                start_s: b1 - 0.84,
+                end_s: b1 + 0.84, // 1.68 s
+            },
+        ];
+
+        for (label, off_c) in [("return_54ms", -0.054_f32), ("exact_return_0ms", 0.0_f32)] {
+            let mut map = OffsetMap {
+                segments: vec![
+                    Segment {
+                        master_start_s: 0.0,
+                        master_end_s: b0,
+                        donor_offset_s: 0.0,
+                    },
+                    Segment {
+                        master_start_s: b0,
+                        master_end_s: b1,
+                        donor_offset_s: 0.516,
+                    },
+                    Segment {
+                        master_start_s: b1,
+                        master_end_s: total_s,
+                        donor_offset_s: off_c,
+                    },
+                ],
+                master_duration_s: total_s,
+                anchor_count: 18,
+                rejected_count: 0,
+                suppressed_jumps: 0,
+                valid_master_start_s: 0.0,
+                valid_master_end_s: total_s,
+                boundary_guards: Vec::new(),
+                donor_intro_end_master_s: None,
+                diagnostics: AnchorDiagnostics {
+                    correlation_window_s: 30.0,
+                    transition_zones: vec![BoundaryTransitionZone::default(); 2],
+                    ..AnchorDiagnostics::default()
+                },
+            };
+
+            let removed = map.suppress_post_refinement_unanchored_symmetric_islands(
+                &master,
+                &donor,
+                sr,
+                &[],
+                25.0,
+                30.0,
+                6.0,
+                1.0,
+                &silences,
+                30.0,
+            );
+            assert_eq!(
+                removed, 0,
+                "[{label}] silence-anchored 29.9s scene must never be suppressed"
+            );
+            assert_eq!(map.segments.len(), 3, "[{label}] expected 3 segments");
+            assert_eq!(map.diagnostics.transition_zones.len(), 2);
+            assert!((map.segments[1].donor_offset_s - 0.516).abs() < 1e-4);
+        }
+    }
+
+    /// Post-refinement Guard (3):
+    /// Real short scene WITHOUT master silence whose PCM genuinely matches the shifted
+    /// offset (`+0.450 s`, beating the outer plateau `0.0 s` on PCM) MUST be preserved intact.
+    #[test]
+    fn post_refinement_preserves_unanchored_short_scene_confirmed_by_pcm() {
+        let sr = 4_000u32;
+        let total_s = 240.0_f32;
+        let b0 = 100.0_f32;
+        let b1 = 125.0_f32; // 25.0 s real shifted scene
+        let shift_s = 0.450_f32;
+        let n = (total_s * sr as f32) as usize;
+        let s0 = (b0 * sr as f32) as usize;
+        let s1 = (b1 * sr as f32) as usize;
+        let shift_samps = (shift_s * sr as f32).round() as usize;
+
+        let master = make_modulated_broadband(n, sr, 0x2EAC_5CE4);
+        let mut donor = vec![0.0_f32; n + shift_samps + sr as usize];
+        // Outer plateaus match at offset = 0.0 s.
+        donor[..s0].copy_from_slice(&master[..s0]);
+        donor[s1..n].copy_from_slice(&master[s1..n]);
+        // Middle scene genuinely matches at offset = +0.450 s.
+        donor[s0 + shift_samps..s1 + shift_samps].copy_from_slice(&master[s0..s1]);
+
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: b0,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: b0,
+                    master_end_s: b1,
+                    donor_offset_s: shift_s,
+                },
+                Segment {
+                    master_start_s: b1,
+                    master_end_s: total_s,
+                    donor_offset_s: 0.0,
+                },
+            ],
+            master_duration_s: total_s,
+            anchor_count: 16,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: total_s,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics {
+                correlation_window_s: 30.0,
+                transition_zones: vec![BoundaryTransitionZone::default(); 2],
+                ..AnchorDiagnostics::default()
+            },
+        };
+
+        let removed = map.suppress_post_refinement_unanchored_symmetric_islands(
+            &master,
+            &donor,
+            sr,
+            &[],
+            25.0,
+            30.0,
+            6.0,
+            1.0,
+            &[],
+            30.0,
+        );
+        assert_eq!(
+            removed, 0,
+            "PCM-confirmed real scene without master silence must be preserved"
+        );
+        assert_eq!(map.segments.len(), 3);
+        assert_eq!(map.diagnostics.transition_zones.len(), 2);
+        assert!((map.segments[1].donor_offset_s - shift_s).abs() < 1e-4);
+    }
+
+    /// Post-refinement Guard (4 — Case B):
+    /// False 7 s micro-island between two real plateaus separated by 180 ms
+    /// (`-0.250 -> -0.600 [7s] -> -0.070`, `0.050 < 0.180 <= 0.250`): MUST absorb
+    /// only the 7 s island into the better-matching neighbor (yielding 2 segments and
+    /// preserving the real 180 ms cut, never collapsing everything into 1 segment).
+    #[test]
+    fn post_refinement_absorbs_false_7s_micro_island_preserving_180ms_cut() {
+        let sr = 4_000u32;
+        let total_s = 240.0_f32;
+        let b0 = 100.0_f32;
+        let b1 = 107.0_f32; // 7.0 s micro-island
+        let off_a = -0.250_f32;
+        let off_b = -0.600_f32;
+        let off_c = -0.070_f32; // delta(A->C) = +0.180 s
+        let n = (total_s * sr as f32) as usize;
+        let s0 = (b0 * sr as f32) as usize;
+        let s1 = (b1 * sr as f32) as usize;
+
+        let master = make_modulated_broadband(n, sr, 0x0180_B1AD);
+
+        // Subcase A: true audio over [b0..b1] matches seg A (-0.250 s) -> absorb into A.
+        // Subcase C: true audio over [b0..b1] matches seg C (-0.070 s) -> absorb into C.
+        for (label, true_split_samp, expected_cut_s) in [
+            ("matches_prev_a", s1, b1),
+            ("matches_next_c", s0, b0),
+        ] {
+            let mut donor = vec![0.0_f32; n + sr as usize];
+            let off_a_samps = (f64::from(off_a) * f64::from(sr)).round() as i64;
+            let off_c_samps = (f64::from(off_c) * f64::from(sr)).round() as i64;
+            for (m_idx, &v) in master.iter().enumerate() {
+                let d_idx = if m_idx < true_split_samp {
+                    m_idx as i64 + off_a_samps
+                } else {
+                    m_idx as i64 + off_c_samps
+                };
+                if d_idx >= 0 && (d_idx as usize) < donor.len() {
+                    donor[d_idx as usize] = v;
+                }
+            }
+
+            let g0 = BoundaryAnchorGuard {
+                prev_anchor_start_s: 70.0,
+                prev_anchor_window_s: 30.0,
+                next_anchor_start_s: 100.0,
+                next_anchor_window_s: 30.0,
+            };
+            let g1 = BoundaryAnchorGuard {
+                prev_anchor_start_s: 100.0,
+                prev_anchor_window_s: 30.0,
+                next_anchor_start_s: 115.0,
+                next_anchor_window_s: 30.0,
+            };
+            let mut stale_zone = BoundaryTransitionZone::default();
+            stale_zone.seam_locked = true;
+            stale_zone.dual_edge_seam_s = Some((100.0, 100.35));
+
+            let mut map = OffsetMap {
+                segments: vec![
+                    Segment {
+                        master_start_s: 0.0,
+                        master_end_s: b0,
+                        donor_offset_s: off_a,
+                    },
+                    Segment {
+                        master_start_s: b0,
+                        master_end_s: b1,
+                        donor_offset_s: off_b,
+                    },
+                    Segment {
+                        master_start_s: b1,
+                        master_end_s: total_s,
+                        donor_offset_s: off_c,
+                    },
+                ],
+                master_duration_s: total_s,
+                anchor_count: 16,
+                rejected_count: 0,
+                suppressed_jumps: 0,
+                valid_master_start_s: 0.0,
+                valid_master_end_s: total_s,
+                boundary_guards: vec![g0, g1],
+                donor_intro_end_master_s: None,
+                diagnostics: AnchorDiagnostics {
+                    correlation_window_s: 30.0,
+                    transition_zones: vec![stale_zone, stale_zone],
+                    ..AnchorDiagnostics::default()
+                },
+            };
+
+            let removed = map.suppress_post_refinement_unanchored_symmetric_islands(
+                &master,
+                &donor,
+                sr,
+                &[],
+                25.0,
+                30.0,
+                6.0,
+                1.0,
+                &[],
+                30.0,
+            );
+            assert_eq!(removed, 1, "[{label}] expected only the 7s micro-island removed");
+            assert_eq!(
+                map.segments.len(),
+                2,
+                "[{label}] must preserve 2 segments for the real 180ms cut, got {:?}",
+                map.segments
+            );
+            assert!((map.segments[0].donor_offset_s - off_a).abs() < 1e-4);
+            assert!((map.segments[1].donor_offset_s - off_c).abs() < 1e-4);
+            assert!(
+                (map.segments[0].master_end_s - expected_cut_s).abs() < 1e-3,
+                "[{label}] expected boundary at {expected_cut_s}s, got {}",
+                map.segments[0].master_end_s
+            );
+            assert!((map.segments[1].master_start_s - expected_cut_s).abs() < 1e-3);
+            assert_eq!(map.boundary_guards.len(), 1);
+            assert_eq!(map.boundary_guards[0].prev_anchor_start_s, g0.prev_anchor_start_s);
+            assert_eq!(map.boundary_guards[0].next_anchor_start_s, g1.next_anchor_start_s);
+            assert_eq!(map.diagnostics.transition_zones.len(), 1);
+            assert!(!map.diagnostics.transition_zones[0].seam_locked);
+            assert_eq!(map.diagnostics.transition_zones[0].dual_edge_seam_s, None);
+            assert_eq!(map.suppressed_jumps, 0);
+        }
     }
 }

@@ -1771,6 +1771,18 @@ fn build_offset_map(
         cfg.fill_extended_scenes,
     );
     if !used_full_global_scan && !map.is_non_linear() {
+        map.suppress_post_refinement_unanchored_symmetric_islands(
+            &master_samples,
+            &donor_samples,
+            master_sr,
+            &raw,
+            master_fps as f32,
+            cfg.correlation_window_s,
+            6.0,
+            donor_scale_ratio,
+            &master_silences,
+            cfg.snap_radius_s,
+        );
         map.update_boundary_guards(&raw, master_fps as f32, cfg.correlation_window_s, 6.0);
         map.refresh_anchor_diagnostics(
             &raw,
