@@ -834,6 +834,161 @@ pub(crate) fn correlate_sliding_with_stats(
 
 const EXTENDED_SCENE_MAX_SINGLE_JUMP_S: f32 = 180.0;
 
+/// Run Tier 3 wide GCC-PHAT across the normal `±max_drift_s` band plus any
+/// global-plateau hint, backward, or forward expanded bands for one `master_slice`.
+///
+/// Computes the forward R2C spectrum of `master_slice` lazily at most once into
+/// `ws` (`PhatEngine::prepare_master_in_workspace`) and reuses it across every
+/// band (`PhatEngine::locate_with_prepared_master`) with zero extra allocations.
+#[allow(clippy::too_many_arguments)]
+fn search_tier3_wide_bands(
+    wide_engine: &PhatEngine,
+    master_slice: &[f32],
+    donor: &[f32],
+    spec: WindowSpec,
+    seed_offset_samps: i64,
+    active_global_hint: Option<i64>,
+    drift_samps: usize,
+    wide_donor_samps: usize,
+    max_drift_s: f32,
+    leadin_horizon_samps: usize,
+    leadin_fwd_horizon_samps: usize,
+    has_locked_pred: bool,
+    allow_extended_scenes: bool,
+    ws: &mut PhatWorkspace,
+) -> Option<(PhatResult, usize)> {
+    let mut master_prepared = false;
+    let mut locate_band = |donor_slice: &[f32]| -> PhatResult {
+        if !master_prepared {
+            wide_engine.prepare_master_in_workspace(master_slice, ws);
+            master_prepared = true;
+        }
+        wide_engine.locate_with_prepared_master(master_slice.len(), donor_slice, ws)
+    };
+
+    let target_start: i64 = spec.master_start as i64 + seed_offset_samps - drift_samps as i64;
+    let donor_start = target_start.max(0) as usize;
+    let donor_end = (donor_start + wide_donor_samps).min(donor.len());
+
+    let mut best_res: Option<(PhatResult, usize)> = None;
+    if donor_end > donor_start + spec.window_samps {
+        let donor_slice = &donor[donor_start..donor_end];
+        let res = locate_band(donor_slice);
+        best_res = Some((res, donor_start));
+    }
+
+    let is_strong_lock = |r: &PhatResult| {
+        r.confidence >= LEADIN_LOCK_CONF && r.peak_to_second_ratio >= LEADIN_LOCK_P2S
+    };
+
+    // Global plateau re-anchoring: if the sparse wide probe discovered
+    // a global dominant episode plateau outside `±max_drift_s` from the
+    // current seed, check the `±max_drift_s` band centered on that hint
+    // (reusing `wide_engine` and `ws`, zero extra RAM) as soon as the
+    // master window reaches the donor timeline for that plateau.
+    if let Some(hint_samps) = active_global_hint {
+        if (hint_samps - seed_offset_samps).abs() > (drift_samps as i64 / 2)
+            && spec.master_start as i64 + hint_samps + (drift_samps as i64) >= 0
+        {
+            let hint_target: i64 = spec.master_start as i64 + hint_samps - drift_samps as i64;
+            let h_start = hint_target.max(0) as usize;
+            let h_end = (h_start + wide_donor_samps).min(donor.len());
+            if h_end > h_start + spec.window_samps {
+                let cand = locate_band(&donor[h_start..h_end]);
+                let cand_strong = is_strong_lock(&cand);
+                let normal_strong = best_res.as_ref().is_some_and(|(b, _)| is_strong_lock(b));
+                if (cand_strong && !normal_strong)
+                    || best_res
+                        .as_ref()
+                        .map_or(true, |(b, _)| cand.confidence > b.confidence)
+                {
+                    best_res = Some((cand, h_start));
+                }
+            }
+        }
+    }
+
+    // Opening / lead-in expanded drift fallback: if the opening minutes
+    // have not yet locked (or normal `±max_drift_s` found only noise),
+    // probe adjacent unsearched donor bands reusing the exact same
+    // `wide_engine` and `ws` (zero extra RAM). Checking the unsearched
+    // backward band `donor[0..donor_start]` whenever `donor_start > 0`
+    // and `!has_locked_pred` also prevents repeating theme-song riffs
+    // inside `[donor_start..]` from masking a far stronger true onset
+    // near `donor = 0` (e.g. a 70 s Blu-ray recap with `--max-drift-s 60`).
+    let normal_is_strong = best_res.as_ref().is_some_and(|(r, _)| is_strong_lock(r));
+    let want_opening_bands = spec.master_start <= leadin_horizon_samps
+        && (!normal_is_strong || (!has_locked_pred && donor_start > 0));
+    let want_extended_bands = allow_extended_scenes && !normal_is_strong;
+    if want_opening_bands || want_extended_bands {
+        let band_step = wide_donor_samps.saturating_sub(spec.window_samps).max(1);
+        let ext_bands = (((EXTENDED_SCENE_MAX_SINGLE_JUMP_S - max_drift_s).max(0.0))
+            / (2.0 * max_drift_s).max(1.0))
+        .ceil()
+        .clamp(1.0, 4.0) as usize;
+        let max_back_bands = if want_opening_bands {
+            LEADIN_MAX_BACK_BANDS.max(ext_bands)
+        } else {
+            ext_bands
+        };
+        // Backward bands: catch Master exclusive recap or extended scene > max_drift_s.
+        let mut cur_lo = donor_start.min(donor.len());
+        for _ in 0..max_back_bands {
+            if cur_lo == 0 {
+                break;
+            }
+            let band_hi = (cur_lo + spec.window_samps).min(donor.len());
+            let band_lo = cur_lo.saturating_sub(band_step);
+            if band_hi > band_lo + spec.window_samps {
+                let cand_slice = &donor[band_lo..band_hi];
+                let cand = locate_band(cand_slice);
+                if is_strong_lock(&cand)
+                    && best_res
+                        .as_ref()
+                        .map_or(true, |(b, _)| cand.confidence > b.confidence)
+                {
+                    best_res = Some((cand, band_lo));
+                    break;
+                }
+            }
+            cur_lo = band_lo;
+        }
+        // Forward band: catch Donor exclusive recap or extra scene > max_drift_s.
+        let allow_fwd = (want_opening_bands && spec.master_start <= leadin_fwd_horizon_samps)
+            || want_extended_bands;
+        if !best_res.as_ref().is_some_and(|(r, _)| is_strong_lock(r)) && allow_fwd {
+            let max_fwd_bands = if want_opening_bands {
+                LEADIN_MAX_FWD_BANDS.max(ext_bands.min(2))
+            } else {
+                ext_bands.min(2)
+            };
+            let mut cur_hi = donor_end;
+            for _ in 0..max_fwd_bands {
+                if cur_hi >= donor.len() {
+                    break;
+                }
+                let band_lo = cur_hi.saturating_sub(spec.window_samps);
+                let band_hi = (band_lo + wide_donor_samps).min(donor.len());
+                if band_hi > band_lo + spec.window_samps {
+                    let cand_slice = &donor[band_lo..band_hi];
+                    let cand = locate_band(cand_slice);
+                    if is_strong_lock(&cand)
+                        && best_res
+                            .as_ref()
+                            .map_or(true, |(b, _)| cand.confidence > b.confidence)
+                    {
+                        best_res = Some((cand, band_lo));
+                        break;
+                    }
+                }
+                cur_hi = band_hi;
+            }
+        }
+    }
+
+    best_res
+}
+
 #[allow(clippy::too_many_arguments)]
 fn correlate_sliding_full(
     master: &[f32],
@@ -1258,138 +1413,24 @@ fn correlate_sliding_full(
                             wide_direct.fetch_add(1, Ordering::Relaxed);
                         }
 
-                        // Tier 3: Full `±max_drift_s` search (initial chunks or automatic fallback).
-                        let target_start: i64 =
-                            spec.master_start as i64 + seed_offset_samps - drift_samps as i64;
-                        let donor_start = target_start.max(0) as usize;
-                        let donor_end = (donor_start + wide_donor_samps).min(donor.len());
-
-                        let mut best_res: Option<(PhatResult, usize)> = None;
-                        if donor_end > donor_start + spec.window_samps {
-                            let donor_slice = &donor[donor_start..donor_end];
-                            let res = wide_engine.locate(master_slice, donor_slice, ws);
-                            best_res = Some((res, donor_start));
-                        }
-
-                        let is_strong_lock = |r: &PhatResult| {
-                            r.confidence >= LEADIN_LOCK_CONF
-                                && r.peak_to_second_ratio >= LEADIN_LOCK_P2S
-                        };
-
-                        // Global plateau re-anchoring: if the sparse wide probe discovered
-                        // a global dominant episode plateau outside `±max_drift_s` from the
-                        // current seed, check the `±max_drift_s` band centered on that hint
-                        // (reusing `wide_engine` and `ws`, zero extra RAM) as soon as the
-                        // master window reaches the donor timeline for that plateau.
-                        if let Some(hint_samps) = active_global_hint {
-                            if (hint_samps - seed_offset_samps).abs() > (drift_samps as i64 / 2)
-                                && spec.master_start as i64 + hint_samps + (drift_samps as i64) >= 0
-                            {
-                                let hint_target: i64 =
-                                    spec.master_start as i64 + hint_samps - drift_samps as i64;
-                                let h_start = hint_target.max(0) as usize;
-                                let h_end = (h_start + wide_donor_samps).min(donor.len());
-                                if h_end > h_start + spec.window_samps {
-                                    let cand =
-                                        wide_engine.locate(master_slice, &donor[h_start..h_end], ws);
-                                    let cand_strong = is_strong_lock(&cand);
-                                    let normal_strong = best_res
-                                        .as_ref()
-                                        .is_some_and(|(b, _)| is_strong_lock(b));
-                                    if (cand_strong && !normal_strong)
-                                        || best_res
-                                            .as_ref()
-                                            .map_or(true, |(b, _)| cand.confidence > b.confidence)
-                                    {
-                                        best_res = Some((cand, h_start));
-                                    }
-                                }
-                            }
-                        }
-
-                        // Opening / lead-in expanded drift fallback: if the opening minutes
-                        // have not yet locked (or normal `±max_drift_s` found only noise),
-                        // probe adjacent unsearched donor bands reusing the exact same
-                        // `wide_engine` and `ws` (zero extra RAM). Checking the unsearched
-                        // backward band `donor[0..donor_start]` whenever `donor_start > 0`
-                        // and `!has_locked_pred` also prevents repeating theme-song riffs
-                        // inside `[donor_start..]` from masking a far stronger true onset
-                        // near `donor = 0` (e.g. a 70 s Blu-ray recap with `--max-drift-s 60`).
-                        let normal_is_strong =
-                            best_res.as_ref().is_some_and(|(r, _)| is_strong_lock(r));
-                        let want_opening_bands = spec.master_start <= leadin_horizon_samps
-                            && (!normal_is_strong || (!has_locked_pred && donor_start > 0));
-                        let want_extended_bands = allow_extended_scenes && !normal_is_strong;
-                        if want_opening_bands || want_extended_bands {
-                            let band_step =
-                                wide_donor_samps.saturating_sub(spec.window_samps).max(1);
-                            let ext_bands = (((EXTENDED_SCENE_MAX_SINGLE_JUMP_S - max_drift_s)
-                                .max(0.0))
-                                / (2.0 * max_drift_s).max(1.0))
-                            .ceil()
-                            .clamp(1.0, 4.0) as usize;
-                            let max_back_bands = if want_opening_bands {
-                                LEADIN_MAX_BACK_BANDS.max(ext_bands)
-                            } else {
-                                ext_bands
-                            };
-                            // Backward bands: catch Master exclusive recap or extended scene > max_drift_s.
-                            let mut cur_lo = donor_start.min(donor.len());
-                            for _ in 0..max_back_bands {
-                                if cur_lo == 0 {
-                                    break;
-                                }
-                                let band_hi = (cur_lo + spec.window_samps).min(donor.len());
-                                let band_lo = cur_lo.saturating_sub(band_step);
-                                if band_hi > band_lo + spec.window_samps {
-                                    let cand_slice = &donor[band_lo..band_hi];
-                                    let cand = wide_engine.locate(master_slice, cand_slice, ws);
-                                    if is_strong_lock(&cand)
-                                        && best_res
-                                            .as_ref()
-                                            .map_or(true, |(b, _)| cand.confidence > b.confidence)
-                                    {
-                                        best_res = Some((cand, band_lo));
-                                        break;
-                                    }
-                                }
-                                cur_lo = band_lo;
-                            }
-                            // Forward band: catch Donor exclusive recap or extra scene > max_drift_s.
-                            let allow_fwd = (want_opening_bands
-                                && spec.master_start <= leadin_fwd_horizon_samps)
-                                || want_extended_bands;
-                            if !best_res.as_ref().is_some_and(|(r, _)| is_strong_lock(r))
-                                && allow_fwd
-                            {
-                                let max_fwd_bands = if want_opening_bands {
-                                    LEADIN_MAX_FWD_BANDS.max(ext_bands.min(2))
-                                } else {
-                                    ext_bands.min(2)
-                                };
-                                let mut cur_hi = donor_end;
-                                for _ in 0..max_fwd_bands {
-                                    if cur_hi >= donor.len() {
-                                        break;
-                                    }
-                                    let band_lo = cur_hi.saturating_sub(spec.window_samps);
-                                    let band_hi = (band_lo + wide_donor_samps).min(donor.len());
-                                    if band_hi > band_lo + spec.window_samps {
-                                        let cand_slice = &donor[band_lo..band_hi];
-                                        let cand = wide_engine.locate(master_slice, cand_slice, ws);
-                                        if is_strong_lock(&cand)
-                                            && best_res
-                                                .as_ref()
-                                                .map_or(true, |(b, _)| cand.confidence > b.confidence)
-                                        {
-                                            best_res = Some((cand, band_lo));
-                                            break;
-                                        }
-                                    }
-                                    cur_hi = band_hi;
-                                }
-                            }
-                        }
+                        // Tier 3: Full `±max_drift_s` search (initial chunks or automatic fallback),
+                        // reusing the prepared master spectrum across any extra bands in `ws`.
+                        let best_res = search_tier3_wide_bands(
+                            &wide_engine,
+                            master_slice,
+                            donor,
+                            spec,
+                            seed_offset_samps,
+                            active_global_hint,
+                            drift_samps,
+                            wide_donor_samps,
+                            max_drift_s,
+                            leadin_horizon_samps,
+                            leadin_fwd_horizon_samps,
+                            has_locked_pred,
+                            allow_extended_scenes,
+                            ws,
+                        );
 
                         let Some((res, chosen_start)) = best_res else {
                             report(&done);
@@ -2066,5 +2107,207 @@ mod tests {
                 .any(|a| a.master_time_s >= 135.0 && a.confidence >= 6.0 && (a.offset_s - off_b_s).abs() < 0.01),
             "segment B offset after silent gap must be recovered"
         );
+    }
+
+    #[test]
+    fn tier3_multi_band_reused_master_spectrum_matches_direct_locate() {
+        let sr = 2_000u32;
+        let window_s = 10.0_f32;
+        let max_drift_s = 10.0_f32;
+        let win_samps = (window_s * sr as f32) as usize;
+        let drift_samps = (max_drift_s * sr as f32) as usize;
+        let wide_donor_samps = win_samps + 2 * drift_samps;
+        let leadin_horizon_samps = (120.0 * sr as f32) as usize;
+        let leadin_fwd_horizon_samps = (90.0 * sr as f32) as usize;
+
+        let wide_engine = PhatEngine::new(win_samps, wide_donor_samps, sr);
+        let mut rng = StdRng::seed_from_u64(0x71E3_BA4D);
+        let master_slice: Vec<f32> = (0..win_samps).map(|_| rng.gen_range(-0.5_f32..0.5)).collect();
+
+        // Reference implementation calling `wide_engine.locate` from scratch per band.
+        let direct_reference = |donor: &[f32],
+                                spec: WindowSpec,
+                                seed_offset_samps: i64,
+                                active_global_hint: Option<i64>,
+                                has_locked_pred: bool,
+                                allow_extended_scenes: bool|
+         -> Option<(PhatResult, usize)> {
+            let mut ws = wide_engine.make_workspace();
+            let target_start: i64 =
+                spec.master_start as i64 + seed_offset_samps - drift_samps as i64;
+            let donor_start = target_start.max(0) as usize;
+            let donor_end = (donor_start + wide_donor_samps).min(donor.len());
+            let mut best_res: Option<(PhatResult, usize)> = None;
+            if donor_end > donor_start + spec.window_samps {
+                let res = wide_engine.locate(&master_slice, &donor[donor_start..donor_end], &mut ws);
+                best_res = Some((res, donor_start));
+            }
+            let is_strong = |r: &PhatResult| {
+                r.confidence >= LEADIN_LOCK_CONF && r.peak_to_second_ratio >= LEADIN_LOCK_P2S
+            };
+            if let Some(hint_samps) = active_global_hint {
+                if (hint_samps - seed_offset_samps).abs() > (drift_samps as i64 / 2)
+                    && spec.master_start as i64 + hint_samps + (drift_samps as i64) >= 0
+                {
+                    let h_start = (spec.master_start as i64 + hint_samps - drift_samps as i64)
+                        .max(0) as usize;
+                    let h_end = (h_start + wide_donor_samps).min(donor.len());
+                    if h_end > h_start + spec.window_samps {
+                        let cand = wide_engine.locate(&master_slice, &donor[h_start..h_end], &mut ws);
+                        let cand_strong = is_strong(&cand);
+                        let normal_strong = best_res.as_ref().is_some_and(|(b, _)| is_strong(b));
+                        if (cand_strong && !normal_strong)
+                            || best_res
+                                .as_ref()
+                                .map_or(true, |(b, _)| cand.confidence > b.confidence)
+                        {
+                            best_res = Some((cand, h_start));
+                        }
+                    }
+                }
+            }
+            let normal_is_strong = best_res.as_ref().is_some_and(|(r, _)| is_strong(r));
+            let want_opening = spec.master_start <= leadin_horizon_samps
+                && (!normal_is_strong || (!has_locked_pred && donor_start > 0));
+            let want_ext = allow_extended_scenes && !normal_is_strong;
+            if want_opening || want_ext {
+                let band_step = wide_donor_samps.saturating_sub(spec.window_samps).max(1);
+                let ext_bands = (((EXTENDED_SCENE_MAX_SINGLE_JUMP_S - max_drift_s).max(0.0))
+                    / (2.0 * max_drift_s).max(1.0))
+                .ceil()
+                .clamp(1.0, 4.0) as usize;
+                let max_back = if want_opening {
+                    LEADIN_MAX_BACK_BANDS.max(ext_bands)
+                } else {
+                    ext_bands
+                };
+                let mut cur_lo = donor_start.min(donor.len());
+                for _ in 0..max_back {
+                    if cur_lo == 0 {
+                        break;
+                    }
+                    let band_hi = (cur_lo + spec.window_samps).min(donor.len());
+                    let band_lo = cur_lo.saturating_sub(band_step);
+                    if band_hi > band_lo + spec.window_samps {
+                        let cand =
+                            wide_engine.locate(&master_slice, &donor[band_lo..band_hi], &mut ws);
+                        if is_strong(&cand)
+                            && best_res
+                                .as_ref()
+                                .map_or(true, |(b, _)| cand.confidence > b.confidence)
+                        {
+                            best_res = Some((cand, band_lo));
+                            break;
+                        }
+                    }
+                    cur_lo = band_lo;
+                }
+                let allow_fwd =
+                    (want_opening && spec.master_start <= leadin_fwd_horizon_samps) || want_ext;
+                if !best_res.as_ref().is_some_and(|(r, _)| is_strong(r)) && allow_fwd {
+                    let max_fwd = if want_opening {
+                        LEADIN_MAX_FWD_BANDS.max(ext_bands.min(2))
+                    } else {
+                        ext_bands.min(2)
+                    };
+                    let mut cur_hi = donor_end;
+                    for _ in 0..max_fwd {
+                        if cur_hi >= donor.len() {
+                            break;
+                        }
+                        let band_lo = cur_hi.saturating_sub(spec.window_samps);
+                        let band_hi = (band_lo + wide_donor_samps).min(donor.len());
+                        if band_hi > band_lo + spec.window_samps {
+                            let cand =
+                                wide_engine.locate(&master_slice, &donor[band_lo..band_hi], &mut ws);
+                            if is_strong(&cand)
+                                && best_res
+                                    .as_ref()
+                                    .map_or(true, |(b, _)| cand.confidence > b.confidence)
+                            {
+                                best_res = Some((cand, band_lo));
+                                break;
+                            }
+                        }
+                        cur_hi = band_hi;
+                    }
+                }
+            }
+            best_res
+        };
+
+        let donor_len = 120 * sr as usize;
+        // Exercise all 4 Tier 3 paths: normal band, global hint band, backward band, forward band.
+        let cases: [(&str, usize, usize, Option<i64>, bool); 4] = [
+            // (label, master_start_s, true_donor_start_s, global_hint_s, allow_extended)
+            ("normal_band", 20, 23, None, false),
+            ("global_hint_band", 50, 12, Some(-38 * sr as i64), false),
+            ("backward_expanded_band", 45, 18, None, false),
+            ("forward_expanded_band", 10, 32, None, true),
+        ];
+
+        let mut reused_ws = wide_engine.make_workspace();
+        for (label, m_start_s, true_d_start_s, hint, allow_ext) in cases {
+            let mut donor: Vec<f32> = (0..donor_len).map(|_| rng.gen_range(-0.03_f32..0.03)).collect();
+            let true_d_start = true_d_start_s * sr as usize;
+            for i in 0..win_samps {
+                donor[true_d_start + i] += master_slice[i];
+            }
+            let spec = WindowSpec {
+                master_start: m_start_s * sr as usize,
+                window_samps: win_samps,
+                window_s,
+                is_opening: true,
+            };
+
+            let got = search_tier3_wide_bands(
+                &wide_engine,
+                &master_slice,
+                &donor,
+                spec,
+                0,
+                hint,
+                drift_samps,
+                wide_donor_samps,
+                max_drift_s,
+                leadin_horizon_samps,
+                leadin_fwd_horizon_samps,
+                false,
+                allow_ext,
+                &mut reused_ws,
+            )
+            .unwrap_or_else(|| panic!("[{label}] expected Tier 3 match"));
+            let expected = direct_reference(&donor, spec, 0, hint, false, allow_ext)
+                .unwrap_or_else(|| panic!("[{label}] expected direct reference match"));
+
+            assert_eq!(got.1, expected.1, "[{label}] chosen band start mismatch");
+            assert_eq!(
+                got.0.donor_offset_in_slice, expected.0.donor_offset_in_slice,
+                "[{label}] lag mismatch"
+            );
+            assert_eq!(
+                got.1 + got.0.donor_offset_in_slice,
+                true_d_start,
+                "[{label}] did not recover exact true donor position"
+            );
+            assert!(
+                (got.0.donor_offset_exact - expected.0.donor_offset_exact).abs() < 1e-5,
+                "[{label}] exact lag mismatch: {} vs {}",
+                got.0.donor_offset_exact,
+                expected.0.donor_offset_exact
+            );
+            assert!(
+                (got.0.confidence - expected.0.confidence).abs() < 1e-4,
+                "[{label}] confidence mismatch: {} vs {}",
+                got.0.confidence,
+                expected.0.confidence
+            );
+            assert!(
+                (got.0.peak_to_second_ratio - expected.0.peak_to_second_ratio).abs() < 1e-4,
+                "[{label}] p2s mismatch: {} vs {}",
+                got.0.peak_to_second_ratio,
+                expected.0.peak_to_second_ratio
+            );
+        }
     }
 }

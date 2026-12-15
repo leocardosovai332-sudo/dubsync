@@ -105,18 +105,18 @@ struct FftPlan {
 }
 
 impl FftPlan {
-    fn new(master_len: usize, donor_len: usize, sample_rate: u32) -> Self {
-        // Linear (non-circular) cross-correlation needs N >= master_len + donor_len - 1.
-        // realfft requires an even FFT length (>= 2).
+    /// Build a plan using the smallest even `k * 2^a` (`k ∈ {1, 3, 5}`) length
+    /// `>= master_len + donor_len` (strictly `<= next_power_of_two`), keeping
+    /// at most one radix-3/5 stage on top of NEON Radix-4 while preserving clean
+    /// PHAT zero-pad headroom and eliminating 25–37.5% padding waste on Wide/Probe.
+    fn new_smooth_wide(master_len: usize, donor_len: usize, sample_rate: u32) -> Self {
         let need = master_len + donor_len;
-        let n = need.next_power_of_two().max(2);
+        let n = next_fast_radix235_even_len(need);
         Self::with_len(n, sample_rate)
     }
 
-    /// Build a plan using the smallest even 2^a * 3^b * 5^c (b <= 3, c <= 2) length
-    /// >= `master_len + donor_len`. Avoids nearly 2x padding waste right above a
-    /// power-of-two boundary (e.g. 4.0s ± 0.25s at 16 kHz = 136,000 -> 138,240
-    /// instead of 262,144) while keeping NEON Radix4 dominance in `realfft`.
+    /// Build a plan using the smallest even `2^a * 3^b * 5^c` (`a >= 1`, `b <= 3`,
+    /// `c <= 2`) length `>= master_len + donor_len` (used by Tier 0 Spot-Verify).
     fn new_smooth(master_len: usize, donor_len: usize, sample_rate: u32) -> Self {
         let need = master_len + donor_len;
         let n = next_smooth_even_len(need);
@@ -310,18 +310,20 @@ pub struct PhatEngine {
 
 impl PhatEngine {
     pub fn new(master_len: usize, donor_len: usize, sample_rate: u32) -> Self {
-        let main = FftPlan::new(master_len, donor_len, sample_rate);
+        let main = FftPlan::new_smooth_wide(master_len, donor_len, sample_rate);
         let window_s = master_len as f32 / sample_rate.max(1) as f32;
         let sr = sample_rate as f32;
         let probe = if window_s >= FAST_PROBE_MIN_WINDOW_S {
             let probe_master_len = (FAST_PROBE_WINDOW_S * sr).round().max(1.0) as usize;
             let probe_drift_samps = (FAST_PROBE_DRIFT_S * sr).round() as usize;
             let probe_donor_len = probe_master_len + 2 * probe_drift_samps;
-            let probe_n = (probe_master_len + probe_donor_len)
-                .next_power_of_two()
-                .max(2);
+            let probe_n = next_fast_radix235_even_len(probe_master_len + probe_donor_len);
             if probe_n < main.n {
-                Some(FftPlan::new(probe_master_len, probe_donor_len, sample_rate))
+                Some(FftPlan::new_smooth_wide(
+                    probe_master_len,
+                    probe_donor_len,
+                    sample_rate,
+                ))
             } else {
                 None
             }
@@ -421,6 +423,35 @@ impl PhatEngine {
         )
     }
 
+    /// Precompute the forward R2C spectrum of `master` directly into `ws`
+    /// (zero extra allocations beyond the per-thread [`PhatWorkspace`]).
+    /// Follow with one or more calls to [`Self::locate_with_prepared_master`]
+    /// on the same `ws` to correlate multiple donor bands without repeating the
+    /// forward master FFT.
+    pub fn prepare_master_in_workspace(&self, master: &[f32], ws: &mut PhatWorkspace) {
+        self.main
+            .prepare_master_spectrum(master, &mut ws.time_buf, &mut ws.spec_b, &mut ws.scratch);
+    }
+
+    /// Correlate `donor` against the master spectrum previously stored in `ws`
+    /// by [`Self::prepare_master_in_workspace`], reusing `ws.time_buf`,
+    /// `ws.spec_a`, and `ws.scratch` without modifying `ws.spec_b`.
+    pub fn locate_with_prepared_master(
+        &self,
+        master_len: usize,
+        donor: &[f32],
+        ws: &mut PhatWorkspace,
+    ) -> PhatResult {
+        self.main.locate_with_master_spectrum(
+            master_len,
+            &ws.spec_b,
+            donor,
+            &mut ws.time_buf,
+            &mut ws.spec_a,
+            &mut ws.scratch,
+        )
+    }
+
     /// Locate `master` inside `donor`. `donor.len()` must be `>= master.len()`.
     /// Returns the donor-relative starting index of the best match.
     pub fn locate(&self, master: &[f32], donor: &[f32], ws: &mut PhatWorkspace) -> PhatResult {
@@ -457,6 +488,27 @@ impl PhatEngine {
         }
         Some(plan.locate(master, donor, ws))
     }
+}
+
+/// Smallest even `k * 2^a` (`k ∈ {1, 3, 5}`, `a >= 1`) `>= need`.
+/// Limits mixed-radix overhead to at most one radix-3 or radix-5 stage on top
+/// of NEON Radix-4 while preserving clean PHAT zero-pad headroom.
+fn next_fast_radix235_even_len(need: usize) -> usize {
+    let target = need.max(2);
+    let mut best = target.next_power_of_two();
+    for factor in [3usize, 5usize] {
+        let mut n = factor.saturating_mul(2);
+        while n < target {
+            match n.checked_mul(2) {
+                Some(next) => n = next,
+                None => break,
+            }
+        }
+        if n >= target && n < best {
+            best = n;
+        }
+    }
+    best
 }
 
 /// Smallest even `2^a * 3^b * 5^c` (`a >= 1`, `b <= 3`, `c <= 2`) `>= need`.
@@ -557,7 +609,7 @@ mod tests {
     ) -> (Vec<f32>, PhatResult) {
         use rustfft::FftPlanner;
 
-        let n = (master.len() + donor.len()).next_power_of_two();
+        let n = next_fast_radix235_even_len(master.len() + donor.len());
         let inv_n = 1.0_f32 / n as f32;
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(n);
@@ -993,6 +1045,113 @@ mod tests {
                 "{label}: confidence mismatch real={} vs ref={} (rel={conf_rel})",
                 real_res.confidence,
                 ref_res.confidence
+            );
+        }
+    }
+
+    #[test]
+    fn smooth_fft_lengths_reduce_wide_and_probe_without_circular_aliasing() {
+        let sr = 16_000u32;
+
+        // Opening Wide: W=10s, max_drift=60s -> need = 160_000 + 2_080_000 = 2_240_000.
+        let open_m = 10 * sr as usize;
+        let open_d = open_m + 2 * 60 * sr as usize;
+        let open_need = open_m + open_d;
+        let open_pow2 = open_need.next_power_of_two();
+        let open_wide = PhatEngine::new(open_m, open_d, sr);
+        assert!(open_wide.fft_len() >= open_need);
+        assert_eq!(open_wide.fft_len() % 2, 0);
+        assert!(
+            open_wide.fft_len() < open_pow2,
+            "Opening Wide FFT {} should be strictly smaller than pow2 {}",
+            open_wide.fft_len(),
+            open_pow2
+        );
+        assert_eq!(open_wide.fft_len(), 2_621_440);
+
+        // Main Wide: W=30s, max_drift=60s -> need = 480_000 + 2_400_000 = 2_880_000.
+        let main_m = 30 * sr as usize;
+        let main_d = main_m + 2 * 60 * sr as usize;
+        let main_need = main_m + main_d;
+        let main_pow2 = main_need.next_power_of_two();
+        let main_wide = PhatEngine::new(main_m, main_d, sr);
+        assert!(main_wide.fft_len() >= main_need);
+        assert_eq!(main_wide.fft_len() % 2, 0);
+        assert!(
+            main_wide.fft_len() < main_pow2,
+            "Main Wide FFT {} should be strictly smaller than pow2 {}",
+            main_wide.fft_len(),
+            main_pow2
+        );
+        assert_eq!(main_wide.fft_len(), 3_145_728);
+
+        // Fast Probe (8.0s ± 1.5s): need = 128_000 + 176_000 = 304_000 < 524_288.
+        let probe_need = (8 * sr as usize) + (11 * sr as usize);
+        let probe_pow2 = probe_need.next_power_of_two();
+        let probe_n = main_wide.probe_fft_len().expect("main wide should build probe plan");
+        assert!(probe_n >= probe_need);
+        assert_eq!(probe_n % 2, 0);
+        assert!(
+            probe_n < probe_pow2,
+            "Fast Probe FFT {probe_n} should be strictly smaller than pow2 {probe_pow2}"
+        );
+        assert_eq!(probe_n, 327_680);
+
+        // Spot Verify (4.0s ± 0.25s): need = 136_000 -> 138_240.
+        assert_eq!(main_wide.spot_fft_len(), Some(138_240));
+
+        // Narrow: Main Narrow (30s ± 2.5s, need=1_040_000) stays optimal at 1_048_576 (2^20);
+        // Opening Narrow (10s ± 2.5s, need=400_000) stays optimal at 524_288 (2^19);
+        // W=20s Narrow (20s ± 2.5s, need=720_000) shrinks 1_048_576 -> 786_432 (3 * 2^18).
+        let open_narrow = PhatEngine::new(open_m, open_m + 2 * (sr as usize * 5 / 2), sr);
+        assert_eq!(open_narrow.fft_len(), 524_288);
+        let main_narrow = PhatEngine::new(main_m, main_m + 2 * (sr as usize * 5 / 2), sr);
+        assert!(main_narrow.fft_len() >= main_m + (main_m + 2 * (sr as usize * 5 / 2)));
+        assert_eq!(main_narrow.fft_len(), 1_048_576);
+        let w20_m = 20 * sr as usize;
+        let w20_narrow = PhatEngine::new(w20_m, w20_m + 2 * (sr as usize * 5 / 2), sr);
+        assert_eq!(w20_narrow.fft_len(), 786_432);
+
+        // Workspace buffers must be sized to the smaller smooth FFT length, not pow2.
+        let ws = main_wide.make_workspace();
+        assert_eq!(ws.time_buf.len(), 3_145_728);
+        assert_eq!(ws.spec_a.len(), 3_145_728 / 2 + 1);
+        assert_eq!(ws.spec_b.len(), 3_145_728 / 2 + 1);
+    }
+
+    #[test]
+    fn workspace_prepared_master_matches_direct_locate_at_boundary_lags() {
+        let sr = 4_000u32;
+        // Choose non-pow2 lengths whose sum hits a smooth non-pow2 FFT (4000 + 7500 = 11500 -> 12288 = 3*2^12).
+        let master_len = 4_000;
+        let donor_len = 7_500;
+        let max_k = donor_len - master_len;
+        let mut rng = StdRng::seed_from_u64(0x5007_F771);
+        let master: Vec<f32> = (0..master_len).map(|_| rng.gen_range(-0.5..0.5)).collect();
+
+        let engine = PhatEngine::new(master_len, donor_len, sr);
+        assert!(engine.fft_len() >= master_len + donor_len);
+        assert!(engine.fft_len() < (master_len + donor_len).next_power_of_two());
+
+        let mut ws_reused = engine.make_workspace();
+        let mut ws_direct = engine.make_workspace();
+        engine.prepare_master_in_workspace(&master, &mut ws_reused);
+
+        // Include extreme lags 0 and max_k to verify zero circular wrap-around.
+        for lag in [0usize, 1, 777, max_k - 1, max_k] {
+            let mut donor: Vec<f32> = (0..donor_len).map(|_| rng.gen_range(-0.04..0.04)).collect();
+            for i in 0..master_len {
+                donor[lag + i] += master[i];
+            }
+            let direct = engine.locate(&master, &donor, &mut ws_direct);
+            let reused = engine.locate_with_prepared_master(master.len(), &donor, &mut ws_reused);
+            assert_eq!(reused.donor_offset_in_slice, lag);
+            assert_eq!(reused.donor_offset_in_slice, direct.donor_offset_in_slice);
+            assert_eq!(reused.donor_offset_exact.to_bits(), direct.donor_offset_exact.to_bits());
+            assert_eq!(reused.confidence.to_bits(), direct.confidence.to_bits());
+            assert_eq!(
+                reused.peak_to_second_ratio.to_bits(),
+                direct.peak_to_second_ratio.to_bits()
             );
         }
     }
