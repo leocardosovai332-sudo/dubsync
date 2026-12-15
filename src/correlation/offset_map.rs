@@ -2172,23 +2172,74 @@ impl OffsetMap {
 
                     // Neighbor stability guard: flanking plateaus must dominate the excursion.
                     if dur_a + dur_c < 2.0 * exc_dur_s {
+                        tracing::debug!(
+                            range = format!("{}..{}", i, j),
+                            excursion_segments = excursion_len,
+                            plateau_diff_s = format!("{:.4}", plateau_diff),
+                            exc_dur_s = format!("{:.2}", exc_dur_s),
+                            dur_a_s = format!("{:.2}", dur_a),
+                            dur_c_s = format!("{:.2}", dur_c),
+                            reason = "flanking_plateaus_too_short",
+                            "post-refinement symmetric island candidate skipped"
+                        );
                         i += 1;
                         continue;
                     }
 
                     // Absolute master-silence shield: if ANY of the `m + 1` boundaries
                     // has a qualifying master silence, preserve the excursion untouched.
-                    let has_master_silence = (i..j).any(|b| {
-                        self.dual_edge_seam_in_master_silence(b)
-                            || crate::sync::applier::best_master_silence_for_boundary(
+                    let boundary_checks: Vec<(usize, bool, Option<(f64, f64)>)> = (i..j)
+                        .map(|b| {
+                            let dual = self.dual_edge_seam_in_master_silence(b);
+                            let snap = crate::sync::applier::best_master_silence_for_boundary(
                                 self,
                                 b,
                                 master_silences,
                                 f64::from(snap_radius_s),
-                            )
-                            .is_some()
-                    });
+                            );
+                            (b, dual, snap)
+                        })
+                        .collect();
+                    let has_master_silence = boundary_checks
+                        .iter()
+                        .any(|&(_, dual, snap)| dual || snap.is_some());
                     if has_master_silence {
+                        if tracing::enabled!(tracing::Level::DEBUG) {
+                            let details: Vec<String> = boundary_checks
+                                .iter()
+                                .map(|&(b, dual, snap)| {
+                                    let bt = self.segments[b].master_end_s;
+                                    let locked = self.is_seam_locked(b);
+                                    let guard_s = self.boundary_guards.get(b).map_or_else(
+                                        || "none".to_string(),
+                                        |g| {
+                                            format!(
+                                                "[{:.2},{:.2}]",
+                                                g.prev_anchor_center_s(),
+                                                g.next_anchor_center_s()
+                                            )
+                                        },
+                                    );
+                                    let snap_s = snap.map_or_else(
+                                        || "None".to_string(),
+                                        |(s, w)| format!("Some({:.3}s,w={:.3}s)", s, w),
+                                    );
+                                    format!(
+                                        "b={}(t={:.3},locked={},dual_edge_in_sil={},best_master_snap={},guard={})",
+                                        b, bt, locked, dual, snap_s, guard_s
+                                    )
+                                })
+                                .collect();
+                            tracing::debug!(
+                                range = format!("{}..{}", i, j),
+                                excursion_segments = excursion_len,
+                                plateau_diff_s = format!("{:.4}", plateau_diff),
+                                exc_dur_s = format!("{:.2}", exc_dur_s),
+                                boundaries = %details.join("; "),
+                                reason = "master_silence_shield",
+                                "post-refinement symmetric island candidate skipped"
+                            );
+                        }
                         i += 1;
                         continue;
                     }
@@ -2196,6 +2247,16 @@ impl OffsetMap {
                     if plateau_diff <= plateau_tol {
                         // Case A: Full collapse (`A + B_1..B_m + C`) into 1 continuous segment.
                         if exc_dur_s > max_unanchored_dur_s {
+                            tracing::debug!(
+                                range = format!("{}..{}", i, j),
+                                excursion_segments = excursion_len,
+                                plateau_diff_s = format!("{:.4}", plateau_diff),
+                                plateau_tol_s = format!("{:.4}", plateau_tol),
+                                exc_dur_s = format!("{:.2}", exc_dur_s),
+                                max_unanchored_dur_s = format!("{:.2}", max_unanchored_dur_s),
+                                reason = "case_a_excursion_too_long",
+                                "post-refinement symmetric island candidate skipped"
+                            );
                             i += 1;
                             continue;
                         }
@@ -2208,17 +2269,49 @@ impl OffsetMap {
                             plateau_tol,
                         );
 
-                        let any_confirmed = ((i + 1)..j).any(|k| {
-                            pcm_confirms_segment_over_ref(
-                                master,
-                                donor,
-                                sample_rate,
-                                self.segments[k],
-                                merged_offset,
-                                donor_scale_ratio,
-                            )
-                        });
+                        let pcm_diags: Vec<(usize, PcmConfirmDiag)> = ((i + 1)..j)
+                            .map(|k| {
+                                (
+                                    k,
+                                    eval_pcm_confirms_segment_over_ref(
+                                        master,
+                                        donor,
+                                        sample_rate,
+                                        self.segments[k],
+                                        merged_offset,
+                                        donor_scale_ratio,
+                                    ),
+                                )
+                            })
+                            .collect();
+                        let any_confirmed = pcm_diags.iter().any(|(_, d)| d.confirmed);
                         if any_confirmed {
+                            if tracing::enabled!(tracing::Level::DEBUG) {
+                                let pcm_details: Vec<String> = pcm_diags
+                                    .iter()
+                                    .map(|(k, d)| {
+                                        format!(
+                                            "seg{}(off={:+.4} vs ref={:+.4}: {})",
+                                            k,
+                                            self.segments[*k].donor_offset_s,
+                                            merged_offset,
+                                            d.summary()
+                                        )
+                                    })
+                                    .collect();
+                                tracing::debug!(
+                                    mode = "full_collapse",
+                                    range = format!("{}..{}", i, j),
+                                    excursion_segments = excursion_len,
+                                    plateau_diff_s = format!("{:.4}", plateau_diff),
+                                    exc_dur_s = format!("{:.2}", exc_dur_s),
+                                    merged_offset_s = format!("{:+.4}", merged_offset),
+                                    donor_scale_ratio = format!("{:.6}", donor_scale_ratio),
+                                    pcm = %pcm_details.join(" | "),
+                                    reason = "case_a_pcm_confirmed",
+                                    "post-refinement symmetric island candidate skipped"
+                                );
+                            }
                             i += 1;
                             continue;
                         }
@@ -2271,7 +2364,7 @@ impl OffsetMap {
                         // Absorb only `B` into the better-matching neighbor (`A` or `C`),
                         // preserving the real `A -> C` boundary.
                         let seg_b = self.segments[i + 1];
-                        let beats_a = pcm_confirms_segment_over_ref(
+                        let diag_a = eval_pcm_confirms_segment_over_ref(
                             master,
                             donor,
                             sample_rate,
@@ -2279,7 +2372,7 @@ impl OffsetMap {
                             seg_a.donor_offset_s,
                             donor_scale_ratio,
                         );
-                        let beats_c = pcm_confirms_segment_over_ref(
+                        let diag_c = eval_pcm_confirms_segment_over_ref(
                             master,
                             donor,
                             sample_rate,
@@ -2287,7 +2380,22 @@ impl OffsetMap {
                             seg_c.donor_offset_s,
                             donor_scale_ratio,
                         );
-                        if beats_a && beats_c {
+                        if diag_a.confirmed && diag_c.confirmed {
+                            tracing::debug!(
+                                mode = "micro_island_absorb",
+                                range = format!("{}..{}", i, j),
+                                excursion_segments = excursion_len,
+                                plateau_diff_s = format!("{:.4}", plateau_diff),
+                                exc_dur_s = format!("{:.2}", exc_dur_s),
+                                seg_b_offset_s = format!("{:+.4}", seg_b.donor_offset_s),
+                                prev_offset_s = format!("{:+.4}", seg_a.donor_offset_s),
+                                next_offset_s = format!("{:+.4}", seg_c.donor_offset_s),
+                                donor_scale_ratio = format!("{:.6}", donor_scale_ratio),
+                                vs_prev = %diag_a.summary(),
+                                vs_next = %diag_c.summary(),
+                                reason = "case_b_pcm_confirmed_both",
+                                "post-refinement symmetric island candidate skipped"
+                            );
                             i += 1;
                             continue;
                         }
@@ -2372,6 +2480,17 @@ impl OffsetMap {
                         );
                         changed_any = true;
                         break 'excursion;
+                    } else {
+                        tracing::debug!(
+                            range = format!("{}..{}", i, j),
+                            excursion_segments = excursion_len,
+                            plateau_diff_s = format!("{:.4}", plateau_diff),
+                            plateau_tol_s = format!("{:.4}", plateau_tol),
+                            exc_dur_s = format!("{:.2}", exc_dur_s),
+                            max_micro_dur_s = format!("{:.2}", POST_REFINE_MICRO_ISLAND_MAX_DUR_S),
+                            reason = "case_b_ineligible",
+                            "post-refinement symmetric island candidate skipped"
+                        );
                     }
 
                     i += 1;
@@ -5375,6 +5494,12 @@ const POST_REFINE_MICRO_ISLAND_MAX_DUR_S: f32 = 15.0;
 /// to confirm an unanchored post-refinement island via PCM.
 const POST_REFINE_PCM_WAVE_MARGIN: f64 = 0.08;
 
+/// Maximum allowed envelope correlation drop (`audit_seg.env_r - audit_ref.env_r`)
+/// when confirming an unanchored post-refinement island via `wave_wins`.
+/// Guards against periodicity/phase false positives where waveform correlation rises
+/// slightly while the macro amplitude envelope degrades sharply against the reference.
+const POST_REFINE_PCM_WAVE_MAX_ENV_DROP: f32 = 0.05;
+
 /// Minimum envelope correlation margin over the outer plateau required to
 /// confirm an unanchored post-refinement island under phase-dispersed codecs.
 const POST_REFINE_PCM_ENV_MARGIN: f64 = 0.15;
@@ -5428,14 +5553,47 @@ fn compute_post_refine_merged_offset(
     (seg_a.donor_offset_s * dur_a + seg_c.donor_offset_s * dur_c) / (dur_a + dur_c)
 }
 
-fn pcm_confirms_segment_over_ref(
+#[derive(Debug, Clone, Copy)]
+struct PcmConfirmDiag {
+    audit_seg: SegmentPcmAudit,
+    audit_ref: SegmentPcmAudit,
+    wave_wins: bool,
+    env_wins: bool,
+    confirmed: bool,
+}
+
+impl PcmConfirmDiag {
+    fn summary(&self) -> String {
+        format!(
+            "confirmed={}(wave={},env={}) seg[act={},med={:.3},p75={:.3},hi={:.2},env={:.3},fast={},envp={}] ref[act={},med={:.3},p75={:.3},env={:.3}] d_med={:+.3} d_env={:+.3}",
+            self.confirmed,
+            self.wave_wins,
+            self.env_wins,
+            self.audit_seg.active_blocks,
+            self.audit_seg.med_abs_r,
+            self.audit_seg.p75_abs_r,
+            self.audit_seg.frac_hi,
+            self.audit_seg.env_r,
+            self.audit_seg.passes_fast_pcm(),
+            self.audit_seg.passes_envelope_pcm(),
+            self.audit_ref.active_blocks,
+            self.audit_ref.med_abs_r,
+            self.audit_ref.p75_abs_r,
+            self.audit_ref.env_r,
+            self.audit_seg.med_abs_r - self.audit_ref.med_abs_r,
+            self.audit_seg.env_r - self.audit_ref.env_r,
+        )
+    }
+}
+
+fn eval_pcm_confirms_segment_over_ref(
     master: &[f32],
     donor: &[f32],
     sample_rate: u32,
     seg: Segment,
     ref_offset_s: f32,
     donor_scale_ratio: f64,
-) -> bool {
+) -> PcmConfirmDiag {
     let audit_seg = audit_segment_pcm(master, donor, sample_rate, seg, donor_scale_ratio);
     let audit_ref = audit_segment_pcm(
         master,
@@ -5448,11 +5606,23 @@ fn pcm_confirms_segment_over_ref(
         donor_scale_ratio,
     );
 
+    let env_not_degraded = if audit_seg.active_blocks >= 6 && audit_ref.active_blocks >= 6 {
+        (audit_seg.env_r - audit_ref.env_r) >= -f64::from(POST_REFINE_PCM_WAVE_MAX_ENV_DROP)
+    } else {
+        true
+    };
     let wave_wins = audit_seg.passes_fast_pcm()
-        && audit_seg.med_abs_r >= audit_ref.med_abs_r + POST_REFINE_PCM_WAVE_MARGIN;
+        && audit_seg.med_abs_r >= audit_ref.med_abs_r + POST_REFINE_PCM_WAVE_MARGIN
+        && env_not_degraded;
     let env_wins = audit_seg.passes_envelope_pcm()
         && audit_seg.env_r >= audit_ref.env_r + POST_REFINE_PCM_ENV_MARGIN;
-    wave_wins || env_wins
+    PcmConfirmDiag {
+        audit_seg,
+        audit_ref,
+        wave_wins,
+        env_wins,
+        confirmed: wave_wins || env_wins,
+    }
 }
 
 fn post_refine_neighbor_pcm_score(audit: &SegmentPcmAudit) -> f64 {
@@ -13098,5 +13268,201 @@ mod tests {
             assert_eq!(map.diagnostics.transition_zones[0].dual_edge_seam_s, None);
             assert_eq!(map.suppressed_jumps, 0);
         }
+    }
+
+    /// Post-refinement Guard (5):
+    /// Periodicity/phase false positive where `med_abs_r` beats the reference by `>= +0.08`
+    /// (`passes_fast_pcm() == true`), yet the amplitude envelope degrades sharply
+    /// (`d_env < -POST_REFINE_PCM_WAVE_MAX_ENV_DROP`): MUST NOT confirm the island and
+    /// MUST NOT block either Case A full collapse or Case B micro-island absorption.
+    #[test]
+    fn post_refinement_rejects_wave_false_positive_when_envelope_drops() {
+        let sr = 4_000u32;
+        let total_s = 240.0_f32;
+        let b0 = 100.0_f32;
+        let b1 = 112.0_f32; // 12.0 s (< 15 s so eligible for both Case A and Case B)
+        let n = (total_s * sr as f32) as usize;
+        let s0 = (b0 * sr as f32) as usize;
+        let s1 = (b1 * sr as f32) as usize;
+
+        // Shifted false island offset: -0.40 s.
+        // Construct 0.40 s blocks where master[k] = env[k] * w[k] and
+        // donor[k] = env[k] * w[k + 1] (with independent broadband waveforms w[k]
+        // and alternating macro amplitude envelope env[k]):
+        // - At ref offset 0.0 s: envelopes match identically (env_r ~ 1.0) while
+        //   waveforms w[k] vs w[k + 1] are uncorrelated (low med_abs_r).
+        // - At false offset -0.40 s: donor reads block k - 1, whose waveform w[k]
+        //   matches master's w[k] (high med_abs_r, passes_fast_pcm(), d_med >= +0.08),
+        //   while its envelope env[k - 1] anti-correlates with env[k] (d_env << -0.05).
+        let false_off_s = -0.40_f32;
+        let block_samps = (0.40_f32 * sr as f32).round() as usize;
+        let mut master = make_modulated_broadband(n, sr, 0xFA15_E001);
+        let wave_pool = make_modulated_broadband(n + 2 * block_samps, sr, 0x1111_2222);
+
+        let mut donor_case_a = master.clone();
+        let island_len = s1 - s0;
+        let n_blocks = island_len / block_samps;
+        for blk in 0..n_blocks {
+            let env = if blk % 2 == 0 { 1.0_f32 } else { 0.15_f32 };
+            let m_off = s0 + blk * block_samps;
+            let w_k_off = blk * block_samps;
+            let w_k1_off = (blk + 1) * block_samps;
+            for j in 0..block_samps {
+                master[m_off + j] = env * wave_pool[w_k_off + j];
+                donor_case_a[m_off + j] = env * wave_pool[w_k1_off + j];
+            }
+        }
+
+        // First verify directly that eval_pcm_confirms_segment_over_ref sees the exact
+        // false-positive regime (passes_fast_pcm && d_med >= +0.08 && d_env < -0.05)
+        // and rejects confirmation.
+        let island_seg = Segment {
+            master_start_s: b0,
+            master_end_s: b1,
+            donor_offset_s: false_off_s,
+        };
+        let diag = eval_pcm_confirms_segment_over_ref(
+            &master,
+            &donor_case_a,
+            sr,
+            island_seg,
+            0.0,
+            1.0,
+        );
+        let d_med = diag.audit_seg.med_abs_r - diag.audit_ref.med_abs_r;
+        let d_env = diag.audit_seg.env_r - diag.audit_ref.env_r;
+        assert!(
+            diag.audit_seg.passes_fast_pcm(),
+            "expected test signal to pass fast PCM: {}",
+            diag.summary()
+        );
+        assert!(
+            d_med >= POST_REFINE_PCM_WAVE_MARGIN,
+            "expected d_med >= +{:.2}, got {:+.3} ({})",
+            POST_REFINE_PCM_WAVE_MARGIN,
+            d_med,
+            diag.summary()
+        );
+        assert!(
+            d_env < -f64::from(POST_REFINE_PCM_WAVE_MAX_ENV_DROP),
+            "expected d_env < -{:.2}, got {:+.3} ({})",
+            POST_REFINE_PCM_WAVE_MAX_ENV_DROP,
+            d_env,
+            diag.summary()
+        );
+        assert!(
+            !diag.wave_wins && !diag.env_wins && !diag.confirmed,
+            "wave false positive with envelope drop must not confirm segment: {}",
+            diag.summary()
+        );
+
+        // Case A: full collapse (3 -> 1) must NOT be blocked by the wave false positive.
+        let mut map_a = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: b0,
+                    donor_offset_s: 0.0,
+                },
+                island_seg,
+                Segment {
+                    master_start_s: b1,
+                    master_end_s: total_s,
+                    donor_offset_s: 0.0,
+                },
+            ],
+            master_duration_s: total_s,
+            anchor_count: 16,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: total_s,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics {
+                correlation_window_s: 30.0,
+                transition_zones: vec![BoundaryTransitionZone::default(); 2],
+                ..AnchorDiagnostics::default()
+            },
+        };
+        let removed_a = map_a.suppress_post_refinement_unanchored_symmetric_islands(
+            &master,
+            &donor_case_a,
+            sr,
+            &[],
+            25.0,
+            30.0,
+            6.0,
+            1.0,
+            &[],
+            30.0,
+        );
+        assert_eq!(
+            removed_a, 2,
+            "Case A full collapse must not be blocked by wave false positive"
+        );
+        assert_eq!(map_a.segments.len(), 1);
+        assert!(map_a.segments[0].donor_offset_s.abs() < 1e-4);
+
+        // Case B: micro-island absorption (3 -> 2) between flanking plateaus differing by 180 ms
+        // (`-0.180 -> -0.401 [12s] -> 0.0`) must NOT be blocked either.
+        let off_a_b = -0.180_f32;
+        let off_c_b = 0.0_f32;
+        let mut donor_case_b = donor_case_a.clone();
+        // Shift pre-island donor region to match off_a_b so the flanking plateau is real.
+        let shift_a = (f64::from(off_a_b) * f64::from(sr)).round() as i64;
+        for m_idx in 0..s0 {
+            let d_idx = m_idx as i64 + shift_a;
+            if d_idx >= 0 && (d_idx as usize) < s0 {
+                donor_case_b[d_idx as usize] = master[m_idx];
+            }
+        }
+        let mut map_b = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: b0,
+                    donor_offset_s: off_a_b,
+                },
+                island_seg,
+                Segment {
+                    master_start_s: b1,
+                    master_end_s: total_s,
+                    donor_offset_s: off_c_b,
+                },
+            ],
+            master_duration_s: total_s,
+            anchor_count: 16,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: total_s,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics {
+                correlation_window_s: 30.0,
+                transition_zones: vec![BoundaryTransitionZone::default(); 2],
+                ..AnchorDiagnostics::default()
+            },
+        };
+        let removed_b = map_b.suppress_post_refinement_unanchored_symmetric_islands(
+            &master,
+            &donor_case_b,
+            sr,
+            &[],
+            25.0,
+            30.0,
+            6.0,
+            1.0,
+            &[],
+            30.0,
+        );
+        assert_eq!(
+            removed_b, 1,
+            "Case B micro-island absorption must not be blocked by wave false positive"
+        );
+        assert_eq!(map_b.segments.len(), 2);
+        assert!((map_b.segments[0].donor_offset_s - off_a_b).abs() < 1e-4);
+        assert!((map_b.segments[1].donor_offset_s - off_c_b).abs() < 1e-4);
     }
 }

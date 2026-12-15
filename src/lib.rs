@@ -1771,7 +1771,8 @@ fn build_offset_map(
         cfg.fill_extended_scenes,
     );
     if !used_full_global_scan && !map.is_non_linear() {
-        map.suppress_post_refinement_unanchored_symmetric_islands(
+        map.update_boundary_guards(&raw, master_fps as f32, cfg.correlation_window_s, 6.0);
+        let removed_islands = map.suppress_post_refinement_unanchored_symmetric_islands(
             &master_samples,
             &donor_samples,
             master_sr,
@@ -1783,7 +1784,26 @@ fn build_offset_map(
             &master_silences,
             cfg.snap_radius_s,
         );
-        map.update_boundary_guards(&raw, master_fps as f32, cfg.correlation_window_s, 6.0);
+        if removed_islands > 0 {
+            tracing::info!(
+                used_full_global_scan,
+                is_non_linear = map.is_non_linear(),
+                segments_after = map.segments.len(),
+                removed_islands,
+                donor_scale_ratio = format!("{:.6}", donor_scale_ratio),
+                "post-refinement unanchored symmetric island pass completed"
+            );
+            map.update_boundary_guards(&raw, master_fps as f32, cfg.correlation_window_s, 6.0);
+        } else {
+            tracing::debug!(
+                used_full_global_scan,
+                is_non_linear = map.is_non_linear(),
+                segments_after = map.segments.len(),
+                removed_islands,
+                donor_scale_ratio = format!("{:.6}", donor_scale_ratio),
+                "post-refinement unanchored symmetric island pass completed"
+            );
+        }
         map.refresh_anchor_diagnostics(
             &raw,
             &silent_flags,
@@ -1793,6 +1813,12 @@ fn build_offset_map(
             cfg.max_segment_jump_s,
         );
     } else {
+        tracing::debug!(
+            used_full_global_scan,
+            is_non_linear = map.is_non_linear(),
+            segments = map.segments.len(),
+            "skipping post-refinement unanchored symmetric island pass (non-linear or full global scan)"
+        );
         // Refresh reordered scene coordinates after edge refinement so reported
         // timestamps match the refined segment bounds exactly.
         map.diagnostics.reordered_scenes =
