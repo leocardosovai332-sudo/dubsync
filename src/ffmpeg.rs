@@ -1767,6 +1767,38 @@ pub fn build_fps_audio_filter(
     }
 }
 
+/// Exact stretched-to-original time ratio (`stretched_s / donor_orig_s`) produced
+/// by [`build_fps_audio_filter`] at `sample_rate`.
+///
+/// Follows the exact [`build_fps_audio_filter`] convention:
+/// `ratio = donor_fps / master_fps = target_duration / input_duration`, `factor = 1 / ratio`.
+/// - `23.976 -> 25.000` (Film → PAL): `ratio ≈ 0.95904 < 1.0`, so
+///   `donor_orig_s = stretched_s / effective_ratio > stretched_s`.
+/// - `25.000 -> 23.976` (PAL → Film): `ratio ≈ 1.04271 > 1.0`, so
+///   `donor_orig_s = stretched_s / effective_ratio < stretched_s`.
+///
+/// For [`FpsAdjustMethod::PureResample`], mirrors FFmpeg `asetrate`'s nearest-integer
+/// sample-rate rounding (`round(in_sr * factor)`) so long-episode scout seeks stay
+/// aligned within ~0.05 ms even at `t = 30–120 min`.
+pub fn effective_fps_stretch_ratio(
+    sample_rate: u32,
+    ratio: f64,
+    method: FpsAdjustMethod,
+) -> f64 {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return 1.0;
+    }
+    match method {
+        FpsAdjustMethod::PureResample => {
+            let sr = f64::from(sample_rate.max(1));
+            let factor = 1.0 / ratio;
+            let asetrate_hz = (sr * factor).round().max(1.0);
+            sr / asetrate_hz
+        }
+        FpsAdjustMethod::KeepPitch => ratio,
+    }
+}
+
 /// Apply an FPS speed adjustment to a WAV file in streaming fashion via FFmpeg
 /// (`-threads 4`), writing f32le PCM WAV to `out_wav`.
 ///
@@ -3651,6 +3683,7 @@ pub(crate) fn build_donor_dub_pipe_args(
 /// Same as [`build_donor_dub_pipe_args`], optionally passing an exact millisecond
 /// input `-ss` seek before `-i` for direct `.mka` re-seek (`max(0, target_s - 0.5s)`
 /// pre-roll + exact Rust sample discard).
+#[cfg(test)]
 pub(crate) fn build_donor_dub_pipe_args_with_seek(
     src: &Path,
     stream_index: u32,
@@ -3658,6 +3691,39 @@ pub(crate) fn build_donor_dub_pipe_args_with_seek(
     audio_filter: Option<&str>,
     threads: Option<u32>,
     seek_ms: Option<u64>,
+) -> Vec<OsString> {
+    // Hybrid fast+accurate seek: seek 1.0 s earlier before `-i` (avoiding Matroska
+    // cluster-boundary overshoots on EAC3/AC3) and trim the remaining `fine_ms`
+    // accurately on the output side before handing off to Rust's warmup discard.
+    let (fast_ms, fine_s) = match seek_ms.filter(|&m| m > 0) {
+        Some(ms) if ms > 1000 => (Some(ms - 1000), Some(1.0_f64)),
+        Some(ms) => (None, Some(ms as f64 / 1000.0)),
+        None => (None, None),
+    };
+    build_donor_dub_pipe_args_with_hybrid_seek(
+        src,
+        stream_index,
+        dub_pcm,
+        audio_filter,
+        threads,
+        fast_ms,
+        fine_s,
+    )
+}
+
+/// Build FFmpeg donor pipe args with separate pre-`-i` input seek (`fast_input_seek_ms`,
+/// on the original container timeline) and post-`-i` output seek (`fine_output_seek_s`,
+/// on the post-filter output timeline). Keeping the two timelines distinct ensures
+/// FPS-filtered scout seeks (`asetrate`/`aresample` or `atempo`) never conflate
+/// original-container seconds with stretched-output seconds.
+pub(crate) fn build_donor_dub_pipe_args_with_hybrid_seek(
+    src: &Path,
+    stream_index: u32,
+    dub_pcm: DubPcmFormat,
+    audio_filter: Option<&str>,
+    threads: Option<u32>,
+    fast_input_seek_ms: Option<u64>,
+    fine_output_seek_s: Option<f64>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::with_capacity(28);
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
@@ -3671,15 +3737,7 @@ pub(crate) fn build_donor_dub_pipe_args_with_seek(
     for a in ["-vn", "-sn", "-dn"] {
         push(&mut args, a);
     }
-    // Hybrid fast+accurate seek: seek 1.0 s earlier before `-i` (avoiding Matroska
-    // cluster-boundary overshoots on EAC3/AC3) and trim the remaining `fine_ms`
-    // accurately on the output side before handing off to Rust's 500 ms warmup discard.
-    let (fast_ms, fine_ms) = match seek_ms.filter(|&m| m > 0) {
-        Some(ms) if ms > 1000 => (Some(ms - 1000), Some(1000u64)),
-        Some(ms) => (None, Some(ms)),
-        None => (None, None),
-    };
-    if let Some(ms) = fast_ms {
+    if let Some(ms) = fast_input_seek_ms.filter(|&m| m > 0) {
         push(&mut args, "-ss");
         push(&mut args, &format!("{:.3}", ms as f64 / 1000.0));
     }
@@ -3688,9 +3746,9 @@ pub(crate) fn build_donor_dub_pipe_args_with_seek(
     for a in ["-map", &format!("0:{stream_index}"), "-vn", "-sn", "-dn"] {
         push(&mut args, a);
     }
-    if let Some(ms) = fine_ms {
+    if let Some(sec) = fine_output_seek_s.filter(|&s| s.is_finite() && s > 0.0) {
         push(&mut args, "-ss");
-        push(&mut args, &format!("{:.3}", ms as f64 / 1000.0));
+        push(&mut args, &format!("{sec:.6}"));
     }
     if let Some(af) = audio_filter {
         if !af.is_empty() {
@@ -3763,6 +3821,36 @@ impl DonorDubPipe {
         threads: Option<u32>,
         seek_ms: Option<u64>,
     ) -> Result<Self> {
+        let (fast_ms, fine_s) = match seek_ms.filter(|&m| m > 0) {
+            Some(ms) if ms > 1000 => (Some(ms - 1000), Some(1.0_f64)),
+            Some(ms) => (None, Some(ms as f64 / 1000.0)),
+            None => (None, None),
+        };
+        Self::spawn_with_hybrid_seek(
+            src,
+            stream_index,
+            sample_rate,
+            channels,
+            pcm_format,
+            audio_filter,
+            threads,
+            fast_ms,
+            fine_s,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_hybrid_seek(
+        src: &Path,
+        stream_index: u32,
+        sample_rate: u32,
+        channels: u16,
+        pcm_format: DubPcmFormat,
+        audio_filter: Option<&str>,
+        threads: Option<u32>,
+        fast_input_seek_ms: Option<u64>,
+        fine_output_seek_s: Option<f64>,
+    ) -> Result<Self> {
         let ch = channels as usize;
         let frame_bytes = ch.saturating_mul(pcm_format.bytes_per_sample());
         if frame_bytes == 0 || sample_rate == 0 {
@@ -3770,15 +3858,16 @@ impl DonorDubPipe {
                 stderr: "invalid audio format for donor dub pipe".into(),
             });
         }
-        let args = build_donor_dub_pipe_args_with_seek(
+        let args = build_donor_dub_pipe_args_with_hybrid_seek(
             src,
             stream_index,
             pcm_format,
             audio_filter,
             threads,
-            seek_ms,
+            fast_input_seek_ms,
+            fine_output_seek_s,
         );
-        if seek_ms.is_none() {
+        if fast_input_seek_ms.is_none() && fine_output_seek_s.is_none() {
             tracing::info!(
                 src = %src.display(),
                 stream = stream_index,
@@ -4074,10 +4163,35 @@ impl Drop for DonorDubPipe {
 /// Legacy safety ceiling (`16 MiB`) kept as upper clamp for explicit callers.
 pub const MAX_DONOR_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 
-/// Strict `< 2 MiB` (`1.5 MiB`) ring buffer ceiling used by re-seekable
-/// [`WindowedDonorPipe`] in multi-segment streaming, eliminating `.wav` disk
-/// fallbacks while bounding RAM strictly below `2 MiB`.
+/// Compact baseline ring buffer ceiling (`1.5 MiB`) used as floor for
+/// [`reseek_donor_window_cap_bytes`] and compact single-purpose readers.
 pub const RESEEK_DONOR_WINDOW_BYTES: usize = 1_536 * 1024;
+
+/// Hard RAM ceiling (`8 MiB`) for dynamically sized multi-segment
+/// [`WindowedDonorPipe`] ring buffers (`main_pipe` + optional `512 KiB` scout
+/// stay strictly `<= 8 MiB` total in RAM on `menos-ram`).
+pub const MAX_RESEEK_DONOR_WINDOW_BYTES: usize = 8 * 1024 * 1024;
+
+/// Target buffered duration (`13.0 s`) for [`reseek_donor_window_cap_bytes`],
+/// scaling the `main_pipe` ring ceiling proportionally to decoded frame size:
+/// - 2.0 `s16le` @ 48 kHz (`192 KB/s`): `~2.38 MiB` (`13.0 s`)
+/// - 5.1 `s16le` @ 48 kHz (`576 KB/s`): `~7.14 MiB` (`13.0 s`)
+/// - 5.1 `f32le` @ 48 kHz (`1152 KB/s`): capped at `8.00 MiB` (`7.28 s`, or `7.50 MiB` / `6.83 s` with scout)
+pub const DONOR_RESEEK_WINDOW_TARGET_S: f64 = 13.0;
+
+/// Compute the format-proportional ring buffer ceiling in bytes for a
+/// re-seekable multi-segment `main_pipe`, clamped to
+/// `[RESEEK_DONOR_WINDOW_BYTES, MAX_RESEEK_DONOR_WINDOW_BYTES]`.
+pub fn reseek_donor_window_cap_bytes(
+    sample_rate: u32,
+    channels: u16,
+    pcm_format: DubPcmFormat,
+) -> usize {
+    let frame_bytes = (channels as usize).max(1) * pcm_format.bytes_per_sample();
+    let sr = f64::from(sample_rate.max(1));
+    let target_bytes = (DONOR_RESEEK_WINDOW_TARGET_S * sr * frame_bytes as f64).ceil() as usize;
+    target_bytes.clamp(RESEEK_DONOR_WINDOW_BYTES, MAX_RESEEK_DONOR_WINDOW_BYTES)
+}
 
 /// Minimum ring buffer allocation (`256 KiB`) for [`WindowedDonorPipe`].
 pub const MIN_DONOR_WINDOW_BYTES: usize = 256 * 1024;
@@ -4087,10 +4201,65 @@ pub const MIN_DONOR_WINDOW_BYTES: usize = 256 * 1024;
 /// discarding exact samples up to `target_frame`.
 pub const DONOR_RESEEK_PREROLL_S: f64 = 0.5;
 
-/// Forward jump threshold (`30.0 s`) above which [`WindowedDonorPipe`] closes
-/// and re-opens FFmpeg directly at `max(0, target_s - 0.5 s)` instead of
-/// decoding and discarding intermediate frames.
+/// Forward jump threshold (`30.0 s`) above which rendering [`WindowedDonorPipe`]
+/// closes and re-opens FFmpeg directly at `max(0, target_s - 0.5 s)` instead of
+/// decoding and discarding intermediate frames (only when `audio_filter.is_none()`).
 pub const DONOR_RESEEK_FORWARD_JUMP_S: f64 = 30.0;
+
+/// Pre-roll duration (`3.0 s` on the original donor timeline) decoded before
+/// the target position during analysis-only scout FPS fast-seek so EAC3/AC3/AAC/Opus
+/// codec priming AND `aresample`/`atempo` filter state settle completely before
+/// boundary RMS/VAD analysis begins.
+pub const SCOUT_FPS_SEEK_PREROLL_ORIG_S: f64 = 3.0;
+
+/// Forward jump threshold (`8.0 s` on the output timeline) above which an
+/// analysis-only scout [`WindowedDonorPipe`] performs a direct `-ss` re-seek
+/// instead of sequentially decoding and discarding intermediate frames. Shorter
+/// forward advances stay on the already-open FFmpeg pipe.
+pub const SCOUT_FORWARD_RESEEK_JUMP_S: f64 = 8.0;
+
+/// Analysis-only FPS fast-seek configuration enabled exclusively for
+/// `LazyScoutPipe` (NEVER for rendering `main_pipe`, which stays 100%
+/// conservative and sample-exact).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScoutFpsSeekSpec {
+    /// Exact stretched-to-original time ratio (`stretched_s / donor_orig_s`)
+    /// produced by [`build_fps_audio_filter`].
+    pub effective_ratio: f64,
+}
+
+impl ScoutFpsSeekSpec {
+    /// Build a [`ScoutFpsSeekSpec`] from the pipeline's `fps_stretch_ratio`
+    /// (`donor_fps / master_fps = target_duration / input_duration`) and
+    /// `keep_pitch` flag, matching [`build_fps_audio_filter`] identically.
+    pub fn from_fps_ratio(sample_rate: u32, ratio: f64, keep_pitch: bool) -> Self {
+        let method = select_fps_adjust_method(ratio, keep_pitch);
+        Self {
+            effective_ratio: effective_fps_stretch_ratio(sample_rate, ratio, method),
+        }
+    }
+}
+
+/// Concrete seek plan for a single FFmpeg `DonorDubPipe` spawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DonorSeekPlan {
+    /// Input `-ss` before `-i` in milliseconds on the ORIGINAL donor container timeline.
+    pub fast_input_seek_ms: Option<u64>,
+    /// Output `-ss` after `-i` in seconds on the POST-FILTER output timeline.
+    pub fine_output_seek_s: Option<f64>,
+    /// Logical output frame corresponding to FFmpeg's frame 0 (before `pts_offset` correction).
+    pub seek_out_frame: u64,
+    /// Output frames to discard in Rust (before `pts_offset` correction) to land on `target_frame`.
+    pub base_discard_frames: u64,
+    /// Stretched-to-original scale applied to `probe_stream_pts_sample_offset`.
+    pub pts_offset_scale: f64,
+}
+
+impl DonorSeekPlan {
+    pub(crate) fn uses_seek(&self) -> bool {
+        self.fast_input_seek_ms.is_some() || self.fine_output_seek_s.is_some()
+    }
+}
 
 /// Compute the millisecond-aligned seek timestamp (`seek_ms`, `seek_frame`,
 /// `discard_frames`) for sample-exact re-seek to `target_frame` with `0.5 s`
@@ -4124,14 +4293,100 @@ pub(crate) fn compute_reseek_plan(
     (seek_ms_opt, seek_frame, discard_frames)
 }
 
+/// Compute an analysis-only hybrid fast-seek plan for `LazyScoutPipe` when an FPS
+/// audio filter (`asetrate`/`aresample` or `atempo`) is active.
+///
+/// Maps `target_stretched_s = target_frame / sample_rate` back to the original
+/// donor container timeline via `donor_orig_s = target_stretched_s / effective_ratio`,
+/// seeks `SCOUT_FPS_SEEK_PREROLL_ORIG_S` (`3.0 s`) + `1.0 s` hybrid cluster margin
+/// earlier before `-i`, trims `1.0 * effective_ratio` seconds on the post-filter
+/// output side, and discards the remaining `~3.0 s * effective_ratio` frames in Rust
+/// so decoder priming and filter state settle completely.
+pub(crate) fn compute_scout_fps_seek_plan(
+    target_frame: u64,
+    sample_rate: u32,
+    effective_ratio: f64,
+) -> DonorSeekPlan {
+    let sr = f64::from(sample_rate.max(1));
+    if !effective_ratio.is_finite() || effective_ratio <= 0.0 {
+        return DonorSeekPlan {
+            fast_input_seek_ms: None,
+            fine_output_seek_s: None,
+            seek_out_frame: 0,
+            base_discard_frames: target_frame,
+            pts_offset_scale: 1.0,
+        };
+    }
+    let target_stretched_s = target_frame as f64 / sr;
+    let target_orig_s = target_stretched_s / effective_ratio;
+    if target_orig_s <= SCOUT_FPS_SEEK_PREROLL_ORIG_S + 1.0 {
+        return DonorSeekPlan {
+            fast_input_seek_ms: None,
+            fine_output_seek_s: None,
+            seek_out_frame: 0,
+            base_discard_frames: target_frame,
+            pts_offset_scale: effective_ratio,
+        };
+    }
+    let raw_seek_orig_s = target_orig_s - SCOUT_FPS_SEEK_PREROLL_ORIG_S;
+    let seek_orig_ms = (raw_seek_orig_s * 1000.0).floor() as u64;
+    if seek_orig_ms <= 1000 {
+        return DonorSeekPlan {
+            fast_input_seek_ms: None,
+            fine_output_seek_s: None,
+            seek_out_frame: 0,
+            base_discard_frames: target_frame,
+            pts_offset_scale: effective_ratio,
+        };
+    }
+    let fast_input_seek_ms = seek_orig_ms - 1000;
+    let fine_output_seek_s = 1.0 * effective_ratio;
+    let actual_seek_orig_s = seek_orig_ms as f64 / 1000.0;
+    let seek_out_frame = (actual_seek_orig_s * effective_ratio * sr).round() as u64;
+    let base_discard_frames = target_frame.saturating_sub(seek_out_frame);
+    DonorSeekPlan {
+        fast_input_seek_ms: Some(fast_input_seek_ms),
+        fine_output_seek_s: Some(fine_output_seek_s),
+        seek_out_frame,
+        base_discard_frames,
+        pts_offset_scale: effective_ratio,
+    }
+}
+
+pub(crate) fn compute_donor_seek_plan(
+    target_frame: u64,
+    sample_rate: u32,
+    has_audio_filter: bool,
+    scout_fps_seek: Option<ScoutFpsSeekSpec>,
+) -> DonorSeekPlan {
+    if has_audio_filter {
+        if let Some(fps) = scout_fps_seek {
+            return compute_scout_fps_seek_plan(target_frame, sample_rate, fps.effective_ratio);
+        }
+    }
+    let (seek_ms_opt, seek_frame, base_discard_frames) =
+        compute_reseek_plan(target_frame, sample_rate, has_audio_filter);
+    let (fast_input_seek_ms, fine_output_seek_s) = match seek_ms_opt.filter(|&m| m > 0) {
+        Some(ms) if ms > 1000 => (Some(ms - 1000), Some(1.0_f64)),
+        Some(ms) => (None, Some(ms as f64 / 1000.0)),
+        None => (None, None),
+    };
+    DonorSeekPlan {
+        fast_input_seek_ms,
+        fine_output_seek_s,
+        seek_out_frame: seek_frame,
+        base_discard_frames,
+        pts_offset_scale: 1.0,
+    }
+}
+
 /// Frame-aligned re-seekable sliding-window ring buffer over [`DonorDubPipe`].
 ///
 /// Streams `$TMPDIR/donor_dub_<track>.mka` sequentially with a compact ring
-/// buffer (`< 2 MiB` in multi-segment streaming) and automatically closes +
-/// re-opens FFmpeg directly on the `.mka` with `-ss max(0, target_s - 0.5 s)`
-/// pre-roll + exact Rust sample discard whenever a segment jump moves backward
-/// past the ring or jumps far forward (`> 30 s`), completely eliminating `.wav`
-/// disk fallbacks.
+/// buffer (`<= 8 MiB` in multi-segment streaming) and automatically closes +
+/// re-opens FFmpeg directly on the `.mka` with `-ss` pre-roll + exact Rust
+/// sample discard whenever a segment jump moves backward past the ring or
+/// jumps far forward, completely eliminating `.wav` disk fallbacks.
 pub struct WindowedDonorPipe {
     pipe: DonorDubPipe,
     ring: Vec<u8>,
@@ -4149,6 +4404,15 @@ pub struct WindowedDonorPipe {
     /// priming samples whose duration isn't an integer Matroska millisecond,
     /// e.g. EAC3/AC3 256-sample priming = 5.333 ms vs -5 ms PTS = +16 samples).
     reseek_pts_offset_frames: Option<i64>,
+    /// `true` ONLY for analysis-only `LazyScoutPipe` instances; `false` for all
+    /// rendering `main_pipe` and parallel-worker instances.
+    is_scout: bool,
+    /// Analysis-only FPS fast-seek spec (ONLY `Some` when `is_scout == true` and
+    /// an FPS filter is active). ALWAYS `None` for rendering `main_pipe`.
+    scout_fps_seek: Option<ScoutFpsSeekSpec>,
+    /// Last pre-`-i` input `-ss` timestamp in milliseconds executed on this pipe
+    /// (for logging and unit-test verification).
+    last_input_seek_ms: Option<u64>,
 }
 
 /// Probe the first decoded audio frames of `src` (only invoked lazily on the
@@ -4349,6 +4613,7 @@ impl WindowedDonorPipe {
         )?;
         let mut win = Self::new(pipe, window_bytes);
         win.reseek_pts_offset_frames = Some(pts_offset);
+        win.last_input_seek_ms = seek_ms_opt.filter(|&m| m > 1000).map(|m| m - 1000);
 
         let skipped = if discard_frames > 0 {
             win.pipe.skip_frames(discard_frames, &mut win.scratch)?
@@ -4368,6 +4633,106 @@ impl WindowedDonorPipe {
         };
         Ok(win)
     }
+
+    /// Spawn an analysis-only scout [`WindowedDonorPipe`] positioned directly at
+    /// `start_frame` using a single FFmpeg invocation (never a throwaway `t = 0`
+    /// decode). When `scout_fps_seek` is `Some` and `spec.audio_filter.is_some()`,
+    /// performs an FPS-aware hybrid `-ss` seek (`donor_orig_s - 3.0 s` pre-roll)
+    /// so boundary analysis at e.g. `t = 30 min` finishes in milliseconds without
+    /// ever altering the conservative, sample-exact rendering `main_pipe`.
+    pub fn spawn_scout_at_frame(
+        spec: &DonorPipeSpec,
+        window_bytes: usize,
+        start_frame: u64,
+        cached_pts_offset: Option<i64>,
+        scout_fps_seek: Option<ScoutFpsSeekSpec>,
+    ) -> Result<Self> {
+        let effective_fps_seek = if spec.audio_filter.is_some() {
+            scout_fps_seek
+        } else {
+            None
+        };
+        let plan = compute_donor_seek_plan(
+            start_frame,
+            spec.sample_rate,
+            spec.audio_filter.is_some(),
+            effective_fps_seek,
+        );
+        let pts_offset_orig = if plan.uses_seek() {
+            cached_pts_offset.unwrap_or_else(|| {
+                probe_stream_pts_sample_offset(
+                    &spec.source_path,
+                    spec.stream_index,
+                    spec.sample_rate,
+                )
+            })
+        } else {
+            0
+        };
+        let pts_offset_out = if plan.uses_seek() {
+            (pts_offset_orig as f64 * plan.pts_offset_scale).round() as i64
+        } else {
+            0
+        };
+        let effective_seek_seq_frame = (plan.seek_out_frame as i64 - pts_offset_out).max(0) as u64;
+        let discard_frames = if plan.uses_seek() {
+            (plan.base_discard_frames as i64 + pts_offset_out).max(0) as u64
+        } else {
+            plan.base_discard_frames
+        };
+
+        let pipe = DonorDubPipe::spawn_with_hybrid_seek(
+            &spec.source_path,
+            spec.stream_index,
+            spec.sample_rate,
+            spec.channels,
+            spec.pcm_format,
+            spec.audio_filter.as_deref(),
+            spec.threads,
+            plan.fast_input_seek_ms,
+            plan.fine_output_seek_s,
+        )?;
+        let mut win = Self::new(pipe, window_bytes);
+        win.is_scout = true;
+        win.scout_fps_seek = effective_fps_seek;
+        win.reseek_pts_offset_frames = if plan.uses_seek() {
+            Some(pts_offset_orig)
+        } else {
+            cached_pts_offset
+        };
+        win.last_input_seek_ms = plan.fast_input_seek_ms;
+
+        let skipped = if discard_frames > 0 {
+            win.pipe.skip_frames(discard_frames, &mut win.scratch)?
+        } else {
+            0
+        };
+        let landed_frame = effective_seek_seq_frame.saturating_add(skipped);
+        win.head_slot = 0;
+        win.len_frames = 0;
+        win.pipe_pos_frame = landed_frame;
+        win.buf_start_frame = landed_frame;
+        win.min_retain_frame = landed_frame;
+        win.eof_total_frames = if skipped < discard_frames || win.pipe.hit_eof() {
+            Some(landed_frame)
+        } else {
+            None
+        };
+        if plan.uses_seek() {
+            tracing::info!(
+                src = %spec.source_path.display(),
+                start_frame,
+                fast_input_seek_ms = ?plan.fast_input_seek_ms,
+                fine_output_seek_s = ?plan.fine_output_seek_s,
+                pts_offset_orig,
+                discard_frames,
+                fps_scout = effective_fps_seek.is_some(),
+                "spawned analysis-only scout pipe directly via fast-seek"
+            );
+        }
+        Ok(win)
+    }
+
     /// Wrap a newly spawned [`DonorDubPipe`] (positioned at frame `0`) in a
     /// frame-aligned sliding ring buffer of `window_bytes` (clamped to
     /// `[MIN_DONOR_WINDOW_BYTES, MAX_DONOR_WINDOW_BYTES]`).
@@ -4389,6 +4754,9 @@ impl WindowedDonorPipe {
             eof_total_frames: None,
             reseek_count: 0,
             reseek_pts_offset_frames: None,
+            is_scout: false,
+            scout_fps_seek: None,
+            last_input_seek_ms: None,
         }
     }
 
@@ -4440,39 +4808,63 @@ impl WindowedDonorPipe {
         self.reseek_count
     }
 
-    fn should_forward_reseek(&self, target_frame: u64) -> bool {
-        if self.pipe.spec().audio_filter.is_some() {
-            return false;
-        }
-        let thresh = (DONOR_RESEEK_FORWARD_JUMP_S * f64::from(self.sample_rate())).round() as u64;
+    pub fn cached_pts_offset_frames(&self) -> Option<i64> {
+        self.reseek_pts_offset_frames
+    }
+
+    pub fn last_input_seek_ms(&self) -> Option<u64> {
+        self.last_input_seek_ms
+    }
+
+    pub(crate) fn should_forward_reseek(&self, target_frame: u64) -> bool {
+        let thresh_s = if self.is_scout {
+            if self.pipe.spec().audio_filter.is_some() && self.scout_fps_seek.is_none() {
+                return false;
+            }
+            SCOUT_FORWARD_RESEEK_JUMP_S
+        } else {
+            if self.pipe.spec().audio_filter.is_some() {
+                return false;
+            }
+            DONOR_RESEEK_FORWARD_JUMP_S
+        };
+        let thresh = (thresh_s * f64::from(self.sample_rate())).round() as u64;
         target_frame > self.pipe_pos_frame.saturating_add(thresh)
     }
 
     /// Close the current FFmpeg pipe and re-open directly on the `.mka` cache
-    /// with `-ss max(0, target_s - 0.5 s)` pre-roll + exact sample discard up to
-    /// `target_frame`, preserving sample-exact alignment and `< 2 MiB` RAM with
-    /// zero `.wav` files on disk.
+    /// with `-ss` pre-roll + exact sample discard up to `target_frame`.
+    /// For rendering `main_pipe` (`scout_fps_seek == None`), preserves 100%
+    /// conservative sample-exact behavior (never fast-seeks when an FPS audio
+    /// filter is active). For analysis-only `LazyScoutPipe` (`scout_fps_seek == Some`),
+    /// uses FPS-aware hybrid fast-seek so backward/forward jumps never rewind to `t = 0`.
     pub fn reseek_to(&mut self, target_frame: u64) -> Result<()> {
         let spec = self.pipe.spec().clone();
-        let (seek_ms_opt, seek_frame, base_discard_frames) = compute_reseek_plan(
+        let plan = compute_donor_seek_plan(
             target_frame,
             spec.sample_rate,
             spec.audio_filter.is_some(),
+            self.scout_fps_seek,
         );
-        let pts_offset = if seek_ms_opt.is_some() {
+        let pts_offset_orig = if plan.uses_seek() {
             *self.reseek_pts_offset_frames.get_or_insert_with(|| {
                 probe_stream_pts_sample_offset(&spec.source_path, spec.stream_index, spec.sample_rate)
             })
         } else {
             0
         };
-        let effective_seek_seq_frame = (seek_frame as i64 - pts_offset).max(0) as u64;
-        let discard_frames = if seek_ms_opt.is_some() {
-            (base_discard_frames as i64 + pts_offset).max(0) as u64
+        let pts_offset_out = if plan.uses_seek() {
+            (pts_offset_orig as f64 * plan.pts_offset_scale).round() as i64
         } else {
-            base_discard_frames
+            0
         };
-        let new_pipe = DonorDubPipe::spawn_with_seek(
+        let effective_seek_seq_frame = (plan.seek_out_frame as i64 - pts_offset_out).max(0) as u64;
+        let discard_frames = if plan.uses_seek() {
+            (plan.base_discard_frames as i64 + pts_offset_out).max(0) as u64
+        } else {
+            plan.base_discard_frames
+        };
+        let new_pipe = DonorDubPipe::spawn_with_hybrid_seek(
             &spec.source_path,
             spec.stream_index,
             spec.sample_rate,
@@ -4480,7 +4872,8 @@ impl WindowedDonorPipe {
             spec.pcm_format,
             spec.audio_filter.as_deref(),
             spec.threads,
-            seek_ms_opt,
+            plan.fast_input_seek_ms,
+            plan.fine_output_seek_s,
         )?;
         let old_pipe = std::mem::replace(&mut self.pipe, new_pipe);
         let _ = old_pipe.close(true);
@@ -4501,13 +4894,16 @@ impl WindowedDonorPipe {
         } else {
             None
         };
+        self.last_input_seek_ms = plan.fast_input_seek_ms;
         self.reseek_count += 1;
         tracing::info!(
             src = %spec.source_path.display(),
             target_frame,
-            seek_ms = ?seek_ms_opt,
-            pts_offset_frames = pts_offset,
+            fast_input_seek_ms = ?plan.fast_input_seek_ms,
+            fine_output_seek_s = ?plan.fine_output_seek_s,
+            pts_offset_orig,
             discard_frames,
+            is_scout = self.is_scout,
             reseek_count = self.reseek_count,
             "re-seeked donor pipe directly on .mka without .wav fallback"
         );
@@ -7438,5 +7834,315 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn scout_fps_seek_plan_converts_stretched_to_orig_both_directions_at_30_min() {
+        let sr = 48_000u32;
+        let target_s = 1_800.0_f64; // 30 minutes on the stretched timeline
+        let target_frame = (target_s * f64::from(sr)).round() as u64;
+
+        // 1. Format-proportional main_pipe window ceiling:
+        //    - 5.1 s16le @ 48 kHz (576 KB/s): 13.0 s = 7,488,000 B (~7.14 MiB) <= 8 MiB
+        //    - 2.0 s16le @ 48 kHz (192 KB/s): 13.0 s = 2,496,000 B (~2.38 MiB)
+        //    - 5.1 f32le @ 48 kHz (1152 KB/s): capped at 8.0 MiB
+        //    - 1.0 s16le @ 48 kHz (96 KB/s): floored at 1.5 MiB
+        let cap_51_s16 = reseek_donor_window_cap_bytes(sr, 6, DubPcmFormat::S16Le);
+        assert_eq!(cap_51_s16, 7_488_000);
+        assert!(cap_51_s16 <= MAX_RESEEK_DONOR_WINDOW_BYTES);
+        assert_eq!(
+            reseek_donor_window_cap_bytes(sr, 2, DubPcmFormat::S16Le),
+            2_496_000
+        );
+        assert_eq!(
+            reseek_donor_window_cap_bytes(sr, 6, DubPcmFormat::F32Le),
+            MAX_RESEEK_DONOR_WINDOW_BYTES
+        );
+        assert_eq!(
+            reseek_donor_window_cap_bytes(sr, 1, DubPcmFormat::S16Le),
+            RESEEK_DONOR_WINDOW_BYTES
+        );
+
+        // 2. Film 23.976 -> PAL 25.000: ratio = (24000/1001)/25 ≈ 0.95904 < 1.0
+        //    Donor is sped up / shortened, so t_stretched = 1800s maps to a LATER
+        //    original container timestamp: donor_orig_s = 1800 / ratio ≈ 1876.875 s!
+        let ratio_film_to_pal = (24_000.0 / 1_001.0) / 25.0;
+        for &keep_pitch in &[false, true] {
+            let spec = ScoutFpsSeekSpec::from_fps_ratio(sr, ratio_film_to_pal, keep_pitch);
+            let plan = compute_donor_seek_plan(target_frame, sr, true, Some(spec));
+            let fast_ms = plan
+                .fast_input_seek_ms
+                .expect("23.976->25 scout seek at 30 min must emit non-zero input -ss");
+            let expected_orig_s = target_s / spec.effective_ratio;
+            assert!(
+                (expected_orig_s - 1_876.875).abs() < 0.05,
+                "23.976->25 donor_orig_s must be ~1876.875s (never inverted), got {expected_orig_s:.3}s"
+            );
+            let expected_fast_s = expected_orig_s - SCOUT_FPS_SEEK_PREROLL_ORIG_S - 1.0;
+            let got_fast_s = fast_ms as f64 / 1000.0;
+            assert!(
+                (got_fast_s - expected_fast_s).abs() < 0.01,
+                "23.976->25 (keep_pitch={keep_pitch}): expected input -ss ~{expected_fast_s:.3}s, got {got_fast_s:.3}s"
+            );
+            let fine_s = plan.fine_output_seek_s.expect("fine output -ss");
+            assert!((fine_s - spec.effective_ratio).abs() < 1e-6);
+            // Discard must be ~3.0 s * effective_ratio (NOT 30 min = 86.4M frames!).
+            let discard_s = plan.base_discard_frames as f64 / f64::from(sr);
+            assert!(
+                (discard_s - SCOUT_FPS_SEEK_PREROLL_ORIG_S * spec.effective_ratio).abs() < 0.02,
+                "23.976->25 discard_s should match ~2.88s preroll, got {discard_s:.3}s"
+            );
+
+            // Verify generated FFmpeg argv places input -ss BEFORE -i and output -ss AFTER -i.
+            let af = build_fps_audio_filter(
+                sr,
+                ratio_film_to_pal,
+                select_fps_adjust_method(ratio_film_to_pal, keep_pitch),
+                None,
+            );
+            let args: Vec<String> = build_donor_dub_pipe_args_with_hybrid_seek(
+                Path::new("/tmp/donor.mka"),
+                0,
+                DubPcmFormat::S16Le,
+                Some(&af),
+                Some(2),
+                plan.fast_input_seek_ms,
+                plan.fine_output_seek_s,
+            )
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+            let i_pos = args.iter().position(|a| a == "-i").expect("-i arg");
+            let ss_positions: Vec<usize> = args
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, a)| (a == "-ss").then_some(idx))
+                .collect();
+            assert_eq!(ss_positions.len(), 2, "expected input + output -ss: {args:?}");
+            assert!(ss_positions[0] < i_pos && ss_positions[1] > i_pos);
+            let in_ss: f64 = args[ss_positions[0] + 1].parse().expect("parse in_ss");
+            assert!(
+                (in_ss - expected_fast_s).abs() < 0.01,
+                "argv input -ss must be ~{expected_fast_s:.3}s, got {in_ss:.3}s"
+            );
+        }
+
+        // 3. PAL 25.000 -> Film 23.976: ratio = 25/(24000/1001) ≈ 1.04271 > 1.0
+        //    Donor is slowed down / lengthened, so t_stretched = 1800s maps to an
+        //    EARLIER original container timestamp: donor_orig_s = 1800 / ratio ≈ 1726.275 s!
+        let ratio_pal_to_film = 25.0 / (24_000.0 / 1_001.0);
+        for &keep_pitch in &[false, true] {
+            let spec = ScoutFpsSeekSpec::from_fps_ratio(sr, ratio_pal_to_film, keep_pitch);
+            let plan = compute_donor_seek_plan(target_frame, sr, true, Some(spec));
+            let fast_ms = plan
+                .fast_input_seek_ms
+                .expect("25->23.976 scout seek at 30 min must emit non-zero input -ss");
+            let expected_orig_s = target_s / spec.effective_ratio;
+            assert!(
+                (expected_orig_s - 1_726.275).abs() < 0.05,
+                "25->23.976 donor_orig_s must be ~1726.275s (never inverted), got {expected_orig_s:.3}s"
+            );
+            let expected_fast_s = expected_orig_s - SCOUT_FPS_SEEK_PREROLL_ORIG_S - 1.0;
+            let got_fast_s = fast_ms as f64 / 1000.0;
+            assert!(
+                (got_fast_s - expected_fast_s).abs() < 0.01,
+                "25->23.976 (keep_pitch={keep_pitch}): expected input -ss ~{expected_fast_s:.3}s, got {got_fast_s:.3}s"
+            );
+            let fine_s = plan.fine_output_seek_s.expect("fine output -ss");
+            assert!((fine_s - spec.effective_ratio).abs() < 1e-6);
+            let discard_s = plan.base_discard_frames as f64 / f64::from(sr);
+            assert!(
+                (discard_s - SCOUT_FPS_SEEK_PREROLL_ORIG_S * spec.effective_ratio).abs() < 0.02,
+                "25->23.976 discard_s should match ~3.13s preroll, got {discard_s:.3}s"
+            );
+        }
+
+        // 4. Conservative main_pipe invariant: when `scout_fps_seek == None` and
+        //    `has_audio_filter == true`, MUST remain strictly t = 0 (sample-exact).
+        let main_plan = compute_donor_seek_plan(target_frame, sr, true, None);
+        assert_eq!(main_plan.fast_input_seek_ms, None);
+        assert_eq!(main_plan.fine_output_seek_s, None);
+        assert_eq!(main_plan.seek_out_frame, 0);
+        assert_eq!(main_plan.base_discard_frames, target_frame);
+    }
+
+    #[test]
+    fn scout_fps_fast_seek_alignment_short_vs_long_advance_and_retroactive_reseek() {
+        if !has_ffmpeg() {
+            eprintln!("skipping scout_fps_fast_seek test: ffmpeg not in PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let channels = 2u16;
+        let mka = dir.path().join("scout_fps_ac3.mka");
+        // 30s AC3 in Matroska with sharp tone markers at original t = 10s, 14s, 26s.
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=if(between(t\\,10.0\\,10.05)+between(t\\,14.0\\,14.05)+between(t\\,26.0\\,26.05)\\,0.8*sin(2*PI*1000*t)\\,0):s=48000:d=30:c=stereo",
+                "-c:a",
+                "ac3",
+                "-b:a",
+                "192k",
+                "-f",
+                "matroska",
+            ])
+            .arg(&mka)
+            .status()
+            .expect("encode ac3 mka");
+        assert!(st.success());
+
+        let ratio = 25.0 / (24_000.0 / 1_001.0); // PAL 25 -> Film 23.976
+        let af = build_fps_audio_filter(sr, ratio, FpsAdjustMethod::PureResample, None);
+        let fps_spec = ScoutFpsSeekSpec::from_fps_ratio(sr, ratio, false);
+
+        // Full sequential reference from t = 0.
+        let mut ref_pipe = DonorDubPipe::spawn(
+            &mka,
+            0,
+            sr,
+            channels,
+            DubPcmFormat::S16Le,
+            Some(&af),
+            Some(1),
+        )
+        .expect("spawn ref");
+        let mut ref_all = Vec::new();
+        let mut scratch = vec![0u8; DONOR_DUB_PIPE_BUF_BYTES];
+        loop {
+            let mut chunk = Vec::new();
+            let got = ref_pipe
+                .read_frames_f32(&mut chunk, 48_000, &mut scratch)
+                .expect("read ref");
+            if got == 0 {
+                break;
+            }
+            ref_all.extend_from_slice(&chunk);
+        }
+        ref_pipe.close(false).expect("close ref");
+
+        let find_marker_near = |samples: &[f32], start_frame: usize, window_frames: usize| -> usize {
+            let ch = channels as usize;
+            let lo = start_frame.min(samples.len() / ch);
+            let hi = (start_frame + window_frames).min(samples.len() / ch);
+            (lo..hi)
+                .find(|&f| samples[f * ch].abs() > 0.1)
+                .expect("expected tone marker in window")
+        };
+
+        let ref_m10 = find_marker_near(&ref_all, (10.0 * sr as f64) as usize, sr as usize);
+        let ref_m14 = find_marker_near(&ref_all, (14.2 * sr as f64) as usize, sr as usize);
+        let ref_m26 = find_marker_near(&ref_all, (26.7 * sr as f64) as usize, sr as usize);
+
+        let pipe_spec = DonorPipeSpec {
+            source_path: mka.clone(),
+            stream_index: 0,
+            sample_rate: sr,
+            channels,
+            pcm_format: DubPcmFormat::S16Le,
+            audio_filter: Some(af),
+            threads: Some(1),
+        };
+
+        // 1. Initial open directly near marker at ~10.43s (never t = 0!).
+        let start10 = ref_m10.saturating_sub(sr as usize / 5) as u64;
+        let mut scout = WindowedDonorPipe::spawn_scout_at_frame(
+            &pipe_spec,
+            512 * 1024,
+            start10,
+            None,
+            Some(fps_spec),
+        )
+        .expect("spawn scout");
+        assert!(
+            scout.last_input_seek_ms().unwrap_or(0) > 4_000,
+            "initial FPS scout open must use non-zero input -ss, got {:?}",
+            scout.last_input_seek_ms()
+        );
+        assert_eq!(scout.reseek_count(), 0);
+        let mut buf = Vec::new();
+        scout
+            .read_frames_into(start10 as i64, sr as usize / 2, &mut buf)
+            .expect("read marker 10");
+        let got_m10 = start10 as usize + find_marker_near(&buf, 0, sr as usize / 2);
+        let err10_ms = (got_m10 as isize - ref_m10 as isize).abs() as f64 / sr as f64 * 1000.0;
+        assert!(
+            err10_ms < 2.0,
+            "marker @10s fast-seek alignment must be < 2 ms, got {err10_ms:.3} ms"
+        );
+
+        // 2. Short forward advance (~4.1s <= SCOUT_FORWARD_RESEEK_JUMP_S = 8.0s):
+        //    must reuse open FFmpeg pipe (reseek_count stays 0!).
+        let start14 = ref_m14.saturating_sub(sr as usize / 5) as u64;
+        assert!(
+            !scout.should_forward_reseek(start14),
+            "short ~4s advance must NOT trigger forward reseek"
+        );
+        scout
+            .read_frames_into(start14 as i64, sr as usize / 2, &mut buf)
+            .expect("read marker 14");
+        assert_eq!(
+            scout.reseek_count(),
+            0,
+            "short forward advance must not kill/respawn FFmpeg"
+        );
+        let got_m14 = start14 as usize + find_marker_near(&buf, 0, sr as usize / 2);
+        let err14_ms = (got_m14 as isize - ref_m14 as isize).abs() as f64 / sr as f64 * 1000.0;
+        assert!(
+            err14_ms < 2.0,
+            "marker @14s alignment after short advance must be < 2 ms, got {err14_ms:.3} ms"
+        );
+
+        // 3. Large forward jump (~12.2s > SCOUT_FORWARD_RESEEK_JUMP_S = 8.0s):
+        //    must trigger direct -ss fast-seek (reseek_count == 1, input -ss near ~22s!).
+        let start26 = ref_m26.saturating_sub(sr as usize / 5) as u64;
+        assert!(
+            scout.should_forward_reseek(start26),
+            "large >8s jump must trigger forward fast-seek"
+        );
+        scout
+            .read_frames_into(start26 as i64, sr as usize / 2, &mut buf)
+            .expect("read marker 26");
+        assert_eq!(scout.reseek_count(), 1);
+        assert!(
+            scout.last_input_seek_ms().unwrap_or(0) > 20_000,
+            "large forward jump must seek directly near ~22s, got {:?}",
+            scout.last_input_seek_ms()
+        );
+        let got_m26 = start26 as usize + find_marker_near(&buf, 0, sr as usize / 2);
+        let err26_ms = (got_m26 as isize - ref_m26 as isize).abs() as f64 / sr as f64 * 1000.0;
+        assert!(
+            err26_ms < 2.0,
+            "marker @26s alignment after forward fast-seek must be < 2 ms, got {err26_ms:.3} ms"
+        );
+
+        // 4. Retroactive backward reseek back to marker @14s:
+        //    must NOT rewind to t = 0; must seek directly near ~10s and align < 2 ms!
+        scout.reseek_to(start14).expect("retroactive reseek");
+        assert_eq!(scout.reseek_count(), 2);
+        assert!(
+            scout.last_input_seek_ms().unwrap_or(0) > 8_000,
+            "retroactive FPS scout reseek must seek directly (NEVER t = 0), got {:?}",
+            scout.last_input_seek_ms()
+        );
+        scout
+            .read_frames_into(start14 as i64, sr as usize / 2, &mut buf)
+            .expect("read marker 14 after backward reseek");
+        let got_m14_back = start14 as usize + find_marker_near(&buf, 0, sr as usize / 2);
+        let err14_back_ms =
+            (got_m14_back as isize - ref_m14 as isize).abs() as f64 / sr as f64 * 1000.0;
+        assert!(
+            err14_back_ms < 2.0,
+            "marker @14s alignment after retroactive fast-seek must be < 2 ms, got {err14_back_ms:.3} ms"
+        );
+        scout.close(true).expect("close scout");
     }
 }

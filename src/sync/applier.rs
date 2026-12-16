@@ -22,9 +22,10 @@ use crate::cli::DubCodec;
 use crate::correlation::OffsetMap;
 use crate::error::{DubsyncError, Result};
 use crate::ffmpeg::{
-    probe_stream_pts_sample_offset, DonorDubPipe, DonorPipeSpec, DubPcmFormat, ExtractedDub,
-    MasterRecapPipe, PipeAudioEncoder, WindowedDonorPipe, DONOR_DUB_PIPE_BUF_BYTES,
-    MASTER_RECAP_PIPE_BUF_BYTES, MIN_DONOR_WINDOW_BYTES, RESEEK_DONOR_WINDOW_BYTES,
+    probe_stream_pts_sample_offset, reseek_donor_window_cap_bytes, DonorDubPipe, DonorPipeSpec,
+    DubPcmFormat, ExtractedDub, MasterRecapPipe, PipeAudioEncoder, ScoutFpsSeekSpec,
+    WindowedDonorPipe, DONOR_DUB_PIPE_BUF_BYTES, MASTER_RECAP_PIPE_BUF_BYTES,
+    MAX_RESEEK_DONOR_WINDOW_BYTES, MIN_DONOR_WINDOW_BYTES, RESEEK_DONOR_WINDOW_BYTES,
     S16_TO_F32_SCALE,
 };
 use crate::progress::{PhaseId, PipelineEvent, ProgressReporter};
@@ -2447,6 +2448,27 @@ fn classify_strategies_for_dub<R: PcmFrameSource>(
 ///   so tight smash-cut silence pockets are never poisoned by neighbouring syllables or attacks.
 /// - Applies a continuous progressive dB distance penalty so a distant silence (5–8 s away)
 ///   can never beat a real transition with a light musical tail.
+/// Effective `(guard_lo, guard_hi)` search bounds for a positive-delta boundary,
+/// applying the exact dual-edge micro-snap lock used by [`select_positive_delta_strategy`].
+/// Shared by `select_positive_delta_strategy`, `assess_multi_segment_streaming`, and
+/// `resolve_strategy_jit` so `fits_in_main` and `scout_pipe` seeks match the real scan span.
+fn positive_delta_guard_bounds(map: &OffsetMap, boundary_idx: usize, radius: f64) -> (f64, f64) {
+    let (mut guard_lo, mut guard_hi) = snap_search_bounds(map, boundary_idx, radius);
+    if map.is_seam_locked(boundary_idx) && !map.dual_edge_seam_in_master_silence(boundary_idx) {
+        if let Some((t_cut, _)) = map.dual_edge_seam(boundary_idx) {
+            let t_cut_f = f64::from(t_cut);
+            guard_lo = guard_lo.max(t_cut_f - DUAL_EDGE_MICRO_SNAP_RADIUS_S);
+            guard_hi = guard_hi.min(t_cut_f + DUAL_EDGE_MICRO_SNAP_RADIUS_S);
+            if guard_lo > guard_hi {
+                let c = t_cut_f.clamp(OPENING_SILENCE_EPS_S, f64::from(map.master_duration_s));
+                guard_lo = c;
+                guard_hi = c;
+            }
+        }
+    }
+    (guard_lo, guard_hi)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn select_positive_delta_strategy<S: PcmFrameSource>(
     map: &OffsetMap,
@@ -2468,19 +2490,7 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
     speech_sq: f64,
     track_id: u32,
 ) -> Result<SpliceStrategy> {
-    let (mut guard_lo, mut guard_hi) = snap_search_bounds(map, boundary_idx, radius);
-    if map.is_seam_locked(boundary_idx) && !map.dual_edge_seam_in_master_silence(boundary_idx) {
-        if let Some((t_cut, _)) = map.dual_edge_seam(boundary_idx) {
-            let t_cut_f = f64::from(t_cut);
-            guard_lo = guard_lo.max(t_cut_f - DUAL_EDGE_MICRO_SNAP_RADIUS_S);
-            guard_hi = guard_hi.min(t_cut_f + DUAL_EDGE_MICRO_SNAP_RADIUS_S);
-            if guard_lo > guard_hi {
-                let c = t_cut_f.clamp(OPENING_SILENCE_EPS_S, f64::from(map.master_duration_s));
-                guard_lo = c;
-                guard_hi = c;
-            }
-        }
-    }
+    let (guard_lo, guard_hi) = positive_delta_guard_bounds(map, boundary_idx, radius);
     let sr = dub_reader.sample_rate().max(1) as f64;
     let half_cf = xfade_s.max(POS_MIN_SEAM_WINDOW_S) * 0.5;
 
@@ -7998,19 +8008,23 @@ pub struct MultiSegmentStreamPlan {
     pub fallback_reason: Option<String>,
 }
 
-/// Ring buffer budget (`512 KiB`) for the lazy sequential scout pipe used when
+/// Ring buffer budget (`512 KiB`) for the lazy analysis-only scout pipe used when
 /// an individual boundary's `LocalEnergyPrefix` / VAD search span exceeds the
-/// `< 2 MiB` main ring budget (`RESEEK_DONOR_WINDOW_BYTES`).
+/// format-proportional `main_pipe` ring budget (`reseek_donor_window_cap_bytes`).
 const SCOUT_PIPE_WINDOW_BYTES: usize = 512 * 1024;
-/// Ceiling for `main_pipe` when `uses_lazy_scout` is true, keeping main + scout
-/// ring buffers strictly `< 2 MiB` total in RAM (`1.25 MiB + 512 KiB = 1.75 MiB`).
-const MAX_MAIN_WINDOW_WITH_SCOUT_BYTES: usize = 1_280 * 1024;
+/// Ceiling for `main_pipe` when `uses_lazy_scout` is true, keeping `main + scout`
+/// ring buffers strictly `<= MAX_RESEEK_DONOR_WINDOW_BYTES` (`7.5 MiB + 0.5 MiB = 8.0 MiB`).
+const MAX_MAIN_WINDOW_WITH_SCOUT_BYTES: usize =
+    MAX_RESEEK_DONOR_WINDOW_BYTES - SCOUT_PIPE_WINDOW_BYTES;
 
-/// Plan the `< 2 MiB` re-seekable streaming window for a multi-segment `OffsetMap`.
+/// Plan the lean (`<= 8 MiB`) format-proportional re-seekable streaming window for
+/// a multi-segment `OffsetMap`.
 ///
-/// With direct `.mka` re-seek (`WindowedDonorPipe::reseek_to`), every multi-segment
-/// timeline — including Director's Cut backward jumps and wide commercial skips —
-/// streams directly from `.mka` with `< 2 MiB` ring RAM and ZERO `.wav` fallback.
+/// Scales the `main_pipe` ring ceiling proportionally to decoded frame size (targeting
+/// `13.0 s`, e.g. `~7.14 MiB` for 5.1 `s16le` @ 48 kHz and `~2.38 MiB` for stereo
+/// `s16le`, hard-capped at `8.0 MiB` total including any optional `512 KiB` scout),
+/// so common boundary search windows are served directly by `main_pipe`
+/// (`fits_in_main == true`) without spawning `LazyScoutPipe` and with ZERO `.wav` fallback.
 pub fn assess_multi_segment_streaming(
     map: &OffsetMap,
     master_silences: &[SilenceInterval],
@@ -8116,6 +8130,8 @@ pub fn assess_multi_segment_streaming(
     let mut desired_bytes = base_render_bytes
         .max(lookback_bytes)
         .max(MIN_DONOR_WINDOW_BYTES);
+    let format_cap = reseek_donor_window_cap_bytes(sample_rate, channels, pcm_format);
+    let scout_main_cap = format_cap.min(MAX_MAIN_WINDOW_WITH_SCOUT_BYTES);
     let mut uses_lazy_scout = false;
     let pad = silence_min_s + 0.04;
     let half_cf = xfade_s.max(POS_MIN_SEAM_WINDOW_S) * 0.5;
@@ -8127,8 +8143,9 @@ pub fn assess_multi_segment_streaming(
         let (guard_lo, guard_hi) = snap_search_bounds(map, i, radius);
 
         let search_span_s = if delta > 1e-6 {
-            let mut scan_lo = guard_lo.max(OPENING_SILENCE_EPS_S).max(-off_a);
-            let mut scan_hi = guard_hi;
+            let (pos_lo, pos_hi) = positive_delta_guard_bounds(map, i, radius);
+            let mut scan_lo = pos_lo.max(OPENING_SILENCE_EPS_S).max(-off_a);
+            let mut scan_hi = pos_hi;
             if scan_lo > scan_hi {
                 let c = orig_segs[i].master_end_s.max(OPENING_SILENCE_EPS_S);
                 scan_lo = c;
@@ -8138,21 +8155,46 @@ pub fn assess_multi_segment_streaming(
                 scan_lo = scan_lo.min(ms.snap_master_s);
                 scan_hi = scan_hi.max(ms.snap_master_s);
             }
-            let trig_m = guard_lo.min(orig_segs[i].master_end_s) - 0.12;
+            let trig_m = guard_lo.min(scan_lo).min(orig_segs[i].master_end_s) - half_cf - 0.12;
             let trig_d = (trig_m + off_a).max(0.0);
             let dub_hi = (scan_hi + off_b + half_cf + 0.05).max(trig_d);
-            (dub_hi - trig_d) + 0.25
+            (dub_hi - trig_d) + 0.30
+        } else if delta < -0.15
+            && map.is_seam_locked(i)
+            && map.dual_edge_seam(i).is_some()
+        {
+            let (t_in, _) = map.dual_edge_seam(i).unwrap();
+            let abs_delta = -delta;
+            let dual_center = f64::from(t_in) + 0.5 * abs_delta;
+            let mid_off = (off_a + off_b) * 0.5;
+            let mut min_d_s = (dual_center - DUAL_EDGE_MICRO_SNAP_RADIUS_S) + mid_off - 0.08;
+            let mut max_d_s = (dual_center + DUAL_EDGE_MICRO_SNAP_RADIUS_S) + mid_off + 0.08;
+            if let Some(m) = master_decisions.get(i).and_then(|x| x.as_ref()) {
+                let d_snap = m.snap_master_s + mid_off;
+                min_d_s = min_d_s.min(d_snap - 0.08);
+                max_d_s = max_d_s.max(d_snap + 0.08);
+            }
+            (max_d_s.max(0.0) - min_d_s.max(0.0)) + 0.30
         } else if delta < -1e-6 && master_decisions.get(i).and_then(|x| x.as_ref()).is_none() {
+            let gap = -delta;
             let dub_lo = (guard_lo + off_b - pad - 0.05).max(0.0);
-            let dub_hi = (guard_hi + off_a + pad + 0.05).max(dub_lo);
-            (dub_hi - dub_lo) + 0.25
+            let trig_aff = (guard_lo.min(orig_segs[i].master_end_s)
+                - gap * 0.5
+                - margin_s
+                - xfade_s.max(0.05)
+                - 0.12
+                + off_a)
+                .max(0.0);
+            let lo_d = dub_lo.min(trig_aff);
+            let dub_hi = (guard_hi + off_a + pad + 0.05).max(lo_d);
+            (dub_hi - lo_d) + 0.30
         } else {
             0.0
         };
 
         if search_span_s > 0.0 {
             let search_bytes = (search_span_s * bytes_per_sec).ceil() as usize;
-            if search_bytes <= RESEEK_DONOR_WINDOW_BYTES {
+            if search_bytes <= format_cap {
                 desired_bytes = desired_bytes.max(search_bytes);
             } else {
                 uses_lazy_scout = true;
@@ -8161,9 +8203,9 @@ pub fn assess_multi_segment_streaming(
     }
 
     let main_cap = if uses_lazy_scout {
-        MAX_MAIN_WINDOW_WITH_SCOUT_BYTES
+        scout_main_cap
     } else {
-        RESEEK_DONOR_WINDOW_BYTES
+        format_cap
     };
 
     let window_bytes = desired_bytes.clamp(MIN_DONOR_WINDOW_BYTES, main_cap);
@@ -8375,11 +8417,27 @@ impl PcmFrameSource for SequentialScoutSource<'_> {
     }
 }
 
-/// Lazily-spawned secondary `DonorDubPipe` (`512 KiB` ring buffer, strictly from `t = 0`,
-/// NEVER `-ss`) created ONLY when an individual boundary's `LocalEnergyPrefix` / VAD
-/// lookahead exceeds `main_pipe`'s RAM budget. Keeps peak RAM `<= 16 MiB` even for 5.1
-/// episodes with `--snap-radius-s 30` and 3-minute commercial breaks, with 0 bytes of
-/// `.wav`/`.raw` on disk.
+/// Lazily-spawned, **analysis-only** secondary [`WindowedDonorPipe`] (`512 KiB` ring buffer)
+/// created ONLY when an individual boundary's `LocalEnergyPrefix` / RMS / VAD search span
+/// exceeds `main_pipe`'s ring capacity (`fits_in_main == false`) or during Master-fill
+/// valley/RMS refinement. Zero samples read from `LazyScoutPipe` ever enter the final
+/// rendered audio stream (which reads exclusively from `main_pipe` and `pinned_tails`).
+///
+/// Seek & alignment policy (documented tolerance):
+/// - **First open** (`acquire_at(min_frame)`): opens FFmpeg directly at `min_frame` via
+///   [`WindowedDonorPipe::spawn_scout_at_frame`] (never a throwaway `t = 0` decode).
+/// - **Without FPS stretch** (`audio_filter.is_none()`): sample-exact hybrid `-ss` seek
+///   (`0.5 s` preroll + `pts_offset` correction).
+/// - **With FPS stretch** (`audio_filter.is_some()`): analysis-only hybrid `-ss` seek mapping
+///   `donor_orig_s = stretched_s / effective_ratio` minus `3.0 s` preroll (`+ 1.0 s` hybrid
+///   Matroska cluster margin), achieving `<= ~0.05 ms` alignment for `PureResample`
+///   (`asetrate`/`aresample`) and `<= ~10 ms` for `KeepPitch` (`atempo`) across
+///   EAC3/AC3/AAC/Opus — well within the `5 ms` energy-bin / `15 ms` valley / `20 ms` VAD
+///   analysis cadence, without ever relaxing `main_pipe`'s sample-exact rendering.
+/// - **Short forward advances** (`<= SCOUT_FORWARD_RESEEK_JUMP_S`, `8.0 s`): keep the open
+///   FFmpeg pipe and discard sequentially instead of respawning.
+/// - **Retroactive seeks or large forward jumps (`> 8.0 s`)**: direct `-ss` re-seek near the
+///   new target (never rewinding to `t = 0`).
 struct LazyScoutPipe {
     source_path: PathBuf,
     stream_index: u32,
@@ -8387,29 +8445,46 @@ struct LazyScoutPipe {
     channels: u16,
     pcm_format: DubPcmFormat,
     audio_filter: Option<String>,
+    fps_seek_spec: Option<ScoutFpsSeekSpec>,
     decode_threads: Option<u32>,
+    cached_pts_offset: Option<i64>,
     pipe: Option<WindowedDonorPipe>,
 }
 
 impl LazyScoutPipe {
     fn acquire_at(&mut self, min_frame: u64) -> Result<&mut WindowedDonorPipe> {
         if self.pipe.is_none() {
-            let raw_pipe = DonorDubPipe::spawn(
-                &self.source_path,
-                self.stream_index,
-                self.sample_rate,
-                self.channels,
-                self.pcm_format,
-                self.audio_filter.as_deref(),
-                self.decode_threads,
+            let spec = DonorPipeSpec {
+                source_path: self.source_path.clone(),
+                stream_index: self.stream_index,
+                sample_rate: self.sample_rate,
+                channels: self.channels,
+                pcm_format: self.pcm_format,
+                audio_filter: self.audio_filter.clone(),
+                threads: self.decode_threads,
+            };
+            let win = WindowedDonorPipe::spawn_scout_at_frame(
+                &spec,
+                SCOUT_PIPE_WINDOW_BYTES,
+                min_frame,
+                self.cached_pts_offset,
+                self.fps_seek_spec,
             )?;
-            self.pipe = Some(WindowedDonorPipe::new(raw_pipe, SCOUT_PIPE_WINDOW_BYTES));
+            self.cached_pts_offset = win.cached_pts_offset_frames().or(self.cached_pts_offset);
+            self.pipe = Some(win);
+            return Ok(self.pipe.as_mut().unwrap());
         }
         let pipe = self.pipe.as_mut().unwrap();
-        if min_frame < pipe.buffered_start_frame() {
+        if min_frame < pipe.buffered_start_frame() || pipe.should_forward_reseek(min_frame) {
             pipe.reseek_to(min_frame)?;
+            self.cached_pts_offset = pipe.cached_pts_offset_frames().or(self.cached_pts_offset);
         }
         Ok(pipe)
+    }
+
+    #[cfg(test)]
+    fn is_spawned(&self) -> bool {
+        self.pipe.is_some()
     }
 
     fn close(mut self) {
@@ -9050,7 +9125,7 @@ impl<'a> MultiSegStreamState<'a> {
                 gap_s,
             }
         } else if delta > 1e-6 {
-            let (guard_lo, guard_hi) = snap_search_bounds(self.map, i, self.radius);
+            let (guard_lo, guard_hi) = positive_delta_guard_bounds(self.map, i, self.radius);
             let mut cand_lo = guard_lo.max(OPENING_SILENCE_EPS_S).max(-off_a);
             let mut cand_hi = guard_hi;
             if cand_lo > cand_hi {
@@ -10462,6 +10537,8 @@ pub fn apply_to_dubs_multi_segment_pipe_with_pcm(
             let method = crate::ffmpeg::select_fps_adjust_method(ratio, keep_pitch);
             crate::ffmpeg::build_fps_audio_filter(track.sample_rate, ratio, method, None)
         });
+        let fps_seek_spec = fps_stretch_ratio
+            .map(|ratio| ScoutFpsSeekSpec::from_fps_ratio(track.sample_rate, ratio, keep_pitch));
 
         tracing::info!(
             track = track.donor_index,
@@ -10494,7 +10571,9 @@ pub fn apply_to_dubs_multi_segment_pipe_with_pcm(
             channels: track.channels,
             pcm_format: dub_pcm,
             audio_filter: audio_filter.clone(),
+            fps_seek_spec,
             decode_threads,
+            cached_pts_offset: None,
             pipe: None,
         };
 
@@ -10680,6 +10759,8 @@ pub fn apply_to_dub_multi_segment_pipe_to_sink<S: PcmBlockSink>(
         let method = crate::ffmpeg::select_fps_adjust_method(ratio, keep_pitch);
         crate::ffmpeg::build_fps_audio_filter(track.sample_rate, ratio, method, None)
     });
+    let fps_seek_spec = fps_stretch_ratio
+        .map(|ratio| ScoutFpsSeekSpec::from_fps_ratio(track.sample_rate, ratio, keep_pitch));
 
     tracing::info!(
         track = track.donor_index,
@@ -10712,7 +10793,9 @@ pub fn apply_to_dub_multi_segment_pipe_to_sink<S: PcmBlockSink>(
         channels: track.channels,
         pcm_format: dub_pcm,
         audio_filter,
+        fps_seek_spec,
         decode_threads,
+        cached_pts_offset: None,
         pipe: None,
     };
 
@@ -17195,7 +17278,9 @@ mod tests {
             channels,
             pcm_format,
             audio_filter: None,
+            fps_seek_spec: None,
             decode_threads: Some(2),
+            cached_pts_offset: None,
             pipe: None,
         };
 
@@ -17980,10 +18065,18 @@ mod tests {
             "Director's Cut backward jump must stream directly via .mka re-seek, got {plan:?}"
         );
         assert!(
-            plan.window_bytes < 2 * 1024 * 1024,
-            "re-seekable ring buffer ({}) must stay strictly < 2 MiB",
+            plan.window_bytes <= MAX_RESEEK_DONOR_WINDOW_BYTES,
+            "re-seekable ring buffer ({}) must stay <= 8 MiB ceiling",
             plan.window_bytes
         );
+        if plan.uses_lazy_scout {
+            assert!(
+                plan.window_bytes + SCOUT_PIPE_WINDOW_BYTES <= MAX_RESEEK_DONOR_WINDOW_BYTES,
+                "main ({}) + scout ({}) must stay <= 8 MiB ceiling",
+                plan.window_bytes,
+                SCOUT_PIPE_WINDOW_BYTES
+            );
+        }
         assert!(plan.fallback_reason.is_none());
 
         // Exercise a real backward jump on an actual `.mka` file: seg 0 reads donor [6..10s],
@@ -24093,7 +24186,9 @@ mod tests {
                     channels,
                     pcm_format: DubPcmFormat::F32Le,
                     audio_filter: None,
+                    fps_seek_spec: None,
                     decode_threads: Some(2),
+                    cached_pts_offset: None,
                     pipe: None,
                 };
                 let mut state = MultiSegStreamState::new(
@@ -24333,5 +24428,420 @@ mod tests {
                 "resurrected short seg #1 [4.65..5.30s] must contain active audio, got {seg1_rms_db:.1} dB"
             );
         }
+    }
+
+    /// Passo 4 test (a): 5.1 `s16le` @ 48 kHz (`576 KB/s`) typical boundary search
+    /// window (~6–8 s, ~3.5–4.5 MiB — previously > `1.25–1.5 MiB` so `fits_in_main`
+    /// almost always failed) must now satisfy `fits_in_main == true` directly in
+    /// `main_pipe` WITHOUT ever spawning `LazyScoutPipe`, while maintaining 0-bit
+    /// parity against disk rendering and keeping RAM <= 7.14 MiB (13.0 s).
+    #[test]
+    fn fits_in_main_51_s16le_typical_boundary_never_spawns_scout_pipe() {
+        if !has_ffmpeg_for_tests() {
+            eprintln!("skipping 5.1 fits_in_main test: ffmpeg not in PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let channels = 6u16; // 5.1 s16le = 576 KB/s
+
+        // 15 s 5.1 donor with a silence pocket at donor [7.2 .. 7.7 s].
+        let samples = synthesize_loud_with_silences(sr, channels, 15.0, &[(7.20, 7.70)]);
+        let src_wav = dir.path().join("src_51_fits_main.wav");
+        wav::write_interleaved_f32(&src_wav, &samples, &float_spec(channels, sr))
+            .expect("write 5.1 wav");
+        let (mka, wav_s16, _) = mux_wav_to_mka_and_extract_both_formats(
+            dir.path(),
+            "fits_main_51_ac3",
+            &src_wav,
+            &["-c:a", "ac3", "-b:a", "384k"],
+        );
+
+        // Positive-delta cut at master t = 7.0 s (`delta = +1.5 s`, `snap_radius_s = 3.0 s`).
+        // Total search span in donor time: `2 * 3.0 + 1.5 + margin ≈ 8.0 s` (~4.4 MiB in 5.1 s16le).
+        // Previously exceeded 1.5 MiB (`RESEEK_DONOR_WINDOW_BYTES`) and spawned `LazyScoutPipe`;
+        // now fits comfortably inside the 7.14 MiB (13.0 s) 5.1 s16le main_pipe ceiling!
+        let map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 7.0,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 7.0,
+                    master_end_s: 12.0,
+                    donor_offset_s: 1.5,
+                },
+            ],
+            master_duration_s: 12.0,
+            anchor_count: 30,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 12.0,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
+        };
+        let mut cfg = test_splice_cfg();
+        cfg.snap_radius_s = 3.0;
+        cfg.crossfade_ms = 20;
+
+        let plan = assess_multi_segment_streaming(
+            &map,
+            &[],
+            sr,
+            channels,
+            DubPcmFormat::S16Le,
+            &cfg,
+        );
+        assert!(plan.can_stream);
+        assert!(
+            !plan.uses_lazy_scout,
+            "typical ~8s boundary in 5.1 s16le must NOT require LazyScoutPipe: {plan:?}"
+        );
+        assert!(
+            plan.window_bytes > 3 * 1024 * 1024 && plan.window_bytes <= 7_488_000,
+            "5.1 s16le window ({} B) should cover ~8s search span within 7.14 MiB cap",
+            plan.window_bytes
+        );
+
+        // Verify at runtime via `MultiSegStreamState` that `resolve_strategy_jit(0)` runs
+        // directly on `main_pipe` (`fits_in_main == true`) without ever spawning `scout_pipe`!
+        let xfade_s = crossfade_s(&cfg);
+        let master_decisions = master_snap_per_boundary(&map, &[], cfg.snap_radius_s as f64);
+        let raw_pipe = DonorDubPipe::spawn(&mka, 0, sr, channels, DubPcmFormat::S16Le, None, Some(2))
+            .expect("spawn 5.1 main pipe");
+        let mut main_pipe = WindowedDonorPipe::new(raw_pipe, plan.window_bytes);
+        let scout_pipe = LazyScoutPipe {
+            source_path: mka.clone(),
+            stream_index: 0,
+            sample_rate: sr,
+            channels,
+            pcm_format: DubPcmFormat::S16Le,
+            audio_filter: None,
+            fps_seek_spec: None,
+            decode_threads: Some(2),
+            cached_pts_offset: None,
+            pipe: None,
+        };
+        let mut state = MultiSegStreamState::new(
+            &map,
+            &[],
+            master_decisions,
+            None,
+            &cfg,
+            1,
+            xfade_s,
+            &mut main_pipe,
+            scout_pipe,
+        )
+        .expect("create state");
+        let trig_m = state.strategy_trigger_m_frame(0).max(0);
+        // Advance main_pipe retention floor to trigger point just like the render loop does.
+        state.main_pipe.set_min_retain_frame(trig_m as u64);
+        state
+            .resolve_strategy_jit(0)
+            .expect("resolve boundary 0 in main_pipe");
+        assert!(state.strategies[0].is_some());
+        assert!(
+            !state.scout_pipe.is_spawned(),
+            "fits_in_main == true must resolve 5.1 s16le boundary WITHOUT spawning LazyScoutPipe"
+        );
+        state.scout_pipe.close();
+        let _ = main_pipe.close(true);
+
+        // Also confirm 0-bit parity against disk reference for the full 5.1 s16le render.
+        assert_multi_segment_pipe_matches_disk_bit_exact(
+            "fits_in_main_51_s16le",
+            &wav_s16,
+            &mka,
+            sr,
+            channels,
+            DubPcmFormat::S16Le,
+            &map,
+            &[],
+            &cfg,
+        );
+    }
+
+    /// Passo 4 test (c): Multi-segment episode with FPS stretch (`25.0 -> 23.976`,
+    /// `audio_filter.is_some()`) where `fits_in_main == false` forces `LazyScoutPipe`
+    /// to activate on both a positive-delta boundary and a negative-delta boundary
+    /// (plus retroactive reseek):
+    /// - `LazyScoutPipe` opens and re-seeks directly via `-ss` (NEVER `t = 0`);
+    /// - Chosen boundary strategies/cuts and final rendered audio match the `t = 0`
+    ///   disk FPS-stretched reference bit-for-bit (`max_s16_diff == 0`, zero clicks).
+    #[test]
+    fn multi_segment_fps_stretch_scout_fast_seek_parity_and_retroactive_no_t0() {
+        if !has_ffmpeg_for_tests() {
+            eprintln!("skipping FPS stretch scout parity test: ffmpeg not in PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let channels = 2u16;
+
+        // 28 s original donor with clear silence pockets at original [11.5..12.1 s] and [17.0..17.6 s].
+        // After PAL 25 -> Film 23.976 stretch (`ratio ≈ 1.04271`), these land near
+        // stretched [11.99..12.62 s] and [17.73..18.35 s] (~29.2 s total stretched).
+        let donor_orig = synthesize_loud_with_silences(
+            sr,
+            channels,
+            28.0,
+            &[(11.50, 12.10), (17.00, 17.60)],
+        );
+        let src_wav = dir.path().join("src_fps_scout.wav");
+        wav::write_interleaved_f32(&src_wav, &donor_orig, &float_spec(channels, sr))
+            .expect("write src wav");
+        let mka = dir.path().join("donor_fps_scout.mka");
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+            ])
+            .arg(&src_wav)
+            .args(["-c:a", "ac3", "-b:a", "192k", "-f", "matroska"])
+            .arg(&mka)
+            .status()
+            .expect("encode ac3 mka");
+        assert!(st.success());
+
+        let ratio = 25.0 / (24_000.0 / 1_001.0);
+        let method = crate::ffmpeg::select_fps_adjust_method(ratio, false);
+        let af = crate::ffmpeg::build_fps_audio_filter(sr, ratio, method, None);
+        let fps_seek_spec = ScoutFpsSeekSpec::from_fps_ratio(sr, ratio, false);
+
+        // Extract exact `t = 0` FPS-stretched s16le WAV as ground-truth reference.
+        let ref_s16_wav = dir.path().join("ref_fps_stretched_s16.wav");
+        let st2 = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+            ])
+            .arg(&mka)
+            .args(["-af", &af, "-acodec", "pcm_s16le", "-f", "wav"])
+            .arg(&ref_s16_wav)
+            .status()
+            .expect("extract stretched ref wav");
+        assert!(st2.success());
+
+        // 3-segment map with:
+        // - Boundary 0 at m = 12.2 s: positive delta (+2.0 s) snapping into stretched [11.99..12.62 s]
+        // - Boundary 1 at m = 16.0 s: negative delta (-0.6 s) snapping into stretched [17.73..18.35 s]
+        //   (at m = 16.0: donor_a = 18.0, donor_b = 17.4 — falls inside/near silence pocket!)
+        let map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 12.2,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 12.2,
+                    master_end_s: 16.0,
+                    donor_offset_s: 2.0,
+                },
+                Segment {
+                    master_start_s: 16.0,
+                    master_end_s: 21.0,
+                    donor_offset_s: 1.4,
+                },
+            ],
+            master_duration_s: 21.0,
+            anchor_count: 40,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 21.0,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
+        };
+
+        let mut cfg = test_splice_cfg();
+        cfg.snap_radius_s = 2.0;
+        cfg.crossfade_ms = 20;
+        let xfade_s = crossfade_s(&cfg);
+        let master_decisions = master_snap_per_boundary(&map, &[], cfg.snap_radius_s as f64);
+
+        // 1. Reference disk pipeline on exact `t = 0` stretched WAV.
+        let disk_dir = dir.path().join("disk");
+        let pipe_dir = dir.path().join("pipe");
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        std::fs::create_dir_all(&pipe_dir).unwrap();
+        let mut disk_reader = WavStreamReader::open(&ref_s16_wav).expect("open ref wav");
+        let mut disk_segments = build_segments(&map);
+        let dub_ranges = collect_dub_silence_ranges(
+            &map,
+            &disk_segments,
+            &master_decisions,
+            cfg.snap_radius_s as f64,
+            cfg.silence_min_ms as f64 / 1000.0,
+        );
+        let dub_silences = vad::detect_silence_in_ranges(
+            &mut disk_reader,
+            &dub_ranges,
+            cfg.silence_db,
+            cfg.silence_min_ms as f32 / 1000.0,
+        )
+        .expect("disk vad");
+        let disk_strategies = classify_strategies_for_dub(
+            &map,
+            &disk_segments,
+            &master_decisions,
+            &[],
+            &dub_silences,
+            &mut disk_reader,
+            None,
+            &cfg,
+            1,
+        )
+        .expect("disk classify");
+        let disk_cuts: Vec<f64> = disk_strategies
+            .iter()
+            .enumerate()
+            .map(|(i, s)| match *s {
+                SpliceStrategy::InMasterSilence { snap_master_s, .. }
+                | SpliceStrategy::InDubSilence { snap_master_s, .. } => snap_master_s,
+                SpliceStrategy::AtBoundary { .. } => disk_segments[i].master_end_s,
+            })
+            .collect();
+        let disk_fades = compute_boundary_fades(
+            &disk_segments,
+            &disk_strategies,
+            &mut disk_reader,
+            xfade_s,
+            &cfg,
+        )
+        .expect("disk fades");
+        apply_segment_geometry_with_fades(&mut disk_segments, &disk_strategies, &disk_fades, xfade_s);
+        let (disk_sink, disk_s16) = CapturingS16Sink::new(channels as usize);
+        render_and_fill_streaming_to_sink_with_fades(
+            &mut disk_reader,
+            disk_sink,
+            &disk_segments,
+            &disk_fades,
+            map.master_duration_s as f64,
+            map.valid_master_start_s as f64,
+            map.valid_master_end_s as f64,
+            xfade_s,
+            &cfg,
+            &disk_dir,
+            1,
+        )
+        .expect("disk render");
+
+        // 2. Streaming render with small `main_pipe` (`MIN_DONOR_WINDOW_BYTES` = 256 KiB = 1.37s)
+        //    so `fits_in_main == false` FORCES `LazyScoutPipe` FPS fast-seek on BOTH boundaries!
+        let raw_pipe = DonorDubPipe::spawn(
+            &mka,
+            0,
+            sr,
+            channels,
+            DubPcmFormat::S16Le,
+            Some(&af),
+            Some(2),
+        )
+        .expect("spawn fps main pipe");
+        let mut main_pipe = WindowedDonorPipe::new(raw_pipe, MIN_DONOR_WINDOW_BYTES);
+        let scout_pipe = LazyScoutPipe {
+            source_path: mka.clone(),
+            stream_index: 0,
+            sample_rate: sr,
+            channels,
+            pcm_format: DubPcmFormat::S16Le,
+            audio_filter: Some(af.clone()),
+            fps_seek_spec: Some(fps_seek_spec),
+            decode_threads: Some(2),
+            cached_pts_offset: None,
+            pipe: None,
+        };
+        let (pipe_sink, pipe_s16) = CapturingS16Sink::new(channels as usize);
+        let (pipe_cuts, _, _) = render_multi_segment_from_windowed_pipe(
+            &mut main_pipe,
+            scout_pipe,
+            pipe_sink,
+            &map,
+            &[],
+            master_decisions.clone(),
+            None,
+            xfade_s,
+            &cfg,
+            &pipe_dir,
+            1,
+        )
+        .expect("pipe fps render");
+        let allow_early = !main_pipe.hit_eof();
+        main_pipe.close(allow_early).expect("close main pipe");
+
+        // Verify boundary decisions match disk reference identically!
+        assert_eq!(pipe_cuts.len(), disk_cuts.len());
+        for (i, (&p, &d)) in pipe_cuts.iter().zip(disk_cuts.iter()).enumerate() {
+            assert!(
+                (p - d).abs() < 1e-6,
+                "FPS scout boundary {i} cut mismatch: pipe={p:.6}s vs disk={d:.6}s"
+            );
+        }
+
+        // Verify sample-exact rendered output (0 clicks, 0 drift, max_s16_diff == 0)!
+        let d_s16 = disk_s16.lock().unwrap();
+        let p_s16 = pipe_s16.lock().unwrap();
+        assert_eq!(p_s16.len(), d_s16.len());
+        let max_s16_diff = p_s16
+            .iter()
+            .zip(d_s16.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).abs())
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_s16_diff, 0,
+            "rendered audio with FPS LazyScoutPipe fast-seek must remain bit-exact against disk"
+        );
+
+        // 3. Verify `LazyScoutPipe` directly: initial open at t = 18s uses `-ss` (not t = 0)
+        //    and retroactive acquire_at(11s) ALSO uses `-ss` (NEVER rewinds to t = 0)!
+        let mut scout_check = LazyScoutPipe {
+            source_path: mka,
+            stream_index: 0,
+            sample_rate: sr,
+            channels,
+            pcm_format: DubPcmFormat::S16Le,
+            audio_filter: Some(af),
+            fps_seek_spec: Some(fps_seek_spec),
+            decode_threads: Some(2),
+            cached_pts_offset: None,
+            pipe: None,
+        };
+        let f18 = (18.0 * sr as f64).round() as u64;
+        let f11 = (11.0 * sr as f64).round() as u64;
+        {
+            let p = scout_check.acquire_at(f18).expect("acquire @18s");
+            assert!(
+                p.last_input_seek_ms().unwrap_or(0) > 12_000,
+                "initial FPS scout open @18s must seek directly via -ss, got {:?}",
+                p.last_input_seek_ms()
+            );
+            assert_eq!(p.reseek_count(), 0);
+        }
+        {
+            let p = scout_check.acquire_at(f11).expect("retroactive acquire @11s");
+            assert_eq!(p.reseek_count(), 1);
+            assert!(
+                p.last_input_seek_ms().unwrap_or(0) > 5_000,
+                "retroactive FPS scout seek @11s must NOT return to t = 0, got {:?}",
+                p.last_input_seek_ms()
+            );
+        }
+        scout_check.close();
     }
 }
