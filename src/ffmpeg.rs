@@ -1729,9 +1729,11 @@ pub fn build_atempo_chain(tempo: f64) -> String {
 /// - `ratio < 1.0` speeds up / shortens the donor (e.g. Film 23.976 → PAL 25:
 ///   `ratio ≈ 0.9590`, `factor = 1/ratio ≈ 1.0427`, `asetrate > in_sr`).
 ///
-/// When `anchor_target_rate` is `Some(out_sr)`, prepends mono downmix
-/// (`aformat=channel_layouts=mono`) before resampling/stretching so multi-channel
-/// anchors never waste CPU on 6+ channels, and outputs at `out_sr`. For
+/// When `anchor_target_rate` is `Some(out_sr)`, prepends float-domain mono downmix
+/// (`aformat=channel_layouts=mono:sample_fmts=fltp|flt`) before resampling/stretching
+/// so multi-channel anchors never waste CPU on 6+ channels and integer PCM/FLAC
+/// sources avoid libswresample's `-6/-10.7 dB` integer rematrix attenuation, and
+/// outputs at `out_sr`. For
 /// `PureResample` on low-rate anchor inputs (`in_sr < 48_000`), an internal
 /// 48 kHz working rate is used before `asetrate` so FFmpeg's integer sample-rate
 /// rounding matches 48 kHz dub tracks with <1 ppm relative drift.
@@ -1749,18 +1751,18 @@ pub fn build_fps_audio_filter(
         (FpsAdjustMethod::PureResample, Some(out_sr)) => {
             if in_sr < 48_000 {
                 format!(
-                    "aformat=channel_layouts=mono,aresample=48000:filter_size={ANCHOR_RESAMPLE_FILTER_SIZE},asetrate=48000*{factor:.10},aresample={out_sr}:filter_size={ANCHOR_RESAMPLE_FILTER_SIZE}"
+                    "aformat=channel_layouts=mono:sample_fmts=fltp|flt,aresample=48000:filter_size={ANCHOR_RESAMPLE_FILTER_SIZE},asetrate=48000*{factor:.10},aresample={out_sr}:filter_size={ANCHOR_RESAMPLE_FILTER_SIZE}"
                 )
             } else {
                 format!(
-                    "aformat=channel_layouts=mono,asetrate={in_sr}*{factor:.10},aresample={out_sr}:filter_size={ANCHOR_RESAMPLE_FILTER_SIZE}"
+                    "aformat=channel_layouts=mono:sample_fmts=fltp|flt,asetrate={in_sr}*{factor:.10},aresample={out_sr}:filter_size={ANCHOR_RESAMPLE_FILTER_SIZE}"
                 )
             }
         }
         (FpsAdjustMethod::KeepPitch, None) => build_atempo_chain(factor),
         (FpsAdjustMethod::KeepPitch, Some(out_sr)) => {
             format!(
-                "aformat=channel_layouts=mono,{},aresample={out_sr}:filter_size={ANCHOR_RESAMPLE_FILTER_SIZE}",
+                "aformat=channel_layouts=mono:sample_fmts=fltp|flt,{},aresample={out_sr}:filter_size={ANCHOR_RESAMPLE_FILTER_SIZE}",
                 build_atempo_chain(factor)
             )
         }
@@ -5469,13 +5471,19 @@ mod tests {
         let keep = build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::KeepPitch, None);
         assert_eq!(keep, "atempo=0.9600000000");
 
-        // Anchor with 6ch 48kHz input downmixes to mono and resamples to 16kHz in one command
-        // using fast filter_size=32 (while 48kHz dub filter above keeps default quality).
+        // Anchor with 6ch 48kHz input downmixes to mono in float domain and resamples to 16kHz
+        // in one command using fast filter_size=32 (while 48kHz dub filter above keeps default quality).
         let anchor_48 =
             build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::PureResample, Some(16_000));
         assert_eq!(
             anchor_48,
-            "aformat=channel_layouts=mono,asetrate=48000*0.9600000000,aresample=16000:filter_size=32"
+            "aformat=channel_layouts=mono:sample_fmts=fltp|flt,asetrate=48000*0.9600000000,aresample=16000:filter_size=32"
+        );
+        let anchor_kp =
+            build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::KeepPitch, Some(16_000));
+        assert_eq!(
+            anchor_kp,
+            "aformat=channel_layouts=mono:sample_fmts=fltp|flt,atempo=0.9600000000,aresample=16000:filter_size=32"
         );
     }
 

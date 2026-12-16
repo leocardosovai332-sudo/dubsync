@@ -19850,6 +19850,7 @@ mod tests {
             donor_fps: Some(23.976),
             stretch_ratio: None,
             pal_pitch_applied: false,
+            keep_pitch: false,
         };
         let summary_def = crate::build_run_summary(
             &run_cfg,
