@@ -3455,6 +3455,72 @@ pub(crate) fn build_master_recap_pipe_args_with_layout(
     args
 }
 
+/// Build the FFmpeg argument vector for lightweight audio-only M&E inter-track
+/// probing (`probe_dub_to_anchor_offset`). Places `-vn -sn -dn` strictly BEFORE
+/// `-ss` and `-i` so the demuxer seeks directly on audio packets without chasing
+/// video keyframes, while preserving hybrid fast+accurate seek precision.
+pub(crate) fn build_dub_anchor_probe_pipe_args(
+    donor_file: &Path,
+    stream_index: u32,
+    start_s: f64,
+    duration_s: f64,
+    sample_rate: u32,
+    threads: Option<u32>,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::with_capacity(28);
+    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    for a in ["-nostdin", "-hide_banner", "-loglevel", "error"] {
+        push(&mut args, a);
+    }
+    if let Some(n) = threads {
+        push(&mut args, "-threads");
+        push(&mut args, &n.to_string());
+    }
+    for a in ["-vn", "-sn", "-dn"] {
+        push(&mut args, a);
+    }
+    if start_s > 10.0 {
+        let fast_ss = (start_s - 5.0).max(0.0);
+        let fine_ss = start_s - fast_ss;
+        push(&mut args, "-ss");
+        push(&mut args, &format!("{fast_ss:.6}"));
+        push(&mut args, "-i");
+        args.push(donor_file.as_os_str().to_os_string());
+        push(&mut args, "-map");
+        push(&mut args, &format!("0:{stream_index}"));
+        for a in ["-vn", "-sn", "-dn"] {
+            push(&mut args, a);
+        }
+        push(&mut args, "-ss");
+        push(&mut args, &format!("{fine_ss:.6}"));
+    } else {
+        push(&mut args, "-i");
+        args.push(donor_file.as_os_str().to_os_string());
+        push(&mut args, "-map");
+        push(&mut args, &format!("0:{stream_index}"));
+        for a in ["-vn", "-sn", "-dn"] {
+            push(&mut args, a);
+        }
+        if start_s > 1e-6 {
+            push(&mut args, "-ss");
+            push(&mut args, &format!("{start_s:.6}"));
+        }
+    }
+    let padded_dur_s = (duration_s + 0.05).max(0.05);
+    push(&mut args, "-t");
+    push(&mut args, &format!("{padded_dur_s:.6}"));
+    push(&mut args, "-af");
+    push(&mut args, "aresample=rematrix_maxval=1.0");
+    push(&mut args, "-ac");
+    push(&mut args, "1");
+    push(&mut args, "-ar");
+    push(&mut args, &sample_rate.to_string());
+    push(&mut args, "-f");
+    push(&mut args, "s16le");
+    push(&mut args, "pipe:1");
+    args
+}
+
 /// On-demand streaming `s16le` pipe reader for patching an exclusive initial Master
 /// recap directly into the dub output sink with `O(1)` RAM (`64 KiB` chunk buffer).
 pub struct MasterRecapPipe {
@@ -3562,6 +3628,62 @@ impl MasterRecapPipe {
             stdout: Some(BufReader::with_capacity(MASTER_RECAP_PIPE_BUF_BYTES, stdout)),
             stderr_thread: Some(stderr_thread),
             channels: ch,
+            frame_bytes,
+        })
+    }
+
+    /// Spawn a mono `s16le` pipe dedicated to inter-track M&E probing
+    /// (`probe_dub_to_anchor_offset`), placing `-vn -sn -dn` before `-ss`/`-i`.
+    pub fn spawn_audio_only_probe(
+        donor_file: &Path,
+        stream_index: u32,
+        start_s: f64,
+        duration_s: f64,
+        sample_rate: u32,
+        threads: Option<u32>,
+    ) -> Result<Self> {
+        let frame_bytes = 2usize;
+        if sample_rate == 0 {
+            return Err(DubsyncError::FfmpegFailed {
+                stderr: "invalid audio format for audio-only probe pipe".into(),
+            });
+        }
+        let args = build_dub_anchor_probe_pipe_args(
+            donor_file,
+            stream_index,
+            start_s,
+            duration_s,
+            sample_rate,
+            threads,
+        );
+        let mut child = crate::binpath::ffmpeg_command()
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| DubsyncError::FfmpegFailed {
+                stderr: "failed to capture ffmpeg stdout for audio-only probe pipe".into(),
+            })?;
+        try_enlarge_pipe_fd(&stdout);
+        let stderr = child.stderr.take();
+        let stderr_thread = std::thread::spawn(move || -> String {
+            let mut buf = String::new();
+            if let Some(mut err) = stderr {
+                let _ = err.read_to_string(&mut buf);
+            }
+            buf
+        });
+
+        Ok(Self {
+            child: Some(child),
+            stdout: Some(BufReader::with_capacity(MASTER_RECAP_PIPE_BUF_BYTES, stdout)),
+            stderr_thread: Some(stderr_thread),
+            channels: 1,
             frame_bytes,
         })
     }
@@ -4502,6 +4624,111 @@ pub(crate) fn probe_stream_pts_sample_offset(
         delta
     } else {
         0
+    }
+}
+
+/// Probe the container PTS origin (seconds) of decoded sequential frame 0 for
+/// `stream_index` in `src`, using the stream's **native** sample rate and
+/// without the `±250 ms` re-seek cap so explicit container delays (e.g.
+/// `start_time = +0.600 s` or `+2.000 s`) are preserved accurately.
+///
+/// Used by `probe_dub_to_anchor_offset` to keep `-ss`-based inter-track probing
+/// strictly coherent with the sequential frame-0 index used by
+/// `extract_donor_single_pass_pipe_copy_mka` and `WindowedDonorPipe`.
+pub(crate) fn probe_stream_pts_origin_s(src: &Path, stream_index: u32) -> f64 {
+    let out = match crate::binpath::ffprobe_command()
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            &stream_index.to_string(),
+            "-read_intervals",
+            "%+#6",
+            "-show_streams",
+            "-show_frames",
+            "-show_entries",
+            "stream=sample_rate,initial_padding:frame=pts_time,nb_samples",
+            "-of",
+            "compact",
+        ])
+        .arg(src)
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return 0.0,
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut frames: Vec<(f64, u64)> = Vec::new();
+    let mut native_sr: Option<u32> = None;
+    let mut init_pad: Option<u64> = None;
+
+    for line in text.lines() {
+        let mut fields = line.trim().split('|');
+        let Some(kind) = fields.next() else { continue };
+        match kind {
+            "frame" => {
+                let mut pts: Option<f64> = None;
+                let mut nb: Option<u64> = None;
+                for kv in fields {
+                    if let Some(v) = kv.strip_prefix("pts_time=") {
+                        pts = v.trim().parse::<f64>().ok().filter(|x| x.is_finite());
+                    } else if let Some(v) = kv.strip_prefix("nb_samples=") {
+                        nb = v.trim().parse::<u64>().ok().filter(|&n| n > 0);
+                    }
+                }
+                if let (Some(p), Some(n)) = (pts, nb) {
+                    frames.push((p, n));
+                }
+            }
+            "stream" => {
+                for kv in fields {
+                    if let Some(v) = kv.strip_prefix("sample_rate=") {
+                        native_sr = v.trim().parse::<u32>().ok().filter(|&r| r > 0);
+                    } else if let Some(v) = kv.strip_prefix("initial_padding=") {
+                        init_pad = v.trim().parse::<u64>().ok();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(sr) = native_sr else {
+        return 0.0;
+    };
+    let sr_f = f64::from(sr);
+    let mut delta_s = if frames.len() >= 2 {
+        let mut deltas: Vec<f64> = Vec::with_capacity(frames.len() - 1);
+        let mut cum_samples: u64 = frames[0].1;
+        for &(pts, nb) in &frames[1..] {
+            deltas.push(pts - (cum_samples as f64 / sr_f));
+            cum_samples = cum_samples.saturating_add(nb);
+        }
+        deltas.sort_by(|a, b| a.total_cmp(b));
+        deltas[deltas.len() / 2]
+    } else if let Some(&(pts0, _)) = frames.first() {
+        pts0
+    } else {
+        return 0.0;
+    };
+
+    // Match FFmpeg's negative-origin priming shift (e.g. Matroska Opus with
+    // `pkt0_pts = -0.007 s` and `initial_padding = 312`).
+    if let Some(pad) = init_pad.filter(|&p| p > 0) {
+        if let Some(pkt0_pts) = probe_first_packet_pts_s(src, stream_index) {
+            let origin_s = pkt0_pts + (pad as f64 / sr_f);
+            if origin_s < 0.0 && origin_s.abs() <= 0.050 {
+                delta_s -= origin_s;
+            }
+        }
+    }
+
+    // Generous sanity bound (±60 s) preserves all explicit container delays
+    // (including > 250 ms) while guarding against corrupt/uninitialized PTS.
+    if delta_s.is_finite() && delta_s.abs() <= 60.0 {
+        delta_s
+    } else {
+        0.0
     }
 }
 
@@ -8152,5 +8379,81 @@ mod tests {
             "marker @14s alignment after retroactive fast-seek must be < 2 ms, got {err14_back_ms:.3} ms"
         );
         scout.close(true).expect("close scout");
+    }
+
+    #[test]
+    fn dub_anchor_probe_pipe_places_vn_sn_dn_before_ss_and_i() {
+        let path = Path::new("/tmp/donor.mkv");
+        let args_hybrid: Vec<String> = build_dub_anchor_probe_pipe_args(path, 1, 120.0, 10.0, 8_000, Some(1))
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let pos_vn = args_hybrid.iter().position(|a| a == "-vn").expect("-vn");
+        let pos_sn = args_hybrid.iter().position(|a| a == "-sn").expect("-sn");
+        let pos_dn = args_hybrid.iter().position(|a| a == "-dn").expect("-dn");
+        let pos_ss = args_hybrid.iter().position(|a| a == "-ss").expect("-ss");
+        let pos_i = args_hybrid.iter().position(|a| a == "-i").expect("-i");
+        assert!(pos_vn < pos_ss && pos_sn < pos_ss && pos_dn < pos_ss, "args={args_hybrid:?}");
+        assert!(pos_ss < pos_i, "args={args_hybrid:?}");
+
+        let args_early: Vec<String> = build_dub_anchor_probe_pipe_args(path, 2, 4.0, 10.0, 8_000, Some(1))
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let pos_vn_e = args_early.iter().position(|a| a == "-vn").expect("-vn");
+        let pos_i_e = args_early.iter().position(|a| a == "-i").expect("-i");
+        assert!(pos_vn_e < pos_i_e, "args={args_early:?}");
+    }
+
+    #[test]
+    fn probe_stream_pts_origin_s_preserves_explicit_container_delay_over_250ms() {
+        if crate::binpath::ffmpeg_command().arg("-version").output().is_err()
+            || crate::binpath::ffprobe_command().arg("-version").output().is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("tone.wav");
+        let mkv = dir.path().join("delayed_600ms.mkv");
+        let st1 = crate::binpath::ffmpeg_command()
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2.0",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&wav)
+            .status()
+            .expect("ffmpeg wav");
+        assert!(st1.success());
+
+        let st2 = crate::binpath::ffmpeg_command()
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&wav)
+            .args(["-itsoffset", "0.600", "-i"])
+            .arg(&wav)
+            .args(["-map", "0:a", "-map", "1:a", "-c:a", "flac"])
+            .arg(&mkv)
+            .status()
+            .expect("ffmpeg mkv");
+        assert!(st2.success());
+
+        let origin_s0 = probe_stream_pts_origin_s(&mkv, 0);
+        let origin_s1 = probe_stream_pts_origin_s(&mkv, 1);
+        assert!(
+            origin_s0.abs() < 0.005,
+            "expected stream 0 origin ~0.000s, got {origin_s0:.6}s"
+        );
+        assert!(
+            (origin_s1 - 0.600).abs() < 0.005,
+            "expected stream 1 origin ~+0.600s (>250ms cap), got {origin_s1:.6}s"
+        );
     }
 }

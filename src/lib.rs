@@ -545,6 +545,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
     // when FPS stretch is active. Skipped with zero I/O for `--anchor-only-validation`
     // or when `dub_track == donor_anchor_track`.
     let mut dub_track_offsets = std::collections::BTreeMap::new();
+    let mut dub_track_probe_reports = std::collections::BTreeMap::new();
     if !cfg.anchor_only_validation {
         let donor_native_dur_s = pre_probe_media
             .donor_est_dur_s
@@ -567,7 +568,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
                     ffmpeg::effective_fps_stretch_ratio(track_sr, ratio, method)
                 })
                 .unwrap_or(1.0);
-            if let Some(est) = sync::probe_dub_to_anchor_offset(
+            if let Some((est, probe_report)) = sync::probe_dub_to_anchor_offset_with_diagnostics(
                 &cfg.donor_file,
                 cfg.donor_anchor_track,
                 dub_idx,
@@ -597,6 +598,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
                     line: note,
                 });
                 dub_track_offsets.insert(dub_idx, est);
+                dub_track_probe_reports.insert(dub_idx, probe_report);
             }
         }
     }
@@ -898,6 +900,9 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         .first()
         .and_then(|d| dub_track_offsets.get(&d.donor_index))
         .copied();
+    let primary_dub_probe_report = synced
+        .first()
+        .and_then(|d| dub_track_probe_reports.remove(&d.donor_index));
     let mut summary = build_run_summary(
         &cfg,
         &fps_info,
@@ -922,6 +927,9 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         );
         if let Some(first_dub) = synced.first() {
             report.apply_effective_cuts(&first_dub.effective_cuts_master_s);
+        }
+        if let Some(probe_report) = primary_dub_probe_report {
+            report.set_dub_to_anchor_probe(probe_report);
         }
         match report::write_report(report_path, &report) {
             Ok(()) => tracing::info!(path = %report_path.display(), "report written"),

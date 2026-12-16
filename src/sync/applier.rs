@@ -23,14 +23,14 @@ use crate::correlation::gcc_phat::{PhatEngine, PhatWorkspace};
 use crate::correlation::OffsetMap;
 use crate::error::{DubsyncError, Result};
 use crate::ffmpeg::{
-    probe_stream_pts_sample_offset, reseek_donor_window_cap_bytes, DonorDubPipe, DonorPipeSpec,
-    DubPcmFormat, ExtractedDub, MasterRecapPipe, PipeAudioEncoder, ScoutFpsSeekSpec,
-    WindowedDonorPipe, DONOR_DUB_PIPE_BUF_BYTES, MASTER_RECAP_PIPE_BUF_BYTES,
+    probe_stream_pts_origin_s, probe_stream_pts_sample_offset, reseek_donor_window_cap_bytes,
+    DonorDubPipe, DonorPipeSpec, DubPcmFormat, ExtractedDub, MasterRecapPipe, PipeAudioEncoder,
+    ScoutFpsSeekSpec, WindowedDonorPipe, DONOR_DUB_PIPE_BUF_BYTES, MASTER_RECAP_PIPE_BUF_BYTES,
     MAX_RESEEK_DONOR_WINDOW_BYTES, MIN_DONOR_WINDOW_BYTES, RESEEK_DONOR_WINDOW_BYTES,
     S16_TO_F32_SCALE,
 };
 use crate::progress::{PhaseId, PipelineEvent, ProgressReporter};
-use crate::report::MasterFilledInterval;
+use crate::report::{DubAnchorProbeReport, DubAnchorProbeRow, MasterFilledInterval};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
@@ -327,7 +327,7 @@ pub struct DubAnchorProbePoint {
 /// Sample rate (Hz) used for lightweight M&E inter-track GCC-PHAT probing.
 const DUB_ANCHOR_PROBE_SR: u32 = 8_000;
 /// Anchor window duration (seconds) per inter-track probe position.
-const DUB_ANCHOR_PROBE_WIN_S: f64 = 6.0;
+const DUB_ANCHOR_PROBE_WIN_S: f64 = 10.0;
 /// Maximum inter-track lag searched (`±2.0 s`).
 const DUB_ANCHOR_PROBE_MAX_LAG_S: f64 = 2.0;
 /// Minimum GCC-PHAT PSR confidence to accept a probe window as valid M&E lock.
@@ -372,17 +372,25 @@ pub fn estimate_dub_to_anchor_offset_from_probes(
     total_attempted: usize,
     episode_duration_s: f64,
 ) -> Option<DubTrackOffset> {
-    let valid: Vec<DubAnchorProbePoint> = probes
-        .iter()
-        .copied()
-        .filter(|p| {
-            p.donor_time_s.is_finite()
-                && p.lag_s.is_finite()
-                && p.confidence >= DUB_ANCHOR_PROBE_MIN_CONF
-                && p.peak_to_second >= DUB_ANCHOR_PROBE_MIN_P2S
-                && p.lag_s.abs() <= DUB_ANCHOR_MAX_APPLY_S
-        })
-        .collect();
+    estimate_dub_to_anchor_offset_detailed(probes, total_attempted, episode_duration_s)
+        .map(|(est, _)| est)
+}
+
+/// Same as [`estimate_dub_to_anchor_offset_from_probes`], also returning per-probe
+/// `(valid, inlier)` rows for `--report` JSON diagnostics.
+fn estimate_dub_to_anchor_offset_detailed(
+    probes: &[DubAnchorProbePoint],
+    total_attempted: usize,
+    episode_duration_s: f64,
+) -> Option<(DubTrackOffset, Vec<DubAnchorProbeRow>)> {
+    let is_valid = |p: &DubAnchorProbePoint| -> bool {
+        p.donor_time_s.is_finite()
+            && p.lag_s.is_finite()
+            && p.confidence >= DUB_ANCHOR_PROBE_MIN_CONF
+            && p.peak_to_second >= DUB_ANCHOR_PROBE_MIN_P2S
+            && p.lag_s.abs() <= DUB_ANCHOR_MAX_APPLY_S
+    };
+    let valid: Vec<DubAnchorProbePoint> = probes.iter().copied().filter(is_valid).collect();
     if valid.len() < 3 {
         return None;
     }
@@ -468,7 +476,16 @@ pub fn estimate_dub_to_anchor_offset_from_probes(
                         .map(|p| p.donor_time_s)
                         .fold(f64::NEG_INFINITY, f64::max);
                     let span = (t_max - t_min).max(episode_duration_s * 0.5);
-                    Some((refit_b, refit_slope, med_lag, lin_inliers.len(), med_res, span))
+                    Some((
+                        refit_b,
+                        refit_slope,
+                        med_lag,
+                        lin_inliers.len(),
+                        med_res,
+                        span,
+                        b_med,
+                        slope_med,
+                    ))
                 } else {
                     None
                 }
@@ -482,8 +499,14 @@ pub fn estimate_dub_to_anchor_offset_from_probes(
         None
     };
 
-    let use_linear = linear_cand.is_some_and(|(_, slope, _, n_lin, lin_res, span)| {
-        let total_drift = (slope * span).abs();
+    let use_linear = linear_cand.is_some_and(|(_, slope, _, n_lin, lin_res, span, _, _)| {
+        let eval_span = if n_lin >= 4 && episode_duration_s.is_finite() && episode_duration_s > 0.0
+        {
+            span.max(episode_duration_s)
+        } else {
+            span
+        };
+        let total_drift = (slope * eval_span).abs();
         n_lin >= 3
             && n_lin * 2 >= valid.len()
             && total_drift >= DUB_ANCHOR_MIN_DRIFT_SPAN_S
@@ -492,7 +515,7 @@ pub fn estimate_dub_to_anchor_offset_from_probes(
     });
 
     let (offset_at_zero_s, drift_rate, median_offset_s, inlier_count) = if use_linear {
-        let (b, s, med, n, _, _) = linear_cand.unwrap();
+        let (b, s, med, n, _, _, _, _) = linear_cand.unwrap();
         (b, s, med, n)
     } else {
         if const_inliers.len() < 3 || const_inliers.len() * 2 < valid.len() {
@@ -509,15 +532,42 @@ pub fn estimate_dub_to_anchor_offset_from_probes(
         return None;
     }
 
-    Some(DubTrackOffset {
-        offset_at_zero_s,
-        drift_rate,
-        median_offset_s,
-        native_median_offset_s: median_offset_s,
-        inlier_count,
-        valid_count: valid.len(),
-        probe_count: total_attempted.max(probes.len()),
-    })
+    let probe_rows: Vec<DubAnchorProbeRow> = probes
+        .iter()
+        .map(|p| {
+            let v = is_valid(p);
+            let inlier = if !v {
+                false
+            } else if use_linear {
+                let (_, _, _, _, _, _, b_med, slope_med) = linear_cand.unwrap();
+                (p.lag_s - (b_med + slope_med * p.donor_time_s)).abs()
+                    <= DUB_ANCHOR_LIN_INLIER_TOL_S
+            } else {
+                (p.lag_s - const_med).abs() <= DUB_ANCHOR_CONST_INLIER_TOL_S
+            };
+            DubAnchorProbeRow {
+                donor_time_s: p.donor_time_s,
+                lag_ms: p.lag_s * 1000.0,
+                confidence: p.confidence,
+                peak_to_second: p.peak_to_second,
+                valid: v,
+                inlier,
+            }
+        })
+        .collect();
+
+    Some((
+        DubTrackOffset {
+            offset_at_zero_s,
+            drift_rate,
+            median_offset_s,
+            native_median_offset_s: median_offset_s,
+            inlier_count,
+            valid_count: valid.len(),
+            probe_count: total_attempted.max(probes.len()),
+        },
+        probe_rows,
+    ))
 }
 
 /// Measure a single GCC-PHAT probe point between an `anchor` mono slice
@@ -557,7 +607,7 @@ pub fn measure_dub_vs_anchor_window(
 }
 
 /// Probe `donor_file` in its **native time domain** across up to 9 distributed
-/// 6-second mono windows (`8 kHz`, `< 500 KiB` peak RAM) to detect any systematic
+/// 10-second mono windows (`8 kHz`, `< 700 KiB` peak RAM) to detect any systematic
 /// inter-track offset (and optional linear clock drift) between `donor_dub_track`
 /// and `donor_anchor_track`, then convert the result into the `OffsetMap`'s time
 /// domain using `effective_fps_stretch_ratio` (`1.0` when no FPS stretch is active).
@@ -570,6 +620,25 @@ pub fn probe_dub_to_anchor_offset(
     donor_native_duration_s: f64,
     effective_fps_stretch_ratio: f64,
 ) -> Option<DubTrackOffset> {
+    probe_dub_to_anchor_offset_with_diagnostics(
+        donor_file,
+        donor_anchor_track,
+        donor_dub_track,
+        donor_native_duration_s,
+        effective_fps_stretch_ratio,
+    )
+    .map(|(est, _)| est)
+}
+
+/// Same as [`probe_dub_to_anchor_offset`], also returning a structured
+/// [`DubAnchorProbeReport`] with every individual probe window for `--report` JSON.
+pub fn probe_dub_to_anchor_offset_with_diagnostics(
+    donor_file: &Path,
+    donor_anchor_track: u32,
+    donor_dub_track: u32,
+    donor_native_duration_s: f64,
+    effective_fps_stretch_ratio: f64,
+) -> Option<(DubTrackOffset, DubAnchorProbeReport)> {
     if donor_dub_track == donor_anchor_track
         || !donor_native_duration_s.is_finite()
         || donor_native_duration_s < 25.0
@@ -584,16 +653,18 @@ pub fn probe_dub_to_anchor_offset(
     let dub_dur_s = win_s + 2.0 * max_lag_s;
     let dub_frames = (dub_dur_s * f64::from(sr)).round() as usize;
 
-    // Account for any container-level PTS origin delta between the two streams so
-    // `lag_seq = lag_pts + (pts0_anchor - pts0_dub)` matches sequential frame-0 decoding.
-    let anchor_pts_off_s =
-        probe_stream_pts_sample_offset(donor_file, donor_anchor_track, sr) as f64 / f64::from(sr);
-    let dub_pts_off_s =
-        probe_stream_pts_sample_offset(donor_file, donor_dub_track, sr) as f64 / f64::from(sr);
-    let pts_origin_correction_s = anchor_pts_off_s - dub_pts_off_s;
+    // Account for any explicit container-level PTS origin delta between the two
+    // streams (including `start_time > 250 ms`), shifting the dub seek window by
+    // `pts_delta_s = pts0_dub - pts0_anchor` so GCC-PHAT measures directly in the
+    // sequential frame-0 domain used by `extract_donor_single_pass_pipe_copy_mka`
+    // and `WindowedDonorPipe` without losing any of the `±2.0 s` search range.
+    let anchor_pts_off_s = probe_stream_pts_origin_s(donor_file, donor_anchor_track);
+    let dub_pts_off_s = probe_stream_pts_origin_s(donor_file, donor_dub_track);
+    let pts_delta_s = dub_pts_off_s - anchor_pts_off_s;
 
-    let min_center = (win_s * 0.5 + max_lag_s + 1.0).max(6.0);
-    let max_center = donor_native_duration_s - (win_s * 0.5 + max_lag_s + 2.0);
+    let min_center = (win_s * 0.5 + max_lag_s + (-pts_delta_s).max(0.0) + 1.0).max(6.0);
+    let max_center =
+        donor_native_duration_s - (win_s * 0.5 + max_lag_s + pts_delta_s.max(0.0) + 2.0);
     if max_center <= min_center + 4.0 {
         return None;
     }
@@ -620,17 +691,16 @@ pub fn probe_dub_to_anchor_offset(
 
     for &t_center in &centers {
         let a_start = t_center - win_s * 0.5;
-        let d_start = a_start - max_lag_s;
-        if d_start < 0.0 {
+        let d_start = a_start + pts_delta_s - max_lag_s;
+        if a_start < 0.0 || d_start < 0.0 {
             continue;
         }
-        let Ok(mut a_pipe) = MasterRecapPipe::spawn_with_threads(
+        let Ok(mut a_pipe) = MasterRecapPipe::spawn_audio_only_probe(
             donor_file,
             donor_anchor_track,
             a_start,
             win_s,
             sr,
-            1,
             Some(1),
         ) else {
             continue;
@@ -642,13 +712,12 @@ pub fn probe_dub_to_anchor_offset(
             continue;
         }
 
-        let Ok(mut d_pipe) = MasterRecapPipe::spawn_with_threads(
+        let Ok(mut d_pipe) = MasterRecapPipe::spawn_audio_only_probe(
             donor_file,
             donor_dub_track,
             d_start,
             dub_dur_s,
             sr,
-            1,
             Some(1),
         ) else {
             continue;
@@ -660,7 +729,7 @@ pub fn probe_dub_to_anchor_offset(
             continue;
         }
 
-        if let Some(mut pt) = measure_dub_vs_anchor_window(
+        if let Some(pt) = measure_dub_vs_anchor_window(
             &engine,
             &mut ws,
             &a_pcm[..anchor_frames],
@@ -669,17 +738,48 @@ pub fn probe_dub_to_anchor_offset(
             t_center,
             max_lag_s,
         ) {
-            pt.lag_s += pts_origin_correction_s;
             points.push(pt);
         }
     }
 
-    let native_est =
-        estimate_dub_to_anchor_offset_from_probes(&points, centers.len(), donor_native_duration_s)?;
+    let (native_est, mut probe_rows) =
+        estimate_dub_to_anchor_offset_detailed(&points, centers.len(), donor_native_duration_s)?;
     let stretched_est = native_est.scale_to_stretched_domain(effective_fps_stretch_ratio);
+    let scale = if effective_fps_stretch_ratio.is_finite()
+        && effective_fps_stretch_ratio > 0.0
+        && (effective_fps_stretch_ratio - 1.0).abs() >= 1e-12
+    {
+        effective_fps_stretch_ratio
+    } else {
+        1.0
+    };
+    if (scale - 1.0).abs() >= 1e-12 {
+        for row in &mut probe_rows {
+            row.donor_time_s *= scale;
+            row.lag_ms *= scale;
+        }
+    }
+    let model = if stretched_est.drift_rate.abs() > 0.0 {
+        "linear".to_string()
+    } else {
+        "constant".to_string()
+    };
+    let report = DubAnchorProbeReport {
+        donor_dub_track,
+        donor_anchor_track,
+        model,
+        offset_at_zero_ms: stretched_est.offset_at_zero_s * 1000.0,
+        median_offset_ms: stretched_est.median_offset_s * 1000.0,
+        drift_ppm: stretched_est.drift_ppm(),
+        inlier_count: stretched_est.inlier_count,
+        valid_count: stretched_est.valid_count,
+        probe_count: stretched_est.probe_count,
+        probes: probe_rows,
+    };
     tracing::info!(
         donor_dub_track,
         donor_anchor_track,
+        pts_delta_ms = format!("{:+.2}", pts_delta_s * 1000.0),
         native_median_ms = format!("{:+.2}", stretched_est.native_median_offset_s * 1000.0),
         effective_median_ms = format!("{:+.2}", stretched_est.median_offset_s * 1000.0),
         offset_at_zero_ms = format!("{:+.2}", stretched_est.offset_at_zero_s * 1000.0),
@@ -690,7 +790,7 @@ pub fn probe_dub_to_anchor_offset(
         probes = stretched_est.probe_count,
         "detected donor dub-to-anchor inter-track offset"
     );
-    Some(stretched_est)
+    Some((stretched_est, report))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -25932,6 +26032,188 @@ mod tests {
         assert!(
             cut_s <= 20.055,
             "descending loud->quiet seam-locked cut must stay at/before Scene B speech onset (20.05s), got {cut_s:.3}s"
+        );
+    }
+
+    #[test]
+    fn dub_to_anchor_linear_drift_uses_episode_duration_when_at_least_4_inliers() {
+        // S02E04 profile: -227.7 ms at t=0, -6.32 ppm drift over 2565.5 s (~16.2 ms full-episode drift),
+        // even when the 4 inliers themselves span only 1044 s (~6.6 ms < 10 ms local span).
+        let base_pts: Vec<DubAnchorProbePoint> = [760.0, 1100.0, 1450.0, 1804.0]
+            .iter()
+            .map(|&t| DubAnchorProbePoint {
+                donor_time_s: t,
+                lag_s: -0.2277 - 6.32e-6 * t,
+                confidence: 65.0,
+                peak_to_second: 10.0,
+            })
+            .collect();
+        let (est4, rows4) =
+            estimate_dub_to_anchor_offset_detailed(&base_pts, 9, 2565.5).expect("linear fit");
+        assert!(
+            (est4.drift_ppm() - (-6.32)).abs() < 0.15,
+            "4 inliers with 16.2ms full-episode drift must activate linear model, got {:?}",
+            est4
+        );
+        assert!(
+            (est4.offset_at_zero_s - (-0.2277)).abs() < 0.0005,
+            "offset_at_zero_s={}",
+            est4.offset_at_zero_s
+        );
+        assert_eq!(rows4.len(), 4);
+        assert!(rows4.iter().all(|r| r.valid && r.inlier));
+
+        // Conservative guard: with ONLY 3 inliers spanning 1044 s (eval_span = max(1044, 1282.75) -> 8.1 ms < 10 ms),
+        // it must stay on the constant model rather than extrapolating from 3 points.
+        let three_pts = vec![base_pts[0], base_pts[1], base_pts[3]];
+        let (est3, rows3) =
+            estimate_dub_to_anchor_offset_detailed(&three_pts, 9, 2565.5).expect("const fit");
+        assert_eq!(
+            est3.drift_rate, 0.0,
+            "only 3 inliers below 10ms local span must stay constant, got {:?}",
+            est3
+        );
+        assert_eq!(rows3.iter().filter(|r| r.inlier).count(), 3);
+    }
+
+    #[test]
+    fn dub_to_anchor_probe_handles_explicit_container_start_time_over_250ms_coherently() {
+        if crate::binpath::ffmpeg_command().arg("-version").output().is_err()
+            || crate::binpath::ffprobe_command().arg("-version").output().is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sr = 48_000u32;
+        let dur_s = 32usize;
+        let total = sr as usize * dur_s;
+
+        // Deterministic broadband pseudo-random M&E signal at 48 kHz.
+        let mut rng_state = 0xfeed_face_cafe_babe_u64;
+        let mut anchor_pcm = Vec::with_capacity(total);
+        for _ in 0..total {
+            rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let s = (((rng_state >> 33) as f32) / (u32::MAX as f32 * 0.5) - 1.0) * 0.25;
+            anchor_pcm.push(s);
+        }
+
+        // Dub with real -250 ms PCM shift at frame 0 (dub is 250 ms early in sequential samples).
+        let shift_frames = (0.250 * sr as f64).round() as usize;
+        let mut dub_shifted_pcm = vec![0.0_f32; total];
+        dub_shifted_pcm[..total - shift_frames].copy_from_slice(&anchor_pcm[shift_frames..]);
+
+        let anchor_wav = dir.path().join("anchor.wav");
+        let dub_shifted_wav = dir.path().join("dub_shifted.wav");
+        wav::write_interleaved_f32(&anchor_wav, &anchor_pcm, &float_spec(1, sr)).unwrap();
+        wav::write_interleaved_f32(&dub_shifted_wav, &dub_shifted_pcm, &float_spec(1, sr)).unwrap();
+
+        // Case 1: Identical frame-0 PCM, but dub stream has explicit +600 ms container start_time (> 250 ms).
+        // Because `extract_donor_single_pass_pipe_copy_mka` and `WindowedDonorPipe` read frame 0 sequentially,
+        // `probe_dub_to_anchor_offset` MUST see ~0 ms lag (returning None) and NEVER falsely apply +600 ms.
+        let mkv_same_pcm = dir.path().join("donor_delay600_same_pcm.mkv");
+        let st1 = crate::binpath::ffmpeg_command()
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&anchor_wav)
+            .args(["-itsoffset", "0.600", "-i"])
+            .arg(&anchor_wav)
+            .args(["-map", "0:a", "-map", "1:a", "-c:a", "flac"])
+            .arg(&mkv_same_pcm)
+            .status()
+            .expect("ffmpeg mkv_same_pcm");
+        assert!(st1.success());
+
+        let est_same = probe_dub_to_anchor_offset_with_diagnostics(
+            &mkv_same_pcm,
+            0,
+            1,
+            dur_s as f64 + 0.600,
+            1.0,
+        );
+        assert!(
+            est_same.is_none(),
+            "explicit +600ms container start_time with identical frame-0 PCM must yield None (~0ms), got {:?}",
+            est_same
+        );
+
+        // Case 2: Dub stream has BOTH explicit +600 ms container start_time AND real -250 ms PCM shift at frame 0.
+        // Probe MUST detect -250 ms (NOT +350 ms!), matching sequential frame-0 decoding in `.mka` / `WindowedDonorPipe`.
+        let mkv_shifted = dir.path().join("donor_delay600_shift_neg250.mkv");
+        let st2 = crate::binpath::ffmpeg_command()
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&anchor_wav)
+            .args(["-itsoffset", "0.600", "-i"])
+            .arg(&dub_shifted_wav)
+            .args(["-map", "0:a", "-map", "1:a", "-c:a", "flac"])
+            .arg(&mkv_shifted)
+            .status()
+            .expect("ffmpeg mkv_shifted");
+        assert!(st2.success());
+
+        let (est, report) = probe_dub_to_anchor_offset_with_diagnostics(
+            &mkv_shifted,
+            0,
+            1,
+            dur_s as f64 + 0.600,
+            1.0,
+        )
+        .expect("must detect -250ms sequential lag despite +600ms container start_time");
+        assert!(
+            (est.median_offset_s - (-0.250)).abs() < 0.005,
+            "expected ~-250ms (NOT +350ms!), got {:?}",
+            est
+        );
+        assert_eq!(report.model, "constant");
+        assert!(report.inlier_count >= 3, "report={report:?}");
+
+        // Verify coherence with single-pass `.mka` copy + `WindowedDonorPipe` (frame-0 sequential index).
+        let dub_mka = dir.path().join("donor_dub_1.mka");
+        let mka_out = [crate::ffmpeg::DonorDubOutput {
+            stream_index: 1,
+            out_path: dub_mka.as_path(),
+        }];
+        let _anchor_s16 = crate::ffmpeg::extract_donor_single_pass_pipe_copy_mka(
+            &mkv_shifted,
+            0,
+            8_000,
+            &mka_out,
+            Some(1),
+            Some(dur_s as f64),
+            Some("flac"),
+            None,
+        )
+        .expect("single-pass mka copy");
+
+        let raw_pipe = DonorDubPipe::spawn(
+            &dub_mka,
+            0,
+            sr,
+            1,
+            DubPcmFormat::F32Le,
+            None,
+            Some(1),
+        )
+        .expect("spawn donor dub pipe");
+        let mut win = WindowedDonorPipe::new(raw_pipe, RESEEK_DONOR_WINDOW_BYTES);
+        // Read at t_anchor = 12.0 s mapped through `est.eval_at_donor_time(12.0)` (~11.750 s).
+        let t_anchor_s = 12.0;
+        let t_dub_frame = ((t_anchor_s + est.eval_at_donor_time(t_anchor_s)) * sr as f64).round() as i64;
+        let check_len = sr as usize / 2;
+        let mut got = Vec::new();
+        win.read_frames_into(t_dub_frame, check_len, &mut got)
+            .expect("read windowed donor pipe");
+        win.close(true).expect("close windowed pipe");
+
+        let anchor_frame0 = (t_anchor_s * sr as f64).round() as usize;
+        let engine = PhatEngine::new(check_len / 2, check_len, sr);
+        let mut ws = engine.make_workspace();
+        let anchor_slice = &anchor_pcm[anchor_frame0 + check_len / 4..anchor_frame0 + 3 * check_len / 4];
+        let res = engine.locate(anchor_slice, &got, &mut ws);
+        let residual_ms = (f64::from(res.donor_offset_exact) - (check_len / 4) as f64) / sr as f64 * 1000.0;
+        assert!(
+            residual_ms.abs() < 2.0,
+            "WindowedDonorPipe + detected offset must align frame-0 anchor within <2ms, got {residual_ms:+.3} ms"
         );
     }
 }

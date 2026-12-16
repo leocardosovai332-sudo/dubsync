@@ -587,6 +587,34 @@ pub struct BoundaryRow {
     pub effective_cut_master_s: Option<f32>,
 }
 
+/// One measured M&E inter-track probe point serialized inside
+/// [`DubAnchorProbeReport`] in `--report` JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DubAnchorProbeRow {
+    pub donor_time_s: f64,
+    pub lag_ms: f64,
+    pub confidence: f32,
+    pub peak_to_second: f32,
+    pub valid: bool,
+    pub inlier: bool,
+}
+
+/// Detailed diagnostic block for `Donor Dub <-> Donor Anchor` inter-track
+/// offset/drift compensation, serialized into `--report` JSON when present.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DubAnchorProbeReport {
+    pub donor_dub_track: u32,
+    pub donor_anchor_track: u32,
+    pub model: String,
+    pub offset_at_zero_ms: f64,
+    pub median_offset_ms: f64,
+    pub drift_ppm: f64,
+    pub inlier_count: usize,
+    pub valid_count: usize,
+    pub probe_count: usize,
+    pub probes: Vec<DubAnchorProbeRow>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OffsetMapReport {
     pub summary: RunSummary,
@@ -602,6 +630,8 @@ pub struct OffsetMapReport {
     pub suppressed_jumps: Vec<SuppressedJumpRow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reordered_scenes: Vec<ReorderedSceneRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dub_to_anchor_probe: Option<DubAnchorProbeReport>,
 }
 
 impl OffsetMapReport {
@@ -642,6 +672,7 @@ impl OffsetMapReport {
             rejected_windows,
             suppressed_jumps,
             reordered_scenes,
+            dub_to_anchor_probe: None,
         }
     }
 
@@ -651,6 +682,12 @@ impl OffsetMapReport {
         for (row, &cut_s) in self.boundaries.iter_mut().zip(cuts_master_s.iter()) {
             row.effective_cut_master_s = Some(cut_s as f32);
         }
+    }
+
+    /// Attach detailed inter-track probe diagnostics for the primary compensated
+    /// donor dub track (serialized as optional `dub_to_anchor_probe` in JSON).
+    pub fn set_dub_to_anchor_probe(&mut self, probe: DubAnchorProbeReport) {
+        self.dub_to_anchor_probe = Some(probe);
     }
 }
 
@@ -1499,5 +1536,66 @@ mod tests {
             report.boundaries[0].gap_s, 0.0,
             "reordered independent-edges boundary must report gap_s = 0.0, not |delta_s|"
         );
+    }
+
+    #[test]
+    fn json_dub_to_anchor_probe_omitted_when_none_and_round_trips_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_none = dir.path().join("no_probe.json");
+        let report_none = OffsetMapReport::build(
+            fake_summary(PathBuf::from("/tmp/out.mkv")),
+            &fake_map(),
+            &[],
+            30.0,
+        );
+        write_report(&path_none, &report_none).unwrap();
+        let json_none: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path_none).unwrap()).unwrap();
+        assert!(
+            json_none.get("dub_to_anchor_probe").is_none(),
+            "dub_to_anchor_probe must be omitted when None"
+        );
+
+        let path_some = dir.path().join("with_probe.json");
+        let mut report_some = OffsetMapReport::build(
+            fake_summary(PathBuf::from("/tmp/out.mkv")),
+            &fake_map(),
+            &[],
+            30.0,
+        );
+        let probe = DubAnchorProbeReport {
+            donor_dub_track: 1,
+            donor_anchor_track: 2,
+            model: "linear".to_string(),
+            offset_at_zero_ms: -227.7,
+            median_offset_ms: -235.8,
+            drift_ppm: -6.32,
+            inlier_count: 6,
+            valid_count: 6,
+            probe_count: 9,
+            probes: vec![
+                DubAnchorProbeRow {
+                    donor_time_s: 238.56,
+                    lag_ms: -229.05,
+                    confidence: 42.5,
+                    peak_to_second: 6.1,
+                    valid: true,
+                    inlier: true,
+                },
+                DubAnchorProbeRow {
+                    donor_time_s: 499.48,
+                    lag_ms: 28.5,
+                    confidence: 5.9,
+                    peak_to_second: 1.03,
+                    valid: false,
+                    inlier: false,
+                },
+            ],
+        };
+        report_some.set_dub_to_anchor_probe(probe.clone());
+        write_report(&path_some, &report_some).unwrap();
+        let text = std::fs::read_to_string(&path_some).unwrap();
+        let parsed: OffsetMapReport = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.dub_to_anchor_probe, Some(probe));
     }
 }
