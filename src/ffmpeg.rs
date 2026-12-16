@@ -165,7 +165,7 @@ fn estimate_anchor_capacity(estimated_duration_s: Option<f64>, anchor_rate: u32)
 
 /// Fast Kaiser-windowed sinc tap count used when resampling anchor tracks
 /// (`48 kHz -> 16 kHz`) for correlation / VAD in `[2/7]`.
-pub const ANCHOR_RESAMPLE_FILTER_SIZE: u32 = 12;
+pub const ANCHOR_RESAMPLE_FILTER_SIZE: u32 = 32;
 
 /// Returns `true` when `codec_name` supports FFmpeg's native AC-3/E-AC-3
 /// decoder `-downmix:<stream_index> mono` option (case-insensitive).
@@ -194,7 +194,7 @@ pub fn should_use_native_mono_downmix(
 }
 
 /// Build the anchor `-af` chain combining float-domain mono downmix and fast
-/// resampling (`aresample=<anchor_rate>:filter_size=12`) without duplicating
+/// resampling (`aresample=<anchor_rate>:filter_size=32`) without duplicating
 /// `aresample` when a caller-supplied filter (e.g. FPS normalization) already
 /// resamples to `anchor_rate`.
 ///
@@ -5470,20 +5470,20 @@ mod tests {
         assert_eq!(keep, "atempo=0.9600000000");
 
         // Anchor with 6ch 48kHz input downmixes to mono and resamples to 16kHz in one command
-        // using fast filter_size=12 (while 48kHz dub filter above keeps default quality).
+        // using fast filter_size=32 (while 48kHz dub filter above keeps default quality).
         let anchor_48 =
             build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::PureResample, Some(16_000));
         assert_eq!(
             anchor_48,
-            "aformat=channel_layouts=mono,asetrate=48000*0.9600000000,aresample=16000:filter_size=12"
+            "aformat=channel_layouts=mono,asetrate=48000*0.9600000000,aresample=16000:filter_size=32"
         );
     }
 
     #[test]
-    fn anchor_fps_filter_uses_filter_size_12_while_dub_48k_preserves_default_quality() {
+    fn anchor_fps_filter_uses_filter_size_32_while_dub_48k_preserves_default_quality() {
         let ratio = 25.0 / (24_000.0 / 1001.0);
 
-        // 1. Dub filters (anchor_target_rate = None) at 48 kHz must NEVER use filter_size=12.
+        // 1. Dub filters (anchor_target_rate = None) at 48 kHz must NEVER use filter_size=32.
         let dub_pure = build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::PureResample, None);
         assert!(dub_pure.contains("asetrate=48000*"));
         assert!(dub_pure.ends_with(",aresample=48000"));
@@ -5496,31 +5496,31 @@ mod tests {
         assert!(dub_keep.starts_with("atempo="));
         assert!(!dub_keep.contains("filter_size"));
 
-        // 2. Anchor filters (anchor_target_rate = Some(16_000)) must include :filter_size=12.
+        // 2. Anchor filters (anchor_target_rate = Some(16_000)) must include :filter_size=32.
         let anchor_pure_48 =
             build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::PureResample, Some(16_000));
         assert!(
-            anchor_pure_48.ends_with(",aresample=16000:filter_size=12"),
-            "48k anchor PureResample filter must end with aresample=16000:filter_size=12, got: {anchor_pure_48}"
+            anchor_pure_48.ends_with(",aresample=16000:filter_size=32"),
+            "48k anchor PureResample filter must end with aresample=16000:filter_size=32, got: {anchor_pure_48}"
         );
         let combined_pure = build_anchor_resample_af(16_000, Some(&anchor_pure_48));
-        assert!(combined_pure.contains("aresample=16000:filter_size=12"));
+        assert!(combined_pure.contains("aresample=16000:filter_size=32"));
         assert_eq!(combined_pure.matches("aresample=").count(), 1);
 
         let anchor_pure_44k =
             build_fps_audio_filter(44_100, ratio, FpsAdjustMethod::PureResample, Some(16_000));
-        assert!(anchor_pure_44k.contains("aresample=48000:filter_size=12"));
-        assert!(anchor_pure_44k.ends_with(",aresample=16000:filter_size=12"));
+        assert!(anchor_pure_44k.contains("aresample=48000:filter_size=32"));
+        assert!(anchor_pure_44k.ends_with(",aresample=16000:filter_size=32"));
 
         let anchor_keep =
             build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::KeepPitch, Some(16_000));
         assert!(anchor_keep.contains("atempo="));
         assert!(
-            anchor_keep.ends_with(",aresample=16000:filter_size=12"),
-            "anchor KeepPitch filter must end with aresample=16000:filter_size=12, got: {anchor_keep}"
+            anchor_keep.ends_with(",aresample=16000:filter_size=32"),
+            "anchor KeepPitch filter must end with aresample=16000:filter_size=32, got: {anchor_keep}"
         );
         let combined_keep = build_anchor_resample_af(16_000, Some(&anchor_keep));
-        assert!(combined_keep.contains("aresample=16000:filter_size=12"));
+        assert!(combined_keep.contains("aresample=16000:filter_size=32"));
         assert_eq!(combined_keep.matches("aresample=").count(), 1);
     }
 
@@ -7237,7 +7237,7 @@ mod tests {
         };
 
         // 1. ac3 / eac3 (case-insensitive) emit -downmix:<stream_idx> mono strictly before -i,
-        //    plus aresample=<rate>:filter_size=12 with zero duplicate aresample.
+        //    plus aresample=<rate>:filter_size=32 with zero duplicate aresample.
         for codec in ["ac3", "eac3", "AC3", "EAC3", " EAc3 "] {
             assert!(supports_native_mono_downmix(Some(codec)));
 
@@ -7258,8 +7258,8 @@ mod tests {
             let af_pos = master_args.iter().position(|a| a == "-af").expect("-af");
             let af = &master_args[af_pos + 1];
             assert!(
-                af.contains("aresample=16000:filter_size=12"),
-                "master -af must use aresample=16000:filter_size=12, got: {af}"
+                af.contains("aresample=16000:filter_size=32"),
+                "master -af must use aresample=16000:filter_size=32, got: {af}"
             );
             assert_eq!(
                 af.matches("aresample=").count(),
@@ -7292,14 +7292,14 @@ mod tests {
             let daf_pos = donor_mka_args.iter().position(|a| a == "-af").expect("-af");
             let daf = &donor_mka_args[daf_pos + 1];
             assert!(
-                daf.contains("aresample=16000:filter_size=12"),
-                "donor -af must use aresample=16000:filter_size=12, got: {daf}"
+                daf.contains("aresample=16000:filter_size=32"),
+                "donor -af must use aresample=16000:filter_size=32, got: {daf}"
             );
             assert_eq!(daf.matches("aresample=").count(), 1);
             assert!(donor_mka_args.windows(2).any(|w| w == ["-c:a", "copy"]));
         }
 
-        // 2. Non-AC3/EAC3 codecs (and None) must NEVER emit -downmix, while still using filter_size=12.
+        // 2. Non-AC3/EAC3 codecs (and None) must NEVER emit -downmix, while still using filter_size=32.
         for codec in [
             None,
             Some("aac"),
@@ -7323,7 +7323,7 @@ mod tests {
                 "codec {codec:?} must NEVER receive -downmix"
             );
             let af_pos = m_args.iter().position(|a| a == "-af").expect("-af");
-            assert!(m_args[af_pos + 1].contains("aresample=16000:filter_size=12"));
+            assert!(m_args[af_pos + 1].contains("aresample=16000:filter_size=32"));
             assert_eq!(m_args[af_pos + 1].matches("aresample=").count(), 1);
 
             let d_args = to_strings(build_extract_donor_single_pass_pipe_copy_mka_args(
@@ -7380,7 +7380,7 @@ mod tests {
             "same-stream anchor+dub WAV extract must NOT emit -downmix"
         );
 
-        // 4. FPS filter already containing `aresample=16000:filter_size=12` must NOT append a duplicate `aresample=`.
+        // 4. FPS filter already containing `aresample=16000:filter_size=32` must NOT append a duplicate `aresample=`.
         let fps_af = build_fps_audio_filter(
             48_000,
             25.0 / 24.0,
@@ -7397,8 +7397,8 @@ mod tests {
         ));
         let fps_af_pos = fps_args.iter().position(|a| a == "-af").expect("-af");
         assert!(
-            fps_args[fps_af_pos + 1].contains("aresample=16000:filter_size=12"),
-            "FPS anchor filter must keep filter_size=12: {}",
+            fps_args[fps_af_pos + 1].contains("aresample=16000:filter_size=32"),
+            "FPS anchor filter must keep filter_size=32: {}",
             fps_args[fps_af_pos + 1]
         );
         assert_eq!(
@@ -7446,13 +7446,13 @@ mod tests {
         let anchor_out = &args[..=pipe_pos];
         let dub_outs = &args[pipe_pos + 1..];
 
-        // Anchor Output 0 receives the fused FPS filter with :filter_size=12 and no duplicate aresample.
+        // Anchor Output 0 receives the fused FPS filter with :filter_size=32 and no duplicate aresample.
         let af_pos = anchor_out.iter().position(|a| a == "-af").expect("anchor -af present");
         let af_val = &anchor_out[af_pos + 1];
         assert!(af_val.contains("asetrate=48000*"), "expected asetrate in anchor -af: {af_val}");
         assert!(
-            af_val.contains("aresample=16000:filter_size=12"),
-            "expected filter_size=12 in anchor -af: {af_val}"
+            af_val.contains("aresample=16000:filter_size=32"),
+            "expected filter_size=32 in anchor -af: {af_val}"
         );
         assert_eq!(af_val.matches("aresample=").count(), 1);
         assert!(anchor_out.windows(2).any(|w| w == ["-downmix:1", "mono"]));
@@ -7495,7 +7495,7 @@ mod tests {
         let kp_dub = &kp_args[kp_pipe + 1..];
         let kp_af_pos = kp_anchor.iter().position(|a| a == "-af").expect("-af");
         assert!(kp_anchor[kp_af_pos + 1].contains("atempo="));
-        assert!(kp_anchor[kp_af_pos + 1].contains("aresample=16000:filter_size=12"));
+        assert!(kp_anchor[kp_af_pos + 1].contains("aresample=16000:filter_size=32"));
         assert!(!kp_dub.iter().any(|a| a == "-af"));
         assert!(kp_dub.windows(2).any(|w| w == ["-c:a", "copy"]));
 
@@ -7517,7 +7517,7 @@ mod tests {
         let w_anchor = &wav_args[..=w_pipe];
         let w_dub = &wav_args[w_pipe + 1..];
         let w_af_pos = w_anchor.iter().position(|a| a == "-af").expect("-af");
-        assert!(w_anchor[w_af_pos + 1].contains("aresample=16000:filter_size=12"));
+        assert!(w_anchor[w_af_pos + 1].contains("aresample=16000:filter_size=32"));
         assert!(!w_dub.iter().any(|a| a == "-af"));
     }
 

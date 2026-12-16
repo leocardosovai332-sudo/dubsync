@@ -3922,7 +3922,7 @@ mod tests {
         )
         .is_none());
 
-        // 4. Auto mode accepts genuine PAL 25 -> 23.976 and emits :filter_size=12 anchor filter.
+        // 4. Auto mode accepts genuine PAL 25 -> 23.976 and emits :filter_size=32 anchor filter.
         let plan_pure = super::plan_donor_anchor_pre_stretch(
             crate::cli::FpsMode::Auto,
             false,
@@ -3933,10 +3933,10 @@ mod tests {
         .expect("PAL 25 -> 23.976 should pre-stretch in [2/7]");
         assert!((plan_pure.ratio - pal_to_ntsc).abs() < 1e-9);
         assert_eq!(plan_pure.method, crate::ffmpeg::FpsAdjustMethod::PureResample);
-        assert!(plan_pure.audio_filter.contains("aresample=16000:filter_size=12"));
+        assert!(plan_pure.audio_filter.contains("aresample=16000:filter_size=32"));
         assert!(plan_pure.needs_post_decode_pulldown_check);
 
-        // 5. Auto mode with --keep-pitch selects KeepPitch (atempo) + :filter_size=12.
+        // 5. Auto mode with --keep-pitch selects KeepPitch (atempo) + :filter_size=32.
         let plan_kp = super::plan_donor_anchor_pre_stretch(
             crate::cli::FpsMode::Auto,
             true,
@@ -3947,7 +3947,7 @@ mod tests {
         .expect("PAL 25 -> 23.976 with keep_pitch should pre-stretch");
         assert_eq!(plan_kp.method, crate::ffmpeg::FpsAdjustMethod::KeepPitch);
         assert!(plan_kp.audio_filter.contains("atempo="));
-        assert!(plan_kp.audio_filter.contains("aresample=16000:filter_size=12"));
+        assert!(plan_kp.audio_filter.contains("aresample=16000:filter_size=32"));
 
         // 6. Forced mode bypasses pulldown check even when durations are absent, and skips identity.
         assert!(super::plan_donor_anchor_pre_stretch(
