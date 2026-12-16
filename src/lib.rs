@@ -170,47 +170,82 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         summary: Some(format!("temp dir: {}", workspace.path().display())),
     });
 
+    let pre_probe_media = probe_media_info_before_extract(&cfg);
+    let (_, donor_anchor_in_sr) =
+        donor_anchor_stream_meta(&donor_audio_streams, cfg.donor_anchor_track);
+    let donor_pre_stretch = plan_donor_anchor_pre_stretch(
+        cfg.fps_mode,
+        cfg.keep_pitch,
+        cfg.anchor_rate,
+        donor_anchor_in_sr,
+        &pre_probe_media,
+    );
+
+    let extract_detail = match &donor_pre_stretch {
+        Some(plan) => format!(
+            "master #{} + donor #{} (fused FPS ratio {:.6})",
+            cfg.master_anchor_track, cfg.donor_anchor_track, plan.ratio
+        ),
+        None => format!(
+            "master #{} + donor #{}",
+            cfg.master_anchor_track, cfg.donor_anchor_track
+        ),
+    };
     reporter.emit(PipelineEvent::PhaseStarted {
         id: PhaseId::ExtractAnchors,
         title: "Extracting anchor tracks".into(),
         eta_hint: None,
-        detail: Some(format!(
-            "master #{} + donor #{}",
-            cfg.master_anchor_track, cfg.donor_anchor_track
-        )),
+        detail: Some(extract_detail),
     });
     let (anchors, pre_extracted_dubs) = match extract_anchors_and_maybe_dubs(
         &cfg,
         &workspace,
         &master_audio_streams,
         &donor_audio_streams,
+        &pre_probe_media,
+        donor_pre_stretch.as_ref(),
     )
     .context("anchor extraction failed")
     {
-            Ok(pair) => pair,
-            Err(e) => {
-                reporter.emit(PipelineEvent::PhaseFailed {
-                    id: PhaseId::ExtractAnchors,
-                    error: format!("{e:#}"),
-                });
-                return Err(e);
-            }
-        };
+        Ok(pair) => pair,
+        Err(e) => {
+            reporter.emit(PipelineEvent::PhaseFailed {
+                id: PhaseId::ExtractAnchors,
+                error: format!("{e:#}"),
+            });
+            return Err(e);
+        }
+    };
     tracing::info!(
         master_samples = anchors.master_samples.len(),
         donor_samples = anchors.donor_samples.len(),
         sample_rate = anchors.sample_rate,
         single_pass_dubs = pre_extracted_dubs.as_ref().map(PreparedDubs::len).unwrap_or(0),
+        donor_fps_fused_ratio = donor_pre_stretch.as_ref().map(|p| format!("{:.6}", p.ratio)),
         "anchors extracted via parallel s16le pipes"
     );
-    let anchor_summary = pre_extracted_dubs.as_ref().map(|d| match d {
-        PreparedDubs::CachedMka(v) => {
-            format!("single-pass donor demux (+{} .mka cache(s))", v.len())
-        }
-        PreparedDubs::ExtractedWav(v) => {
-            format!("single-pass donor demux (+{} dub track(s))", v.len())
-        }
-    });
+    let anchor_summary = match (&pre_extracted_dubs, &donor_pre_stretch) {
+        (Some(PreparedDubs::CachedMka(v)), Some(plan)) => Some(format!(
+            "single-pass donor demux (+{} .mka cache(s), donor anchor FPS {:.6} fused)",
+            v.len(),
+            plan.ratio
+        )),
+        (Some(PreparedDubs::CachedMka(v)), None) => Some(format!(
+            "single-pass donor demux (+{} .mka cache(s))",
+            v.len()
+        )),
+        (Some(PreparedDubs::ExtractedWav(v)), Some(plan)) => Some(format!(
+            "single-pass donor demux (+{} dub track(s), donor anchor FPS {:.6} fused)",
+            v.len(),
+            plan.ratio
+        )),
+        (Some(PreparedDubs::ExtractedWav(v)), None) => Some(format!(
+            "single-pass donor demux (+{} dub track(s))",
+            v.len()
+        )),
+        (None, Some(plan)) => Some(format!("donor anchor FPS {:.6} fused", plan.ratio)),
+        (None, None) => None,
+    };
     reporter.emit(PipelineEvent::PhaseFinished {
         id: PhaseId::ExtractAnchors,
         summary: anchor_summary,
@@ -277,8 +312,17 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
     });
 
     let mut anchors = anchors;
-    let mut fps_info = match fps_normalize_donor(&cfg, &mut anchors, &mut dubs, &workspace, reporter)
-        .context("fps-normalize phase failed")
+    let mut fps_info = match fps_normalize_donor(
+        &cfg,
+        &mut anchors,
+        &mut dubs,
+        &workspace,
+        &donor_audio_streams,
+        &pre_probe_media,
+        donor_pre_stretch.as_ref(),
+        reporter,
+    )
+    .context("fps-normalize phase failed")
     {
         Ok(fps) => fps,
         Err(e) => {
@@ -1908,28 +1952,180 @@ fn resolve_cached_mka_track_meta(
         })
 }
 
+/// Pre-probed container FPS and duration metadata gathered in parallel before `[2/7]`
+/// so donor anchor extraction can fuse FPS normalization directly into `[2/7]` and
+/// `[4/7]` can reuse the probed FPS values without re-running `ffprobe`.
+#[derive(Debug, Clone, Copy)]
+struct PreProbeMediaInfo {
+    master_fps: f64,
+    donor_fps: Option<f64>,
+    master_est_dur_s: Option<f64>,
+    donor_est_dur_s: Option<f64>,
+}
+
+/// Plan to fuse donor-anchor FPS normalization directly into `[2/7]` extraction.
+#[derive(Debug, Clone)]
+struct DonorAnchorPreStretch {
+    ratio: f64,
+    method: ffmpeg::FpsAdjustMethod,
+    audio_filter: String,
+    /// True for `FpsMode::Auto` (ratio came from container video FPS and must be
+    /// re-validated against real decoded anchor durations in `[4/7]`). False for
+    /// `FpsMode::Forced`.
+    needs_post_decode_pulldown_check: bool,
+}
+
+/// Resolve the donor anchor stream's codec name and sample rate (defaulting to
+/// `48_000 Hz` when missing) from the already-probed `ffprobe::AudioStream` list.
+fn donor_anchor_stream_meta(
+    donor_streams: &[ffprobe::AudioStream],
+    donor_anchor_track: u32,
+) -> (Option<&str>, u32) {
+    let stream = donor_streams.iter().find(|s| s.index == donor_anchor_track);
+    let codec = stream.map(|s| s.codec_name.as_str());
+    let sr = stream
+        .and_then(|s| s.sample_rate.trim().parse::<u32>().ok())
+        .filter(|&sr| sr > 0)
+        .unwrap_or(48_000);
+    (codec, sr)
+}
+
+/// Compute the expected stretched anchor duration (`dur * ratio`) used for
+/// upfront `Vec<f32>` pre-allocation in `[2/7]` and `[4/7]`.
+fn estimate_stretched_duration_s(dur_s: Option<f64>, ratio: f64) -> Option<f64> {
+    dur_s
+        .map(|d| (d * ratio).max(0.0))
+        .filter(|&d| d.is_finite() && d > 0.0)
+}
+
+/// Probe container video FPS and durations in parallel before `[2/7]`, respecting
+/// `cfg.fps_mode` (never probes donor video FPS when `Disabled` or `Forced`).
+fn probe_media_info_before_extract(cfg: &RunConfig) -> PreProbeMediaInfo {
+    let probe_donor_fps = matches!(cfg.fps_mode, cli::FpsMode::Auto);
+    let (master_fps_opt, donor_fps_opt, master_est_dur_s, donor_est_dur_s) =
+        std::thread::scope(|scope| {
+            let mf = scope.spawn(|| ffprobe::probe_video_fps(&cfg.master_file).ok().flatten());
+            let df = scope.spawn(move || {
+                if probe_donor_fps {
+                    ffprobe::probe_video_fps(&cfg.donor_file).ok().flatten()
+                } else {
+                    None
+                }
+            });
+            let md = scope.spawn(|| ffprobe::probe_duration_s(&cfg.master_file).ok().flatten());
+            let dd = scope.spawn(|| ffprobe::probe_duration_s(&cfg.donor_file).ok().flatten());
+            (
+                mf.join().unwrap_or(None),
+                df.join().unwrap_or(None),
+                md.join().unwrap_or(None),
+                dd.join().unwrap_or(None),
+            )
+        });
+    PreProbeMediaInfo {
+        master_fps: master_fps_opt.filter(|&f| f > 0.0).unwrap_or(25.0),
+        donor_fps: donor_fps_opt.filter(|&f| f > 0.0),
+        master_est_dur_s,
+        donor_est_dur_s,
+    }
+}
+
+/// Decide before `[2/7]` whether the donor anchor should be FPS-stretched directly
+/// during `[2/7]` extraction.
+fn plan_donor_anchor_pre_stretch(
+    fps_mode: cli::FpsMode,
+    keep_pitch: bool,
+    anchor_rate: u32,
+    donor_anchor_in_sr: u32,
+    media: &PreProbeMediaInfo,
+) -> Option<DonorAnchorPreStretch> {
+    match fps_mode {
+        cli::FpsMode::Disabled => None,
+        cli::FpsMode::Forced(ratio) => {
+            if !ratio.is_finite()
+                || ratio <= 0.0
+                || (ratio - 1.0).abs() <= FPS_IDENTITY_THRESHOLD
+            {
+                return None;
+            }
+            let method = ffmpeg::select_fps_adjust_method(ratio, keep_pitch);
+            let audio_filter = ffmpeg::build_fps_audio_filter(
+                donor_anchor_in_sr,
+                ratio,
+                method,
+                Some(anchor_rate),
+            );
+            Some(DonorAnchorPreStretch {
+                ratio,
+                method,
+                audio_filter,
+                needs_post_decode_pulldown_check: false,
+            })
+        }
+        cli::FpsMode::Auto => {
+            let donor_fps = media.donor_fps?;
+            let ratio = donor_fps / media.master_fps;
+            if !ratio.is_finite()
+                || ratio <= 0.0
+                || (ratio - 1.0).abs() <= FPS_IDENTITY_THRESHOLD
+            {
+                return None;
+            }
+            // Pre-stretch in [2/7] only when BOTH container durations are available
+            // and pass the pulldown guard. If either duration is missing or rejected,
+            // leave [4/7] to evaluate using the decoded durations (existing behaviour).
+            let (Some(m_dur), Some(d_dur)) = (media.master_est_dur_s, media.donor_est_dur_s)
+            else {
+                return None;
+            };
+            if let Some(dur_ratio) = should_reject_video_fps_ratio(ratio, m_dur, d_dur) {
+                tracing::info!(
+                    master_fps = media.master_fps,
+                    donor_fps,
+                    video_ratio = format!("{ratio:.6}"),
+                    duration_ratio = format!("{dur_ratio:.6}"),
+                    master_container_dur_s = format!("{m_dur:.2}"),
+                    donor_container_dur_s = format!("{d_dur:.2}"),
+                    "pre-check rejected video FPS ratio against container durations (likely pulldown) — deferring to [4/7]"
+                );
+                return None;
+            }
+            let method = ffmpeg::select_fps_adjust_method(ratio, keep_pitch);
+            let audio_filter = ffmpeg::build_fps_audio_filter(
+                donor_anchor_in_sr,
+                ratio,
+                method,
+                Some(anchor_rate),
+            );
+            Some(DonorAnchorPreStretch {
+                ratio,
+                method,
+                audio_filter,
+                needs_post_decode_pulldown_check: true,
+            })
+        }
+    }
+}
+
 fn extract_anchors_and_maybe_dubs(
     cfg: &RunConfig,
     ws: &Workspace,
     master_streams: &[ffprobe::AudioStream],
     donor_streams: &[ffprobe::AudioStream],
+    media: &PreProbeMediaInfo,
+    donor_pre_stretch: Option<&DonorAnchorPreStretch>,
 ) -> Result<(AnchorPcm, Option<PreparedDubs>)> {
     let master_anchor_codec = master_streams
         .iter()
         .find(|s| s.index == cfg.master_anchor_track)
         .map(|s| s.codec_name.as_str());
-    let donor_anchor_codec = donor_streams
-        .iter()
-        .find(|s| s.index == cfg.donor_anchor_track)
-        .map(|s| s.codec_name.as_str());
+    let (donor_anchor_codec, _) = donor_anchor_stream_meta(donor_streams, cfg.donor_anchor_track);
 
-    // Lightweight duration probes let each pipe reader pre-allocate Vec<f32> to its
-    // final capacity in one shot, eliminating 2x doubling reallocations on 168 MiB buffers.
-    let (master_est_dur_s, donor_est_dur_s) = std::thread::scope(|scope| {
-        let m = scope.spawn(|| ffprobe::probe_duration_s(&cfg.master_file).ok().flatten());
-        let d = scope.spawn(|| ffprobe::probe_duration_s(&cfg.donor_file).ok().flatten());
-        (m.join().unwrap_or(None), d.join().unwrap_or(None))
-    });
+    let master_est_dur_s = media.master_est_dur_s;
+    let donor_anchor_af = donor_pre_stretch.map(|p| p.audio_filter.as_str());
+    let donor_est_dur_s = match donor_pre_stretch {
+        Some(plan) => estimate_stretched_duration_s(media.donor_est_dur_s, plan.ratio),
+        None => media.donor_est_dur_s,
+    };
 
     // Extract master anchor and donor (single-pass s16le anchor pipe + compressed
     // `.mka` `-c:a copy` dub caches) concurrently on two distinct input MKVs using
@@ -1959,6 +2155,40 @@ fn extract_anchors_and_maybe_dubs(
         });
 
         let donor_handle = scope.spawn(move || -> Result<(Vec<f32>, Option<PreparedDubs>)> {
+            let extract_standalone_donor_anchor = |label: &str| -> Result<Vec<f32>> {
+                let downmix_mono = ffmpeg::supports_native_mono_downmix(donor_anchor_codec);
+                tracing::info!(
+                    track = cfg.donor_anchor_track,
+                    codec = donor_anchor_codec.unwrap_or("unknown"),
+                    rate = cfg.anchor_rate,
+                    downmix_mono,
+                    filter_size = ffmpeg::ANCHOR_RESAMPLE_FILTER_SIZE,
+                    fps_fused = donor_anchor_af.is_some(),
+                    est_dur_s = ?donor_est_dur_s,
+                    "{label}"
+                );
+                match donor_anchor_af {
+                    Some(af) => ffmpeg::extract_anchor_s16le_pipe_with_filter(
+                        &cfg.donor_file,
+                        cfg.donor_anchor_track,
+                        cfg.anchor_rate,
+                        Some(2),
+                        af,
+                        donor_est_dur_s,
+                        donor_anchor_codec,
+                    ),
+                    None => ffmpeg::extract_anchor_s16le_pipe_with_threads(
+                        &cfg.donor_file,
+                        cfg.donor_anchor_track,
+                        cfg.anchor_rate,
+                        Some(2),
+                        donor_est_dur_s,
+                        donor_anchor_codec,
+                    ),
+                }
+                .context("extract donor anchor via s16le pipe")
+            };
+
             if !cfg.donor_dub_tracks.is_empty() {
                 let mka_targets: Vec<(u32, PathBuf)> = cfg
                     .donor_dub_tracks
@@ -1981,6 +2211,7 @@ fn extract_anchors_and_maybe_dubs(
                     Some(2),
                     donor_est_dur_s,
                     donor_anchor_codec,
+                    donor_anchor_af,
                 ) {
                     Ok(donor_samples) => {
                         let mut cached = Vec::with_capacity(mka_targets.len());
@@ -2056,6 +2287,7 @@ fn extract_anchors_and_maybe_dubs(
                     dub_pcm,
                     donor_est_dur_s,
                     donor_anchor_codec,
+                    donor_anchor_af,
                 ) {
                     Ok(donor_samples) => Ok((
                         donor_samples,
@@ -2074,48 +2306,15 @@ fn extract_anchors_and_maybe_dubs(
                         for (_, path) in &dub_targets {
                             let _ = std::fs::remove_file(path);
                         }
-                        let downmix_mono =
-                            ffmpeg::supports_native_mono_downmix(donor_anchor_codec);
-                        tracing::info!(
-                            track = cfg.donor_anchor_track,
-                            codec = donor_anchor_codec.unwrap_or("unknown"),
-                            rate = cfg.anchor_rate,
-                            downmix_mono,
-                            filter_size = ffmpeg::ANCHOR_RESAMPLE_FILTER_SIZE,
-                            "streaming donor anchor via s16le pipe (fallback)"
-                        );
-                        let donor_samples = ffmpeg::extract_anchor_s16le_pipe_with_threads(
-                            &cfg.donor_file,
-                            cfg.donor_anchor_track,
-                            cfg.anchor_rate,
-                            Some(2),
-                            donor_est_dur_s,
-                            donor_anchor_codec,
-                        )
-                        .context("extract donor anchor via s16le pipe")?;
+                        let donor_samples = extract_standalone_donor_anchor(
+                            "streaming donor anchor via s16le pipe (fallback)",
+                        )?;
                         Ok((donor_samples, None))
                     }
                 }
             } else {
-                let downmix_mono = ffmpeg::supports_native_mono_downmix(donor_anchor_codec);
-                tracing::info!(
-                    track = cfg.donor_anchor_track,
-                    codec = donor_anchor_codec.unwrap_or("unknown"),
-                    rate = cfg.anchor_rate,
-                    downmix_mono,
-                    filter_size = ffmpeg::ANCHOR_RESAMPLE_FILTER_SIZE,
-                    est_dur_s = ?donor_est_dur_s,
-                    "streaming donor anchor via s16le pipe"
-                );
-                let donor_samples = ffmpeg::extract_anchor_s16le_pipe_with_threads(
-                    &cfg.donor_file,
-                    cfg.donor_anchor_track,
-                    cfg.anchor_rate,
-                    Some(2),
-                    donor_est_dur_s,
-                    donor_anchor_codec,
-                )
-                .context("extract donor anchor via s16le pipe")?;
+                let donor_samples =
+                    extract_standalone_donor_anchor("streaming donor anchor via s16le pipe")?;
                 Ok((donor_samples, None))
             }
         });
@@ -2302,23 +2501,79 @@ fn emit_fps_skip(reporter: &dyn ProgressReporter, title: &str, summary: &str) {
     });
 }
 
+/// Result of re-validating a donor anchor that was pre-stretched in `[2/7]`
+/// against the actual decoded durations in `[4/7]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PreStretchValidation {
+    /// Ratio matches decoded durations (or `FpsMode::Forced` bypassed the
+    /// pulldown guard). Keep `anchors.donor_samples` and skip anchor stretch.
+    Accepted { unstretched_donor_dur_s: f64 },
+    /// Decoded duration contradicted container metadata (false pulldown/telecine):
+    /// discard `anchors.donor_samples` and re-extract donor anchor without FPS filter.
+    RejectedPulldown {
+        unstretched_donor_dur_s: f64,
+        duration_ratio: f64,
+    },
+}
+
+/// Reconstruct the original (unstretched) donor duration from the decoded
+/// pre-stretched anchor duration (`unstretched = decoded_stretched / ratio`,
+/// since `ratio = target_duration / input_duration`) and re-run
+/// [`should_reject_video_fps_ratio`].
+fn validate_pre_stretched_donor_anchor(
+    ratio: f64,
+    master_decoded_dur_s: f64,
+    donor_stretched_decoded_dur_s: f64,
+    needs_pulldown_check: bool,
+) -> PreStretchValidation {
+    let unstretched_donor_dur_s = if ratio.is_finite() && ratio > 0.0 {
+        donor_stretched_decoded_dur_s / ratio
+    } else {
+        donor_stretched_decoded_dur_s
+    };
+    if needs_pulldown_check && master_decoded_dur_s > 0.0 && unstretched_donor_dur_s > 0.0 {
+        if let Some(duration_ratio) =
+            should_reject_video_fps_ratio(ratio, master_decoded_dur_s, unstretched_donor_dur_s)
+        {
+            return PreStretchValidation::RejectedPulldown {
+                unstretched_donor_dur_s,
+                duration_ratio,
+            };
+        }
+    }
+    PreStretchValidation::Accepted {
+        unstretched_donor_dur_s,
+    }
+}
+
+fn fps_adjust_method_label(method: ffmpeg::FpsAdjustMethod) -> &'static str {
+    match method {
+        ffmpeg::FpsAdjustMethod::PureResample => "pure resample (asetrate/aresample)",
+        ffmpeg::FpsAdjustMethod::KeepPitch => "pitch-preserving (atempo)",
+    }
+}
+
 /// Branch on the user's chosen `FpsMode` and either skip the adjustment entirely
-/// (Disabled, identity ratio, or false pulldown mismatch), or run
-/// [`run_donor_stretch`] via streaming FFmpeg.
+/// (Disabled, identity ratio, or false pulldown mismatch), reuse a donor anchor
+/// already FPS-stretched during `[2/7]` (re-validated against decoded durations
+/// with safe pulldown fallback), or run [`run_donor_stretch`] via streaming FFmpeg.
 ///
-/// Returns the FPS info used downstream (offset-map jump threshold) and surfaced
-/// in the run summary.
+/// Returns the FPS info used downstream (offset-map jump threshold, `[5/7]` linear
+/// drift guard, `[6/7]` dub stretching, and the final run summary / `--report`).
+#[allow(clippy::too_many_arguments)]
 fn fps_normalize_donor(
     cfg: &RunConfig,
     anchors: &mut AnchorPcm,
     dubs: &mut PreparedDubs,
     workspace: &Workspace,
+    donor_streams: &[ffprobe::AudioStream],
+    media: &PreProbeMediaInfo,
+    pre_stretch: Option<&DonorAnchorPreStretch>,
     reporter: &dyn ProgressReporter,
 ) -> Result<FpsInfo> {
-    let master_fps = ffprobe::probe_video_fps(&cfg.master_file)
-        .ok()
-        .flatten()
-        .unwrap_or(25.0);
+    let master_fps = media.master_fps;
+    let has_unstretched_dub_wavs =
+        matches!(dubs, PreparedDubs::ExtractedWav(wavs) if !wavs.is_empty());
 
     match cfg.fps_mode {
         cli::FpsMode::Disabled => {
@@ -2353,7 +2608,48 @@ fn fps_normalize_donor(
                 });
             }
             let title = format!("Adjusting donor audio FPS (forced ratio {ratio:.6})");
-            let method = run_donor_stretch(cfg, anchors, dubs, workspace, reporter, ratio, title)?;
+            let method = if let Some(plan) = pre_stretch {
+                let method_label = fps_adjust_method_label(plan.method);
+                if has_unstretched_dub_wavs {
+                    run_donor_stretch(
+                        cfg,
+                        anchors,
+                        dubs,
+                        workspace,
+                        donor_streams,
+                        reporter,
+                        plan.ratio,
+                        title,
+                        true,
+                    )?
+                } else {
+                    tracing::info!(
+                        ratio = format!("{:.6}", plan.ratio),
+                        method = ?plan.method,
+                        "donor anchor FPS stretch already fused in [2/7] — skipping anchor re-extraction in [4/7]"
+                    );
+                    emit_fps_skip(
+                        reporter,
+                        &title,
+                        &format!(
+                            "anchor stretch already fused in [2/7] ({method_label}; dubs stretched in [6/7])"
+                        ),
+                    );
+                    plan.method
+                }
+            } else {
+                run_donor_stretch(
+                    cfg,
+                    anchors,
+                    dubs,
+                    workspace,
+                    donor_streams,
+                    reporter,
+                    ratio,
+                    title,
+                    false,
+                )?
+            };
             Ok(FpsInfo {
                 master_fps,
                 donor_fps: Some(master_fps * ratio),
@@ -2363,10 +2659,9 @@ fn fps_normalize_donor(
             })
         }
         cli::FpsMode::Auto => {
-            // Probe donor; auto-adjust iff |ratio - 1| > 0.005% and video_ratio
-            // does not diverge sharply from actual audio durations.
-            let donor_fps = ffprobe::probe_video_fps(&cfg.donor_file).ok().flatten();
-            let donor_fps = match donor_fps {
+            // Auto-adjust iff donor has a video stream, |ratio - 1| > 0.005%,
+            // and video_ratio does not diverge sharply from actual audio durations.
+            let donor_fps = match media.donor_fps {
                 Some(f) if f > 0.0 => f,
                 _ => {
                     emit_fps_skip(
@@ -2395,6 +2690,112 @@ fn fps_normalize_donor(
                     stretch_ratio: None,
                     pal_pitch_applied: false,
                 });
+            }
+
+            if let Some(plan) = pre_stretch {
+                match validate_pre_stretched_donor_anchor(
+                    plan.ratio,
+                    anchors.master_duration_s(),
+                    anchors.donor_duration_s(),
+                    plan.needs_post_decode_pulldown_check,
+                ) {
+                    PreStretchValidation::Accepted {
+                        unstretched_donor_dur_s,
+                    } => {
+                        let title = format!(
+                            "Adjusting donor audio FPS ({:.3} → {:.3} fps, ratio {:.6})",
+                            donor_fps, master_fps, plan.ratio
+                        );
+                        let method_label = fps_adjust_method_label(plan.method);
+                        let method = if has_unstretched_dub_wavs {
+                            run_donor_stretch(
+                                cfg,
+                                anchors,
+                                dubs,
+                                workspace,
+                                donor_streams,
+                                reporter,
+                                plan.ratio,
+                                title,
+                                true,
+                            )?
+                        } else {
+                            tracing::info!(
+                                master_fps,
+                                donor_fps,
+                                ratio = format!("{:.6}", plan.ratio),
+                                method = ?plan.method,
+                                master_dur_s = format!("{:.2}", anchors.master_duration_s()),
+                                unstretched_donor_dur_s = format!("{unstretched_donor_dur_s:.2}"),
+                                "donor anchor FPS stretch already fused in [2/7] — skipping anchor re-extraction in [4/7]"
+                            );
+                            emit_fps_skip(
+                                reporter,
+                                &title,
+                                &format!(
+                                    "anchor stretch already fused in [2/7] ({method_label}; dubs stretched in [6/7])"
+                                ),
+                            );
+                            plan.method
+                        };
+                        return Ok(FpsInfo {
+                            master_fps,
+                            donor_fps: Some(donor_fps),
+                            stretch_ratio: Some(plan.ratio),
+                            pal_pitch_applied: cfg.pal_pitch_correction
+                                && method == ffmpeg::FpsAdjustMethod::PureResample,
+                        });
+                    }
+                    PreStretchValidation::RejectedPulldown {
+                        unstretched_donor_dur_s,
+                        duration_ratio,
+                    } => {
+                        tracing::warn!(
+                            master_fps,
+                            donor_fps,
+                            video_ratio = format!("{:.6}", plan.ratio),
+                            duration_ratio = format!("{duration_ratio:.6}"),
+                            master_dur_s = format!("{:.2}", anchors.master_duration_s()),
+                            unstretched_donor_dur_s = format!("{unstretched_donor_dur_s:.2}"),
+                            "decoded durations contradicted container metadata (likely pulldown/telecine) — discarding fused [2/7] anchor stretch and re-extracting unfiltered donor anchor"
+                        );
+                        reporter.emit(PipelineEvent::PhaseStarted {
+                            id: PhaseId::FpsNormalize,
+                            title: format!("Checking fps ({master_fps:.3} vs {donor_fps:.3})"),
+                            eta_hint: None,
+                            detail: Some(format!(
+                                "pulldown fallback: re-extracting unfiltered donor anchor (video ratio {:.4} vs duration ratio {:.4})",
+                                plan.ratio, duration_ratio
+                            )),
+                        });
+                        // Free the pre-stretched buffer BEFORE spawning FFmpeg so peak RSS never increases.
+                        let (donor_anchor_codec, _) =
+                            donor_anchor_stream_meta(donor_streams, cfg.donor_anchor_track);
+                        anchors.donor_samples = Vec::new();
+                        anchors.donor_samples = ffmpeg::extract_anchor_s16le_pipe_with_threads(
+                            &cfg.donor_file,
+                            cfg.donor_anchor_track,
+                            cfg.anchor_rate,
+                            Some(4),
+                            (unstretched_donor_dur_s > 0.0).then_some(unstretched_donor_dur_s),
+                            donor_anchor_codec,
+                        )
+                        .context("fallback re-extract unfiltered donor anchor after pulldown rejection")?;
+                        reporter.emit(PipelineEvent::PhaseFinished {
+                            id: PhaseId::FpsNormalize,
+                            summary: Some(format!(
+                                "rejected video ratio {:.4} vs duration ratio {:.4} (likely pulldown) — re-extracted unfiltered donor anchor, assuming 1.0",
+                                plan.ratio, duration_ratio
+                            )),
+                        });
+                        return Ok(FpsInfo {
+                            master_fps,
+                            donor_fps: Some(donor_fps),
+                            stretch_ratio: None,
+                            pal_pitch_applied: false,
+                        });
+                    }
+                }
             }
 
             // Cross-check container video_ratio against real audio durations to
@@ -2436,7 +2837,17 @@ fn fps_normalize_donor(
                 "Adjusting donor audio FPS ({:.3} → {:.3} fps, ratio {:.6})",
                 donor_fps, master_fps, ratio
             );
-            let method = run_donor_stretch(cfg, anchors, dubs, workspace, reporter, ratio, title)?;
+            let method = run_donor_stretch(
+                cfg,
+                anchors,
+                dubs,
+                workspace,
+                donor_streams,
+                reporter,
+                ratio,
+                title,
+                false,
+            )?;
             Ok(FpsInfo {
                 master_fps,
                 donor_fps: Some(donor_fps),
@@ -2450,16 +2861,20 @@ fn fps_normalize_donor(
 
 /// Apply streaming FFmpeg FPS speed adjustment (`-threads 4`) to the donor anchor
 /// (re-streamed directly via `s16le` pipe after freeing the un-adjusted donor anchor
-/// buffer so peak RSS never increases and zero anchor WAV hits disk) and every
-/// extracted dub WAV (preserving all original channels and native sample rate).
+/// buffer so peak RSS never increases and zero anchor WAV hits disk — skipped when
+/// `anchor_already_stretched` is true) and every extracted dub WAV (preserving all
+/// original channels and native sample rate).
+#[allow(clippy::too_many_arguments)]
 fn run_donor_stretch(
     cfg: &RunConfig,
     anchors: &mut AnchorPcm,
     dubs: &mut PreparedDubs,
     workspace: &Workspace,
+    donor_streams: &[ffprobe::AudioStream],
     reporter: &dyn ProgressReporter,
     ratio: f64,
     title: String,
+    anchor_already_stretched: bool,
 ) -> Result<ffmpeg::FpsAdjustMethod> {
     struct Job {
         in_path: PathBuf,
@@ -2467,7 +2882,11 @@ fn run_donor_stretch(
         in_dur_s: f64,
     }
 
-    let anchor_in_dur_s = anchors.donor_duration_s();
+    let anchor_in_dur_s = if anchor_already_stretched {
+        0.0
+    } else {
+        anchors.donor_duration_s()
+    };
     let mut jobs: Vec<Job> = Vec::new();
     let mut total_in_duration_s: f64 = anchor_in_dur_s;
 
@@ -2497,11 +2916,12 @@ fn run_donor_stretch(
     }
 
     let method = ffmpeg::select_fps_adjust_method(ratio, cfg.keep_pitch);
-    let method_label = match method {
-        ffmpeg::FpsAdjustMethod::PureResample => "pure resample (asetrate/aresample)",
-        ffmpeg::FpsAdjustMethod::KeepPitch => "pitch-preserving (atempo)",
+    let method_label = fps_adjust_method_label(method);
+    let total_files = if anchor_already_stretched {
+        jobs.len()
+    } else {
+        1 + jobs.len()
     };
-    let total_files = 1 + jobs.len();
     let detail = format!(
         "{} file(s), {:.1} min total, {method_label}",
         total_files,
@@ -2515,52 +2935,47 @@ fn run_donor_stretch(
     });
 
     let total_dur_denom = total_in_duration_s.max(1e-6);
+    let mut completed_dur_s = 0.0;
 
-    // 1. Re-stream the donor anchor with FPS filter directly over s16le pipe.
-    // Free the previous donor_samples buffer FIRST so peak RSS stays identical.
-    let donor_anchor_stream = ffprobe::list_audio_streams(&cfg.donor_file)
-        .ok()
-        .and_then(|streams| {
-            streams
-                .into_iter()
-                .find(|s| s.index == cfg.donor_anchor_track)
+    // 1. Re-stream the donor anchor with FPS filter directly over s16le pipe
+    // unless it was already fused into [2/7]. Free the previous donor_samples
+    // buffer FIRST so peak RSS stays identical.
+    if !anchor_already_stretched {
+        let (donor_anchor_codec, anchor_in_sr) =
+            donor_anchor_stream_meta(donor_streams, cfg.donor_anchor_track);
+        let anchor_filter =
+            ffmpeg::build_fps_audio_filter(anchor_in_sr, ratio, method, Some(cfg.anchor_rate));
+        let est_stretched_dur_s = estimate_stretched_duration_s(Some(anchor_in_dur_s), ratio);
+        anchors.donor_samples = Vec::new();
+        anchors.donor_samples = ffmpeg::extract_anchor_s16le_pipe_with_filter(
+            &cfg.donor_file,
+            cfg.donor_anchor_track,
+            cfg.anchor_rate,
+            Some(4),
+            &anchor_filter,
+            est_stretched_dur_s,
+            donor_anchor_codec,
+        )
+        .context("ffmpeg FPS adjust donor anchor via s16le pipe")?;
+
+        completed_dur_s = anchor_in_dur_s;
+        reporter.emit(PipelineEvent::PhaseProgress {
+            id: PhaseId::FpsNormalize,
+            fraction: (completed_dur_s / total_dur_denom).clamp(0.0, 1.0) as f32,
+            detail: Some(format!("1/{total_files} files")),
         });
-    let anchor_in_sr = donor_anchor_stream
-        .as_ref()
-        .and_then(|s| s.sample_rate.trim().parse::<u32>().ok())
-        .filter(|&sr| sr > 0)
-        .unwrap_or(48_000);
-    let donor_anchor_codec = donor_anchor_stream
-        .as_ref()
-        .map(|s| s.codec_name.as_str());
-    let anchor_filter =
-        ffmpeg::build_fps_audio_filter(anchor_in_sr, ratio, method, Some(cfg.anchor_rate));
-    let est_stretched_dur_s = (anchor_in_dur_s * ratio).max(0.0);
-    anchors.donor_samples = Vec::new();
-    anchors.donor_samples = ffmpeg::extract_anchor_s16le_pipe_with_filter(
-        &cfg.donor_file,
-        cfg.donor_anchor_track,
-        cfg.anchor_rate,
-        Some(4),
-        &anchor_filter,
-        (est_stretched_dur_s > 0.0).then_some(est_stretched_dur_s),
-        donor_anchor_codec,
-    )
-    .context("ffmpeg FPS adjust donor anchor via s16le pipe")?;
-
-    let mut completed_dur_s = anchor_in_dur_s;
-    reporter.emit(PipelineEvent::PhaseProgress {
-        id: PhaseId::FpsNormalize,
-        fraction: (completed_dur_s / total_dur_denom).clamp(0.0, 1.0) as f32,
-        detail: Some(format!("1/{total_files} files")),
-    });
+    }
 
     // 2. Stretch each dub WAV in streaming fashion.
     let dub_pcm = ffmpeg::DubPcmFormat::for_codec(cfg.dub_codec);
     for (idx, job) in jobs.iter().enumerate() {
         let base_dur = completed_dur_s;
         let job_dur = job.in_dur_s;
-        let file_idx = idx + 1;
+        let file_idx = if anchor_already_stretched {
+            idx + 1
+        } else {
+            idx + 2
+        };
         let progress_fn = |frac: f32| {
             let overall = ((base_dur + job_dur * f64::from(frac)) / total_dur_denom).clamp(0.0, 1.0)
                 as f32;
@@ -2604,11 +3019,19 @@ fn run_donor_stretch(
         }
     }
 
-    let summary = format!(
-        "adjusted {} file(s) by ratio {:.6} ({method_label})",
-        total_files,
-        ratio,
-    );
+    let summary = if anchor_already_stretched {
+        format!(
+            "anchor stretch fused in [2/7]; adjusted {} dub WAV(s) by ratio {:.6} ({method_label})",
+            jobs.len(),
+            ratio,
+        )
+    } else {
+        format!(
+            "adjusted {} file(s) by ratio {:.6} ({method_label})",
+            total_files,
+            ratio,
+        )
+    };
     reporter.emit(PipelineEvent::PhaseFinished {
         id: PhaseId::FpsNormalize,
         summary: Some(summary),
@@ -3431,6 +3854,409 @@ mod tests {
             !map_both.reordered_scenes().is_empty(),
             "--fill-extended-scenes --reordered-scenes must rescue swapped scenes, got segs={:?}",
             map_both.segments
+        );
+    }
+
+    #[test]
+    fn pre_stretch_plan_and_post_decode_validation_rules() {
+        let pal_to_ntsc = 25.0 / (24_000.0 / 1001.0); // ~1.0427083
+        let ntsc_to_pal = (24_000.0 / 1001.0) / 25.0; // ~0.959041
+        let pulldown_ratio = (30_000.0 / 1001.0) / (24_000.0 / 1001.0); // 1.25
+
+        // 1. Disabled mode never pre-stretches.
+        let pal_media = super::PreProbeMediaInfo {
+            master_fps: 24_000.0 / 1001.0,
+            donor_fps: Some(25.0),
+            master_est_dur_s: Some(2700.0),
+            donor_est_dur_s: Some(2700.0 / pal_to_ntsc),
+        };
+        assert!(super::plan_donor_anchor_pre_stretch(
+            crate::cli::FpsMode::Disabled,
+            false,
+            16_000,
+            48_000,
+            &pal_media,
+        )
+        .is_none());
+
+        // 2. Auto mode with missing master or donor container duration defers to [4/7].
+        let missing_donor_dur = super::PreProbeMediaInfo {
+            donor_est_dur_s: None,
+            ..pal_media
+        };
+        assert!(super::plan_donor_anchor_pre_stretch(
+            crate::cli::FpsMode::Auto,
+            false,
+            16_000,
+            48_000,
+            &missing_donor_dur,
+        )
+        .is_none());
+        let missing_master_dur = super::PreProbeMediaInfo {
+            master_est_dur_s: None,
+            ..pal_media
+        };
+        assert!(super::plan_donor_anchor_pre_stretch(
+            crate::cli::FpsMode::Auto,
+            false,
+            16_000,
+            48_000,
+            &missing_master_dur,
+        )
+        .is_none());
+
+        // 3. Auto mode rejects 29.97 pulldown in pre-check when container durations match (~1.0).
+        let pulldown_media = super::PreProbeMediaInfo {
+            master_fps: 24_000.0 / 1001.0,
+            donor_fps: Some(30_000.0 / 1001.0),
+            master_est_dur_s: Some(2700.0),
+            donor_est_dur_s: Some(2700.0),
+        };
+        assert!(super::plan_donor_anchor_pre_stretch(
+            crate::cli::FpsMode::Auto,
+            false,
+            16_000,
+            48_000,
+            &pulldown_media,
+        )
+        .is_none());
+
+        // 4. Auto mode accepts genuine PAL 25 -> 23.976 and emits :filter_size=12 anchor filter.
+        let plan_pure = super::plan_donor_anchor_pre_stretch(
+            crate::cli::FpsMode::Auto,
+            false,
+            16_000,
+            48_000,
+            &pal_media,
+        )
+        .expect("PAL 25 -> 23.976 should pre-stretch in [2/7]");
+        assert!((plan_pure.ratio - pal_to_ntsc).abs() < 1e-9);
+        assert_eq!(plan_pure.method, crate::ffmpeg::FpsAdjustMethod::PureResample);
+        assert!(plan_pure.audio_filter.contains("aresample=16000:filter_size=12"));
+        assert!(plan_pure.needs_post_decode_pulldown_check);
+
+        // 5. Auto mode with --keep-pitch selects KeepPitch (atempo) + :filter_size=12.
+        let plan_kp = super::plan_donor_anchor_pre_stretch(
+            crate::cli::FpsMode::Auto,
+            true,
+            16_000,
+            48_000,
+            &pal_media,
+        )
+        .expect("PAL 25 -> 23.976 with keep_pitch should pre-stretch");
+        assert_eq!(plan_kp.method, crate::ffmpeg::FpsAdjustMethod::KeepPitch);
+        assert!(plan_kp.audio_filter.contains("atempo="));
+        assert!(plan_kp.audio_filter.contains("aresample=16000:filter_size=12"));
+
+        // 6. Forced mode bypasses pulldown check even when durations are absent, and skips identity.
+        assert!(super::plan_donor_anchor_pre_stretch(
+            crate::cli::FpsMode::Forced(1.0),
+            false,
+            16_000,
+            48_000,
+            &missing_donor_dur,
+        )
+        .is_none());
+        let plan_forced = super::plan_donor_anchor_pre_stretch(
+            crate::cli::FpsMode::Forced(pal_to_ntsc),
+            false,
+            16_000,
+            48_000,
+            &missing_donor_dur,
+        )
+        .expect("Forced non-identity ratio should pre-stretch");
+        assert!(!plan_forced.needs_post_decode_pulldown_check);
+
+        // 7. Stretched duration capacity estimate matches `dur * ratio`.
+        assert!(
+            (super::estimate_stretched_duration_s(Some(2589.41), pal_to_ntsc).unwrap()
+                - 2589.41 * pal_to_ntsc)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (super::estimate_stretched_duration_s(Some(2700.0), ntsc_to_pal).unwrap()
+                - 2700.0 * ntsc_to_pal)
+                .abs()
+                < 1e-6
+        );
+        assert_eq!(super::estimate_stretched_duration_s(None, pal_to_ntsc), None);
+
+        // 8. Post-decode revalidation reconstructs `unstretched = decoded_stretched / ratio`.
+        // 23.976 -> 25.000 (ratio = 0.959041): donor 2700s stretched to 2589.41s.
+        let stretched_ntsc_to_pal = 2700.0 * ntsc_to_pal;
+        match super::validate_pre_stretched_donor_anchor(
+            ntsc_to_pal,
+            stretched_ntsc_to_pal,
+            stretched_ntsc_to_pal,
+            true,
+        ) {
+            super::PreStretchValidation::Accepted {
+                unstretched_donor_dur_s,
+            } => {
+                assert!((unstretched_donor_dur_s - 2700.0).abs() < 1e-6);
+            }
+            other => panic!("expected Accepted for 23.976 -> 25.000, got {other:?}"),
+        }
+
+        // False pulldown where container lied: real audio 2700s was stretched by 1.25 -> 3375s.
+        match super::validate_pre_stretched_donor_anchor(
+            pulldown_ratio,
+            2700.0,
+            2700.0 * pulldown_ratio,
+            true,
+        ) {
+            super::PreStretchValidation::RejectedPulldown {
+                unstretched_donor_dur_s,
+                duration_ratio,
+            } => {
+                assert!((unstretched_donor_dur_s - 2700.0).abs() < 1e-6);
+                assert!((duration_ratio - 1.0).abs() < 1e-6);
+            }
+            other => panic!("expected RejectedPulldown for lied container duration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fps_normalize_donor_skips_stretch_when_fused_and_falls_back_on_pulldown() {
+        use std::sync::Mutex;
+
+        struct RecordingSummaries(Mutex<Vec<String>>);
+        impl crate::progress::ProgressReporter for RecordingSummaries {
+            fn emit(&self, ev: crate::progress::PipelineEvent) {
+                if let crate::progress::PipelineEvent::PhaseFinished {
+                    id: crate::progress::PhaseId::FpsNormalize,
+                    summary: Some(s),
+                } = ev
+                {
+                    self.0.lock().unwrap().push(s);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = crate::tempdir::Workspace::new(Some(dir.path()), false).expect("ws");
+        let pal_to_ntsc = 25.0 / (24_000.0 / 1001.0);
+        let sr = 16_000u32;
+
+        // Path 1: Normal fused case — donor_file does NOT exist, proving run_donor_stretch
+        // is completely skipped and anchors.donor_samples is preserved untouched.
+        let mut cfg = crate::cli::RunConfig {
+            master_file: dir.path().join("nonexistent_master.mkv"),
+            donor_file: dir.path().join("nonexistent_donor.mkv"),
+            master_anchor_track: 1,
+            donor_anchor_track: 1,
+            donor_dub_tracks: vec![2],
+            output_file: dir.path().join("out.mkv"),
+            keep_temp: false,
+            keep_tail: false,
+            include_donor_anchor: false,
+            solo_dub: false,
+            temp_dir: None,
+            threads: Some(2),
+            silence_db: -45.0,
+            silence_min_ms: 200,
+            anchor_rate: sr,
+            correlation_window_s: 30.0,
+            max_drift_s: 60.0,
+            max_segment_jump_s: 10.0,
+            snap_radius_s: 30.0,
+            crossfade_ms: 10,
+            smooth_gaps: true,
+            fill_recap_from_master: true,
+            fill_extended_scenes: false,
+            reordered_scenes: false,
+            gap_fill_margin_s: 1.0,
+            speech_db: -25.0,
+            gap_fill_max_ratio: 1.2,
+            gap_fill_silence_fade_ms: 100,
+            pal_pitch_correction: true,
+            keep_pitch: false,
+            anchor_only_validation: false,
+            report_path: None,
+            dub_codec: crate::cli::DubCodec::Opus,
+            dub_bitrate_kbps: None,
+            opus_complexity: 0,
+            fps_mode: crate::cli::FpsMode::Auto,
+            keep_master_subs: true,
+            include_donor_forced_subs: false,
+            donor_subs_explicit: Vec::new(),
+            no_fused_mux: false,
+        };
+
+        let media_pal = super::PreProbeMediaInfo {
+            master_fps: 24_000.0 / 1001.0,
+            donor_fps: Some(25.0),
+            master_est_dur_s: Some(10.0),
+            donor_est_dur_s: Some(10.0 / pal_to_ntsc),
+        };
+        let pre_plan = super::plan_donor_anchor_pre_stretch(
+            cfg.fps_mode,
+            cfg.keep_pitch,
+            cfg.anchor_rate,
+            48_000,
+            &media_pal,
+        )
+        .expect("pre_plan");
+        let sentinel_donor: Vec<f32> = (0..(10 * sr as usize))
+            .map(|i| ((i % 97) as f32 - 48.0) * 0.01)
+            .collect();
+        let mut anchors = super::AnchorPcm {
+            master_samples: vec![0.1_f32; 10 * sr as usize],
+            donor_samples: sentinel_donor.clone(),
+            sample_rate: sr,
+        };
+        let mut dubs = super::PreparedDubs::CachedMka(vec![super::CachedMkaDub {
+            donor_index: 2,
+            mka_path: dir.path().join("donor_dub_2.mka"),
+            sample_rate: 48_000,
+            channels: 2,
+        }]);
+        let donor_streams = vec![crate::ffprobe::AudioStream {
+            index: 1,
+            codec_name: "eac3".into(),
+            channels: 6,
+            sample_rate: "48000".into(),
+            channel_layout: Some("5.1(side)".into()),
+            tags: Default::default(),
+            disposition: Default::default(),
+        }];
+        let rec_normal = RecordingSummaries(Mutex::new(Vec::new()));
+        let fps_info = super::fps_normalize_donor(
+            &cfg,
+            &mut anchors,
+            &mut dubs,
+            &ws,
+            &donor_streams,
+            &media_pal,
+            Some(&pre_plan),
+            &rec_normal,
+        )
+        .expect("fused [4/7] must succeed without touching disk");
+
+        assert_eq!(anchors.donor_samples, sentinel_donor, "donor anchor PCM must be preserved");
+        assert!((fps_info.master_fps - 24_000.0 / 1001.0).abs() < 1e-6);
+        assert_eq!(fps_info.donor_fps, Some(25.0));
+        assert!(
+            (fps_info.stretch_ratio.expect("stretch_ratio") - pal_to_ntsc).abs() < 1e-9,
+            "stretch_ratio must stay set so [5/7] disables drift and [6/7] stretches dubs"
+        );
+        assert!(fps_info.pal_pitch_applied);
+        let summaries = rec_normal.0.lock().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert!(
+            summaries[0].contains("fused in [2/7]"),
+            "expected [4/7] summary to mention fused [2/7], got: {}",
+            summaries[0]
+        );
+
+        // Path 2: Fallback when decoded duration contradicts container duration (pulldown).
+        if !crate::binpath::ffmpeg_command()
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let donor_mkv = dir.path().join("pulldown_donor.mkv");
+        let mux = crate::binpath::ffmpeg_command()
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:r=30000/1001:d=1.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1.5",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+            ])
+            .arg(&donor_mkv)
+            .output()
+            .expect("mux pulldown donor mkv");
+        assert!(
+            mux.status.success(),
+            "mux pulldown donor mkv failed: {}",
+            String::from_utf8_lossy(&mux.stderr)
+        );
+
+        let pulldown_ratio = (30_000.0 / 1001.0) / (24_000.0 / 1001.0); // 1.25
+        cfg.donor_file = donor_mkv;
+        let lied_media = super::PreProbeMediaInfo {
+            master_fps: 24_000.0 / 1001.0,
+            donor_fps: Some(30_000.0 / 1001.0),
+            master_est_dur_s: Some(1.5),
+            // Simulated lied container duration (1.2s) that tricked pre-check into pre-stretching:
+            donor_est_dur_s: Some(1.2),
+        };
+        let lied_plan = super::plan_donor_anchor_pre_stretch(
+            cfg.fps_mode,
+            cfg.keep_pitch,
+            cfg.anchor_rate,
+            48_000,
+            &lied_media,
+        )
+        .expect("lied container duration passes pre-check");
+
+        // Decoded audio was really 1.5s, so pre-stretched donor anchor has 1.5 * 1.25 = 1.875s.
+        let mut fallback_anchors = super::AnchorPcm {
+            master_samples: vec![0.0_f32; (1.5 * sr as f64) as usize],
+            donor_samples: vec![0.25_f32; (1.5 * pulldown_ratio * sr as f64) as usize],
+            sample_rate: sr,
+        };
+        let fallback_streams = vec![crate::ffprobe::AudioStream {
+            index: 1,
+            codec_name: "aac".into(),
+            channels: 1,
+            sample_rate: "48000".into(),
+            channel_layout: Some("mono".into()),
+            tags: Default::default(),
+            disposition: Default::default(),
+        }];
+        let rec_fallback = RecordingSummaries(Mutex::new(Vec::new()));
+        let fb_fps = super::fps_normalize_donor(
+            &cfg,
+            &mut fallback_anchors,
+            &mut dubs,
+            &ws,
+            &fallback_streams,
+            &lied_media,
+            Some(&lied_plan),
+            &rec_fallback,
+        )
+        .expect("pulldown fallback re-extraction must succeed");
+
+        assert_eq!(
+            fb_fps.stretch_ratio, None,
+            "pulldown fallback must clear stretch_ratio"
+        );
+        assert!(!fb_fps.pal_pitch_applied);
+        let reextracted_dur_s = fallback_anchors.donor_duration_s();
+        assert!(
+            (reextracted_dur_s - 1.5).abs() < 0.10,
+            "fallback must re-extract unfiltered ~1.5s donor anchor (not 1.875s stretched), got {reextracted_dur_s:.3}s"
+        );
+        let fb_summaries = rec_fallback.0.lock().unwrap();
+        assert_eq!(fb_summaries.len(), 1);
+        assert!(
+            fb_summaries[0].contains("re-extracted unfiltered donor anchor"),
+            "expected pulldown fallback summary, got: {}",
+            fb_summaries[0]
         );
     }
 }

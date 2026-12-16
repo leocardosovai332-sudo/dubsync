@@ -16751,6 +16751,7 @@ mod tests {
             Some(2),
             Some(4.0),
             None,
+            None,
         )
         .expect("single-pass .mka copy");
 
@@ -17872,6 +17873,7 @@ mod tests {
                 }],
                 Some(2),
                 Some(10.0),
+                None,
                 None,
             )
             .unwrap_or_else(|e| panic!("{label}: single-pass .mka copy failed: {e}"));

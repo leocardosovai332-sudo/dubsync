@@ -276,6 +276,10 @@ pub(crate) fn build_extract_anchor_s16le_pipe_args(
 /// Build the FFmpeg argument vector for single-pass donor extraction where the
 /// mono `s16le` anchor streams directly to `pipe:1` (zero anchor WAV on disk)
 /// while the dub track(s) are written to their destination WAVs in the same demux.
+///
+/// When `anchor_audio_filter` is `Some(...)`, it is applied ONLY to Output 0
+/// (`pipe:1`), leaving Outputs 1..=N unfiltered.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_extract_donor_single_pass_pipe_args(
     src: &Path,
     anchor_stream_index: u32,
@@ -284,6 +288,7 @@ pub(crate) fn build_extract_donor_single_pass_pipe_args(
     threads: Option<u32>,
     dub_pcm: DubPcmFormat,
     anchor_codec: Option<&str>,
+    anchor_audio_filter: Option<&str>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
@@ -303,8 +308,9 @@ pub(crate) fn build_extract_donor_single_pass_pipe_args(
     }
     args.push(src.as_os_str().to_os_string());
 
-    // Output 0: mono s16le anchor streamed to stdout (pipe:1) with fast resampling.
-    let anchor_af = build_anchor_resample_af(anchor_rate, None);
+    // Output 0: mono s16le anchor streamed to stdout (pipe:1) with fast resampling
+    // (and optional fused FPS filter).
+    let anchor_af = build_anchor_resample_af(anchor_rate, anchor_audio_filter);
     for a in [
         "-map",
         &format!("0:{anchor_stream_index}"),
@@ -352,6 +358,9 @@ pub(crate) fn build_extract_donor_single_pass_pipe_args(
 /// while each dub track is remuxed losslessly with `-c:a copy` into a lightweight
 /// local Matroska Audio (`.mka`) cache inside `$TMPDIR`.
 ///
+/// When `anchor_audio_filter` is `Some(...)`, it is applied ONLY to Output 0
+/// (`pipe:1`); Outputs 1..=N remain strictly `-c:a copy` with no audio filter.
+///
 /// Compared to writing decoded PCM WAVs (`700 MiB..2.02 GiB`), `-c:a copy` uses
 /// 0% dub-decode CPU in `[2/7]`, cuts temporary disk writes by ~85–92%, preserves
 /// Matroska `CodecDelay`/`DiscardPadding` and exact sample-0 alignment, and avoids
@@ -363,6 +372,7 @@ pub(crate) fn build_extract_donor_single_pass_pipe_copy_mka_args(
     dub_outputs: &[DonorDubOutput<'_>],
     threads: Option<u32>,
     anchor_codec: Option<&str>,
+    anchor_audio_filter: Option<&str>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
@@ -382,8 +392,9 @@ pub(crate) fn build_extract_donor_single_pass_pipe_copy_mka_args(
     }
     args.push(src.as_os_str().to_os_string());
 
-    // Output 0: mono s16le anchor streamed to stdout (pipe:1) with fast resampling.
-    let anchor_af = build_anchor_resample_af(anchor_rate, None);
+    // Output 0: mono s16le anchor streamed to stdout (pipe:1) with fast resampling
+    // (and optional fused FPS filter).
+    let anchor_af = build_anchor_resample_af(anchor_rate, anchor_audio_filter);
     for a in [
         "-map",
         &format!("0:{anchor_stream_index}"),
@@ -526,6 +537,7 @@ pub fn extract_anchor_s16le_pipe_with_filter(
 
 /// Extract the donor anchor via `s16le` `pipe:1` (zero anchor WAV on disk) AND
 /// one or more donor dub tracks to WAV in a single FFmpeg demux pass.
+#[allow(clippy::too_many_arguments)]
 pub fn extract_donor_single_pass_pipe_with_options(
     src: &Path,
     anchor_stream_index: u32,
@@ -535,16 +547,28 @@ pub fn extract_donor_single_pass_pipe_with_options(
     dub_pcm: DubPcmFormat,
     estimated_duration_s: Option<f64>,
     anchor_codec: Option<&str>,
+    anchor_audio_filter: Option<&str>,
 ) -> Result<Vec<f32>> {
     if dub_outputs.is_empty() {
-        return extract_anchor_s16le_pipe_with_threads(
-            src,
-            anchor_stream_index,
-            anchor_rate,
-            threads,
-            estimated_duration_s,
-            anchor_codec,
-        );
+        return match anchor_audio_filter {
+            Some(af) => extract_anchor_s16le_pipe_with_filter(
+                src,
+                anchor_stream_index,
+                anchor_rate,
+                threads,
+                af,
+                estimated_duration_s,
+                anchor_codec,
+            ),
+            None => extract_anchor_s16le_pipe_with_threads(
+                src,
+                anchor_stream_index,
+                anchor_rate,
+                threads,
+                estimated_duration_s,
+                anchor_codec,
+            ),
+        };
     }
 
     let mut seen_paths = std::collections::HashSet::with_capacity(dub_outputs.len());
@@ -569,6 +593,7 @@ pub fn extract_donor_single_pass_pipe_with_options(
         threads,
         dub_pcm,
         anchor_codec,
+        anchor_audio_filter,
     );
 
     tracing::info!(
@@ -578,6 +603,7 @@ pub fn extract_donor_single_pass_pipe_with_options(
         dub_pcm = dub_pcm.ffmpeg_codec(),
         downmix_mono,
         filter_size = ANCHOR_RESAMPLE_FILTER_SIZE,
+        fps_fused = anchor_audio_filter.is_some(),
         threads = ?threads,
         "extracting donor anchor (s16le pipe) + dub(s) in single ffmpeg pass"
     );
@@ -588,6 +614,7 @@ pub fn extract_donor_single_pass_pipe_with_options(
 /// Extract the donor anchor via `s16le` `pipe:1` (zero anchor WAV on disk) AND
 /// stream-copy (`-c:a copy`) one or more donor dub tracks into local `.mka`
 /// caches inside `$TMPDIR` in a single FFmpeg demux pass over the donor file.
+#[allow(clippy::too_many_arguments)]
 pub fn extract_donor_single_pass_pipe_copy_mka(
     src: &Path,
     anchor_stream_index: u32,
@@ -596,16 +623,28 @@ pub fn extract_donor_single_pass_pipe_copy_mka(
     threads: Option<u32>,
     estimated_duration_s: Option<f64>,
     anchor_codec: Option<&str>,
+    anchor_audio_filter: Option<&str>,
 ) -> Result<Vec<f32>> {
     if dub_outputs.is_empty() {
-        return extract_anchor_s16le_pipe_with_threads(
-            src,
-            anchor_stream_index,
-            anchor_rate,
-            threads,
-            estimated_duration_s,
-            anchor_codec,
-        );
+        return match anchor_audio_filter {
+            Some(af) => extract_anchor_s16le_pipe_with_filter(
+                src,
+                anchor_stream_index,
+                anchor_rate,
+                threads,
+                af,
+                estimated_duration_s,
+                anchor_codec,
+            ),
+            None => extract_anchor_s16le_pipe_with_threads(
+                src,
+                anchor_stream_index,
+                anchor_rate,
+                threads,
+                estimated_duration_s,
+                anchor_codec,
+            ),
+        };
     }
 
     let mut seen_paths = std::collections::HashSet::with_capacity(dub_outputs.len());
@@ -629,6 +668,7 @@ pub fn extract_donor_single_pass_pipe_copy_mka(
         dub_outputs,
         threads,
         anchor_codec,
+        anchor_audio_filter,
     );
 
     tracing::info!(
@@ -637,6 +677,7 @@ pub fn extract_donor_single_pass_pipe_copy_mka(
         dubs = dub_outputs.len(),
         downmix_mono,
         filter_size = ANCHOR_RESAMPLE_FILTER_SIZE,
+        fps_fused = anchor_audio_filter.is_some(),
         threads = ?threads,
         "extracting donor anchor (s16le pipe) + compressed .mka dub cache(s) in single ffmpeg pass"
     );
@@ -1708,18 +1749,18 @@ pub fn build_fps_audio_filter(
         (FpsAdjustMethod::PureResample, Some(out_sr)) => {
             if in_sr < 48_000 {
                 format!(
-                    "aformat=channel_layouts=mono,aresample=48000,asetrate=48000*{factor:.10},aresample={out_sr}"
+                    "aformat=channel_layouts=mono,aresample=48000:filter_size={ANCHOR_RESAMPLE_FILTER_SIZE},asetrate=48000*{factor:.10},aresample={out_sr}:filter_size={ANCHOR_RESAMPLE_FILTER_SIZE}"
                 )
             } else {
                 format!(
-                    "aformat=channel_layouts=mono,asetrate={in_sr}*{factor:.10},aresample={out_sr}"
+                    "aformat=channel_layouts=mono,asetrate={in_sr}*{factor:.10},aresample={out_sr}:filter_size={ANCHOR_RESAMPLE_FILTER_SIZE}"
                 )
             }
         }
         (FpsAdjustMethod::KeepPitch, None) => build_atempo_chain(factor),
         (FpsAdjustMethod::KeepPitch, Some(out_sr)) => {
             format!(
-                "aformat=channel_layouts=mono,{},aresample={out_sr}",
+                "aformat=channel_layouts=mono,{},aresample={out_sr}:filter_size={ANCHOR_RESAMPLE_FILTER_SIZE}",
                 build_atempo_chain(factor)
             )
         }
@@ -5032,13 +5073,59 @@ mod tests {
         let keep = build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::KeepPitch, None);
         assert_eq!(keep, "atempo=0.9600000000");
 
-        // Anchor with 6ch 48kHz input downmixes to mono and resamples to 16kHz in one command.
+        // Anchor with 6ch 48kHz input downmixes to mono and resamples to 16kHz in one command
+        // using fast filter_size=12 (while 48kHz dub filter above keeps default quality).
         let anchor_48 =
             build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::PureResample, Some(16_000));
         assert_eq!(
             anchor_48,
-            "aformat=channel_layouts=mono,asetrate=48000*0.9600000000,aresample=16000"
+            "aformat=channel_layouts=mono,asetrate=48000*0.9600000000,aresample=16000:filter_size=12"
         );
+    }
+
+    #[test]
+    fn anchor_fps_filter_uses_filter_size_12_while_dub_48k_preserves_default_quality() {
+        let ratio = 25.0 / (24_000.0 / 1001.0);
+
+        // 1. Dub filters (anchor_target_rate = None) at 48 kHz must NEVER use filter_size=12.
+        let dub_pure = build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::PureResample, None);
+        assert!(dub_pure.contains("asetrate=48000*"));
+        assert!(dub_pure.ends_with(",aresample=48000"));
+        assert!(
+            !dub_pure.contains("filter_size"),
+            "48 kHz dub filter must keep default libswresample quality: {dub_pure}"
+        );
+
+        let dub_keep = build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::KeepPitch, None);
+        assert!(dub_keep.starts_with("atempo="));
+        assert!(!dub_keep.contains("filter_size"));
+
+        // 2. Anchor filters (anchor_target_rate = Some(16_000)) must include :filter_size=12.
+        let anchor_pure_48 =
+            build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::PureResample, Some(16_000));
+        assert!(
+            anchor_pure_48.ends_with(",aresample=16000:filter_size=12"),
+            "48k anchor PureResample filter must end with aresample=16000:filter_size=12, got: {anchor_pure_48}"
+        );
+        let combined_pure = build_anchor_resample_af(16_000, Some(&anchor_pure_48));
+        assert!(combined_pure.contains("aresample=16000:filter_size=12"));
+        assert_eq!(combined_pure.matches("aresample=").count(), 1);
+
+        let anchor_pure_44k =
+            build_fps_audio_filter(44_100, ratio, FpsAdjustMethod::PureResample, Some(16_000));
+        assert!(anchor_pure_44k.contains("aresample=48000:filter_size=12"));
+        assert!(anchor_pure_44k.ends_with(",aresample=16000:filter_size=12"));
+
+        let anchor_keep =
+            build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::KeepPitch, Some(16_000));
+        assert!(anchor_keep.contains("atempo="));
+        assert!(
+            anchor_keep.ends_with(",aresample=16000:filter_size=12"),
+            "anchor KeepPitch filter must end with aresample=16000:filter_size=12, got: {anchor_keep}"
+        );
+        let combined_keep = build_anchor_resample_af(16_000, Some(&anchor_keep));
+        assert!(combined_keep.contains("aresample=16000:filter_size=12"));
+        assert_eq!(combined_keep.matches("aresample=").count(), 1);
     }
 
     #[test]
@@ -5771,6 +5858,7 @@ mod tests {
             Some(2),
             dub_pcm_opus,
             None,
+            None,
         ));
         let spp_i = sp_pipe_args
             .iter()
@@ -5929,6 +6017,7 @@ mod tests {
             }],
             Some(2),
             None,
+            None,
         ));
         let i_pos = copy_args.iter().position(|a| a == "-i").expect("-i present");
         let t_pos = copy_args
@@ -6082,6 +6171,7 @@ mod tests {
                 Some(2),
                 Some(1.123),
                 Some("ac3"),
+                None,
             )
             .unwrap_or_else(|e| panic!("single-pass .mka copy ({label}): {e}"));
 
@@ -6701,6 +6791,7 @@ mod tests {
             }],
             Some(2),
             Some("eac3"),
+            None,
         )
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
@@ -6794,6 +6885,7 @@ mod tests {
                 }],
                 Some(2),
                 Some(codec),
+                None,
             ));
             let di_pos = donor_mka_args.iter().position(|a| a == "-i").expect("-i");
             let ddm_pos = donor_mka_args
@@ -6848,6 +6940,7 @@ mod tests {
                 }],
                 Some(2),
                 codec,
+                None,
             ));
             assert!(
                 !d_args.iter().any(|a| a.starts_with("-downmix")),
@@ -6867,6 +6960,7 @@ mod tests {
             }],
             Some(2),
             Some("eac3"),
+            None,
         ));
         assert!(
             !same_stream_mka.iter().any(|a| a.starts_with("-downmix")),
@@ -6883,13 +6977,14 @@ mod tests {
             Some(2),
             DubPcmFormat::S16Le,
             Some("eac3"),
+            None,
         ));
         assert!(
             !same_stream_wav.iter().any(|a| a.starts_with("-downmix")),
             "same-stream anchor+dub WAV extract must NOT emit -downmix"
         );
 
-        // 4. FPS filter already containing `aresample=16000` must NOT append a duplicate `aresample=`.
+        // 4. FPS filter already containing `aresample=16000:filter_size=12` must NOT append a duplicate `aresample=`.
         let fps_af = build_fps_audio_filter(
             48_000,
             25.0 / 24.0,
@@ -6905,12 +7000,129 @@ mod tests {
             Some("eac3"),
         ));
         let fps_af_pos = fps_args.iter().position(|a| a == "-af").expect("-af");
+        assert!(
+            fps_args[fps_af_pos + 1].contains("aresample=16000:filter_size=12"),
+            "FPS anchor filter must keep filter_size=12: {}",
+            fps_args[fps_af_pos + 1]
+        );
         assert_eq!(
             fps_args[fps_af_pos + 1].matches("aresample=").count(),
             1,
             "FPS anchor filter must not duplicate aresample: {}",
             fps_args[fps_af_pos + 1]
         );
+    }
+
+    #[test]
+    fn single_pass_mka_copy_with_fps_filter_applies_only_to_anchor_pipe_and_keeps_copy_on_mka() {
+        let src = Path::new("/tmp/donor_pal.mkv");
+        let mka1 = Path::new("/tmp/donor_dub_2.mka");
+        let mka2 = Path::new("/tmp/donor_dub_3.mka");
+        let wav1 = Path::new("/tmp/donor_dub_2.wav");
+        let to_strings = |v: Vec<OsString>| -> Vec<String> {
+            v.into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let ratio = 25.0 / (24_000.0 / 1001.0);
+        let pure_af = build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::PureResample, Some(16_000));
+        let args = to_strings(build_extract_donor_single_pass_pipe_copy_mka_args(
+            src,
+            1,
+            16_000,
+            &[
+                DonorDubOutput {
+                    stream_index: 2,
+                    out_path: mka1,
+                },
+                DonorDubOutput {
+                    stream_index: 3,
+                    out_path: mka2,
+                },
+            ],
+            Some(2),
+            Some("eac3"),
+            Some(&pure_af),
+        ));
+
+        let pipe_pos = args.iter().position(|a| a == "pipe:1").expect("pipe:1 present");
+        let anchor_out = &args[..=pipe_pos];
+        let dub_outs = &args[pipe_pos + 1..];
+
+        // Anchor Output 0 receives the fused FPS filter with :filter_size=12 and no duplicate aresample.
+        let af_pos = anchor_out.iter().position(|a| a == "-af").expect("anchor -af present");
+        let af_val = &anchor_out[af_pos + 1];
+        assert!(af_val.contains("asetrate=48000*"), "expected asetrate in anchor -af: {af_val}");
+        assert!(
+            af_val.contains("aresample=16000:filter_size=12"),
+            "expected filter_size=12 in anchor -af: {af_val}"
+        );
+        assert_eq!(af_val.matches("aresample=").count(), 1);
+        assert!(anchor_out.windows(2).any(|w| w == ["-downmix:1", "mono"]));
+
+        // Outputs 1..=2 (.mka caches) must NEVER receive -af and must strictly keep `-c:a copy`.
+        assert!(
+            !dub_outs.iter().any(|a| a == "-af"),
+            ".mka dub outputs must never have -af: {dub_outs:?}"
+        );
+        assert!(
+            !dub_outs.iter().any(|a| a.contains("aresample") || a.contains("asetrate")),
+            ".mka dub outputs must never have audio filter expressions: {dub_outs:?}"
+        );
+        assert_eq!(
+            dub_outs.windows(2).filter(|w| *w == ["-c:a", "copy"]).count(),
+            2,
+            "every .mka dub output must remain -c:a copy: {dub_outs:?}"
+        );
+        assert_eq!(
+            dub_outs.windows(2).filter(|w| *w == ["-f", "matroska"]).count(),
+            2
+        );
+
+        // KeepPitch FPS filter also applies strictly to Output 0.
+        let kp_af = build_fps_audio_filter(48_000, ratio, FpsAdjustMethod::KeepPitch, Some(16_000));
+        let kp_args = to_strings(build_extract_donor_single_pass_pipe_copy_mka_args(
+            src,
+            1,
+            16_000,
+            &[DonorDubOutput {
+                stream_index: 2,
+                out_path: mka1,
+            }],
+            Some(2),
+            Some("aac"),
+            Some(&kp_af),
+        ));
+        let kp_pipe = kp_args.iter().position(|a| a == "pipe:1").expect("pipe:1");
+        let kp_anchor = &kp_args[..=kp_pipe];
+        let kp_dub = &kp_args[kp_pipe + 1..];
+        let kp_af_pos = kp_anchor.iter().position(|a| a == "-af").expect("-af");
+        assert!(kp_anchor[kp_af_pos + 1].contains("atempo="));
+        assert!(kp_anchor[kp_af_pos + 1].contains("aresample=16000:filter_size=12"));
+        assert!(!kp_dub.iter().any(|a| a == "-af"));
+        assert!(kp_dub.windows(2).any(|w| w == ["-c:a", "copy"]));
+
+        // Single-pass WAV fallback applies FPS filter ONLY to Output 0 (`pipe:1`), never to Output 1 (.wav).
+        let wav_args = to_strings(build_extract_donor_single_pass_pipe_args(
+            src,
+            1,
+            16_000,
+            &[DonorDubOutput {
+                stream_index: 2,
+                out_path: wav1,
+            }],
+            Some(2),
+            DubPcmFormat::S16Le,
+            Some("eac3"),
+            Some(&pure_af),
+        ));
+        let w_pipe = wav_args.iter().position(|a| a == "pipe:1").expect("pipe:1");
+        let w_anchor = &wav_args[..=w_pipe];
+        let w_dub = &wav_args[w_pipe + 1..];
+        let w_af_pos = w_anchor.iter().position(|a| a == "-af").expect("-af");
+        assert!(w_anchor[w_af_pos + 1].contains("aresample=16000:filter_size=12"));
+        assert!(!w_dub.iter().any(|a| a == "-af"));
     }
 
     /// Real FFmpeg/FFprobe test verifying that single-pass donor extraction on an
@@ -6983,6 +7195,7 @@ mod tests {
             Some(2),
             Some(1.5),
             Some("eac3"),
+            None,
         )
         .expect("single-pass eac3 downmix + .mka copy");
 
