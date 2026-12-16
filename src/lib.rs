@@ -538,6 +538,69 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             line: note,
         });
     }
+    // Probe for systematic Donor Dub <-> Donor Anchor inter-track offsets (e.g.
+    // a dub muxed +380 ms behind the donor's own English anchor). Both streams
+    // are read in the NATIVE donor time domain from `cfg.donor_file` and then
+    // converted into the OffsetMap's time domain via `effective_fps_stretch_ratio`
+    // when FPS stretch is active. Skipped with zero I/O for `--anchor-only-validation`
+    // or when `dub_track == donor_anchor_track`.
+    let mut dub_track_offsets = std::collections::BTreeMap::new();
+    if !cfg.anchor_only_validation {
+        let donor_native_dur_s = pre_probe_media
+            .donor_est_dur_s
+            .or_else(|| ffprobe::probe_duration_s(&cfg.donor_file).ok().flatten())
+            .unwrap_or(0.0);
+        for &dub_idx in &cfg.donor_dub_tracks {
+            if dub_idx == cfg.donor_anchor_track {
+                continue;
+            }
+            let track_sr = donor_audio_streams
+                .iter()
+                .find(|s| s.index == dub_idx)
+                .and_then(|s| s.sample_rate.parse::<u32>().ok())
+                .filter(|&sr| sr > 0)
+                .unwrap_or(48_000);
+            let eff_fps_ratio = fps_info
+                .stretch_ratio
+                .map(|ratio| {
+                    let method = ffmpeg::select_fps_adjust_method(ratio, fps_info.keep_pitch);
+                    ffmpeg::effective_fps_stretch_ratio(track_sr, ratio, method)
+                })
+                .unwrap_or(1.0);
+            if let Some(est) = sync::probe_dub_to_anchor_offset(
+                &cfg.donor_file,
+                cfg.donor_anchor_track,
+                dub_idx,
+                donor_native_dur_s,
+                eff_fps_ratio,
+            ) {
+                let note = if est.drift_ppm().abs() >= 0.5 {
+                    format!(
+                        "Donor dub #{dub_idx} vs anchor #{} offset: {:+.1} ms ({:+.1} ppm drift, {}/{} probes) — auto-compensated",
+                        cfg.donor_anchor_track,
+                        est.median_offset_s * 1000.0,
+                        est.drift_ppm(),
+                        est.inlier_count,
+                        est.probe_count
+                    )
+                } else {
+                    format!(
+                        "Donor dub #{dub_idx} vs anchor #{} offset: {:+.1} ms ({}/{} probes) — auto-compensated",
+                        cfg.donor_anchor_track,
+                        est.median_offset_s * 1000.0,
+                        est.inlier_count,
+                        est.probe_count
+                    )
+                };
+                reporter.emit(PipelineEvent::PhaseNote {
+                    id: PhaseId::Correlate,
+                    line: note,
+                });
+                dub_track_offsets.insert(dub_idx, est);
+            }
+        }
+    }
+
     let correlate_summary = match detected_drift {
         Some(est) => format!(
             "{} segment(s), {} anchors kept (auto drift ratio {:.6})",
@@ -588,6 +651,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             opus_complexity: cfg.opus_complexity,
             audio_filter: None,
         }),
+        dub_track_offsets: dub_track_offsets.clone(),
     };
 
     let total_duration_s = offset_map.master_duration_s as f64;
@@ -830,7 +894,11 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         .first()
         .map(|d| d.master_filled_intervals.clone())
         .unwrap_or_default();
-    let summary = build_run_summary(
+    let primary_dub_offset = synced
+        .first()
+        .and_then(|d| dub_track_offsets.get(&d.donor_index))
+        .copied();
+    let mut summary = build_run_summary(
         &cfg,
         &fps_info,
         &offset_map,
@@ -839,6 +907,10 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         master_filled_intervals,
         started,
     );
+    summary.dub_to_anchor_offset_ms = primary_dub_offset.map(|o| o.median_offset_s * 1000.0);
+    summary.dub_to_anchor_drift_ppm = primary_dub_offset
+        .map(|o| o.drift_ppm())
+        .filter(|p| p.abs() >= 0.5);
 
     // Optional detailed report file.
     if let Some(report_path) = cfg.report_path.as_ref() {
@@ -1034,6 +1106,8 @@ fn build_run_summary(
         master_anchor_track: Some(cfg.master_anchor_track),
         donor_anchor_track: Some(cfg.donor_anchor_track),
         donor_dub_tracks: Some(cfg.donor_dub_tracks.clone()),
+        dub_to_anchor_offset_ms: None,
+        dub_to_anchor_drift_ppm: None,
         output_file: cfg.output_file.clone(),
         elapsed_s: started.elapsed().as_secs_f64(),
     }
@@ -5032,6 +5106,7 @@ mod tests {
                     opus_complexity: 5,
                     audio_filter: None,
                 }),
+                dub_track_offsets: std::collections::BTreeMap::new(),
             };
 
             super::run_fused_splice_and_remux(

@@ -7582,6 +7582,11 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
         wave_corr_range_raw(k0, k1, use_a)
     };
 
+    // Allow up to ±50 ms (~±1.2 frames @ 23.976 fps, capped at 25% of |delta_s|)
+    // of envelope-lag tolerance when waveform correlation drops out (`wa, wb < 0.22`)
+    // due to a 1-frame pre-commercial-break micro-shift (e.g. +42 ms right before a
+    // +1.5 s act break), without affecting normal waveform-locked seams.
+    let max_env_jitter_bins = (((abs_delta * 0.25) / bin_s).floor().max(0.0) as usize).min(5);
     let env_corr_cal = |k0: usize, k1: usize, use_a: bool| -> f32 {
         if k1 <= k0 + 3 || k1 > nb {
             return 0.0;
@@ -7591,9 +7596,27 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
         if saa / total_pts < quiet_msq {
             return 0.0;
         }
-        let target = if use_a { &da_env[k0..k1] } else { &db_env[k0..k1] };
-        let r = env_pearson(&m_env[k0..k1], target);
-        ((r - 0.30).max(0.0) * 1.15).min(1.0)
+        let full_target = if use_a { &da_env[..] } else { &db_env[..] };
+        let mut best_r = env_pearson(&m_env[k0..k1], &full_target[k0..k1]);
+        if best_r < 0.65 && max_env_jitter_bins > 0 && k1 - k0 >= 12 {
+            let win_len = k1 - k0;
+            for shift in 1..=max_env_jitter_bins {
+                if k1 + shift <= nb {
+                    let r_pos = env_pearson(&m_env[k0..k1], &full_target[k0 + shift..k1 + shift]);
+                    if r_pos > best_r {
+                        best_r = r_pos;
+                    }
+                }
+                if k0 >= shift {
+                    let r_neg =
+                        env_pearson(&m_env[k0..k1], &full_target[k0 - shift..k0 - shift + win_len]);
+                    if r_neg > best_r {
+                        best_r = r_neg;
+                    }
+                }
+            }
+        }
+        ((best_r - 0.30).max(0.0) * 1.15).min(1.0)
     };
 
     // Apples-to-apples `(score_a, score_b)` evaluation:
@@ -13701,5 +13724,85 @@ mod tests {
             assert_eq!(a.master_end_s.to_bits(), b.master_end_s.to_bits(), "seg[{idx}] end");
             assert_eq!(a.donor_offset_s.to_bits(), b.donor_offset_s.to_bits(), "seg[{idx}] offset");
         }
+    }
+
+    #[test]
+    fn dual_edge_seam_lock_positive_tolerates_one_frame_jitter_before_act_break() {
+        // Synthetic act-break (+1.50s positive jump) at master t = 20.0s where
+        // the last 1.3s of Scene A before the break ([18.7s .. 20.0s]) has a
+        // +42ms (1-frame @ 23.976fps) micro-shift between Master and Donor A —
+        // mirroring The Expanse S02E03 B3 (14:33).
+        let sr = 16_000u32;
+        let sr_f = sr as f32;
+        let dur_m = 32.0_f32;
+        let dur_d = 35.0_f32;
+        let n_m = (dur_m * sr_f) as usize;
+        let n_d = (dur_d * sr_f) as usize;
+
+        // Deterministic pulsed-envelope broadband signal so both waveform and
+        // 10ms RMS envelope carry strong timing structure.
+        let synth = |t_s: f32, seed_offset: u64| -> f32 {
+            let idx = (t_s.max(0.0) * sr_f) as u64;
+            let mut x = idx.wrapping_add(seed_offset).wrapping_mul(0x9e3779b97f4a7c15);
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+            x ^= x >> 27;
+            let noise = ((x >> 33) as f32 / (u32::MAX as f32 * 0.5)) - 1.0;
+            let env = 0.12
+                + 0.35 * (0.5 + 0.5 * (2.0 * std::f32::consts::PI * 3.7 * t_s).sin()).powi(3)
+                + 0.20 * (0.5 + 0.5 * (2.0 * std::f32::consts::PI * 6.3 * t_s + 0.9).sin()).powi(2);
+            noise * env
+        };
+
+        let cut_m = 20.0_f32;
+        let delta = 1.50_f32;
+        let mut donor = vec![0.0_f32; n_d];
+        for (i, s) in donor.iter_mut().enumerate() {
+            let td = i as f32 / sr_f;
+            if td < cut_m {
+                *s = synth(td, 100);
+            } else if td < cut_m + delta {
+                // Extra 1.50s commercial-break content present only in Donor.
+                *s = synth(td, 9_999) * 0.25;
+            } else {
+                *s = synth(td - delta, 500);
+            }
+        }
+
+        let mut master = vec![0.0_f32; n_m];
+        for (i, s) in master.iter_mut().enumerate() {
+            let tm = i as f32 / sr_f;
+            if tm < cut_m - 1.30 {
+                *s = synth(tm, 100);
+            } else if tm < cut_m {
+                // 1-frame (+42ms) micro-shift right before the commercial break!
+                *s = synth(tm + 0.042, 100);
+            } else {
+                *s = synth(tm, 500);
+            }
+        }
+
+        let res = dual_edge_seam_lock_positive(
+            &master,
+            &donor,
+            sr,
+            17.5,
+            22.5,
+            0.0,
+            delta,
+            1.0,
+            -55.0,
+            -45.0,
+            -25.0,
+            &[],
+        )
+        .expect("dual_edge_seam_lock_positive must lock despite 1-frame pre-cut jitter");
+
+        assert!(
+            (res.t_in_s - cut_m).abs() <= 0.15,
+            "expected t_in_s near {cut_m:.2}s despite +42ms pre-break jitter, got {:.3}s (score={:.3})",
+            res.t_in_s,
+            res.score
+        );
     }
 }

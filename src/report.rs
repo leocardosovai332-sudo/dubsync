@@ -387,6 +387,15 @@ pub struct RunSummary {
     pub donor_anchor_track: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub donor_dub_tracks: Option<Vec<u32>>,
+    /// Compensated inter-track offset `t_dub - t_anchor` (milliseconds, in the
+    /// `OffsetMap` time domain) detected between the first dub track and the
+    /// donor anchor track inside the donor container, when `|offset| >= 20 ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dub_to_anchor_offset_ms: Option<f64>,
+    /// Linear inter-track clock drift (`ppm`) between donor dub and donor anchor
+    /// when a statistically significant slope (`>= 10 ms` span) was compensated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dub_to_anchor_drift_ppm: Option<f64>,
     pub output_file: PathBuf,
     pub elapsed_s: f64,
 }
@@ -499,6 +508,19 @@ impl RunSummary {
                 "Total silence inserted: {:.3}s",
                 self.total_silence_inserted_s
             ));
+        }
+        if let Some(off_ms) = self.dub_to_anchor_offset_ms {
+            if let Some(ppm) = self.dub_to_anchor_drift_ppm.filter(|p| p.abs() >= 0.5) {
+                out.push(format!(
+                    "Dub-to-anchor offset: {:+.1} ms ({:+.1} ppm drift compensated)",
+                    off_ms, ppm
+                ));
+            } else {
+                out.push(format!(
+                    "Dub-to-anchor offset: {:+.1} ms (compensated)",
+                    off_ms
+                ));
+            }
         }
         if !self.master_filled_intervals.is_empty() {
             let total_from_intervals: f64 = self
@@ -668,7 +690,13 @@ fn build_boundary_rows(
             master_silences,
             snap_radius_s,
         );
-        let gap_s = if delta < 0.0 { delta.abs() } else { 0.0 };
+        let gap_s = if map.boundary_has_independent_edges(i) {
+            map.active_interval_gap_s(i)
+        } else if delta < 0.0 {
+            delta.abs()
+        } else {
+            0.0
+        };
         rows.push(BoundaryRow {
             index: i,
             boundary_master_s: boundary,
@@ -905,6 +933,8 @@ mod tests {
             master_anchor_track: Some(1),
             donor_anchor_track: Some(2),
             donor_dub_tracks: Some(vec![1]),
+            dub_to_anchor_offset_ms: None,
+            dub_to_anchor_drift_ppm: None,
             output_file: output,
             elapsed_s: 312.7,
         }
@@ -1418,5 +1448,56 @@ mod tests {
         // Existing top-level and summary keys stay intact.
         assert_eq!(parsed["summary"]["segments"], 4);
         assert_eq!(parsed["segments"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn report_reordered_independent_edges_boundary_has_zero_gap_s_and_dub_offset_summary() {
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 68.085,
+                    master_end_s: 127.509,
+                    donor_offset_s: 116.299,
+                },
+                Segment {
+                    master_start_s: 127.509,
+                    master_end_s: 312.105,
+                    donor_offset_s: -127.508,
+                },
+            ],
+            master_duration_s: 312.105,
+            anchor_count: 100,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 68.085,
+            valid_master_end_s: 312.105,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
+        };
+        map.set_independent_edge_boundary(0, 127.509, 127.509);
+
+        let mut s = fake_summary(PathBuf::from("/tmp/expanse_out.mkv"));
+        s.dub_to_anchor_offset_ms = Some(384.5);
+        s.dub_to_anchor_drift_ppm = Some(-16.1);
+
+        let lines = s.human_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "Dub-to-anchor offset: +384.5 ms (-16.1 ppm drift compensated)"),
+            "expected dub-to-anchor offset summary line, got {lines:?}"
+        );
+
+        let report = OffsetMapReport::build(s, &map, &[], 30.0);
+        assert_eq!(report.boundaries.len(), 1);
+        assert!(
+            (report.boundaries[0].delta_s - (-243.807)).abs() < 0.01,
+            "delta_s should still record the -243.807s donor jump"
+        );
+        assert_eq!(
+            report.boundaries[0].gap_s, 0.0,
+            "reordered independent-edges boundary must report gap_s = 0.0, not |delta_s|"
+        );
     }
 }

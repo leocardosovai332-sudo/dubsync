@@ -19,6 +19,7 @@ use crate::audio::stretch;
 use crate::audio::vad::{self, SilenceInterval, Verdict};
 use crate::audio::wav::{PcmBlockSink, PcmFrameSource, WavStreamReader, WavStreamWriter};
 use crate::cli::DubCodec;
+use crate::correlation::gcc_phat::{PhatEngine, PhatWorkspace};
 use crate::correlation::OffsetMap;
 use crate::error::{DubsyncError, Result};
 use crate::ffmpeg::{
@@ -30,6 +31,7 @@ use crate::ffmpeg::{
 };
 use crate::progress::{PhaseId, PipelineEvent, ProgressReporter};
 use crate::report::MasterFilledInterval;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
@@ -226,6 +228,469 @@ pub struct SpliceConfig {
     /// When `Some`, stream synced PCM blocks straight into an FFmpeg `pipe:0`
     /// encoder instead of writing an intermediate WAV/RF64 file on disk.
     pub direct_encode: Option<DirectEncodeConfig>,
+    /// Optional per-track inter-stream offset compensation (`Donor Dub` vs
+    /// `Donor Anchor`), keyed by `donor_index`, already expressed in the
+    /// `OffsetMap`'s time domain (i.e. scaled by `effective_fps_stretch_ratio`
+    /// when FPS stretch is active). Never modifies the anchor `OffsetMap`.
+    pub dub_track_offsets: BTreeMap<u32, DubTrackOffset>,
+}
+
+/// Measured inter-track timing offset between a donor dub track and the donor
+/// anchor track within the same donor container (`lag = t_dub - t_anchor` for
+/// the same acoustic event).
+///
+/// Sign convention:
+/// - `lag > 0` means the dub track is **delayed** relative to the donor anchor
+///   (e.g. an explosion occurs at `184.10 s` in ENG anchor and `184.50 s` in
+///   PT-BR dub → `lag = +0.400 s`).
+/// - Because the anchor `OffsetMap` maps `t_anchor = t_master + donor_offset_eng`,
+///   reading the same acoustic event from the dub requires
+///   `t_dub = t_anchor + lag = t_master + (donor_offset_eng + lag)`, so
+///   `donor_offset_dub = donor_offset_eng + lag`.
+///
+/// Time-domain convention (FPS stretch safety):
+/// - Probes are ALWAYS measured in the **native donor time domain** (both
+///   streams decoded from `donor_file` without FPS filters, so both share the
+///   exact same container timeline).
+/// - When an FPS stretch (`effective_ratio = stretched_s / donor_orig_s`) is
+///   active, `scale_to_stretched_domain(effective_ratio)` converts the model to
+///   the `OffsetMap` / post-stretch dub domain:
+///   `lag_stretched(t_stretched) = (offset_at_zero_native * effective_ratio) + drift_rate * t_stretched`
+///   (the dimensionless `drift_rate` is invariant under uniform time scaling).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DubTrackOffset {
+    /// Lag `t_dub - t_anchor` (seconds) at `t_donor = 0` in the `OffsetMap`'s
+    /// time domain (post-FPS-stretch when active).
+    pub offset_at_zero_s: f64,
+    /// Dimensionless linear drift rate `d(lag) / d(t_donor)` (e.g. `-16.1e-6`
+    /// for `-16.1 ppm`); `0.0` when constant offset suffices.
+    pub drift_rate: f64,
+    /// Median offset across consensus inliers (seconds) in the `OffsetMap`
+    /// time domain (used for logging and `--report`).
+    pub median_offset_s: f64,
+    /// Median offset across consensus inliers in the native donor time domain.
+    pub native_median_offset_s: f64,
+    /// Number of high-confidence probe windows supporting the consensus model.
+    pub inlier_count: usize,
+    /// Total valid (non-silent, high-confidence) probe windows evaluated.
+    pub valid_count: usize,
+    /// Total probe positions attempted.
+    pub probe_count: usize,
+}
+
+impl DubTrackOffset {
+    /// Evaluate `lag = t_dub - t_anchor` (seconds) at donor timestamp `donor_time_s`
+    /// (in the `OffsetMap`'s time domain).
+    pub fn eval_at_donor_time(&self, donor_time_s: f64) -> f64 {
+        self.offset_at_zero_s + self.drift_rate * donor_time_s.max(0.0)
+    }
+
+    /// Linear drift rate in parts per million (`ppm`), `0.0` if constant.
+    pub fn drift_ppm(&self) -> f64 {
+        self.drift_rate * 1e6
+    }
+
+    /// Scale a native-donor-domain measurement into the post-FPS-stretch
+    /// `OffsetMap` time domain using `effective_ratio = stretched_s / donor_orig_s`.
+    ///
+    /// Proof: if `t_s = t_n * r` and `lag_n(t_n) = c0 + m * t_n`, then
+    /// `lag_s(t_s) = r * lag_n(t_s / r) = (c0 * r) + m * t_s`.
+    pub fn scale_to_stretched_domain(self, effective_ratio: f64) -> Self {
+        if !effective_ratio.is_finite()
+            || effective_ratio <= 0.0
+            || (effective_ratio - 1.0).abs() < 1e-12
+        {
+            return self;
+        }
+        Self {
+            offset_at_zero_s: self.offset_at_zero_s * effective_ratio,
+            drift_rate: self.drift_rate,
+            median_offset_s: self.median_offset_s * effective_ratio,
+            native_median_offset_s: self.native_median_offset_s,
+            inlier_count: self.inlier_count,
+            valid_count: self.valid_count,
+            probe_count: self.probe_count,
+        }
+    }
+}
+
+/// One measured `(t_donor_native_s, lag_native_s, confidence, peak_to_second)`
+/// probe point for [`estimate_dub_to_anchor_offset_from_probes`].
+#[derive(Debug, Clone, Copy)]
+pub struct DubAnchorProbePoint {
+    pub donor_time_s: f64,
+    pub lag_s: f64,
+    pub confidence: f32,
+    pub peak_to_second: f32,
+}
+
+/// Sample rate (Hz) used for lightweight M&E inter-track GCC-PHAT probing.
+const DUB_ANCHOR_PROBE_SR: u32 = 8_000;
+/// Anchor window duration (seconds) per inter-track probe position.
+const DUB_ANCHOR_PROBE_WIN_S: f64 = 6.0;
+/// Maximum inter-track lag searched (`±2.0 s`).
+const DUB_ANCHOR_PROBE_MAX_LAG_S: f64 = 2.0;
+/// Minimum GCC-PHAT PSR confidence to accept a probe window as valid M&E lock.
+const DUB_ANCHOR_PROBE_MIN_CONF: f32 = 12.0;
+/// Minimum primary-to-secondary peak ratio (uniqueness gate against periodic hums).
+const DUB_ANCHOR_PROBE_MIN_P2S: f32 = 2.2;
+/// Minimum RMS (dBFS) on both anchor and dub windows to avoid correlating silence.
+const DUB_ANCHOR_PROBE_MIN_RMS_DB: f64 = -50.0;
+/// Minimum absolute offset (`20 ms`) required before applying inter-track compensation.
+const DUB_ANCHOR_MIN_APPLY_S: f64 = 0.020;
+/// Maximum plausible absolute inter-track offset (`2.0 s`).
+const DUB_ANCHOR_MAX_APPLY_S: f64 = 2.0;
+/// Maximum allowed linear drift magnitude (`250 ppm`, covers clock crystals up to
+/// ~250 ppm without ever mistaking an unrelated jump for linear drift).
+const DUB_ANCHOR_MAX_DRIFT_RATE: f64 = 250e-6;
+/// Minimum total drift excursion (`10 ms`) across the episode to keep a non-zero slope.
+const DUB_ANCHOR_MIN_DRIFT_SPAN_S: f64 = 0.010;
+/// Inlier residual tolerance (seconds) for linear and constant consensus models.
+const DUB_ANCHOR_LIN_INLIER_TOL_S: f64 = 0.012;
+const DUB_ANCHOR_CONST_INLIER_TOL_S: f64 = 0.015;
+
+fn median_f64(vals: &mut [f64]) -> f64 {
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let n = vals.len();
+    if n == 0 {
+        0.0
+    } else if n % 2 == 1 {
+        vals[n / 2]
+    } else {
+        0.5 * (vals[n / 2 - 1] + vals[n / 2])
+    }
+}
+
+/// Robustly fit a constant or Theil-Sen linear `DubTrackOffset` (in the native
+/// donor time domain) from per-window GCC-PHAT probe points.
+///
+/// Conservative gate: returns `None` unless `>= 3` high-confidence windows form
+/// a strict majority consensus (`inliers * 2 >= valid_count`) with
+/// `20 ms <= |median_offset| <= 2.0 s`.
+pub fn estimate_dub_to_anchor_offset_from_probes(
+    probes: &[DubAnchorProbePoint],
+    total_attempted: usize,
+    episode_duration_s: f64,
+) -> Option<DubTrackOffset> {
+    let valid: Vec<DubAnchorProbePoint> = probes
+        .iter()
+        .copied()
+        .filter(|p| {
+            p.donor_time_s.is_finite()
+                && p.lag_s.is_finite()
+                && p.confidence >= DUB_ANCHOR_PROBE_MIN_CONF
+                && p.peak_to_second >= DUB_ANCHOR_PROBE_MIN_P2S
+                && p.lag_s.abs() <= DUB_ANCHOR_MAX_APPLY_S
+        })
+        .collect();
+    if valid.len() < 3 {
+        return None;
+    }
+
+    // 1. Constant-offset candidate (median).
+    let mut all_lags: Vec<f64> = valid.iter().map(|p| p.lag_s).collect();
+    let const_med = median_f64(&mut all_lags);
+    let const_inliers: Vec<DubAnchorProbePoint> = valid
+        .iter()
+        .copied()
+        .filter(|p| (p.lag_s - const_med).abs() <= DUB_ANCHOR_CONST_INLIER_TOL_S)
+        .collect();
+    let const_med_res = if const_inliers.is_empty() {
+        f64::INFINITY
+    } else {
+        let mut r: Vec<f64> = const_inliers
+            .iter()
+            .map(|p| (p.lag_s - const_med).abs())
+            .collect();
+        median_f64(&mut r)
+    };
+
+    // 2. Theil-Sen linear-drift candidate over well-separated pairs (>= 60 s).
+    let mut pair_slopes = Vec::new();
+    for i in 0..valid.len() {
+        for j in (i + 1)..valid.len() {
+            let dt = valid[j].donor_time_s - valid[i].donor_time_s;
+            if dt.abs() >= 60.0 {
+                let s = (valid[j].lag_s - valid[i].lag_s) / dt;
+                if s.is_finite() && s.abs() <= DUB_ANCHOR_MAX_DRIFT_RATE {
+                    pair_slopes.push(s);
+                }
+            }
+        }
+    }
+
+    let linear_cand = if !pair_slopes.is_empty() {
+        let slope_med = median_f64(&mut pair_slopes);
+        let mut intercepts: Vec<f64> = valid
+            .iter()
+            .map(|p| p.lag_s - slope_med * p.donor_time_s)
+            .collect();
+        let b_med = median_f64(&mut intercepts);
+        let lin_inliers: Vec<DubAnchorProbePoint> = valid
+            .iter()
+            .copied()
+            .filter(|p| {
+                (p.lag_s - (b_med + slope_med * p.donor_time_s)).abs() <= DUB_ANCHOR_LIN_INLIER_TOL_S
+            })
+            .collect();
+        if lin_inliers.len() >= 3 {
+            // Re-fit Theil-Sen strictly on the consensus inliers for sub-ms accuracy.
+            let mut inlier_slopes = Vec::new();
+            for i in 0..lin_inliers.len() {
+                for j in (i + 1)..lin_inliers.len() {
+                    let dt = lin_inliers[j].donor_time_s - lin_inliers[i].donor_time_s;
+                    if dt.abs() >= 60.0 {
+                        inlier_slopes.push((lin_inliers[j].lag_s - lin_inliers[i].lag_s) / dt);
+                    }
+                }
+            }
+            if !inlier_slopes.is_empty() {
+                let refit_slope = median_f64(&mut inlier_slopes);
+                if refit_slope.abs() <= DUB_ANCHOR_MAX_DRIFT_RATE {
+                    let mut refit_bs: Vec<f64> = lin_inliers
+                        .iter()
+                        .map(|p| p.lag_s - refit_slope * p.donor_time_s)
+                        .collect();
+                    let refit_b = median_f64(&mut refit_bs);
+                    let mut res: Vec<f64> = lin_inliers
+                        .iter()
+                        .map(|p| (p.lag_s - (refit_b + refit_slope * p.donor_time_s)).abs())
+                        .collect();
+                    let med_res = median_f64(&mut res);
+                    let mut inlier_lags: Vec<f64> = lin_inliers.iter().map(|p| p.lag_s).collect();
+                    let med_lag = median_f64(&mut inlier_lags);
+                    let t_min = lin_inliers
+                        .iter()
+                        .map(|p| p.donor_time_s)
+                        .fold(f64::INFINITY, f64::min);
+                    let t_max = lin_inliers
+                        .iter()
+                        .map(|p| p.donor_time_s)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let span = (t_max - t_min).max(episode_duration_s * 0.5);
+                    Some((refit_b, refit_slope, med_lag, lin_inliers.len(), med_res, span))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let use_linear = linear_cand.is_some_and(|(_, slope, _, n_lin, lin_res, span)| {
+        let total_drift = (slope * span).abs();
+        n_lin >= 3
+            && n_lin * 2 >= valid.len()
+            && total_drift >= DUB_ANCHOR_MIN_DRIFT_SPAN_S
+            && (n_lin > const_inliers.len()
+                || (n_lin == const_inliers.len() && lin_res < const_med_res * 0.6))
+    });
+
+    let (offset_at_zero_s, drift_rate, median_offset_s, inlier_count) = if use_linear {
+        let (b, s, med, n, _, _) = linear_cand.unwrap();
+        (b, s, med, n)
+    } else {
+        if const_inliers.len() < 3 || const_inliers.len() * 2 < valid.len() {
+            return None;
+        }
+        let mut lags: Vec<f64> = const_inliers.iter().map(|p| p.lag_s).collect();
+        let refit_const = median_f64(&mut lags);
+        (refit_const, 0.0, refit_const, const_inliers.len())
+    };
+
+    if median_offset_s.abs() < DUB_ANCHOR_MIN_APPLY_S
+        || median_offset_s.abs() > DUB_ANCHOR_MAX_APPLY_S
+    {
+        return None;
+    }
+
+    Some(DubTrackOffset {
+        offset_at_zero_s,
+        drift_rate,
+        median_offset_s,
+        native_median_offset_s: median_offset_s,
+        inlier_count,
+        valid_count: valid.len(),
+        probe_count: total_attempted.max(probes.len()),
+    })
+}
+
+/// Measure a single GCC-PHAT probe point between an `anchor` mono slice
+/// (`win_s` starting at `t_center - win_s/2`) and a `dub` mono slice
+/// (`win_s + 2 * max_lag_s` starting at `t_center - win_s/2 - max_lag_s`).
+pub fn measure_dub_vs_anchor_window(
+    engine: &PhatEngine,
+    ws: &mut PhatWorkspace,
+    anchor: &[f32],
+    dub: &[f32],
+    sample_rate: u32,
+    donor_time_s: f64,
+    max_lag_s: f64,
+) -> Option<DubAnchorProbePoint> {
+    if anchor.len() < 256 || dub.len() < anchor.len() + 2 || sample_rate == 0 {
+        return None;
+    }
+    let rms_db = |xs: &[f32]| -> f64 {
+        let msq = xs.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / xs.len() as f64;
+        if msq < 1e-12 {
+            -120.0
+        } else {
+            10.0 * msq.log10()
+        }
+    };
+    if rms_db(anchor) < DUB_ANCHOR_PROBE_MIN_RMS_DB || rms_db(dub) < DUB_ANCHOR_PROBE_MIN_RMS_DB {
+        return None;
+    }
+    let res = engine.locate(anchor, dub, ws);
+    let lag_s = f64::from(res.donor_offset_exact) / f64::from(sample_rate) - max_lag_s;
+    Some(DubAnchorProbePoint {
+        donor_time_s,
+        lag_s,
+        confidence: res.confidence,
+        peak_to_second: res.peak_to_second_ratio,
+    })
+}
+
+/// Probe `donor_file` in its **native time domain** across up to 9 distributed
+/// 6-second mono windows (`8 kHz`, `< 500 KiB` peak RAM) to detect any systematic
+/// inter-track offset (and optional linear clock drift) between `donor_dub_track`
+/// and `donor_anchor_track`, then convert the result into the `OffsetMap`'s time
+/// domain using `effective_fps_stretch_ratio` (`1.0` when no FPS stretch is active).
+///
+/// Returns `None` immediately (zero I/O) when `donor_dub_track == donor_anchor_track`.
+pub fn probe_dub_to_anchor_offset(
+    donor_file: &Path,
+    donor_anchor_track: u32,
+    donor_dub_track: u32,
+    donor_native_duration_s: f64,
+    effective_fps_stretch_ratio: f64,
+) -> Option<DubTrackOffset> {
+    if donor_dub_track == donor_anchor_track
+        || !donor_native_duration_s.is_finite()
+        || donor_native_duration_s < 25.0
+    {
+        return None;
+    }
+
+    let sr = DUB_ANCHOR_PROBE_SR;
+    let win_s = DUB_ANCHOR_PROBE_WIN_S;
+    let max_lag_s = DUB_ANCHOR_PROBE_MAX_LAG_S;
+    let anchor_frames = (win_s * f64::from(sr)).round() as usize;
+    let dub_dur_s = win_s + 2.0 * max_lag_s;
+    let dub_frames = (dub_dur_s * f64::from(sr)).round() as usize;
+
+    // Account for any container-level PTS origin delta between the two streams so
+    // `lag_seq = lag_pts + (pts0_anchor - pts0_dub)` matches sequential frame-0 decoding.
+    let anchor_pts_off_s =
+        probe_stream_pts_sample_offset(donor_file, donor_anchor_track, sr) as f64 / f64::from(sr);
+    let dub_pts_off_s =
+        probe_stream_pts_sample_offset(donor_file, donor_dub_track, sr) as f64 / f64::from(sr);
+    let pts_origin_correction_s = anchor_pts_off_s - dub_pts_off_s;
+
+    let min_center = (win_s * 0.5 + max_lag_s + 1.0).max(6.0);
+    let max_center = donor_native_duration_s - (win_s * 0.5 + max_lag_s + 2.0);
+    if max_center <= min_center + 4.0 {
+        return None;
+    }
+
+    let num_probes: usize = if donor_native_duration_s >= 300.0 {
+        9
+    } else if donor_native_duration_s >= 90.0 {
+        5
+    } else {
+        3
+    };
+    let mut centers = Vec::with_capacity(num_probes);
+    for k in 0..num_probes {
+        let frac = (k as f64 + 0.5) / num_probes as f64;
+        // Sample inside [8% .. 92%] of the usable interior span.
+        let t = min_center + (max_center - min_center) * (0.04 + 0.92 * frac);
+        centers.push(t);
+    }
+
+    let engine = PhatEngine::new(anchor_frames, dub_frames, sr);
+    let mut ws = engine.make_workspace();
+    let mut points = Vec::with_capacity(centers.len());
+    let mut io_buf = vec![0u8; 32 * 1024];
+
+    for &t_center in &centers {
+        let a_start = t_center - win_s * 0.5;
+        let d_start = a_start - max_lag_s;
+        if d_start < 0.0 {
+            continue;
+        }
+        let Ok(mut a_pipe) = MasterRecapPipe::spawn_with_threads(
+            donor_file,
+            donor_anchor_track,
+            a_start,
+            win_s,
+            sr,
+            1,
+            Some(1),
+        ) else {
+            continue;
+        };
+        let mut a_pcm = Vec::with_capacity(anchor_frames);
+        let _ = a_pipe.read_frames_f32(&mut a_pcm, anchor_frames, &mut io_buf);
+        let _ = a_pipe.close();
+        if a_pcm.len() < anchor_frames {
+            continue;
+        }
+
+        let Ok(mut d_pipe) = MasterRecapPipe::spawn_with_threads(
+            donor_file,
+            donor_dub_track,
+            d_start,
+            dub_dur_s,
+            sr,
+            1,
+            Some(1),
+        ) else {
+            continue;
+        };
+        let mut d_pcm = Vec::with_capacity(dub_frames);
+        let _ = d_pipe.read_frames_f32(&mut d_pcm, dub_frames, &mut io_buf);
+        let _ = d_pipe.close();
+        if d_pcm.len() < dub_frames {
+            continue;
+        }
+
+        if let Some(mut pt) = measure_dub_vs_anchor_window(
+            &engine,
+            &mut ws,
+            &a_pcm[..anchor_frames],
+            &d_pcm[..dub_frames],
+            sr,
+            t_center,
+            max_lag_s,
+        ) {
+            pt.lag_s += pts_origin_correction_s;
+            points.push(pt);
+        }
+    }
+
+    let native_est =
+        estimate_dub_to_anchor_offset_from_probes(&points, centers.len(), donor_native_duration_s)?;
+    let stretched_est = native_est.scale_to_stretched_domain(effective_fps_stretch_ratio);
+    tracing::info!(
+        donor_dub_track,
+        donor_anchor_track,
+        native_median_ms = format!("{:+.2}", stretched_est.native_median_offset_s * 1000.0),
+        effective_median_ms = format!("{:+.2}", stretched_est.median_offset_s * 1000.0),
+        offset_at_zero_ms = format!("{:+.2}", stretched_est.offset_at_zero_s * 1000.0),
+        drift_ppm = format!("{:+.2}", stretched_est.drift_ppm()),
+        fps_scale = format!("{effective_fps_stretch_ratio:.6}"),
+        inliers = stretched_est.inlier_count,
+        valid = stretched_est.valid_count,
+        probes = stretched_est.probe_count,
+        "detected donor dub-to-anchor inter-track offset"
+    );
+    Some(stretched_est)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -457,7 +922,6 @@ pub fn apply_to_dubs_direct_pipe(
         );
     }
 
-    let seg = build_segments(map)[0];
     let xfade_s = crossfade_s(cfg);
     let dub_pcm = cfg
         .direct_encode
@@ -468,6 +932,7 @@ pub fn apply_to_dubs_direct_pipe(
     let mut synced = Vec::with_capacity(tracks.len());
 
     for (idx, track) in tracks.iter().enumerate() {
+        let seg = build_segments_for_track(map, cfg, track.donor_index)[0];
         let audio_filter = fps_stretch_ratio.map(|ratio| {
             let method = crate::ffmpeg::select_fps_adjust_method(ratio, keep_pitch);
             crate::ffmpeg::build_fps_audio_filter(track.sample_rate, ratio, method, None)
@@ -622,7 +1087,7 @@ pub fn apply_to_dub_direct_pipe_to_sink<S: PcmBlockSink>(
         );
     }
 
-    let seg = build_segments(map)[0];
+    let seg = build_segments_for_track(map, cfg, track.donor_index)[0];
     let xfade_s = crossfade_s(cfg);
     let audio_filter = fps_stretch_ratio.map(|ratio| {
         let method = crate::ffmpeg::select_fps_adjust_method(ratio, keep_pitch);
@@ -742,7 +1207,7 @@ pub fn apply_to_dub_wav_to_sink<S: PcmBlockSink>(
     };
 
     let mut reader = WavStreamReader::open(&dub.wav)?;
-    let mut segments = build_segments(map);
+    let mut segments = build_segments_for_track(map, cfg, dub.donor_index);
     let local_ranges = collect_dub_silence_ranges(
         map,
         &segments,
@@ -882,7 +1347,7 @@ pub fn apply_to_dubs(
 
     for (idx, dub) in dubs.iter().enumerate() {
         let mut reader = WavStreamReader::open(&dub.wav)?;
-        let mut segments = build_segments(map);
+        let mut segments = build_segments_for_track(map, cfg, dub.donor_index);
 
         // Only scan local donor silence intervals for negative-delta fallback
         // boundaries that did not snap to a master-anchor silence; positive-delta
@@ -1651,6 +2116,45 @@ fn build_segments(map: &OffsetMap) -> Vec<AdjSegment> {
             donor_offset_s: s.donor_offset_s as f64,
         })
         .collect()
+}
+
+/// Build per-track [`AdjSegment`]s, applying any verified `Donor Dub <-> Donor Anchor`
+/// inter-track offset compensation from `cfg.dub_track_offsets` for `donor_index`.
+///
+/// The anchor `OffsetMap` itself is NEVER mutated. When linear clock drift is active
+/// (`drift_rate != 0.0`), each segment evaluates `lag(t_donor_mid)` at its own donor
+/// midpoint while preserving the sign of every non-zero boundary jump `orig_delta`.
+fn build_segments_for_track(
+    map: &OffsetMap,
+    cfg: &SpliceConfig,
+    donor_index: u32,
+) -> Vec<AdjSegment> {
+    let mut segs = build_segments(map);
+    let Some(&dub_off) = cfg.dub_track_offsets.get(&donor_index) else {
+        return segs;
+    };
+    let orig_offs: Vec<f64> = segs.iter().map(|s| s.donor_offset_s).collect();
+    for (seg, &orig_off) in segs.iter_mut().zip(orig_offs.iter()) {
+        let t_donor_mid = 0.5 * (seg.master_start_s + seg.master_end_s) + orig_off;
+        seg.donor_offset_s = orig_off + dub_off.eval_at_donor_time(t_donor_mid);
+    }
+    // Guard tiny boundary deltas from ever flipping sign under linear drift differences.
+    if dub_off.drift_rate != 0.0 && segs.len() >= 2 {
+        for i in 0..segs.len() - 1 {
+            let orig_delta = orig_offs[i + 1] - orig_offs[i];
+            let new_delta = segs[i + 1].donor_offset_s - segs[i].donor_offset_s;
+            if (orig_delta > 1e-6 && new_delta <= 1e-6)
+                || (orig_delta < -1e-6 && new_delta >= -1e-6)
+            {
+                let avg_shift = 0.5
+                    * ((segs[i].donor_offset_s - orig_offs[i])
+                        + (segs[i + 1].donor_offset_s - orig_offs[i + 1]));
+                segs[i].donor_offset_s = orig_offs[i] + avg_shift;
+                segs[i + 1].donor_offset_s = orig_offs[i + 1] + avg_shift;
+            }
+        }
+    }
+    segs
 }
 
 /// Decide one strategy per interior boundary by combining the precomputed master-
@@ -2448,17 +2952,28 @@ fn classify_strategies_for_dub<R: PcmFrameSource>(
 ///   so tight smash-cut silence pockets are never poisoned by neighbouring syllables or attacks.
 /// - Applies a continuous progressive dB distance penalty so a distant silence (5–8 s away)
 ///   can never beat a real transition with a light musical tail.
+/// Controlled expansion bounds beyond `DUAL_EDGE_MICRO_SNAP_RADIUS_S` (`±250 ms`)
+/// for positive-delta `per-dub fallback` when a seam-locked non-silent boundary
+/// either saturates the `±250 ms` micro-snap edge or still cuts active audio/speech.
+/// Strictly backward-only (`-1.00 s .. +0.25 s`): allows pulling back onto a preceding
+/// commercial-break silence pocket while never drifting forward past `+250 ms` into
+/// confirmed Scene B audio.
+const DUAL_EDGE_POS_EXPAND_BACK_S: f64 = 1.00;
+const DUAL_EDGE_POS_EXPAND_FWD_S: f64 = DUAL_EDGE_MICRO_SNAP_RADIUS_S;
+
 /// Effective `(guard_lo, guard_hi)` search bounds for a positive-delta boundary,
-/// applying the exact dual-edge micro-snap lock used by [`select_positive_delta_strategy`].
+/// applying the dual-edge micro-snap lock (plus controlled expansion span) used
+/// by [`select_positive_delta_strategy`].
 /// Shared by `select_positive_delta_strategy`, `assess_multi_segment_streaming`, and
-/// `resolve_strategy_jit` so `fits_in_main` and `scout_pipe` seeks match the real scan span.
+/// `resolve_strategy_jit` so `fits_in_main` and `scout_pipe` seeks always cover the
+/// full scan span in a single pass.
 fn positive_delta_guard_bounds(map: &OffsetMap, boundary_idx: usize, radius: f64) -> (f64, f64) {
     let (mut guard_lo, mut guard_hi) = snap_search_bounds(map, boundary_idx, radius);
     if map.is_seam_locked(boundary_idx) && !map.dual_edge_seam_in_master_silence(boundary_idx) {
         if let Some((t_cut, _)) = map.dual_edge_seam(boundary_idx) {
             let t_cut_f = f64::from(t_cut);
-            guard_lo = guard_lo.max(t_cut_f - DUAL_EDGE_MICRO_SNAP_RADIUS_S);
-            guard_hi = guard_hi.min(t_cut_f + DUAL_EDGE_MICRO_SNAP_RADIUS_S);
+            guard_lo = guard_lo.max(t_cut_f - DUAL_EDGE_POS_EXPAND_BACK_S);
+            guard_hi = guard_hi.min(t_cut_f + DUAL_EDGE_POS_EXPAND_FWD_S);
             if guard_lo > guard_hi {
                 let c = t_cut_f.clamp(OPENING_SILENCE_EPS_S, f64::from(map.master_duration_s));
                 guard_lo = c;
@@ -2716,14 +3231,17 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
         } else {
             0.0
         };
-        // Penalize abrupt seam level jumps (`|seam1_db - seam0_db|`) and ascending ramps
-        // when the splice does not sit in deep silence (`max(seam0_db, seam1_db) > -50 dBFS`),
-        // preventing pasting a quiet scene-entry tail directly into louder audio `delta` ahead.
+        // Penalize ascending seam level jumps (`seam1_db > seam0_db`) when the splice does
+        // not sit in deep silence (`max(seam0_db, seam1_db) > -50 dBFS`), preventing pasting
+        // a quiet scene-entry tail directly into louder audio `delta` ahead.
+        // Do NOT penalize descending jumps (`seam1_db < seam0_db`): a loud Scene A hard-cutting
+        // into a quiet Scene B onset (e.g. silence right before the first spoken word of Scene B)
+        // is a natural scene cut; penalizing it would push the splice forward into Scene B's
+        // dialogue just to match Scene A's loudness.
         let seam_max_db = seam0_db.max(seam1_db);
         let seam_step_penalty_db = if seam_max_db > POS_SEAM_STEP_ACTIVE_DB {
-            let step_excess = ((seam1_db - seam0_db).abs() - 3.0).max(0.0);
-            let ramp_excess = (seam1_db - seam0_db - 3.0).max(0.0);
-            let raw_pen = 0.60 * step_excess + 0.30 * ramp_excess;
+            let asc_excess = (seam1_db - seam0_db - 3.0).max(0.0);
+            let raw_pen = 0.90 * asc_excess;
             if right_spill_frac.is_some() {
                 // When a deep silence pocket after a decaying syllable is narrower than
                 // `delta`, `d_end` must absorb the next scene's onset; keep a mild tiebreaker
@@ -2754,7 +3272,12 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
         }
     };
 
-    // Sweep aligned 5 ms grid across `[cand_lo, cand_hi]`, plus exact endpoints and anchors.
+    // Sweep aligned 5 ms grid. For Dual-Edge seam-locked non-silent boundaries,
+    // search the tight `±250 ms` micro-snap window first (preserving exact behavior
+    // when a clean pocket already sits nearby), and only expand to the controlled
+    // `[-1.00 s .. +0.50 s]` bracket when the micro-snap saturates its boundary or
+    // still cuts active audio/speech — promoting the expanded cut only on a decisive
+    // audio-cleanliness improvement.
     let tz_bounds = dub_fallback_transition_bounds(map, boundary_idx);
     let in_tz = |t: f64| -> bool {
         match tz_bounds {
@@ -2764,40 +3287,106 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
             None => false,
         }
     };
-    let mut best = evaluate(cand_lo);
-    let mut best_in_tz: Option<PositiveCutCandidate> = in_tz(cand_lo).then_some(best);
-    let mut consider_pos = |cand: PositiveCutCandidate| {
-        if cand.cost < best.cost {
-            best = cand;
+    let sweep_range = |lo: f64, hi: f64| -> PositiveCutCandidate {
+        let mut best_local = evaluate(lo);
+        let mut best_in_tz_local: Option<PositiveCutCandidate> =
+            in_tz(lo).then_some(best_local);
+        let mut consider = |cand: PositiveCutCandidate| {
+            if cand.cost < best_local.cost {
+                best_local = cand;
+            }
+            if in_tz(cand.t_cut)
+                && best_in_tz_local.map_or(true, |prev| cand.cost < prev.cost)
+            {
+                best_in_tz_local = Some(cand);
+            }
+        };
+        let first_grid = (lo / POS_CANDIDATE_STEP_S).ceil() as i64;
+        let last_grid = (hi / POS_CANDIDATE_STEP_S).floor() as i64;
+        for g in first_grid..=last_grid {
+            let t_cut = g as f64 * POS_CANDIDATE_STEP_S;
+            if t_cut > lo && t_cut < hi {
+                consider(evaluate(t_cut));
+            }
         }
-        if in_tz(cand.t_cut) && best_in_tz.map_or(true, |prev| cand.cost < prev.cost) {
-            best_in_tz = Some(cand);
+        for special in [hi, trans_lo, boundary] {
+            if special >= lo && special <= hi {
+                consider(evaluate(special));
+            }
         }
+        // Guard against jumping into a dialogue pause inside confirmed next-segment audio
+        // (`> first_b + 1.0s`) when a clean dub pause already exists inside `[last_a - 1.5 .. first_b + 1.0]`.
+        if let (Some((_, Some(tz_hi))), Some(tz_cand)) = (tz_bounds, best_in_tz_local) {
+            if best_local.t_cut > tz_hi
+                && tz_cand.stats.deleted_speech_frames == 0
+                && tz_cand.left_trunc_bins == 0
+                && tz_cand.stats.active_frac < 1.0
+            {
+                best_local = tz_cand;
+            }
+        }
+        best_local
     };
-    let first_grid = (cand_lo / POS_CANDIDATE_STEP_S).ceil() as i64;
-    let last_grid = (cand_hi / POS_CANDIDATE_STEP_S).floor() as i64;
-    for g in first_grid..=last_grid {
-        let t_cut = g as f64 * POS_CANDIDATE_STEP_S;
-        if t_cut > cand_lo && t_cut < cand_hi {
-            consider_pos(evaluate(t_cut));
+
+    let locked_micro_window = if map.is_seam_locked(boundary_idx)
+        && !map.dual_edge_seam_in_master_silence(boundary_idx)
+    {
+        map.dual_edge_seam(boundary_idx).map(|(t_cut, _)| {
+            let t_cut_f = f64::from(t_cut);
+            let m_lo = (t_cut_f - DUAL_EDGE_MICRO_SNAP_RADIUS_S).clamp(cand_lo, cand_hi);
+            let m_hi = (t_cut_f + DUAL_EDGE_MICRO_SNAP_RADIUS_S).clamp(m_lo, cand_hi);
+            (m_lo, m_hi)
+        })
+    } else {
+        None
+    };
+
+    let mut best = if let Some((micro_lo, micro_hi)) = locked_micro_window {
+        let best_micro = sweep_range(micro_lo, micro_hi);
+        let saturated_edge = (best_micro.t_cut - micro_lo).abs() <= 0.015
+            || (micro_hi - best_micro.t_cut).abs() <= 0.015;
+        let micro_unsatisfactory = best_micro.stats.active_frac > 0.50
+            || best_micro.stats.deleted_speech_frames > 0
+            || saturated_edge;
+        if micro_unsatisfactory && (cand_lo < micro_lo - 1e-4 || cand_hi > micro_hi + 1e-4) {
+            let best_exp = sweep_range(cand_lo, cand_hi);
+            let clean_zero_speech = best_exp.stats.deleted_speech_frames == 0
+                && best_micro.stats.deleted_speech_frames > 0;
+            let decisive_speech_drop = best_exp.stats.deleted_speech_frames * 2
+                <= best_micro.stats.deleted_speech_frames
+                && best_exp.stats.deleted_speech_frames + 10
+                    <= best_micro.stats.deleted_speech_frames
+                && best_exp.stats.deleted_span_db + 6.0 <= best_micro.stats.deleted_span_db;
+            let cleaner_pocket = best_exp.stats.deleted_speech_frames
+                <= best_micro.stats.deleted_speech_frames
+                && best_exp.stats.deleted_span_db + 6.0 <= best_micro.stats.deleted_span_db
+                && best_exp.cost + 2.0 < best_micro.cost;
+            if best_exp.left_trunc_bins == 0
+                && (clean_zero_speech || decisive_speech_drop || cleaner_pocket)
+            {
+                tracing::info!(
+                    track = track_id,
+                    boundary = boundary_idx,
+                    micro_cut_s = format!("{:.3}", best_micro.t_cut),
+                    expanded_cut_s = format!("{:.3}", best_exp.t_cut),
+                    micro_span_db = format!("{:.1}", best_micro.stats.deleted_span_db),
+                    expanded_span_db = format!("{:.1}", best_exp.stats.deleted_span_db),
+                    micro_speech = best_micro.stats.deleted_speech_frames,
+                    expanded_speech = best_exp.stats.deleted_speech_frames,
+                    saturated_edge,
+                    "expanded seam-locked positive-delta fallback from ±250ms to controlled [-1.0s..+0.25s] pocket"
+                );
+                best_exp
+            } else {
+                best_micro
+            }
+        } else {
+            best_micro
         }
-    }
-    for special in [cand_hi, trans_lo, boundary] {
-        if special >= cand_lo && special <= cand_hi {
-            consider_pos(evaluate(special));
-        }
-    }
-    // Guard against jumping into a dialogue pause inside confirmed next-segment audio
-    // (`> first_b + 1.0s`) when a clean dub pause already exists inside `[last_a - 1.5 .. first_b + 1.0]`.
-    if let (Some((_, Some(tz_hi))), Some(tz_cand)) = (tz_bounds, best_in_tz) {
-        if best.t_cut > tz_hi
-            && tz_cand.stats.deleted_speech_frames == 0
-            && tz_cand.left_trunc_bins == 0
-            && tz_cand.stats.active_frac < 1.0
-        {
-            best = tz_cand;
-        }
-    }
+    } else {
+        sweep_range(cand_lo, cand_hi)
+    };
+    let _ = &mut best;
 
     tracing::debug!(
         track = track_id,
@@ -8033,6 +8622,26 @@ pub fn assess_multi_segment_streaming(
     pcm_format: DubPcmFormat,
     cfg: &SpliceConfig,
 ) -> MultiSegmentStreamPlan {
+    assess_multi_segment_streaming_for_track(
+        map,
+        master_silences,
+        sample_rate,
+        channels,
+        pcm_format,
+        cfg,
+        None,
+    )
+}
+
+fn assess_multi_segment_streaming_for_track(
+    map: &OffsetMap,
+    master_silences: &[SilenceInterval],
+    sample_rate: u32,
+    channels: u16,
+    pcm_format: DubPcmFormat,
+    cfg: &SpliceConfig,
+    donor_index: Option<u32>,
+) -> MultiSegmentStreamPlan {
     let frame_bytes = (channels as usize).max(1) * pcm_format.bytes_per_sample();
     let sr = f64::from(sample_rate.max(1));
     let bytes_per_sec = sr * frame_bytes as f64;
@@ -8045,7 +8654,10 @@ pub fn assess_multi_segment_streaming(
     };
     let silence_min_s = f64::from(cfg.silence_min_ms) / 1000.0;
 
-    let orig_segs = build_segments(map);
+    let orig_segs = match donor_index {
+        Some(idx) => build_segments_for_track(map, cfg, idx),
+        None => build_segments(map),
+    };
     if orig_segs.len() < 2 {
         return MultiSegmentStreamPlan {
             can_stream: true,
@@ -8567,7 +9179,7 @@ impl<'a> MultiSegStreamState<'a> {
         let silence_lin = silence_sq.sqrt();
         let speech_lin = speech_sq.sqrt();
 
-        let orig_segments = build_segments(map);
+        let orig_segments = build_segments_for_track(map, cfg, track_id);
         let num_segs = orig_segments.len();
         let num_bounds = num_segs.saturating_sub(1);
 
@@ -10517,13 +11129,14 @@ pub fn apply_to_dubs_multi_segment_pipe_with_pcm(
     let mut synced = Vec::with_capacity(tracks.len());
 
     for (idx, track) in tracks.iter().enumerate() {
-        let plan = assess_multi_segment_streaming(
+        let plan = assess_multi_segment_streaming_for_track(
             map,
             master_silences,
             track.sample_rate,
             track.channels,
             dub_pcm,
             cfg,
+            Some(track.donor_index),
         );
         if !plan.can_stream {
             return Err(DubsyncError::DonorWindowExceeded {
@@ -10747,13 +11360,14 @@ pub fn apply_to_dub_multi_segment_pipe_to_sink<S: PcmBlockSink>(
         None => None,
     };
 
-    let plan = assess_multi_segment_streaming(
+    let plan = assess_multi_segment_streaming_for_track(
         map,
         master_silences,
         track.sample_rate,
         track.channels,
         dub_pcm,
         cfg,
+        Some(track.donor_index),
     );
     let audio_filter = fps_stretch_ratio.map(|ratio| {
         let method = crate::ffmpeg::select_fps_adjust_method(ratio, keep_pitch);
@@ -12138,7 +12752,7 @@ fn build_parallel_opus_timeline_plan(
         Ok(slot.as_mut().unwrap())
     }
 
-    let mut segments = build_segments(map);
+    let mut segments = build_segments_for_track(map, cfg, track_id);
     let mut effective_cuts_master_s: Vec<f64> = Vec::new();
     let boundary_fades: Vec<BoundaryFade>;
 
@@ -13458,6 +14072,7 @@ mod tests {
             master_anchor_wav: None,
             master_anchor_windows: Vec::new(),
             direct_encode: None,
+            dub_track_offsets: BTreeMap::new(),
         }
     }
 
@@ -19066,6 +19681,7 @@ mod tests {
                     opus_complexity: 0,
                     audio_filter: None,
                 }),
+                dub_track_offsets: BTreeMap::new(),
             };
 
             let track = DirectPipeDubTrack {
@@ -19375,6 +19991,8 @@ mod tests {
                 master_anchor_track: None,
                 donor_anchor_track: None,
                 donor_dub_tracks: None,
+                dub_to_anchor_offset_ms: None,
+                dub_to_anchor_drift_ppm: None,
                 output_file: PathBuf::from("/tmp/jericho_out.mkv"),
                 elapsed_s: 1.0,
             };
@@ -19624,6 +20242,8 @@ mod tests {
             master_anchor_track: None,
             donor_anchor_track: None,
             donor_dub_tracks: None,
+            dub_to_anchor_offset_ms: None,
+            dub_to_anchor_drift_ppm: None,
             output_file: PathBuf::from("/tmp/dark_winds.mkv"),
             elapsed_s: 1.0,
         };
@@ -20586,6 +21206,8 @@ mod tests {
             master_anchor_track: None,
             donor_anchor_track: None,
             donor_dub_tracks: None,
+            dub_to_anchor_offset_ms: None,
+            dub_to_anchor_drift_ppm: None,
             output_file: PathBuf::from("out.mkv"),
             elapsed_s: 12.0,
         };
@@ -24844,5 +25466,472 @@ mod tests {
             );
         }
         scout_check.close();
+    }
+
+    #[test]
+    fn dub_to_anchor_offset_detects_constant_and_linear_drift_and_rejects_uncorrelated() {
+        // 1. Constant +390 ms offset with 1 outlier rejected cleanly.
+        let const_probes = vec![
+            DubAnchorProbePoint { donor_time_s: 200.0, lag_s: 0.390, confidence: 45.0, peak_to_second: 8.0 },
+            DubAnchorProbePoint { donor_time_s: 600.0, lag_s: 0.391, confidence: 62.0, peak_to_second: 10.0 },
+            DubAnchorProbePoint { donor_time_s: 1100.0, lag_s: -1.120, confidence: 20.0, peak_to_second: 3.0 }, // outlier
+            DubAnchorProbePoint { donor_time_s: 1500.0, lag_s: 0.389, confidence: 55.0, peak_to_second: 9.0 },
+            DubAnchorProbePoint { donor_time_s: 2000.0, lag_s: 0.390, confidence: 70.0, peak_to_second: 12.0 },
+        ];
+        let est = estimate_dub_to_anchor_offset_from_probes(&const_probes, 9, 2400.0)
+            .expect("must detect constant +390ms offset");
+        assert!((est.median_offset_s - 0.390).abs() < 0.002, "got {:?}", est);
+        assert_eq!(est.drift_rate, 0.0);
+        assert_eq!(est.inlier_count, 4);
+
+        // 2. Linear drift: +396.8 ms at t=0 with -16.1 ppm slope (exact Expanse S02E03 profile).
+        let lin_probes: Vec<DubAnchorProbePoint> = [150.0, 450.0, 800.0, 1200.0, 1650.0, 2100.0]
+            .iter()
+            .map(|&t| DubAnchorProbePoint {
+                donor_time_s: t,
+                lag_s: 0.3968 - 16.1e-6 * t,
+                confidence: 80.0,
+                peak_to_second: 12.0,
+            })
+            .collect();
+        let lin = estimate_dub_to_anchor_offset_from_probes(&lin_probes, 9, 2458.0)
+            .expect("must detect linear drift offset");
+        assert!(
+            (lin.offset_at_zero_s - 0.3968).abs() < 0.0005,
+            "offset_at_zero_s={}",
+            lin.offset_at_zero_s
+        );
+        assert!(
+            (lin.drift_ppm() - (-16.1)).abs() < 0.2,
+            "drift_ppm={}",
+            lin.drift_ppm()
+        );
+        assert!((lin.eval_at_donor_time(2000.0) - (0.3968 - 16.1e-6 * 2000.0)).abs() < 0.0005);
+
+        // 3. Rejects small <20ms offsets (already in sync).
+        let tiny_probes: Vec<DubAnchorProbePoint> = [200.0, 800.0, 1400.0, 2000.0]
+            .iter()
+            .map(|&t| DubAnchorProbePoint {
+                donor_time_s: t,
+                lag_s: 0.008,
+                confidence: 90.0,
+                peak_to_second: 15.0,
+            })
+            .collect();
+        assert!(estimate_dub_to_anchor_offset_from_probes(&tiny_probes, 9, 2400.0).is_none());
+
+        // 4. Rejects uncorrelated / low-confidence / scattered lags (mono old dub with no shared M&E).
+        let noisy_probes = vec![
+            DubAnchorProbePoint { donor_time_s: 200.0, lag_s: 0.420, confidence: 8.0, peak_to_second: 1.5 },
+            DubAnchorProbePoint { donor_time_s: 700.0, lag_s: -0.310, confidence: 25.0, peak_to_second: 4.0 },
+            DubAnchorProbePoint { donor_time_s: 1200.0, lag_s: 0.890, confidence: 30.0, peak_to_second: 4.5 },
+            DubAnchorProbePoint { donor_time_s: 1800.0, lag_s: -0.950, confidence: 22.0, peak_to_second: 3.2 },
+        ];
+        assert!(estimate_dub_to_anchor_offset_from_probes(&noisy_probes, 9, 2400.0).is_none());
+
+        // 5. Same track skips immediately with zero I/O (even on a nonexistent path).
+        assert!(probe_dub_to_anchor_offset(
+            Path::new("/nonexistent/donor.mkv"),
+            2,
+            2,
+            2400.0,
+            1.0,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn dub_to_anchor_offset_fps_stretch_domain_scaling_matches_pal_ntsc() {
+        let native = DubTrackOffset {
+            offset_at_zero_s: 0.400,
+            drift_rate: -16.0e-6,
+            median_offset_s: 0.380,
+            native_median_offset_s: 0.380,
+            inlier_count: 6,
+            valid_count: 6,
+            probe_count: 9,
+        };
+
+        // PAL 25 fps -> Film 23.976 fps (`ratio = 25 / 23.976024 ≈ 1.042708`).
+        let pal_to_film = 25.0 / (24_000.0 / 1001.0);
+        let eff_pure = crate::ffmpeg::effective_fps_stretch_ratio(
+            48_000,
+            pal_to_film,
+            crate::ffmpeg::FpsAdjustMethod::PureResample,
+        );
+        let scaled_pal = native.scale_to_stretched_domain(eff_pure);
+        // Verify algebraic identity: lag_stretched(t_n * r) == r * lag_native(t_n).
+        let t_native = 1000.0;
+        let t_stretched = t_native * eff_pure;
+        assert!(
+            (scaled_pal.eval_at_donor_time(t_stretched)
+                - eff_pure * native.eval_at_donor_time(t_native))
+            .abs()
+                < 1e-9,
+            "PAL->Film stretched lag mismatch"
+        );
+        assert!((scaled_pal.drift_rate - native.drift_rate).abs() < 1e-12);
+        assert!((scaled_pal.native_median_offset_s - 0.380).abs() < 1e-12);
+
+        // Film 23.976 fps -> PAL 25 fps (`ratio ≈ 0.959041`, KeepPitch).
+        let film_to_pal = (24_000.0 / 1001.0) / 25.0;
+        let eff_kp = crate::ffmpeg::effective_fps_stretch_ratio(
+            48_000,
+            film_to_pal,
+            crate::ffmpeg::FpsAdjustMethod::KeepPitch,
+        );
+        let scaled_film = native.scale_to_stretched_domain(eff_kp);
+        let t_stretched_f = t_native * eff_kp;
+        assert!(
+            (scaled_film.eval_at_donor_time(t_stretched_f)
+                - eff_kp * native.eval_at_donor_time(t_native))
+            .abs()
+                < 1e-9,
+            "Film->PAL stretched lag mismatch"
+        );
+    }
+
+    #[test]
+    fn dub_to_anchor_offset_sign_near_zero_negative_lag_and_positive_lag_near_eof() {
+        // Synthetic broadband M&E pulse train at 8 kHz to verify GCC-PHAT sign
+        // AND full splicer rendering for BOTH negative lag near t=0 and positive lag near EOF.
+        let sr = 8_000u32;
+        let sr_f = sr as f64;
+        let dur_s = 12.0;
+        let n = (dur_s * sr_f) as usize;
+
+        let mut rng_state = 0x1234_5678_9abc_def0_u64;
+        let mut next_sample = || -> f32 {
+            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng_state >> 33) as f32) / (u32::MAX as f32 * 0.5) - 1.0) * 0.25
+        };
+        let anchor_full: Vec<f32> = (0..n).map(|_| next_sample()).collect();
+
+        // Case A: Positive lag (+0.400 s -> dub is 400 ms DELAYED relative to anchor).
+        let pos_lag_s = 0.400;
+        let pos_shift = (pos_lag_s * sr_f).round() as usize;
+        let mut dub_pos = vec![0.0_f32; n];
+        dub_pos[pos_shift..].copy_from_slice(&anchor_full[..n - pos_shift]);
+
+        let win_n = (4.0 * sr_f) as usize;
+        let max_lag_s = 1.0;
+        let max_lag_n = (max_lag_s * sr_f) as usize;
+        let engine = PhatEngine::new(win_n, win_n + 2 * max_lag_n, sr);
+        let mut ws = engine.make_workspace();
+        let a_lo = (4.0 * sr_f) as usize;
+        let pt_pos = measure_dub_vs_anchor_window(
+            &engine,
+            &mut ws,
+            &anchor_full[a_lo..a_lo + win_n],
+            &dub_pos[a_lo - max_lag_n..a_lo + win_n + max_lag_n],
+            sr,
+            6.0,
+            max_lag_s,
+        )
+        .expect("pos probe");
+        assert!(
+            (pt_pos.lag_s - pos_lag_s).abs() < 0.002 && pt_pos.confidence > 25.0,
+            "expected lag=+0.400s, got {:?}",
+            pt_pos
+        );
+
+        // Case B: Negative lag (-0.350 s -> dub is 350 ms EARLY relative to anchor).
+        let neg_lag_s = -0.350;
+        let neg_shift = ((-neg_lag_s) * sr_f).round() as usize;
+        let mut dub_neg = vec![0.0_f32; n];
+        dub_neg[..n - neg_shift].copy_from_slice(&anchor_full[neg_shift..]);
+        let pt_neg = measure_dub_vs_anchor_window(
+            &engine,
+            &mut ws,
+            &anchor_full[a_lo..a_lo + win_n],
+            &dub_neg[a_lo - max_lag_n..a_lo + win_n + max_lag_n],
+            sr,
+            6.0,
+            max_lag_s,
+        )
+        .expect("neg probe");
+        assert!(
+            (pt_neg.lag_s - neg_lag_s).abs() < 0.002 && pt_neg.confidence > 25.0,
+            "expected lag=-0.350s, got {:?}",
+            pt_neg
+        );
+
+        // Now render BOTH cases through `apply_to_dubs` on a 1-segment map (`donor_offset_eng = 0.0`):
+        let dir = tempfile::tempdir().unwrap();
+        let map = OffsetMap {
+            segments: vec![Segment {
+                master_start_s: 0.0,
+                master_end_s: dur_s as f32,
+                donor_offset_s: 0.0,
+            }],
+            master_duration_s: dur_s as f32,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: dur_s as f32,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
+        };
+
+        // Render Case A (+0.400 s lag -> near EOF donor runs out 0.400s early -> zero-padded cleanly).
+        let pos_wav = dir.path().join("dub_pos.wav");
+        wav::write_interleaved_f32(&pos_wav, &dub_pos, &float_spec(1, sr)).unwrap();
+        let mut cfg_pos = test_splice_cfg();
+        cfg_pos.fill_recap_from_master = false;
+        cfg_pos.smooth_gaps = false;
+        cfg_pos.dub_track_offsets.insert(
+            1,
+            DubTrackOffset {
+                offset_at_zero_s: pos_lag_s,
+                drift_rate: 0.0,
+                median_offset_s: pos_lag_s,
+                native_median_offset_s: pos_lag_s,
+                inlier_count: 5,
+                valid_count: 5,
+                probe_count: 5,
+            },
+        );
+        let synced_pos = apply_to_dubs(
+            &[ExtractedDub { donor_index: 1, wav: pos_wav }],
+            &map,
+            &[],
+            dir.path(),
+            &cfg_pos,
+            &NullReporter,
+        )
+        .expect("apply pos");
+        let out_pos = wav::read_interleaved_f32(&synced_pos[0].wav).unwrap().samples;
+        // Interior [1.0s .. 11.0s] must match `anchor_full` sample-exact!
+        let s1 = sr as usize;
+        let s11 = (11.0 * sr_f) as usize;
+        let max_err_pos = out_pos[s1..s11]
+            .iter()
+            .zip(anchor_full[s1..s11].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_err_pos < 1e-4, "positive lag interior alignment err={max_err_pos}");
+        // Tail past donor EOF [11.7s .. 12.0s] must be clean silence (no panic/garbage).
+        let tail_peak = out_pos[(11.7 * sr_f) as usize..]
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0_f32, f32::max);
+        assert!(tail_peak < 1e-5, "tail past EOF must be silent, got {tail_peak}");
+
+        // Render Case B (-0.350 s lag near t=0 -> first 0.350s silent, interior aligns sample-exact).
+        let neg_wav = dir.path().join("dub_neg.wav");
+        wav::write_interleaved_f32(&neg_wav, &dub_neg, &float_spec(1, sr)).unwrap();
+        let mut cfg_neg = test_splice_cfg();
+        cfg_neg.fill_recap_from_master = false;
+        cfg_neg.smooth_gaps = false;
+        cfg_neg.dub_track_offsets.insert(
+            1,
+            DubTrackOffset {
+                offset_at_zero_s: neg_lag_s,
+                drift_rate: 0.0,
+                median_offset_s: neg_lag_s,
+                native_median_offset_s: neg_lag_s,
+                inlier_count: 5,
+                valid_count: 5,
+                probe_count: 5,
+            },
+        );
+        let synced_neg = apply_to_dubs(
+            &[ExtractedDub { donor_index: 1, wav: neg_wav }],
+            &map,
+            &[],
+            dir.path(),
+            &cfg_neg,
+            &NullReporter,
+        )
+        .expect("apply neg");
+        let out_neg = wav::read_interleaved_f32(&synced_neg[0].wav).unwrap().samples;
+        // Lead-in [0.0s .. 0.30s] must be clean digital silence.
+        let lead_peak = out_neg[..(0.30 * sr_f) as usize]
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0_f32, f32::max);
+        assert!(lead_peak < 1e-5, "negative lag lead-in must be silent, got {lead_peak}");
+        // Interior [1.0s .. 11.0s] must match `anchor_full` sample-exact!
+        let max_err_neg = out_neg[s1..s11]
+            .iter()
+            .zip(anchor_full[s1..s11].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_err_neg < 1e-4, "negative lag interior alignment err={max_err_neg}");
+    }
+
+    #[test]
+    fn positive_delta_controlled_expansion_escapes_saturated_micro_snap_to_silence_pocket() {
+        let sr = 8_000u32;
+        let sr_f = sr as f64;
+        // Boundary locked at t_cut = 20.40s (delta = +1.50s, non-silent master seam).
+        // Donor has active -18 dB audio everywhere EXCEPT a clean 1.50s commercial-break
+        // silence pocket at donor [19.85s .. 21.35s], which corresponds to t_cut = 19.85s
+        // (-0.55s from locked 20.40s — outside ±250ms, inside controlled [-1.0s .. +0.5s]).
+        let total_s = 40.0;
+        let mut donor = vec![0.0_f32; (total_s * sr_f) as usize];
+        for (i, s) in donor.iter_mut().enumerate() {
+            let t = i as f64 / sr_f;
+            if (19.85..=21.35).contains(&t) {
+                *s = 0.0;
+            } else {
+                *s = 0.18 * (2.0 * std::f64::consts::PI * 330.0 * t).sin() as f32;
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let dub_wav = dir.path().join("dub.wav");
+        wav::write_interleaved_f32(&dub_wav, &donor, &float_spec(1, sr)).unwrap();
+
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 20.40,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 20.40,
+                    master_end_s: 36.0,
+                    donor_offset_s: 1.50,
+                },
+            ],
+            master_duration_s: 36.0,
+            anchor_count: 20,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 36.0,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
+        };
+        map.set_dual_edge_seam(0, 20.40, 20.40, false);
+
+        let mut reader = WavStreamReader::open(&dub_wav).unwrap();
+        let cfg = test_splice_cfg();
+        let strat = select_positive_delta_strategy(
+            &map,
+            0,
+            20.40,
+            0.0,
+            1.50,
+            1.50,
+            None,
+            &[],
+            &mut reader,
+            None,
+            None,
+            f64::from(cfg.snap_radius_s),
+            crossfade_s(&cfg),
+            f64::from(cfg.silence_db),
+            f64::from(cfg.speech_db),
+            db_to_linear_sq(cfg.silence_db),
+            db_to_linear_sq(cfg.speech_db),
+            1,
+        )
+        .unwrap();
+        match strat {
+            SpliceStrategy::InDubSilence { snap_master_s, .. } => {
+                assert!(
+                    (snap_master_s - 19.85).abs() <= 0.05,
+                    "expected controlled expansion onto commercial silence pocket ~19.85s, got {snap_master_s:.3}s"
+                );
+            }
+            other => panic!("expected InDubSilence on expanded commercial silence pocket, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn positive_delta_descending_hard_cut_does_not_chase_forward_into_scene_b_dialogue() {
+        let sr = 8_000u32;
+        let sr_f = sr as f64;
+        // Exact B4-like geometry: Dual-Edge seam locked at t_cut = 20.00s, delta = +1.50s.
+        // Donor layout (off_a = 0.0, off_b = +1.50):
+        // - [0.00 .. 20.90]: loud Scene A + commercial-break tail (-18 dBFS)
+        // - [20.90 .. 21.55]: quiet commercial-break black/room-tone (-42 dBFS) right before Scene B
+        // - [21.55 .. 22.40]: Scene B opening spoken line (-19 dBFS, starts at m = 20.05s!)
+        //   with a brief 50ms consonant dip at [21.85 .. 21.90] (-32 dBFS).
+        // With symmetric `|seam1 - seam0|` penalty or loose expansion, the splicer previously
+        // penalized the descending loud->quiet cut at m = 20.00s (seam0=-18, seam1=-42) and
+        // jumped forward (+140..+380ms) right into Scene B's opening dialogue!
+        let total_s = 36.0;
+        let db_amp = |db: f64| -> f32 { (10_f64.powf(db / 20.0) * std::f64::consts::SQRT_2) as f32 };
+        let mut donor = vec![0.0_f32; (total_s * sr_f) as usize];
+        for (i, s) in donor.iter_mut().enumerate() {
+            let t = i as f64 / sr_f;
+            let amp = if t < 20.90 {
+                db_amp(-18.0)
+            } else if t < 21.55 {
+                db_amp(-42.0)
+            } else if (21.85..21.90).contains(&t) {
+                db_amp(-32.0)
+            } else {
+                db_amp(-19.0)
+            };
+            *s = amp * (2.0 * std::f64::consts::PI * 300.0 * t).sin() as f32;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let dub_wav = dir.path().join("dub_desc.wav");
+        wav::write_interleaved_f32(&dub_wav, &donor, &float_spec(1, sr)).unwrap();
+
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 20.00,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 20.00,
+                    master_end_s: 34.0,
+                    donor_offset_s: 1.50,
+                },
+            ],
+            master_duration_s: 34.0,
+            anchor_count: 20,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: 34.0,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
+        };
+        map.set_dual_edge_seam(0, 20.00, 20.00, false);
+
+        let mut reader = WavStreamReader::open(&dub_wav).unwrap();
+        let cfg = test_splice_cfg();
+        let strat = select_positive_delta_strategy(
+            &map,
+            0,
+            20.00,
+            0.0,
+            1.50,
+            1.50,
+            None,
+            &[],
+            &mut reader,
+            None,
+            None,
+            f64::from(cfg.snap_radius_s),
+            crossfade_s(&cfg),
+            f64::from(cfg.silence_db),
+            f64::from(cfg.speech_db),
+            db_to_linear_sq(cfg.silence_db),
+            db_to_linear_sq(cfg.speech_db),
+            1,
+        )
+        .unwrap();
+        let cut_s = match strat {
+            SpliceStrategy::InDubSilence { snap_master_s, .. }
+            | SpliceStrategy::InMasterSilence { snap_master_s, .. } => snap_master_s,
+            SpliceStrategy::AtBoundary { .. } => 20.00,
+        };
+        assert!(
+            cut_s <= 20.055,
+            "descending loud->quiet seam-locked cut must stay at/before Scene B speech onset (20.05s), got {cut_s:.3}s"
+        );
     }
 }
