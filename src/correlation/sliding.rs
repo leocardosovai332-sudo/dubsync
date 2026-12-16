@@ -2,6 +2,7 @@ use super::gcc_phat::{
     PhatEngine, PhatResult, PhatWorkspace, FAST_PROBE_DRIFT_S, FAST_PROBE_MIN_WINDOW_S,
     FAST_PROBE_WINDOW_S, SPOT_DRIFT_S, SPOT_MIN_WINDOW_S, SPOT_WINDOW_S,
 };
+use crate::audio::AnchorSample;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -332,7 +333,7 @@ fn predict_stable_lock_offset_samps(anchors: &[AnchorPoint], sr: f32) -> Option<
 
 /// Fast chunked mean-squared energy for the Silence Pre-Gate (`O(N)`, auto-vectorizes
 /// via NEON FMLA and takes <0.05 ms for a 25 s window at 16 kHz).
-fn slice_mean_sq(samples: &[f32]) -> f64 {
+fn slice_mean_sq<S: AnchorSample>(samples: &[S]) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }
@@ -340,7 +341,8 @@ fn slice_mean_sq(samples: &[f32]) -> f64 {
     for chunk in samples.chunks(1024) {
         let mut acc = 0.0_f32;
         for &s in chunk {
-            acc += s * s;
+            let v = s.to_f32();
+            acc += v * v;
         }
         sum += f64::from(acc);
     }
@@ -352,10 +354,10 @@ fn slice_mean_sq(samples: &[f32]) -> f64 {
 /// strict SNR, peak-to-second uniqueness, slice-edge guard, and `±15 ms` agreement
 /// with `pred_offset_s`.
 #[allow(clippy::too_many_arguments)]
-fn eval_spot_half(
+fn eval_spot_half<S: AnchorSample>(
     wide_engine: &PhatEngine,
-    master: &[f32],
-    donor: &[f32],
+    master: &[S],
+    donor: &[S],
     sub_master_start: usize,
     spot_samps: usize,
     pred_samps: i64,
@@ -449,9 +451,9 @@ fn predict_offset_samps(anchors: &[AnchorPoint], sr: f32) -> Option<i64> {
 ///   between chunks so accumulated drift > `max_drift_s` still tracks.
 ///
 /// `progress` is called with `fraction` in `[0.0, 1.0]` after each window.
-pub fn correlate_sliding(
-    master: &[f32],
-    donor: &[f32],
+pub fn correlate_sliding<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     window_s: f32,
     hop_s: f32,
@@ -473,9 +475,9 @@ pub fn correlate_sliding(
 /// Same as [`correlate_sliding`], also returning a lightweight per-window flag
 /// vector (`len == anchors.len()`) marking windows skipped by the Silence
 /// Pre-Gate (`< -55 dBFS RMS`).
-pub fn correlate_sliding_with_silent_flags(
-    master: &[f32],
-    donor: &[f32],
+pub fn correlate_sliding_with_silent_flags<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     window_s: f32,
     hop_s: f32,
@@ -500,9 +502,9 @@ pub fn correlate_sliding_with_silent_flags(
 /// a long extended cut pushes the next segment past `±max_drift_s`, preventing
 /// cumulative drift across multiple extended scenes from losing subsequent segments.
 #[allow(clippy::too_many_arguments)]
-pub fn correlate_sliding_with_options(
-    master: &[f32],
-    donor: &[f32],
+pub fn correlate_sliding_with_options<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     window_s: f32,
     hop_s: f32,
@@ -538,10 +540,11 @@ pub fn correlate_sliding_with_options(
 }
 
 /// Boxcar-decimate `src` by `decim` (`>= 1`) into `dst` (reusing allocation).
-fn decimate_boxcar_into(src: &[f32], decim: usize, dst: &mut Vec<f32>) {
+fn decimate_boxcar_into<S: AnchorSample>(src: &[S], decim: usize, dst: &mut Vec<f32>) {
     dst.clear();
     if decim <= 1 {
-        dst.extend_from_slice(src);
+        dst.reserve(src.len());
+        dst.extend(src.iter().map(|&s| s.to_f32()));
         return;
     }
     let out_len = src.len() / decim;
@@ -550,7 +553,7 @@ fn decimate_boxcar_into(src: &[f32], decim: usize, dst: &mut Vec<f32>) {
     for chunk in src.chunks_exact(decim) {
         let mut sum = 0.0_f32;
         for &s in chunk {
-            sum += s;
+            sum += s.to_f32();
         }
         dst.push(sum * inv);
     }
@@ -565,9 +568,9 @@ fn decimate_boxcar_into(src: &[f32], decim: usize, dst: &mut Vec<f32>) {
 /// 3.5-minute Blu-ray recap producing `-195.08 s` under `--max-drift-s 60`) in
 /// `< 0.25 s` so sliding correlation can re-anchor from the first common scene
 /// without requiring manual `--max-drift-s` tuning.
-pub(crate) fn probe_global_dominant_offset(
-    master: &[f32],
-    donor: &[f32],
+pub(crate) fn probe_global_dominant_offset<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     window_s: f32,
     max_drift_s: f32,
@@ -808,9 +811,9 @@ fn opening_needs_global_probe(
 /// full-wide-only correlation.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn correlate_sliding_with_stats(
-    master: &[f32],
-    donor: &[f32],
+pub(crate) fn correlate_sliding_with_stats<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     window_s: f32,
     hop_s: f32,
@@ -841,10 +844,10 @@ const EXTENDED_SCENE_MAX_SINGLE_JUMP_S: f32 = 180.0;
 /// `ws` (`PhatEngine::prepare_master_in_workspace`) and reuses it across every
 /// band (`PhatEngine::locate_with_prepared_master`) with zero extra allocations.
 #[allow(clippy::too_many_arguments)]
-fn search_tier3_wide_bands(
+fn search_tier3_wide_bands<S: AnchorSample>(
     wide_engine: &PhatEngine,
-    master_slice: &[f32],
-    donor: &[f32],
+    master_slice: &[S],
+    donor: &[S],
     spec: WindowSpec,
     seed_offset_samps: i64,
     active_global_hint: Option<i64>,
@@ -858,7 +861,7 @@ fn search_tier3_wide_bands(
     ws: &mut PhatWorkspace,
 ) -> Option<(PhatResult, usize)> {
     let mut master_prepared = false;
-    let mut locate_band = |donor_slice: &[f32]| -> PhatResult {
+    let mut locate_band = |donor_slice: &[S]| -> PhatResult {
         if !master_prepared {
             wide_engine.prepare_master_in_workspace(master_slice, ws);
             master_prepared = true;
@@ -990,9 +993,9 @@ fn search_tier3_wide_bands(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn correlate_sliding_full(
-    master: &[f32],
-    donor: &[f32],
+fn correlate_sliding_full<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     window_s: f32,
     hop_s: f32,

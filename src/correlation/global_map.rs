@@ -24,6 +24,7 @@
 //! false positives and yielding sub-ms lag accuracy).
 
 use super::gcc_phat::{PhatEngine, PhatWorkspace};
+use crate::audio::AnchorSample;
 use super::offset_map::{
     AnchorDiagnostics, BuildError, OffsetMap, RejectedAnchorDiag, RejectedBreakdown,
     RejectedReason, ReorderedSceneDiag, Segment,
@@ -213,9 +214,9 @@ pub fn sliding_non_silent_match_rate(
 /// 3. **Full Global Scan** (`< 90%` or `NoUsableAnchors`): map the entire Master
 ///    timeline against `0 .. donor_dur` via Stage A + Stage B, then apply
 ///    Same-Offset Bridge Healing and weighted-LIS reordered-scene detection.
-pub fn build_hybrid_non_linear_map(
-    master: &[f32],
-    donor: &[f32],
+pub fn build_hybrid_non_linear_map<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     raw_sliding: &[AnchorPoint],
     silent_flags: &[bool],
     cfg: GlobalMapConfig,
@@ -479,8 +480,8 @@ pub fn build_hybrid_non_linear_map(
 
 /// Extract 8-band log-spectral vocal envelopes (`150..1800 Hz`, `20 ms` hop,
 /// `40 ms` Hann window, normalized by `~2.0 s` local boxcar mean).
-fn extract_spectral_envelope(
-    samples: &[f32],
+fn extract_spectral_envelope<S: AnchorSample>(
+    samples: &[S],
     sample_rate: u32,
     time_scale: f64,
 ) -> SpectralEnvelope {
@@ -542,7 +543,7 @@ fn extract_spectral_envelope(
         let slice = &samples[start_f..start_f + win_len];
         let mut sq_sum = 0.0_f64;
         for i in 0..win_len {
-            let s = slice[i];
+            let s = slice[i].to_f32();
             sq_sum += f64::from(s) * f64::from(s);
             time_buf[i] = s * hann[i];
         }
@@ -807,9 +808,9 @@ fn query_donor_index(
 /// using bounded local GCC-PHAT (`±0.6 s`) on both the full query window and
 /// overlapping `4.0 s` sub-windows (`2.0 s` hop).
 #[allow(clippy::too_many_arguments)]
-fn validate_candidate_stage_b(
-    master: &[f32],
-    donor: &[f32],
+fn validate_candidate_stage_b<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     donor_scale_ratio: f64,
     master_start_s: f32,
@@ -948,9 +949,9 @@ fn validate_candidate_stage_b(
 /// search `±search_radius_s`. Handles `donor_scale_ratio != 1.0` cleanly via
 /// linear interpolation when needed.
 #[allow(clippy::too_many_arguments)]
-fn local_phat_at_offset(
-    master: &[f32],
-    donor: &[f32],
+fn local_phat_at_offset<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     donor_scale_ratio: f64,
     master_start_s: f32,
@@ -970,7 +971,13 @@ fn local_phat_at_offset(
     let m_slice = &master[m_idx..m_idx + win_len];
 
     // Check Master energy so pure silence never produces spurious PHAT peaks.
-    let m_sq: f64 = m_slice.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    let m_sq: f64 = m_slice
+        .iter()
+        .map(|&s| {
+            let v = f64::from(s.to_f32());
+            v * v
+        })
+        .sum();
     if (m_sq / win_len as f64).sqrt() < 1e-4 {
         return None;
     }
@@ -986,13 +993,24 @@ fn local_phat_at_offset(
     }
 
     // Extract donor search window `[search_lo_s .. search_hi_s]` (length `>= win_len`).
-    let d_slice: &[f32] = if (donor_scale_ratio - 1.0).abs() < 1e-5 {
+    let res = if (donor_scale_ratio - 1.0).abs() < 1e-5 {
         let d_idx = (search_lo_s * sr).round().max(0.0) as usize;
         let max_len = donor.len().saturating_sub(d_idx).min(search_len);
         if max_len < win_len {
             return None;
         }
-        &donor[d_idx..d_idx + max_len]
+        let d_slice = &donor[d_idx..d_idx + max_len];
+        let d_sq: f64 = d_slice
+            .iter()
+            .map(|&s| {
+                let v = f64::from(s.to_f32());
+                v * v
+            })
+            .sum();
+        if (d_sq / d_slice.len() as f64).sqrt() < 1e-4 {
+            return None;
+        }
+        engine.locate(m_slice, d_slice, ws)
     } else {
         let inv_ratio = 1.0 / donor_scale_ratio;
         let start_phys = search_lo_s * inv_ratio * sr;
@@ -1006,17 +1024,16 @@ fn local_phat_at_offset(
             let pos = start_phys + (i as f64) * inv_ratio;
             let idx = pos as usize;
             let frac = (pos - idx as f64) as f32;
-            donor_scratch.push(donor[idx] * (1.0 - frac) + donor[idx + 1] * frac);
+            donor_scratch
+                .push(donor[idx].to_f32() * (1.0 - frac) + donor[idx + 1].to_f32() * frac);
         }
-        donor_scratch.as_slice()
+        let d_slice = donor_scratch.as_slice();
+        let d_sq: f64 = d_slice.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        if (d_sq / d_slice.len() as f64).sqrt() < 1e-4 {
+            return None;
+        }
+        engine.locate(m_slice, d_slice, ws)
     };
-
-    let d_sq: f64 = d_slice.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
-    if (d_sq / d_slice.len() as f64).sqrt() < 1e-4 {
-        return None;
-    }
-
-    let res = engine.locate(m_slice, d_slice, ws);
     if !res.confidence.is_finite() {
         return None;
     }
@@ -1032,9 +1049,9 @@ fn local_phat_at_offset(
 
 /// Compute 10 ms RMS envelope Pearson correlation between `master[master_start_s..+win_dur_s]`
 /// and `donor` at `offset_s` (guards against tonal hum / periodic chord PHAT false positives).
-fn window_10ms_env_corr(
-    master: &[f32],
-    donor: &[f32],
+fn window_10ms_env_corr<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     donor_scale_ratio: f64,
     master_start_s: f32,
@@ -1061,7 +1078,7 @@ fn window_10ms_env_corr(
         let mut cnt = 0usize;
         let mut j = 0usize;
         while j < hop {
-            let a = f64::from(master[s0 + j]);
+            let a = f64::from(master[s0 + j].to_f32());
             ms += a * a;
             let d_pos = ((s0 + j) as f64 + off_samps) * inv_ratio;
             if d_pos < 0.0 || (d_pos as usize) + 1 >= donor.len() {
@@ -1069,7 +1086,8 @@ fn window_10ms_env_corr(
             }
             let d_i = d_pos as usize;
             let frac = d_pos - d_i as f64;
-            let dv = f64::from(donor[d_i]) * (1.0 - frac) + f64::from(donor[d_i + 1]) * frac;
+            let dv = f64::from(donor[d_i].to_f32()) * (1.0 - frac)
+                + f64::from(donor[d_i + 1].to_f32()) * frac;
             ds += dv * dv;
             cnt += 1;
             j += step;
@@ -1083,9 +1101,9 @@ fn window_10ms_env_corr(
 /// Run the full 2-stage global search (Stage A spectral NCC + Stage B local
 /// GCC-PHAT confirmation + clustering + isolated-block anti-FP gate) over the
 /// requested Master spans `query_spans`.
-fn run_two_stage_global_search(
-    master: &[f32],
-    donor: &[f32],
+fn run_two_stage_global_search<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     query_spans: &[(f32, f32)],
     cfg: GlobalMapConfig,
 ) -> Vec<CandidateCluster> {
@@ -1233,10 +1251,10 @@ fn run_two_stage_global_search(
 /// Group Stage-B verified windows into coherent non-overlapping clusters,
 /// enforcing the anti-false-positive gate (`>= 2` agreeing query windows OR
 /// `>= 3` agreeing `4.0 s` sub-windows within `<= 0.20 s` for isolated blocks).
-fn cluster_and_validate_matches(
+fn cluster_and_validate_matches<S: AnchorSample>(
     matches: &[StageBMatch],
-    master: &[f32],
-    donor: &[f32],
+    master: &[S],
+    donor: &[S],
     cfg: GlobalMapConfig,
 ) -> Vec<CandidateCluster> {
     // 1. Cluster consecutive compatible matches (allowing up to 1 missed hop = 2*QUERY_HOP_S).
@@ -1370,9 +1388,9 @@ fn cluster_and_validate_matches(
 /// Sweep dense `4.0 s` sub-windows at `2.0 s` hop across `[m_start, m_end]`
 /// around `expected_offset_s` and count how many agree within `<= 0.20 s`.
 #[allow(clippy::too_many_arguments)]
-fn count_dense_agreeing_subwindows(
-    master: &[f32],
-    donor: &[f32],
+fn count_dense_agreeing_subwindows<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     donor_scale_ratio: f64,
     m_start: f32,
@@ -1486,10 +1504,10 @@ fn resolve_overlapping_clusters(mut clusters: Vec<CandidateCluster>) -> Vec<Cand
 ///
 /// Preserves genuine reordered dialogue scenes (`med_conf >> 12`, `med_psr >> 1.75`,
 /// `donor_overlap_frac ≈ 0%`) untouched.
-pub fn filter_spurious_distant_reordered_segments(
+pub fn filter_spurious_distant_reordered_segments<S: AnchorSample>(
     segments: &[Segment],
-    master: &[f32],
-    donor: &[f32],
+    master: &[S],
+    donor: &[S],
     cfg: GlobalMapConfig,
 ) -> (Vec<Segment>, usize) {
     if segments.len() <= 1 || cfg.sample_rate == 0 || master.is_empty() || donor.len() < 2 {
@@ -1688,7 +1706,7 @@ pub fn filter_spurious_distant_reordered_segments(
 /// Measure 20 ms RMS dynamic modulation (`p90 - p20` in dB) of a mono window.
 /// Speech and sharp acoustic transients typically exceed `10..20 dB`, whereas
 /// smooth tonal music swells and steady drones stay below `4..8 dB`.
-fn window_20ms_dynamic_mod_db(slice: &[f32], sample_rate: u32) -> f32 {
+fn window_20ms_dynamic_mod_db<S: AnchorSample>(slice: &[S], sample_rate: u32) -> f32 {
     let hop = ((0.020 * f64::from(sample_rate)).round() as usize).max(16);
     let n = slice.len() / hop;
     if n < 10 {
@@ -1696,7 +1714,13 @@ fn window_20ms_dynamic_mod_db(slice: &[f32], sample_rate: u32) -> f32 {
     }
     let mut dbs: Vec<f32> = Vec::with_capacity(n);
     for chunk in slice.chunks_exact(hop) {
-        let sq: f64 = chunk.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        let sq: f64 = chunk
+            .iter()
+            .map(|&s| {
+                let v = f64::from(s.to_f32());
+                v * v
+            })
+            .sum();
         let rms = (sq / hop as f64).sqrt();
         let db = if rms > 1e-6 {
             20.0 * (rms as f32).log10()
@@ -1719,9 +1743,9 @@ fn window_20ms_dynamic_mod_db(slice: &[f32], sample_rate: u32) -> f32 {
 /// Only restores inward shrinkage (`refined_edge` moved inside `orig_edge`); never
 /// expands outward past `orig_edge`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn restore_phat_confirmed_edge(
-    master: &[f32],
-    donor: &[f32],
+pub(crate) fn restore_phat_confirmed_edge<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     offset_s: f32,
     donor_scale_ratio: f64,
@@ -1852,9 +1876,9 @@ pub(crate) fn restore_phat_confirmed_edge(
 }
 
 /// Compute max zero-lag (±2 samples) waveform Pearson |r| over `win_dur_s` at `offset_s`.
-fn window_wave_abs_corr(
-    master: &[f32],
-    donor: &[f32],
+fn window_wave_abs_corr<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     donor_scale_ratio: f64,
     master_start_s: f32,
@@ -1878,7 +1902,7 @@ fn window_wave_abs_corr(
         let mut j = 0usize;
         let mut ok = true;
         while j < win_len {
-            let a = f64::from(master[m_idx + j]);
+            let a = f64::from(master[m_idx + j].to_f32());
             let d_pos = ((m_idx + j) as f64 + off_samps + dlag as f64) * inv_ratio;
             if d_pos < 0.0 || (d_pos as usize) + 1 >= donor.len() {
                 ok = false;
@@ -1886,7 +1910,8 @@ fn window_wave_abs_corr(
             }
             let d_i = d_pos as usize;
             let frac = d_pos - d_i as f64;
-            let b = f64::from(donor[d_i]) * (1.0 - frac) + f64::from(donor[d_i + 1]) * frac;
+            let b = f64::from(donor[d_i].to_f32()) * (1.0 - frac)
+                + f64::from(donor[d_i + 1].to_f32()) * frac;
             saa += a * a;
             sbb += b * b;
             sab += a * b;
@@ -1909,10 +1934,10 @@ fn window_wave_abs_corr(
 /// `[offset_k ± 25 s]` and `[offset_{k+1} ± 25 s]`. Rescues short sub-shots
 /// after micro-cuts (`-1160s -> -1152s -> -1147s`) without requiring full-episode
 /// peak-to-second uniqueness or `>= 3` 4 s sub-windows.
-pub fn rescue_local_neighborhood_gaps(
+pub fn rescue_local_neighborhood_gaps<S: AnchorSample>(
     segments: &[Segment],
-    master: &[f32],
-    donor: &[f32],
+    master: &[S],
+    donor: &[S],
     cfg: GlobalMapConfig,
 ) -> (Vec<Segment>, usize) {
     if segments.len() < 2 || cfg.sample_rate == 0 || master.is_empty() || donor.len() < 2 {
@@ -2088,7 +2113,7 @@ pub fn rescue_local_neighborhood_gaps(
 
                     m_dec_buf.clear();
                     for chunk in m_slice.chunks_exact(decim) {
-                        let sum: f32 = chunk.iter().copied().sum();
+                        let sum: f32 = chunk.iter().map(|&s| s.to_f32()).sum();
                         m_dec_buf.push(sum / decim as f32);
                     }
                     if m_dec_buf.len() < win_samps_dec {
@@ -2120,8 +2145,8 @@ pub fn rescue_local_neighborhood_gaps(
                                 let di = d_phys as usize;
                                 let frac = d_phys - di as f64;
                                 d_dec_buf.push(
-                                    (f64::from(donor[di]) * (1.0 - frac)
-                                        + f64::from(donor[di + 1]) * frac)
+                                    (f64::from(donor[di].to_f32()) * (1.0 - frac)
+                                        + f64::from(donor[di + 1].to_f32()) * frac)
                                         as f32,
                                 );
                             }
@@ -2133,7 +2158,7 @@ pub fn rescue_local_neighborhood_gaps(
                             }
                             let capped_end = (d0 + band_cap_dec * decim).min(d1);
                             for chunk in donor[d0..capped_end].chunks_exact(decim) {
-                                let sum: f32 = chunk.iter().copied().sum();
+                                let sum: f32 = chunk.iter().map(|&s| s.to_f32()).sum();
                                 d_dec_buf.push(sum / decim as f32);
                             }
                         }
@@ -2304,8 +2329,8 @@ pub fn rescue_local_neighborhood_gaps(
                             let di = d_phys as usize;
                             let frac = d_phys - di as f64;
                             d_slice_dec.push(
-                                (f64::from(donor[di]) * (1.0 - frac)
-                                    + f64::from(donor[di + 1]) * frac)
+                                (f64::from(donor[di].to_f32()) * (1.0 - frac)
+                                    + f64::from(donor[di + 1].to_f32()) * frac)
                                     as f32,
                             );
                         }
@@ -2314,7 +2339,7 @@ pub fn rescue_local_neighborhood_gaps(
                         let d1 = ((f64::from(d_hi_s) * sr).round() as usize).min(donor.len());
                         let capped = (d0 + h_band_dec * decim).min(d1);
                         for chunk in donor[d0..capped].chunks_exact(decim) {
-                            let sum: f32 = chunk.iter().copied().sum();
+                            let sum: f32 = chunk.iter().map(|&s| s.to_f32()).sum();
                             d_slice_dec.push(sum / decim as f32);
                         }
                     }
@@ -2395,7 +2420,7 @@ pub fn rescue_local_neighborhood_gaps(
                             {
                                 m_dec_buf.clear();
                                 for chunk in master[m0..m0 + h_win_samps].chunks_exact(decim) {
-                                    let sum: f32 = chunk.iter().copied().sum();
+                                    let sum: f32 = chunk.iter().map(|&s| s.to_f32()).sum();
                                     m_dec_buf.push(sum / decim as f32);
                                 }
                                 if m_dec_buf.len() >= h_win_dec {
@@ -2534,7 +2559,8 @@ pub fn rescue_local_neighborhood_gaps(
                         let di = d_phys as usize;
                         let frac = d_phys - di as f64;
                         d_dec_buf.push(
-                            (f64::from(donor[di]) * (1.0 - frac) + f64::from(donor[di + 1]) * frac)
+                            (f64::from(donor[di].to_f32()) * (1.0 - frac)
+                                + f64::from(donor[di + 1].to_f32()) * frac)
                                 as f32,
                         );
                     }
@@ -2543,7 +2569,7 @@ pub fn rescue_local_neighborhood_gaps(
                     let d1 = ((f64::from(d_hi_s) * sr).round() as usize).min(donor.len());
                     let capped = (d0 + s_band_dec * decim).min(d1);
                     for chunk in donor[d0..capped].chunks_exact(decim) {
-                        let sum: f32 = chunk.iter().copied().sum();
+                        let sum: f32 = chunk.iter().map(|&s| s.to_f32()).sum();
                         d_dec_buf.push(sum / decim as f32);
                     }
                 }
@@ -2559,7 +2585,7 @@ pub fn rescue_local_neighborhood_gaps(
                         {
                             m_dec_buf.clear();
                             for chunk in master[m0..m0 + s_win_samps].chunks_exact(decim) {
-                                let sum: f32 = chunk.iter().copied().sum();
+                                let sum: f32 = chunk.iter().map(|&s| s.to_f32()).sum();
                                 m_dec_buf.push(sum / decim as f32);
                             }
                             if m_dec_buf.len() >= s_win_dec {
@@ -2840,9 +2866,9 @@ pub fn rescue_local_neighborhood_gaps(
 /// full-rate **GCC-PHAT waveform correlation** at its assigned `donor_offset_s`
 /// (used by speech-oriented anti-chatter consolidation to distinguish genuine
 /// short dubbed lines from fragile envelope/music-only islands).
-pub(crate) fn verify_segment_gcc_phat_continuous(
-    master: &[f32],
-    donor: &[f32],
+pub(crate) fn verify_segment_gcc_phat_continuous<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     donor_scale_ratio: f64,
     seg: Segment,
@@ -2931,10 +2957,10 @@ pub(crate) fn verify_segment_gcc_phat_continuous(
 ///   waveform and `10 ms` envelope correlation fail simultaneously.
 /// - When `<= 0.18 s` offset diff, merges into 1 segment; when `0.18 .. 0.50 s`,
 ///   closes the gap with a direct `Dub -> Dub` cut preserving exact offsets.
-pub fn heal_same_offset_bridges(
+pub fn heal_same_offset_bridges<S: AnchorSample>(
     segments: &[Segment],
-    master: &[f32],
-    donor: &[f32],
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     donor_scale_ratio: f64,
     silence_db: f32,
@@ -3002,9 +3028,9 @@ pub fn heal_same_offset_bridges(
 /// correlation (`|r_wave| < 0.18`) and `10 ms` envelope correlation (`< 0.15`)
 /// fail simultaneously at `offset_s`.
 #[allow(clippy::too_many_arguments)]
-fn gap_has_active_divergent_audio(
-    master: &[f32],
-    donor: &[f32],
+fn gap_has_active_divergent_audio<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     donor_scale_ratio: f64,
     gap_start_s: f32,
@@ -3062,8 +3088,8 @@ fn gap_has_active_divergent_audio(
                         let mut sab = 0.0_f64;
                         let mut j = 0usize;
                         while j < slice_len {
-                            let a = f64::from(m_slice[j]);
-                            let b = f64::from(d_lag_slice[j]);
+                            let a = f64::from(m_slice[j].to_f32());
+                            let b = f64::from(d_lag_slice[j].to_f32());
                             saa += a * a;
                             sbb += b * b;
                             sab += a * b;
@@ -3360,11 +3386,17 @@ fn median_f32(vals: &mut [f32]) -> f32 {
     }
 }
 
-fn rms_dbfs(slice: &[f32]) -> f32 {
+fn rms_dbfs<S: AnchorSample>(slice: &[S]) -> f32 {
     if slice.is_empty() {
         return -120.0;
     }
-    let sq: f64 = slice.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    let sq: f64 = slice
+        .iter()
+        .map(|&s| {
+            let v = f64::from(s.to_f32());
+            v * v
+        })
+        .sum();
     let rms = (sq / slice.len() as f64).sqrt();
     if rms > 1e-6 {
         20.0 * (rms as f32).log10()
@@ -3373,11 +3405,17 @@ fn rms_dbfs(slice: &[f32]) -> f32 {
     }
 }
 
-fn fill_10ms_env(slice: &[f32], hop: usize, out: &mut Vec<f32>) {
+fn fill_10ms_env<S: AnchorSample>(slice: &[S], hop: usize, out: &mut Vec<f32>) {
     out.clear();
     let hop = hop.max(1);
     for chunk in slice.chunks_exact(hop) {
-        let sq: f32 = chunk.iter().map(|&s| s * s).sum();
+        let sq: f32 = chunk
+            .iter()
+            .map(|&s| {
+                let v = s.to_f32();
+                v * v
+            })
+            .sum();
         out.push((sq / hop as f32).sqrt());
     }
 }

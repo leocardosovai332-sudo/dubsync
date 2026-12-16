@@ -1,4 +1,5 @@
 use crate::audio::wav::{Pcm, PcmFrameSource, WavStreamReader};
+use crate::audio::AnchorSample;
 use crate::error::Result;
 use serde::Serialize;
 
@@ -37,8 +38,8 @@ pub enum Verdict {
 ///   `speech_db` AND ZCR is below 0.15 — both conditions to reduce false positives
 ///   on loud music with tonal content.
 /// - **Ambient**: anything else (in-between RMS, or high ZCR even when loud).
-pub fn classify_buffer(
-    samples: &[f32],
+pub fn classify_buffer<S: AnchorSample>(
+    samples: &[S],
     channels: usize,
     silence_db: f32,
     speech_db: f32,
@@ -58,7 +59,7 @@ pub fn classify_buffer(
         // Average channels for the mono view used by both metrics.
         let mut sum = 0.0_f32;
         for c in 0..channels {
-            sum += samples[f * channels + c];
+            sum += samples[f * channels + c].to_f32();
         }
         let mono = sum / channels as f32;
         sum_sq += (mono as f64) * (mono as f64);
@@ -95,11 +96,11 @@ pub fn detect_silence(pcm: &Pcm, silence_db: f32, min_duration_s: f32) -> Vec<Si
     )
 }
 
-/// Same algorithm as [`detect_silence`], but operating on a raw mono `f32` buffer.
-/// Used for master-anchor silence detection where we already have the PCM in memory
-/// from the correlation pipeline and don't want to clone it into a `Pcm`.
-pub fn detect_silence_mono(
-    samples: &[f32],
+/// Same algorithm as [`detect_silence`], but operating on a raw mono anchor buffer
+/// (`&[i16]` in production or `&[f32]` in synthetic unit tests) with zero upfront
+/// full-track conversion or cloning into a `Pcm`.
+pub fn detect_silence_mono<S: AnchorSample>(
+    samples: &[S],
     sample_rate: u32,
     silence_db: f32,
     min_duration_s: f32,
@@ -107,8 +108,8 @@ pub fn detect_silence_mono(
     detect_silence_inner(samples, 1, sample_rate, silence_db, min_duration_s)
 }
 
-fn detect_silence_inner(
-    samples: &[f32],
+fn detect_silence_inner<S: AnchorSample>(
+    samples: &[S],
     channels: usize,
     sample_rate: u32,
     silence_db: f32,
@@ -130,7 +131,7 @@ fn detect_silence_inner(
         let mut n = 0usize;
         for f in frame..end {
             for c in 0..channels {
-                let s = samples[f * channels + c] as f64;
+                let s = samples[f * channels + c].to_f32() as f64;
                 sum_sq += s * s;
                 n += 1;
             }

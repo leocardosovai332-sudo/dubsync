@@ -35,10 +35,10 @@ use sync::SyncedDub;
 use tempdir::Workspace;
 
 /// Mono anchor PCM buffers streamed directly from FFmpeg `s16le` pipes
-/// (zero temporary anchor WAV files written to disk).
+/// (zero temporary anchor WAV files written to disk, half the RAM of `Vec<f32>`).
 struct AnchorPcm {
-    master_samples: Vec<f32>,
-    donor_samples: Vec<f32>,
+    master_samples: Vec<i16>,
+    donor_samples: Vec<i16>,
     sample_rate: u32,
 }
 
@@ -2132,7 +2132,7 @@ fn extract_anchors_and_maybe_dubs(
     // `-threads 2` each to share ARM64 cores cleanly with zero temporary anchor WAVs
     // and zero giant raw PCM dub WAVs written to disk.
     let (master_res, donor_res) = std::thread::scope(|scope| {
-        let master_handle = scope.spawn(move || -> Result<Vec<f32>> {
+        let master_handle = scope.spawn(move || -> Result<Vec<i16>> {
             let downmix_mono = ffmpeg::supports_native_mono_downmix(master_anchor_codec);
             tracing::info!(
                 track = cfg.master_anchor_track,
@@ -2154,8 +2154,8 @@ fn extract_anchors_and_maybe_dubs(
             .context("extract master anchor via s16le pipe")
         });
 
-        let donor_handle = scope.spawn(move || -> Result<(Vec<f32>, Option<PreparedDubs>)> {
-            let extract_standalone_donor_anchor = |label: &str| -> Result<Vec<f32>> {
+        let donor_handle = scope.spawn(move || -> Result<(Vec<i16>, Option<PreparedDubs>)> {
+            let extract_standalone_donor_anchor = |label: &str| -> Result<Vec<i16>> {
                 let downmix_mono = ffmpeg::supports_native_mono_downmix(donor_anchor_codec);
                 tracing::info!(
                     track = cfg.donor_anchor_track,
@@ -3685,13 +3685,14 @@ mod tests {
 
         let sr = 4_000u32;
         let s = sr as usize;
-        let make_scene = |seed: u64, dur_s: usize| -> Vec<f32> {
+        let make_scene = |seed: u64, dur_s: usize| -> Vec<i16> {
             let mut rng = StdRng::seed_from_u64(seed);
             let mut out = Vec::with_capacity(dur_s * s);
             for i in 0..dur_s * s {
                 let t = i as f32 / sr as f32;
                 let env = 0.55 + 0.45 * (2.0 * std::f32::consts::PI * 2.7 * t).sin().abs();
-                out.push(rng.gen_range(-0.35_f32..0.35) * env);
+                let v = rng.gen_range(-0.35_f32..0.35) * env;
+                out.push((v * 32_768.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
             }
             out
         };
@@ -4098,11 +4099,11 @@ mod tests {
             &media_pal,
         )
         .expect("pre_plan");
-        let sentinel_donor: Vec<f32> = (0..(10 * sr as usize))
-            .map(|i| ((i % 97) as f32 - 48.0) * 0.01)
+        let sentinel_donor: Vec<i16> = (0..(10 * sr as usize))
+            .map(|i| ((i % 97) as i16 - 48) * 320)
             .collect();
         let mut anchors = super::AnchorPcm {
-            master_samples: vec![0.1_f32; 10 * sr as usize],
+            master_samples: vec![3277_i16; 10 * sr as usize],
             donor_samples: sentinel_donor.clone(),
             sample_rate: sr,
         };
@@ -4215,8 +4216,8 @@ mod tests {
 
         // Decoded audio was really 1.5s, so pre-stretched donor anchor has 1.5 * 1.25 = 1.875s.
         let mut fallback_anchors = super::AnchorPcm {
-            master_samples: vec![0.0_f32; (1.5 * sr as f64) as usize],
-            donor_samples: vec![0.25_f32; (1.5 * pulldown_ratio * sr as f64) as usize],
+            master_samples: vec![0_i16; (1.5 * sr as f64) as usize],
+            donor_samples: vec![8192_i16; (1.5 * pulldown_ratio * sr as f64) as usize],
             sample_rate: sr,
         };
         let fallback_streams = vec![crate::ffprobe::AudioStream {

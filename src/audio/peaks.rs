@@ -1,3 +1,4 @@
+use crate::audio::AnchorSample;
 use serde::Serialize;
 
 /// Hop size for RMS frames. Matches `vad.rs` so the dBFS scale is directly comparable
@@ -23,8 +24,8 @@ pub struct OnsetEvent {
 /// Detect frames where RMS rises by at least `min_jump_db` from the floor over the
 /// preceding `refractory_s` seconds. After firing, suppress further detections for
 /// `refractory_s` so a single onset doesn't emit a burst of events.
-pub fn detect_onsets(
-    samples: &[f32],
+pub fn detect_onsets<S: AnchorSample>(
+    samples: &[S],
     sample_rate: u32,
     min_jump_db: f32,
     refractory_s: f32,
@@ -39,8 +40,8 @@ pub fn detect_onsets(
     while frame < samples.len() {
         let end = (frame + hop_frames).min(samples.len());
         let mut sum_sq = 0.0_f64;
-        for s in &samples[frame..end] {
-            let v = *s as f64;
+        for &s in &samples[frame..end] {
+            let v = s.to_f32() as f64;
             sum_sq += v * v;
         }
         let n = end - frame;

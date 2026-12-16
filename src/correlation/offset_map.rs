@@ -1,5 +1,6 @@
 use super::gcc_phat::PhatEngine;
 use super::sliding::AnchorPoint;
+use crate::audio::AnchorSample;
 use crate::error::Result;
 use realfft::num_complex::Complex;
 use serde::{Deserialize, Serialize};
@@ -1329,10 +1330,10 @@ impl OffsetMap {
     ///
     /// Returns one `BoundaryTrace` per interior boundary so the caller can dump
     /// `transition_traces.json` for offline analysis.
-    pub fn refine_transitions(
+    pub fn refine_transitions<S: AnchorSample>(
         &mut self,
-        master: &[f32],
-        donor: &[f32],
+        master: &[S],
+        donor: &[S],
         sample_rate: u32,
         half_hop_s: f32,
     ) -> Vec<BoundaryTrace> {
@@ -1352,10 +1353,10 @@ impl OffsetMap {
     /// deferred drift correction was applied). This keeps sub-frame boundary refinement
     /// accurate across commercial breaks without re-running correlation or resampling
     /// the donor anchor WAV.
-    pub fn refine_transitions_with_ratio(
+    pub fn refine_transitions_with_ratio<S: AnchorSample>(
         &mut self,
-        master: &[f32],
-        donor: &[f32],
+        master: &[S],
+        donor: &[S],
         sample_rate: u32,
         half_hop_s: f32,
         donor_scale_ratio: f64,
@@ -1376,10 +1377,10 @@ impl OffsetMap {
     /// down to `min(silence_db - 10.0, -48.0)` dB and silence-valley placement inside
     /// wide neutral `[last_a .. first_b]` gaps.
     #[allow(clippy::too_many_arguments)]
-    pub fn refine_transitions_with_context(
+    pub fn refine_transitions_with_context<S: AnchorSample>(
         &mut self,
-        master: &[f32],
-        donor: &[f32],
+        master: &[S],
+        donor: &[S],
         sample_rate: u32,
         half_hop_s: f32,
         donor_scale_ratio: f64,
@@ -1403,10 +1404,10 @@ impl OffsetMap {
     /// locking insertion/cut seams simultaneously against both pre-seam and
     /// post-seam donor edges at ~5 ms precision in both standard and extended modes.
     #[allow(clippy::too_many_arguments)]
-    pub fn refine_transitions_with_options(
+    pub fn refine_transitions_with_options<S: AnchorSample>(
         &mut self,
-        master: &[f32],
-        donor: &[f32],
+        master: &[S],
+        donor: &[S],
         sample_rate: u32,
         half_hop_s: f32,
         donor_scale_ratio: f64,
@@ -2117,10 +2118,10 @@ impl OffsetMap {
     /// `accepted_extended_jumps`) strictly aligned without inflating `suppressed_jumps`.
     /// Returns the number of removed segments (`0` when unchanged).
     #[allow(clippy::too_many_arguments)]
-    pub fn suppress_post_refinement_unanchored_symmetric_islands(
+    pub fn suppress_post_refinement_unanchored_symmetric_islands<S: AnchorSample>(
         &mut self,
-        master: &[f32],
-        donor: &[f32],
+        master: &[S],
+        donor: &[S],
         sample_rate: u32,
         anchors: &[AnchorPoint],
         frame_rate: f32,
@@ -2574,10 +2575,10 @@ impl OffsetMap {
     ///     and marks `BoundaryTransitionZone::independent_edges = true`, collapsing
     ///     `W_gap < 0.20 s` into a clean direct `Dub -> Dub` cut (`W_gap = 0.0`).
     #[allow(clippy::too_many_arguments)]
-    fn refine_non_linear_active_intervals(
+    fn refine_non_linear_active_intervals<S: AnchorSample>(
         &mut self,
-        master: &[f32],
-        donor: &[f32],
+        master: &[S],
+        donor: &[S],
         sample_rate: u32,
         donor_scale_ratio: f64,
         silence_db: f32,
@@ -2600,10 +2601,10 @@ impl OffsetMap {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn refine_non_linear_active_intervals_inner(
+    fn refine_non_linear_active_intervals_inner<S: AnchorSample>(
         &mut self,
-        master: &[f32],
-        donor: &[f32],
+        master: &[S],
+        donor: &[S],
         sample_rate: u32,
         donor_scale_ratio: f64,
         silence_db: f32,
@@ -2996,7 +2997,10 @@ impl OffsetMap {
                             let probe_rms_db = if p1 > p0 {
                                 let msq = master[p0..p1]
                                     .iter()
-                                    .map(|&x| f64::from(x) * f64::from(x))
+                                    .map(|&x| {
+                                        let v = f64::from(x.to_f32());
+                                        v * v
+                                    })
                                     .sum::<f64>()
                                     / (p1 - p0) as f64;
                                 10.0 * msq.max(1e-12).log10()
@@ -3635,10 +3639,10 @@ impl OffsetMap {
     ///
     /// Returns the number of collapsed spurious segments (`0` when unchanged).
     #[allow(clippy::too_many_arguments)]
-    pub fn collapse_spurious_lead_in_staircase(
+    pub fn collapse_spurious_lead_in_staircase<S: AnchorSample>(
         &mut self,
-        master: &[f32],
-        donor: &[f32],
+        master: &[S],
+        donor: &[S],
         sample_rate: u32,
         anchors: &[AnchorPoint],
         frame_rate: f32,
@@ -3922,10 +3926,10 @@ impl OffsetMap {
     /// Whenever uncertain (e.g. silent/musical intro on both tracks, or valid correlation
     /// already present at `donor_t = 0`), leaves `donor_intro_end_master_s = None` so
     /// dubbing plays untouched from `donor_time = 0`.
-    pub fn detect_incompatible_donor_intro(
+    pub fn detect_incompatible_donor_intro<S: AnchorSample>(
         &mut self,
-        master: &[f32],
-        donor: &[f32],
+        master: &[S],
+        donor: &[S],
         sample_rate: u32,
         speech_db: f32,
         donor_scale_ratio: f64,
@@ -3953,10 +3957,10 @@ impl OffsetMap {
         res
     }
 
-    fn detect_incompatible_donor_intro_inner(
+    fn detect_incompatible_donor_intro_inner<S: AnchorSample>(
         &mut self,
-        master: &[f32],
-        donor: &[f32],
+        master: &[S],
+        donor: &[S],
         sample_rate: u32,
         speech_db: f32,
         donor_scale_ratio: f64,
@@ -4181,7 +4185,7 @@ impl OffsetMap {
             let s0 = lo_samp + b * blk_samps;
             let mut sum_sq = 0.0_f64;
             for &x in &master[s0..s0 + blk_samps] {
-                let xf = f64::from(x);
+                let xf = f64::from(x.to_f32());
                 sum_sq += xf * xf;
             }
             let msq = sum_sq / blk_samps as f64;
@@ -5586,9 +5590,9 @@ impl PcmConfirmDiag {
     }
 }
 
-fn eval_pcm_confirms_segment_over_ref(
-    master: &[f32],
-    donor: &[f32],
+fn eval_pcm_confirms_segment_over_ref<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     seg: Segment,
     ref_offset_s: f32,
@@ -5655,10 +5659,10 @@ fn prune_accepted_extended_jumps(
 /// Merging `A + B + C` into one continuous segment eliminates false micro-splices and
 /// negative-delta digital-silence holes created when a fade-out ramp briefly aliases an
 /// adjacent offset before returning to the true plateau (e.g. `05:14..05:18`).
-fn suppress_unconfirmed_non_linear_symmetric_islands(
+fn suppress_unconfirmed_non_linear_symmetric_islands<S: AnchorSample>(
     segments: &mut Vec<Segment>,
-    master: &[f32],
-    donor: &[f32],
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     donor_scale_ratio: f64,
 ) -> usize {
@@ -5755,9 +5759,9 @@ fn median_filter_offsets(anchors: &[AnchorPoint], k: usize) -> Vec<AnchorPoint> 
 /// Returns `(signed_corr, master_msq)` where `signed_corr` is `NEG_INFINITY` when
 /// the donor slice falls outside its buffer.
 #[allow(clippy::too_many_arguments)]
-fn corr_at_lag_with_energy(
-    master: &[f32],
-    donor: &[f32],
+fn corr_at_lag_with_energy<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     master_start: usize,
     offset_s: f32,
     sample_rate: u32,
@@ -5774,7 +5778,7 @@ fn corr_at_lag_with_energy(
     let mut count = 0usize;
     let mut i = 0usize;
     while i < window {
-        let a = master[master_start + i] as f64;
+        let a = master[master_start + i].to_f32() as f64;
         saa += a * a;
         count += 1;
         i += step;
@@ -5797,11 +5801,12 @@ fn corr_at_lag_with_energy(
             let mut sbb = 0.0_f64;
             let mut j = 0usize;
             while j < window {
-                let a = master[master_start + j] as f64;
+                let a = master[master_start + j].to_f32() as f64;
                 let d = ((master_start + j) as f64 + off_samps) * inv_ratio;
                 let idx = d.floor() as usize;
                 let frac = d - idx as f64;
-                let b = donor[idx] as f64 * (1.0 - frac) + donor[idx + 1] as f64 * frac;
+                let b = donor[idx].to_f32() as f64 * (1.0 - frac)
+                    + donor[idx + 1].to_f32() as f64 * frac;
                 sab += a * b;
                 sbb += b * b;
                 j += step;
@@ -5826,8 +5831,8 @@ fn corr_at_lag_with_energy(
             let mut sbb = 0.0_f64;
             let mut j = 0usize;
             while j < window {
-                let a = master[master_start + j] as f64;
-                let b = donor[d_start + j] as f64;
+                let a = master[master_start + j].to_f32() as f64;
+                let b = donor[d_start + j].to_f32() as f64;
                 sab += a * b;
                 sbb += b * b;
                 j += step;
@@ -5884,9 +5889,9 @@ struct LocalPhatResult {
 /// anchor of `seg[i+1]`. Works equally well on dialog and broadband SFX/explosions
 /// and is invariant to codec phase shifts.
 #[allow(clippy::too_many_arguments)]
-fn local_phat_coarse_to_fine(
-    master: &[f32],
-    donor: &[f32],
+fn local_phat_coarse_to_fine<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     original: f32,
     half_hop_s: f32,
@@ -5994,9 +5999,9 @@ fn local_phat_coarse_to_fine(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_local_phat_probes(
-    master: &[f32],
-    donor: &[f32],
+fn run_local_phat_probes<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     lo_s: f32,
     hi_s: f32,
@@ -6161,11 +6166,11 @@ fn run_local_phat_probes(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn score_probe_offset(
+fn score_probe_offset<S: AnchorSample>(
     engine: &PhatEngine,
     win_samps: usize,
     master_spec: &[Complex<f32>],
-    donor: &[f32],
+    donor: &[S],
     master_start: usize,
     expected_offset_s: f32,
     probe_margin_samps: usize,
@@ -6183,7 +6188,7 @@ fn score_probe_offset(
     let target_start = master_start as i64 + off_samps - probe_margin_samps as i64;
     let donor_start = target_start.max(0) as usize;
 
-    let donor_slice: &[f32] = if is_scaled {
+    let res = if is_scaled {
         let inv_ratio = 1.0 / donor_scale_ratio;
         let max_scaled_len = ((donor.len().saturating_sub(1) as f64) * donor_scale_ratio).floor();
         if max_scaled_len <= donor_start as f64 + win_samps as f64 {
@@ -6199,25 +6204,30 @@ fn score_probe_offset(
             let d = (donor_start + i) as f64 * inv_ratio;
             let idx = d.floor() as usize;
             let frac = (d - idx as f64) as f32;
-            *dst = donor[idx] * (1.0 - frac) + donor[idx + 1] * frac;
+            *dst = donor[idx].to_f32() * (1.0 - frac) + donor[idx + 1].to_f32() * frac;
         }
-        scaled_buf.as_slice()
+        engine.locate_with_master_spectrum(
+            win_samps,
+            master_spec,
+            scaled_buf.as_slice(),
+            time_buf,
+            donor_spec,
+            scratch,
+        )
     } else {
         let donor_end = (donor_start + donor_probe_len).min(donor.len());
         if donor_end <= donor_start + win_samps {
             return 0.0;
         }
-        &donor[donor_start..donor_end]
+        engine.locate_with_master_spectrum(
+            win_samps,
+            master_spec,
+            &donor[donor_start..donor_end],
+            time_buf,
+            donor_spec,
+            scratch,
+        )
     };
-
-    let res = engine.locate_with_master_spectrum(
-        win_samps,
-        master_spec,
-        donor_slice,
-        time_buf,
-        donor_spec,
-        scratch,
-    );
     let measured_offset_s =
         ((donor_start as f64 + f64::from(res.donor_offset_exact) - master_start as f64)
             / f64::from(sr)) as f32;
@@ -6298,9 +6308,9 @@ struct RefineResult {
 /// `quiet_floor_db` (never gated by `--speech-db`), requiring a clear safety margin
 /// between the two lag scores and selecting the globally optimal A->B split.
 #[allow(clippy::too_many_arguments)]
-fn refine_one_boundary(
-    master: &[f32],
-    donor: &[f32],
+fn refine_one_boundary<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     bracket_start_s: f32,
     bracket_end_s: f32,
@@ -6471,8 +6481,8 @@ fn refine_one_boundary(
 /// enough to accommodate `|delta_s|`. Returns `None` on flat active uncorrelated
 /// stretches (e.g. an active exclusive recap) so the caller keeps the zone midpoint.
 #[allow(clippy::too_many_arguments)]
-fn find_silence_valley_in_zone(
-    master: &[f32],
+fn find_silence_valley_in_zone<S: AnchorSample>(
+    master: &[S],
     sample_rate: u32,
     last_a_s: f32,
     first_b_s: f32,
@@ -6513,7 +6523,7 @@ fn find_silence_valley_in_zone(
         let mut cnt = 0usize;
         let mut idx = s0;
         while idx < s1 {
-            let v = master[idx] as f64;
+            let v = master[idx].to_f32() as f64;
             sum += v * v;
             cnt += 1;
             idx += step;
@@ -6766,9 +6776,9 @@ fn regime_msq_to_db(msq: f64) -> f64 {
 /// decimated pass (O(block_len / step)). Phase-inversion and sub-millisecond jitter
 /// invariant.
 #[allow(clippy::too_many_arguments)]
-fn block_abs_corr_and_energy(
-    master: &[f32],
-    donor: &[f32],
+fn block_abs_corr_and_energy<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     master_start: usize,
     offset_s: f32,
     sample_rate: u32,
@@ -6784,7 +6794,7 @@ fn block_abs_corr_and_energy(
     let mut count = 0usize;
     let mut i = 0usize;
     while i < win {
-        let a = master[master_start + i] as f64;
+        let a = master[master_start + i].to_f32() as f64;
         saa += a * a;
         count += 1;
         i += step;
@@ -6807,11 +6817,12 @@ fn block_abs_corr_and_energy(
             let mut sbb = 0.0_f64;
             let mut j = 0usize;
             while j < win {
-                let a = master[master_start + j] as f64;
+                let a = master[master_start + j].to_f32() as f64;
                 let d = ((master_start + j) as f64 + off_samps) * inv_ratio;
                 let idx = d.floor() as usize;
                 let frac = d - idx as f64;
-                let b = donor[idx] as f64 * (1.0 - frac) + donor[idx + 1] as f64 * frac;
+                let b = donor[idx].to_f32() as f64 * (1.0 - frac)
+                    + donor[idx + 1].to_f32() as f64 * frac;
                 sab += a * b;
                 sbb += b * b;
                 j += step;
@@ -6838,8 +6849,8 @@ fn block_abs_corr_and_energy(
             let mut sbb = 0.0_f64;
             let mut j = 0usize;
             while j < win {
-                let a = master[master_start + j] as f64;
-                let b = donor[d_start + j] as f64;
+                let a = master[master_start + j].to_f32() as f64;
+                let b = donor[d_start + j].to_f32() as f64;
                 sab += a * b;
                 sbb += b * b;
                 j += step;
@@ -6931,7 +6942,12 @@ fn env_pearson(a: &[f32], b: &[f32]) -> f32 {
 /// Measure the 85th-percentile short-frame (`20 ms`) RMS in dBFS inside
 /// `[t_in_s + margin .. t_out_s - margin]` (trimming `150 ms` on each side when
 /// the span exceeds `350 ms` so boundary fade edges never taint the interior).
-fn measure_interior_p85_db(master: &[f32], sample_rate: u32, t_in_s: f32, t_out_s: f32) -> f32 {
+fn measure_interior_p85_db<S: AnchorSample>(
+    master: &[S],
+    sample_rate: u32,
+    t_in_s: f32,
+    t_out_s: f32,
+) -> f32 {
     if sample_rate == 0 || master.is_empty() || t_out_s <= t_in_s {
         return -120.0;
     }
@@ -6954,7 +6970,10 @@ fn measure_interior_p85_db(master: &[f32], sample_rate: u32, t_in_s: f32, t_out_
     if n_frames == 0 {
         let msq: f64 = master[s0..s1]
             .iter()
-            .map(|&x| f64::from(x) * f64::from(x))
+            .map(|&x| {
+                let v = f64::from(x.to_f32());
+                v * v
+            })
             .sum::<f64>()
             / (s1 - s0) as f64;
         return (10.0 * msq.max(1e-12).log10()) as f32;
@@ -6965,7 +6984,10 @@ fn measure_interior_p85_db(master: &[f32], sample_rate: u32, t_in_s: f32, t_out_
         let b = a + frame_samps;
         let msq: f64 = master[a..b]
             .iter()
-            .map(|&x| f64::from(x) * f64::from(x))
+            .map(|&x| {
+                let v = f64::from(x.to_f32());
+                v * v
+            })
             .sum::<f64>()
             / frame_samps as f64;
         rms_vals.push(msq.sqrt() as f32);
@@ -6984,8 +7006,8 @@ fn measure_interior_p85_db(master: &[f32], sample_rate: u32, t_in_s: f32, t_out_
 /// - Vocal-band active frames (`rms_db >= speech_db && voc_ratio >= 0.25`, `>= 8%`),
 /// - Peak vocal-band energy `voc_max_db >= speech_db + 1.0 dB`, AND
 /// - Syllabic vocal envelope modulation (`p90(voc_db) - p10(voc_db) >= 9.0 dB`).
-pub(crate) fn interval_has_active_speech(
-    master: &[f32],
+pub(crate) fn interval_has_active_speech<S: AnchorSample>(
+    master: &[S],
     sample_rate: u32,
     t_start_s: f32,
     t_end_s: f32,
@@ -7024,7 +7046,7 @@ pub(crate) fn interval_has_active_speech(
         let mut tot_sq = 0.0_f64;
         let mut voc_sq = 0.0_f64;
         for &raw in &master[a..b] {
-            let x = f64::from(raw);
+            let x = f64::from(raw.to_f32());
             tot_sq += x * x;
             hp_y = hp_alpha * (hp_y + x - prev_x);
             prev_x = x;
@@ -7068,9 +7090,9 @@ pub(crate) fn interval_has_active_speech(
 /// Dual-Edge Seam Lock for a negative-delta Master gap `[t_in, t_in + L]`
 /// (`L = off_a - off_b > 0.15`) with continuous Donor.
 #[allow(clippy::too_many_arguments)]
-fn dual_edge_seam_lock(
-    master: &[f32],
-    donor: &[f32],
+fn dual_edge_seam_lock<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     t_in_lo_req: f32,
     t_in_hi_req: f32,
@@ -7113,9 +7135,9 @@ fn dual_edge_seam_lock(
 /// and active audio after `t_cut` correlates strongly at `off_b` (with positive
 /// directional contrast `d_post = score_post(B) - score_post(A)`).
 #[allow(clippy::too_many_arguments)]
-fn dual_edge_seam_lock_positive(
-    master: &[f32],
-    donor: &[f32],
+fn dual_edge_seam_lock_positive<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     t_cut_lo_req: f32,
     t_cut_hi_req: f32,
@@ -7155,9 +7177,9 @@ fn dual_edge_seam_lock_positive(
 /// mandatory signed directional contrast (`d_pre`, `d_post`), and explicit
 /// Master silence candidate probing.
 #[allow(clippy::too_many_arguments)]
-fn dual_edge_seam_lock_impl(
-    master: &[f32],
-    donor: &[f32],
+fn dual_edge_seam_lock_impl<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     t_in_lo_req: f32,
     t_in_hi_req: f32,
@@ -7389,7 +7411,7 @@ fn dual_edge_seam_lock_impl(
         if is_scaled {
             while j < bin_samps {
                 let m_idx = s0 + j;
-                let a = f64::from(master[m_idx]);
+                let a = f64::from(master[m_idx].to_f32());
                 aa += a * a;
                 let a_hp = if is_subsecond {
                     m_hp_y = hp_alpha * (m_hp_y + a - m_prev_x);
@@ -7404,8 +7426,8 @@ fn dual_edge_seam_lock_impl(
                     let di = da_pos.floor() as usize;
                     if di + 1 < donor.len() {
                         let frac = da_pos - di as f64;
-                        let v = f64::from(donor[di]) * (1.0 - frac)
-                            + f64::from(donor[di + 1]) * frac;
+                        let v = f64::from(donor[di].to_f32()) * (1.0 - frac)
+                            + f64::from(donor[di + 1].to_f32()) * frac;
                         ba += v * v;
                         aba += a * v;
                         if is_subsecond {
@@ -7427,8 +7449,8 @@ fn dual_edge_seam_lock_impl(
                     let di = db_pos.floor() as usize;
                     if di + 1 < donor.len() {
                         let frac = db_pos - di as f64;
-                        let v = f64::from(donor[di]) * (1.0 - frac)
-                            + f64::from(donor[di + 1]) * frac;
+                        let v = f64::from(donor[di].to_f32()) * (1.0 - frac)
+                            + f64::from(donor[di + 1].to_f32()) * frac;
                         bb += v * v;
                         abb += a * v;
                         if is_subsecond {
@@ -7450,7 +7472,7 @@ fn dual_edge_seam_lock_impl(
         } else {
             while j < bin_samps {
                 let m_idx = s0 + j;
-                let a = f64::from(master[m_idx]);
+                let a = f64::from(master[m_idx].to_f32());
                 aa += a * a;
                 let a_hp = if is_subsecond {
                     m_hp_y = hp_alpha * (m_hp_y + a - m_prev_x);
@@ -7462,7 +7484,7 @@ fn dual_edge_seam_lock_impl(
                 };
                 let da_i = m_idx as i64 + lag_a_i;
                 if da_i >= 0 && da_i < donor_len_i {
-                    let v = f64::from(donor[da_i as usize]);
+                    let v = f64::from(donor[da_i as usize].to_f32());
                     ba += v * v;
                     aba += a * v;
                     if is_subsecond {
@@ -7477,7 +7499,7 @@ fn dual_edge_seam_lock_impl(
                 }
                 let db_i = m_idx as i64 + lag_b_i;
                 if db_i >= 0 && db_i < donor_len_i {
-                    let v = f64::from(donor[db_i as usize]);
+                    let v = f64::from(donor[db_i as usize].to_f32());
                     bb += v * v;
                     abb += a * v;
                     if is_subsecond {
@@ -7957,7 +7979,13 @@ fn dual_edge_seam_lock_impl(
         if hi <= lo {
             return false;
         }
-        let sum_sq: f64 = master[lo..hi].iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        let sum_sq: f64 = master[lo..hi]
+            .iter()
+            .map(|&x| {
+                let v = f64::from(x.to_f32());
+                v * v
+            })
+            .sum();
         sum_sq / (hi - lo) as f64 >= speech_msq
     };
 
@@ -8206,9 +8234,9 @@ fn dual_edge_seam_lock_impl(
 /// cuts discriminate cleanly between `off_a` and `off_b`.
 /// Returns `(signed_corr, hp_master_msq, raw_master_msq)`.
 #[allow(clippy::too_many_arguments)]
-fn corr_at_lag_hp_with_energy(
-    master: &[f32],
-    donor: &[f32],
+fn corr_at_lag_hp_with_energy<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     master_start: usize,
     offset_s: f32,
     sample_rate: u32,
@@ -8232,7 +8260,7 @@ fn corr_at_lag_hp_with_energy(
     let mut count = 0usize;
     let mut i = 0usize;
     while i < window {
-        let a = f64::from(master[master_start + i]);
+        let a = f64::from(master[master_start + i].to_f32());
         saa_raw += a * a;
         m_hp_y = hp_alpha * (m_hp_y + a - m_prev_x);
         m_prev_x = a;
@@ -8266,13 +8294,14 @@ fn corr_at_lag_hp_with_energy(
             }
             let mut j = 0usize;
             while j < window {
-                let a = f64::from(master[master_start + j]);
+                let a = f64::from(master[master_start + j].to_f32());
                 mh = hp_alpha * (mh + a - mp);
                 mp = a;
                 let d = ((master_start + j) as f64 + off_samps) * inv_ratio;
                 let idx = d.floor() as usize;
                 let frac = d - idx as f64;
-                let b = f64::from(donor[idx]) * (1.0 - frac) + f64::from(donor[idx + 1]) * frac;
+                let b = f64::from(donor[idx].to_f32()) * (1.0 - frac)
+                    + f64::from(donor[idx + 1].to_f32()) * frac;
                 dh = hp_alpha * (dh + b - dp);
                 dp = b;
                 sab += mh * dh;
@@ -8291,10 +8320,10 @@ fn corr_at_lag_hp_with_energy(
             }
             let mut j = 0usize;
             while j < window {
-                let a = f64::from(master[master_start + j]);
+                let a = f64::from(master[master_start + j].to_f32());
                 mh = hp_alpha * (mh + a - mp);
                 mp = a;
-                let b = f64::from(donor[d_start + j]);
+                let b = f64::from(donor[d_start + j].to_f32());
                 dh = hp_alpha * (dh + b - dp);
                 dp = b;
                 sab += mh * dh;
@@ -8333,9 +8362,9 @@ fn corr_at_lag_hp_with_energy(
 ///   tie-breaker when waveform correlation is weak on BOTH offsets.
 /// - For larger jumps (`>= 2.0 s`), combines waveform and calibrated envelope.
 #[allow(clippy::too_many_arguments)]
-fn eval_directional_pair_at(
-    master: &[f32],
-    donor: &[f32],
+fn eval_directional_pair_at<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     t_s: f32,
     win_s: f32,
@@ -8486,7 +8515,7 @@ fn eval_directional_pair_at(
         let mut cnt = 0usize;
         let mut j = 0usize;
         while j < bin_samps {
-            let a = f64::from(master[s0 + j]);
+            let a = f64::from(master[s0 + j].to_f32());
             ms += a * a;
             if a_ok {
                 let d_pos = ((s0 + j) as f64 + off_a_samps) * inv_ratio;
@@ -8495,8 +8524,8 @@ fn eval_directional_pair_at(
                 } else {
                     let d_idx = d_pos as usize;
                     let frac = d_pos - d_idx as f64;
-                    let dv =
-                        f64::from(donor[d_idx]) * (1.0 - frac) + f64::from(donor[d_idx + 1]) * frac;
+                    let dv = f64::from(donor[d_idx].to_f32()) * (1.0 - frac)
+                        + f64::from(donor[d_idx + 1].to_f32()) * frac;
                     das += dv * dv;
                 }
             }
@@ -8507,8 +8536,8 @@ fn eval_directional_pair_at(
                 } else {
                     let d_idx = d_pos as usize;
                     let frac = d_pos - d_idx as f64;
-                    let dv =
-                        f64::from(donor[d_idx]) * (1.0 - frac) + f64::from(donor[d_idx + 1]) * frac;
+                    let dv = f64::from(donor[d_idx].to_f32()) * (1.0 - frac)
+                        + f64::from(donor[d_idx + 1].to_f32()) * frac;
                     dbs += dv * dv;
                 }
             }
@@ -8548,9 +8577,9 @@ fn eval_directional_pair_at(
 /// immediately-adjacent quiet stretch (up to `max_skip_s`) so directional contrast
 /// is measured on genuinely active audio on both sides of the candidate cut.
 #[allow(clippy::too_many_arguments)]
-fn probe_active_directional_pair(
-    master: &[f32],
-    donor: &[f32],
+fn probe_active_directional_pair<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     edge_s: f32,
     probe_w_s: f32,
@@ -8589,7 +8618,7 @@ fn probe_active_directional_pair(
         let mut cnt = 0usize;
         let mut j = s0;
         while j < s1 {
-            let v = f64::from(master[j]);
+            let v = f64::from(master[j].to_f32());
             sq += v * v;
             cnt += 1;
             j += dec;
@@ -8635,8 +8664,8 @@ fn probe_active_directional_pair(
 /// midpoint; for wide silences containing a deeper digital black screen, returns the
 /// center of the longest contiguous minimum-dB plateau so two separated dips never
 /// average onto an active hump between them.
-fn deepest_silence_valley_in_span(
-    master: &[f32],
+fn deepest_silence_valley_in_span<S: AnchorSample>(
+    master: &[S],
     sample_rate: u32,
     lo_s: f32,
     hi_s: f32,
@@ -8664,7 +8693,10 @@ fn deepest_silence_valley_in_span(
         let db = if b > a {
             let msq: f64 = master[a..b]
                 .iter()
-                .map(|&x| f64::from(x) * f64::from(x))
+                .map(|&x| {
+                    let v = f64::from(x.to_f32());
+                    v * v
+                })
                 .sum::<f64>()
                 / (b - a) as f64;
             10.0 * msq.max(1e-12).log10()
@@ -8721,9 +8753,9 @@ fn deepest_silence_valley_in_span(
 /// satisfies strictly positive directional contrast (`d_pre > 0` and `d_post > 0`),
 /// preventing fallback snaps from ever choosing a late decoy pause where `d_pre < 0`.
 #[allow(clippy::too_many_arguments)]
-fn find_directional_positive_silence_fallback(
-    master: &[f32],
-    donor: &[f32],
+fn find_directional_positive_silence_fallback<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     lo_s: f32,
     hi_s: f32,
@@ -8768,7 +8800,10 @@ fn find_directional_positive_silence_fallback(
         if s1_idx > s0_idx {
             let msq: f64 = master[s0_idx..s1_idx]
                 .iter()
-                .map(|&x| f64::from(x) * f64::from(x))
+                .map(|&x| {
+                    let v = f64::from(x.to_f32());
+                    v * v
+                })
                 .sum::<f64>()
                 / (s1_idx - s0_idx) as f64;
             if msq >= speech_msq {
@@ -8828,9 +8863,9 @@ fn find_directional_positive_silence_fallback(
 /// `(master_t_s, offset_s)` over a `win_s` window. Robust to phase jitter across
 /// lossy codecs (e.g. EAC3 5.1 vs AC3 2.0) while returning `None` on silence.
 #[allow(clippy::too_many_arguments)]
-fn eval_edge_match_score(
-    master: &[f32],
-    donor: &[f32],
+fn eval_edge_match_score<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     t_s: f32,
     win_s: f32,
@@ -8888,7 +8923,7 @@ fn eval_edge_match_score(
         let mut cnt = 0usize;
         let mut j = 0usize;
         while j < bin_samps {
-            let a = f64::from(master[s0 + j]);
+            let a = f64::from(master[s0 + j].to_f32());
             ms += a * a;
             let d_pos = ((s0 + j) as f64 + off_samps) * inv_ratio;
             if d_pos < 0.0 || (d_pos as usize) + 1 >= donor.len() {
@@ -8896,7 +8931,8 @@ fn eval_edge_match_score(
             }
             let d_idx = d_pos as usize;
             let frac = d_pos - d_idx as f64;
-            let dv = f64::from(donor[d_idx]) * (1.0 - frac) + f64::from(donor[d_idx + 1]) * frac;
+            let dv = f64::from(donor[d_idx].to_f32()) * (1.0 - frac)
+                + f64::from(donor[d_idx + 1].to_f32()) * frac;
             ds += dv * dv;
             cnt += 1;
             j += step;
@@ -8937,9 +8973,9 @@ fn eval_edge_match_score(
 /// `limit_s` to see if `offset_s` reconnects with strong matching audio (`>= 0.30`
 /// over `>= 0.80 s`). Returns the reconnected timestamp or `edge_s` if not found.
 #[allow(clippy::too_many_arguments)]
-fn grow_across_brief_pause(
-    master: &[f32],
-    donor: &[f32],
+fn grow_across_brief_pause<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     offset_s: f32,
     donor_scale_ratio: f64,
@@ -9010,9 +9046,9 @@ fn grow_across_brief_pause(
 /// continues matching Donor at `offset_s`, recovering 2..4 s truncated at scene edges by
 /// Stage-B half-windows.
 #[allow(clippy::too_many_arguments)]
-fn grow_segment_edge_outward(
-    master: &[f32],
-    donor: &[f32],
+fn grow_segment_edge_outward<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     offset_s: f32,
     donor_scale_ratio: f64,
@@ -9090,9 +9126,9 @@ fn grow_segment_edge_outward(
 /// cumulative step-change objective at `0.10 s` resolution followed by a `0.02 s`
 /// local refinement pass.
 #[allow(clippy::too_many_arguments)]
-fn refine_single_segment_edge(
-    master: &[f32],
-    donor: &[f32],
+fn refine_single_segment_edge<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     offset_s: f32,
     donor_scale_ratio: f64,
@@ -9217,9 +9253,9 @@ fn refine_single_segment_edge(
 /// Resolve an overlapping direct cut between `off_a` (left) and `off_b` (right)
 /// by maximizing `sum_{b < k} (score_a - score_b)` over `0.05 s` bins.
 #[allow(clippy::too_many_arguments)]
-fn refine_crossing_two_hypothesis(
-    master: &[f32],
-    donor: &[f32],
+fn refine_crossing_two_hypothesis<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     off_a: f32,
     off_b: f32,
@@ -9280,8 +9316,8 @@ fn refine_crossing_two_hypothesis(
 /// Micro-snap `center_s` within `±radius_s` (e.g. `±200 ms`) onto the local
 /// `20 ms` minimum-RMS valley so direct or independent edges land between
 /// syllables instead of cutting mid-phoneme.
-fn local_rms_valley_micro_snap(
-    samples: &[f32],
+fn local_rms_valley_micro_snap<S: AnchorSample>(
+    samples: &[S],
     sample_rate: u32,
     center_s: f32,
     radius_s: f32,
@@ -9310,7 +9346,8 @@ fn local_rms_valley_micro_snap(
     while idx + win_samps <= hi_idx {
         let mut sq = 0.0_f64;
         for &s in &samples[idx..idx + win_samps] {
-            sq += f64::from(s) * f64::from(s);
+            let v = f64::from(s.to_f32());
+            sq += v * v;
         }
         let msq = sq / win_samps as f64;
         // Slight quadratic preference for staying close to `center_s` on flat ties.
@@ -9327,9 +9364,9 @@ fn local_rms_valley_micro_snap(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn regime_change_sweep(
-    master: &[f32],
-    donor: &[f32],
+fn regime_change_sweep<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     original: f32,
     half_hop_s: f32,
@@ -9605,9 +9642,9 @@ impl SegmentPcmAudit {
 
 /// Fast O(1)-RAM decimated 0.25 s block PCM audit of a single segment's claimed
 /// `donor_offset_s` against the in-RAM 16 kHz anchor buffers.
-fn audit_segment_pcm(
-    master: &[f32],
-    donor: &[f32],
+fn audit_segment_pcm<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     seg: Segment,
     donor_scale_ratio: f64,
@@ -9723,9 +9760,9 @@ fn audit_segment_pcm(
 /// Phase-invariant local GCC-PHAT confirmation on a single `<= 4 s` sub-window
 /// centered inside `seg` with `±0.08 s` search margin. Used only as a tie-breaker
 /// when waveform/envelope correlation is borderline (e.g. heavy phase dispersion).
-fn local_phat_confirm_segment(
-    master: &[f32],
-    donor: &[f32],
+fn local_phat_confirm_segment<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     seg: Segment,
     donor_scale_ratio: f64,
@@ -9760,7 +9797,7 @@ fn local_phat_confirm_segment(
     let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
 
     let mut scaled_buf: Vec<f32> = Vec::new();
-    let donor_slice: &[f32] = if is_scaled {
+    let donor_end_unscaled = if is_scaled {
         let inv_ratio = 1.0 / donor_scale_ratio;
         let max_scaled_len = ((donor.len().saturating_sub(1) as f64) * donor_scale_ratio).floor();
         if max_scaled_len <= donor_start as f64 + win_samps as f64 {
@@ -9776,15 +9813,15 @@ fn local_phat_confirm_segment(
             let d = (donor_start + i) as f64 * inv_ratio;
             let idx = d.floor() as usize;
             let frac = (d - idx as f64) as f32;
-            *dst = donor[idx] * (1.0 - frac) + donor[idx + 1] * frac;
+            *dst = donor[idx].to_f32() * (1.0 - frac) + donor[idx + 1].to_f32() * frac;
         }
-        scaled_buf.as_slice()
+        0usize
     } else {
         let donor_end = (donor_start + donor_probe_len).min(donor.len());
         if donor_end <= donor_start + win_samps {
             return (0.0, 0.0);
         }
-        &donor[donor_start..donor_end]
+        donor_end
     };
 
     let engine = PhatEngine::new(win_samps, donor_probe_len, sample_rate);
@@ -9799,14 +9836,25 @@ fn local_phat_confirm_segment(
         &mut master_spec,
         &mut scratch,
     );
-    let res = engine.locate_with_master_spectrum(
-        win_samps,
-        &master_spec,
-        donor_slice,
-        &mut time_buf,
-        &mut donor_spec,
-        &mut scratch,
-    );
+    let res = if is_scaled {
+        engine.locate_with_master_spectrum(
+            win_samps,
+            &master_spec,
+            scaled_buf.as_slice(),
+            &mut time_buf,
+            &mut donor_spec,
+            &mut scratch,
+        )
+    } else {
+        engine.locate_with_master_spectrum(
+            win_samps,
+            &master_spec,
+            &donor[donor_start..donor_end_unscaled],
+            &mut time_buf,
+            &mut donor_spec,
+            &mut scratch,
+        )
+    };
     let measured_offset_s =
         ((donor_start as f64 + f64::from(res.donor_offset_exact) - master_start as f64)
             / f64::from(sr)) as f32;
@@ -9818,14 +9866,14 @@ fn local_phat_confirm_segment(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn is_leadin_candidate_confirmed(
+fn is_leadin_candidate_confirmed<S: AnchorSample>(
     cand: Segment,
     audit: &SegmentPcmAudit,
     seg_main: Segment,
     main_audit: &SegmentPcmAudit,
     prev_kept_donor_end: Option<f32>,
-    master: &[f32],
-    donor: &[f32],
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     anchors: &[AnchorPoint],
     default_window_s: f32,
@@ -9983,9 +10031,9 @@ fn is_leadin_candidate_confirmed(
 /// `|off_b - off_a|` of silence around `B`) and donor-exclusive recaps (`off_b > off_a`),
 /// placing `B = (t_end_prev + t_start_next) * 0.5` maps `prev` to `[0 .. t_end_prev]`
 /// and `next` to `[t_start_next .. end]`.
-fn find_clean_gap_boundary(
-    master: &[f32],
-    donor: &[f32],
+fn find_clean_gap_boundary<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
     sample_rate: u32,
     prev: Segment,
     next: Segment,
@@ -13464,5 +13512,194 @@ mod tests {
         assert_eq!(map_b.segments.len(), 2);
         assert!((map_b.segments[0].donor_offset_s - off_a_b).abs() < 1e-4);
         assert!((map_b.segments[1].donor_offset_s - off_c_b).abs() < 1e-4);
+    }
+
+    #[test]
+    fn s16le_direct_i16_matches_upfront_f32_across_pipeline() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        const PREV_SCALE: f32 = 1.0 / 32_768.0;
+        let sr = 4_000u32;
+        let s = sr as usize;
+        let total_s = 120usize;
+        let n_master = total_s * s;
+        let cut_s = 60usize;
+        let cut_samp = cut_s * s;
+        let jump_s = 4usize;
+        let jump_samp = jump_s * s;
+
+        let mut rng = StdRng::seed_from_u64(0x516E_F320);
+        let mut master_pcm = vec![0_i16; n_master];
+        for (i, slot) in master_pcm.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            // Insert two genuine silence valleys (15..16.5 s and 59.5..60.5 s) so VAD
+            // detects non-trivial silence intervals and transition refinement sees them.
+            if (15.0..16.5).contains(&t) || (59.5..60.5).contains(&t) {
+                *slot = rng.gen_range(-8..=8);
+            } else {
+                let mod_env = 0.35 + 0.65 * (std::f32::consts::TAU * 2.3 * t).sin().abs();
+                let v = rng.gen_range(-0.65_f32..0.65) * mod_env;
+                *slot = (v * 32_768.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            }
+        }
+
+        // Donor has a +4 s extra insertion right at master t = 60 s.
+        let mut donor_pcm = vec![0_i16; n_master + jump_samp];
+        donor_pcm[..cut_samp].copy_from_slice(&master_pcm[..cut_samp]);
+        for slot in &mut donor_pcm[cut_samp..cut_samp + jump_samp] {
+            *slot = rng.gen_range(-8_000..=8_000);
+        }
+        donor_pcm[cut_samp + jump_samp..].copy_from_slice(&master_pcm[cut_samp..]);
+
+        // Serialize to raw little-endian s16le byte streams and decode via `decode_s16le_stream`.
+        let master_bytes: Vec<u8> = master_pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let donor_bytes: Vec<u8> = donor_pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let master_i16 =
+            crate::ffmpeg::decode_s16le_stream(master_bytes.as_slice(), n_master).unwrap();
+        let donor_i16 =
+            crate::ffmpeg::decode_s16le_stream(donor_bytes.as_slice(), donor_pcm.len()).unwrap();
+        assert_eq!(master_i16, master_pcm);
+        assert_eq!(donor_i16, donor_pcm);
+
+        // Upfront f32 reference using the exact previous scaling formula.
+        let master_f32: Vec<f32> = master_i16.iter().map(|&v| v as f32 * PREV_SCALE).collect();
+        let donor_f32: Vec<f32> = donor_i16.iter().map(|&v| v as f32 * PREV_SCALE).collect();
+
+        // 1. PhatEngine direct parity on a 10 s window.
+        let win_len = 10 * s;
+        let search_len = 16 * s;
+        let phat = PhatEngine::new(win_len, search_len, sr);
+        let mut ws_i16 = phat.make_workspace();
+        let mut ws_f32 = phat.make_workspace();
+        let phat_i16 = phat.locate(&master_i16[20 * s..20 * s + win_len], &donor_i16[17 * s..17 * s + search_len], &mut ws_i16);
+        let phat_f32 = phat.locate(&master_f32[20 * s..20 * s + win_len], &donor_f32[17 * s..17 * s + search_len], &mut ws_f32);
+        assert_eq!(phat_i16.donor_offset_in_slice, phat_f32.donor_offset_in_slice);
+        assert_eq!(phat_i16.donor_offset_exact.to_bits(), phat_f32.donor_offset_exact.to_bits());
+        assert_eq!(phat_i16.confidence.to_bits(), phat_f32.confidence.to_bits());
+        assert_eq!(
+            phat_i16.peak_to_second_ratio.to_bits(),
+            phat_f32.peak_to_second_ratio.to_bits()
+        );
+
+        // 2. `correlate_sliding_with_options` parity (anchors + silent_flags).
+        let (anchors_i16, sil_flags_i16) = crate::correlation::correlate_sliding_with_options(
+            &master_i16,
+            &donor_i16,
+            sr,
+            16.0,
+            8.0,
+            15.0,
+            false,
+            &|_| {},
+        );
+        let (anchors_f32, sil_flags_f32) = crate::correlation::correlate_sliding_with_options(
+            &master_f32,
+            &donor_f32,
+            sr,
+            16.0,
+            8.0,
+            15.0,
+            false,
+            &|_| {},
+        );
+        assert_eq!(sil_flags_i16, sil_flags_f32);
+        assert_eq!(anchors_i16.len(), anchors_f32.len());
+        assert!(!anchors_i16.is_empty());
+        for (idx, (a, b)) in anchors_i16.iter().zip(anchors_f32.iter()).enumerate() {
+            assert_eq!(a.master_time_s.to_bits(), b.master_time_s.to_bits(), "anchor[{idx}] time");
+            assert_eq!(a.offset_s.to_bits(), b.offset_s.to_bits(), "anchor[{idx}] offset");
+            assert_eq!(a.confidence.to_bits(), b.confidence.to_bits(), "anchor[{idx}] conf");
+            assert_eq!(a.window_s.to_bits(), b.window_s.to_bits(), "anchor[{idx}] window");
+        }
+
+        // 3. `detect_silence_mono` parity.
+        let sil_i16 = crate::audio::vad::detect_silence_mono(&master_i16, sr, -45.0, 0.20);
+        let sil_f32 = crate::audio::vad::detect_silence_mono(&master_f32, sr, -45.0, 0.20);
+        assert_eq!(sil_i16.len(), sil_f32.len());
+        assert!(sil_i16.len() >= 2, "expected both injected silence valleys to be detected");
+        for (idx, (a, b)) in sil_i16.iter().zip(sil_f32.iter()).enumerate() {
+            assert_eq!(a.start_s.to_bits(), b.start_s.to_bits(), "silence[{idx}] start");
+            assert_eq!(a.end_s.to_bits(), b.end_s.to_bits(), "silence[{idx}] end");
+        }
+
+        // 4. `audit_segment_pcm` parity (both unscaled 1.0 and scaled ratio).
+        for ratio in [1.0_f64, 25.0 / (24_000.0 / 1001.0)] {
+            for seg in [
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 55.0,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 65.0,
+                    master_end_s: 115.0,
+                    donor_offset_s: jump_s as f32,
+                },
+            ] {
+                let a = audit_segment_pcm(&master_i16, &donor_i16, sr, seg, ratio);
+                let b = audit_segment_pcm(&master_f32, &donor_f32, sr, seg, ratio);
+                assert_eq!(a.valid_blocks, b.valid_blocks);
+                assert_eq!(a.active_blocks, b.active_blocks);
+                assert_eq!(a.med_abs_r.to_bits(), b.med_abs_r.to_bits());
+                assert_eq!(a.p75_abs_r.to_bits(), b.p75_abs_r.to_bits());
+                assert_eq!(a.frac_hi.to_bits(), b.frac_hi.to_bits());
+                assert_eq!(a.env_r.to_bits(), b.env_r.to_bits());
+            }
+        }
+
+        // 5. End-to-end `OffsetMap::build_with_options` + `refine_transitions_with_options` parity.
+        let mut map_i16 = OffsetMap::build_with_options(
+            &anchors_i16,
+            &sil_flags_i16,
+            24.0,
+            total_s as f32,
+            16.0,
+            6.0,
+            10.0,
+            false,
+        )
+        .expect("build map_i16");
+        let mut map_f32 = OffsetMap::build_with_options(
+            &anchors_f32,
+            &sil_flags_f32,
+            24.0,
+            total_s as f32,
+            16.0,
+            6.0,
+            10.0,
+            false,
+        )
+        .expect("build map_f32");
+        map_i16.refine_transitions_with_options(
+            &master_i16,
+            &donor_i16,
+            sr,
+            4.0,
+            1.0,
+            -45.0,
+            -25.0,
+            &sil_i16,
+            false,
+        );
+        map_f32.refine_transitions_with_options(
+            &master_f32,
+            &donor_f32,
+            sr,
+            4.0,
+            1.0,
+            -45.0,
+            -25.0,
+            &sil_f32,
+            false,
+        );
+        assert_eq!(map_i16.segments.len(), 2);
+        assert_eq!(map_i16.segments.len(), map_f32.segments.len());
+        for (idx, (a, b)) in map_i16.segments.iter().zip(map_f32.segments.iter()).enumerate() {
+            assert_eq!(a.master_start_s.to_bits(), b.master_start_s.to_bits(), "seg[{idx}] start");
+            assert_eq!(a.master_end_s.to_bits(), b.master_end_s.to_bits(), "seg[{idx}] end");
+            assert_eq!(a.donor_offset_s.to_bits(), b.donor_offset_s.to_bits(), "seg[{idx}] offset");
+        }
     }
 }

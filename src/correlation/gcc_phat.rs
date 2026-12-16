@@ -1,3 +1,4 @@
+use crate::audio::AnchorSample;
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::cell::RefCell;
@@ -145,9 +146,9 @@ impl FftPlan {
         self.r2c.get_scratch_len().max(self.c2r.get_scratch_len())
     }
 
-    fn prepare_master_spectrum(
+    fn prepare_master_spectrum<S: AnchorSample>(
         &self,
-        master: &[f32],
+        master: &[S],
         time_buf: &mut Vec<f32>,
         master_spec: &mut Vec<Complex<f32>>,
         scratch: &mut Vec<Complex<f32>>,
@@ -162,7 +163,9 @@ impl FftPlan {
         let spec = &mut master_spec[..self.spec_len];
         let scratch = &mut scratch[..scratch_len];
 
-        time[..master.len()].copy_from_slice(master);
+        for (dst, &src) in time[..master.len()].iter_mut().zip(master.iter()) {
+            *dst = src.to_f32();
+        }
         time[master.len()..].fill(0.0);
 
         self.r2c
@@ -170,11 +173,11 @@ impl FftPlan {
             .expect("realfft forward R2C length mismatch");
     }
 
-    fn locate_with_master_spectrum(
+    fn locate_with_master_spectrum<S: AnchorSample>(
         &self,
         master_len: usize,
         master_spec: &[Complex<f32>],
-        donor: &[f32],
+        donor: &[S],
         time_buf: &mut Vec<f32>,
         donor_spec: &mut Vec<Complex<f32>>,
         scratch: &mut Vec<Complex<f32>>,
@@ -196,7 +199,9 @@ impl FftPlan {
         // Load `donor` into `time` and zero-pad.
         // We compute r = C2R( R2C(donor) * conj(R2C(master)) / |...| ), so r[k]
         // peaks when donor[i+k] aligns with master[i] — i.e. master starts at k.
-        time[..donor.len()].copy_from_slice(donor);
+        for (dst, &src) in time[..donor.len()].iter_mut().zip(donor.iter()) {
+            *dst = src.to_f32();
+        }
         time[donor.len()..].fill(0.0);
 
         self.r2c
@@ -285,7 +290,12 @@ impl FftPlan {
         }
     }
 
-    fn locate(&self, master: &[f32], donor: &[f32], ws: &mut PhatWorkspace) -> PhatResult {
+    fn locate<SM: AnchorSample, SD: AnchorSample>(
+        &self,
+        master: &[SM],
+        donor: &[SD],
+        ws: &mut PhatWorkspace,
+    ) -> PhatResult {
         self.prepare_master_spectrum(master, &mut ws.time_buf, &mut ws.spec_b, &mut ws.scratch);
         self.locate_with_master_spectrum(
             master.len(),
@@ -391,9 +401,9 @@ impl PhatEngine {
     ///
     /// Call this once and pass `master_spec` to [`Self::locate_with_master_spectrum`]
     /// whenever the same master window is correlated against multiple donor slices.
-    pub fn prepare_master_spectrum(
+    pub fn prepare_master_spectrum<S: AnchorSample>(
         &self,
-        master: &[f32],
+        master: &[S],
         time_buf: &mut Vec<f32>,
         master_spec: &mut Vec<Complex<f32>>,
         scratch: &mut Vec<Complex<f32>>,
@@ -404,11 +414,11 @@ impl PhatEngine {
 
     /// Correlate a precomputed `master_spec` (from [`Self::prepare_master_spectrum`])
     /// against `donor`, reusing caller-owned `time_buf`, `donor_spec`, and `scratch`.
-    pub fn locate_with_master_spectrum(
+    pub fn locate_with_master_spectrum<S: AnchorSample>(
         &self,
         master_len: usize,
         master_spec: &[Complex<f32>],
-        donor: &[f32],
+        donor: &[S],
         time_buf: &mut Vec<f32>,
         donor_spec: &mut Vec<Complex<f32>>,
         scratch: &mut Vec<Complex<f32>>,
@@ -428,7 +438,11 @@ impl PhatEngine {
     /// Follow with one or more calls to [`Self::locate_with_prepared_master`]
     /// on the same `ws` to correlate multiple donor bands without repeating the
     /// forward master FFT.
-    pub fn prepare_master_in_workspace(&self, master: &[f32], ws: &mut PhatWorkspace) {
+    pub fn prepare_master_in_workspace<S: AnchorSample>(
+        &self,
+        master: &[S],
+        ws: &mut PhatWorkspace,
+    ) {
         self.main
             .prepare_master_spectrum(master, &mut ws.time_buf, &mut ws.spec_b, &mut ws.scratch);
     }
@@ -436,10 +450,10 @@ impl PhatEngine {
     /// Correlate `donor` against the master spectrum previously stored in `ws`
     /// by [`Self::prepare_master_in_workspace`], reusing `ws.time_buf`,
     /// `ws.spec_a`, and `ws.scratch` without modifying `ws.spec_b`.
-    pub fn locate_with_prepared_master(
+    pub fn locate_with_prepared_master<S: AnchorSample>(
         &self,
         master_len: usize,
-        donor: &[f32],
+        donor: &[S],
         ws: &mut PhatWorkspace,
     ) -> PhatResult {
         self.main.locate_with_master_spectrum(
@@ -454,17 +468,22 @@ impl PhatEngine {
 
     /// Locate `master` inside `donor`. `donor.len()` must be `>= master.len()`.
     /// Returns the donor-relative starting index of the best match.
-    pub fn locate(&self, master: &[f32], donor: &[f32], ws: &mut PhatWorkspace) -> PhatResult {
+    pub fn locate<SM: AnchorSample, SD: AnchorSample>(
+        &self,
+        master: &[SM],
+        donor: &[SD],
+        ws: &mut PhatWorkspace,
+    ) -> PhatResult {
         self.main.locate(master, donor, ws)
     }
 
     /// Run the preallocated 8.0 s Fast Lock-Probe plan reusing the existing
     /// per-thread [`PhatWorkspace`] buffers (zero heap allocations per anchor).
     /// Returns `None` if this engine has no probe plan or the slice exceeds its FFT size.
-    pub fn locate_probe(
+    pub fn locate_probe<SM: AnchorSample, SD: AnchorSample>(
         &self,
-        master: &[f32],
-        donor: &[f32],
+        master: &[SM],
+        donor: &[SD],
         ws: &mut PhatWorkspace,
     ) -> Option<PhatResult> {
         let plan = self.probe.as_ref()?;
@@ -476,10 +495,10 @@ impl PhatEngine {
 
     /// Run the preallocated Tier 0 Dual-Half Spot-Verify plan (`4.0 s ± 0.25 s`)
     /// reusing the existing per-thread [`PhatWorkspace`] buffers (zero allocations).
-    pub fn locate_spot(
+    pub fn locate_spot<SM: AnchorSample, SD: AnchorSample>(
         &self,
-        master: &[f32],
-        donor: &[f32],
+        master: &[SM],
+        donor: &[SD],
         ws: &mut PhatWorkspace,
     ) -> Option<PhatResult> {
         let plan = self.spot.as_ref()?;
@@ -1154,5 +1173,152 @@ mod tests {
                 direct.peak_to_second_ratio.to_bits()
             );
         }
+    }
+
+    #[test]
+    fn i16_vs_f32_phat_engine_bit_exact_parity() {
+        // 1. Exhaustively verify `i16_to_f32` matches the exact previous formula across all 65,536 values.
+        const PREV_SCALE: f32 = 1.0 / 32_768.0;
+        for s in i16::MIN..=i16::MAX {
+            let expected = s as f32 * PREV_SCALE;
+            assert_eq!(
+                crate::audio::i16_to_f32(s).to_bits(),
+                expected.to_bits(),
+                "i16_to_f32 bit mismatch for {s}"
+            );
+        }
+
+        // 2. Build raw `s16le` bytes for a 16 s master and 20 s donor so main, probe (8 s),
+        //    and spot (4 s) plans are all active.
+        let sr = 2_000u32;
+        let master_len = 16 * sr as usize;
+        let drift_samps = 2 * sr as usize;
+        let donor_len = master_len + 2 * drift_samps;
+        let lag = drift_samps + 317;
+
+        let mut rng = StdRng::seed_from_u64(0x16F3_2BAD);
+        let mut master_raw = Vec::with_capacity(master_len * 2);
+        let mut master_vals = Vec::with_capacity(master_len);
+        for _ in 0..master_len {
+            let v: i16 = rng.gen_range(-20_000..=20_000);
+            master_vals.push(v);
+            master_raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut donor_raw = Vec::with_capacity(donor_len * 2);
+        for i in 0..donor_len {
+            let noise: i32 = rng.gen_range(-1_500..=1_500);
+            let sig: i32 = if i >= lag && i < lag + master_len {
+                i32::from(master_vals[i - lag])
+            } else {
+                0
+            };
+            let v = (sig + noise).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            donor_raw.extend_from_slice(&v.to_le_bytes());
+        }
+
+        // a) Direct `Vec<i16>` decoded from raw `s16le` bytes.
+        let master_i16 =
+            crate::ffmpeg::decode_s16le_stream(master_raw.as_slice(), master_len).unwrap();
+        let donor_i16 =
+            crate::ffmpeg::decode_s16le_stream(donor_raw.as_slice(), donor_len).unwrap();
+
+        // b) Upfront `Vec<f32>` converted using the previous formula.
+        let master_f32: Vec<f32> = master_i16.iter().map(|&s| s as f32 * PREV_SCALE).collect();
+        let donor_f32: Vec<f32> = donor_i16.iter().map(|&s| s as f32 * PREV_SCALE).collect();
+
+        let engine = PhatEngine::new(master_len, donor_len, sr);
+        assert!(engine.has_probe(), "expected probe plan to be active");
+        assert!(engine.has_spot(), "expected spot plan to be active");
+
+        let assert_phat_eq = |label: &str, a: PhatResult, b: PhatResult| {
+            assert_eq!(a.donor_offset_in_slice, b.donor_offset_in_slice, "{label}: lag");
+            assert_eq!(
+                a.donor_offset_exact.to_bits(),
+                b.donor_offset_exact.to_bits(),
+                "{label}: exact offset"
+            );
+            assert_eq!(
+                a.confidence.to_bits(),
+                b.confidence.to_bits(),
+                "{label}: confidence"
+            );
+            assert_eq!(
+                a.peak_to_second_ratio.to_bits(),
+                b.peak_to_second_ratio.to_bits(),
+                "{label}: peak_to_second_ratio"
+            );
+        };
+
+        // Main `locate`
+        let mut ws_i16 = engine.make_workspace();
+        let mut ws_f32 = engine.make_workspace();
+        let r_i16 = engine.locate(&master_i16, &donor_i16, &mut ws_i16);
+        let r_f32 = engine.locate(&master_f32, &donor_f32, &mut ws_f32);
+        assert_eq!(r_i16.donor_offset_in_slice, lag);
+        assert_phat_eq("locate", r_i16, r_f32);
+
+        // `prepare_master_in_workspace` + `locate_with_prepared_master`
+        engine.prepare_master_in_workspace(&master_i16, &mut ws_i16);
+        let p_i16 = engine.locate_with_prepared_master(master_i16.len(), &donor_i16, &mut ws_i16);
+        engine.prepare_master_in_workspace(&master_f32, &mut ws_f32);
+        let p_f32 = engine.locate_with_prepared_master(master_f32.len(), &donor_f32, &mut ws_f32);
+        assert_phat_eq("prepared_workspace", p_i16, p_f32);
+
+        // `prepare_master_spectrum` + `locate_with_master_spectrum`
+        let mut t1 = vec![0.0_f32; engine.fft_len()];
+        let mut ms1 = vec![Complex::new(0.0, 0.0); engine.spectrum_len()];
+        let mut ds1 = vec![Complex::new(0.0, 0.0); engine.spectrum_len()];
+        let mut sc1 = vec![Complex::new(0.0, 0.0); engine.scratch_len()];
+        engine.prepare_master_spectrum(&master_i16, &mut t1, &mut ms1, &mut sc1);
+        let s_i16 = engine.locate_with_master_spectrum(
+            master_i16.len(),
+            &ms1,
+            &donor_i16,
+            &mut t1,
+            &mut ds1,
+            &mut sc1,
+        );
+        let mut t2 = vec![0.0_f32; engine.fft_len()];
+        let mut ms2 = vec![Complex::new(0.0, 0.0); engine.spectrum_len()];
+        let mut ds2 = vec![Complex::new(0.0, 0.0); engine.spectrum_len()];
+        let mut sc2 = vec![Complex::new(0.0, 0.0); engine.scratch_len()];
+        engine.prepare_master_spectrum(&master_f32, &mut t2, &mut ms2, &mut sc2);
+        let s_f32 = engine.locate_with_master_spectrum(
+            master_f32.len(),
+            &ms2,
+            &donor_f32,
+            &mut t2,
+            &mut ds2,
+            &mut sc2,
+        );
+        assert_phat_eq("master_spectrum", s_i16, s_f32);
+
+        // `locate_probe` (8 s ± 1.5 s)
+        let probe_m = (FAST_PROBE_WINDOW_S * sr as f32).round() as usize;
+        let probe_d_drift = (FAST_PROBE_DRIFT_S * sr as f32).round() as usize;
+        let p_m0 = 4 * sr as usize;
+        let p_d0 = p_m0 + lag - probe_d_drift;
+        let p_d1 = p_d0 + probe_m + 2 * probe_d_drift;
+        let pr_i16 = engine
+            .locate_probe(&master_i16[p_m0..p_m0 + probe_m], &donor_i16[p_d0..p_d1], &mut ws_i16)
+            .expect("probe i16");
+        let pr_f32 = engine
+            .locate_probe(&master_f32[p_m0..p_m0 + probe_m], &donor_f32[p_d0..p_d1], &mut ws_f32)
+            .expect("probe f32");
+        assert_phat_eq("locate_probe", pr_i16, pr_f32);
+
+        // `locate_spot` (4 s ± 0.25 s)
+        let spot_m = (SPOT_WINDOW_S * sr as f32).round() as usize;
+        let spot_d_drift = (SPOT_DRIFT_S * sr as f32).round() as usize;
+        let s_m0 = 2 * sr as usize;
+        let s_d0 = s_m0 + lag - spot_d_drift;
+        let s_d1 = s_d0 + spot_m + 2 * spot_d_drift;
+        let sp_i16 = engine
+            .locate_spot(&master_i16[s_m0..s_m0 + spot_m], &donor_i16[s_d0..s_d1], &mut ws_i16)
+            .expect("spot i16");
+        let sp_f32 = engine
+            .locate_spot(&master_f32[s_m0..s_m0 + spot_m], &donor_f32[s_d0..s_d1], &mut ws_f32)
+            .expect("spot f32");
+        assert_phat_eq("locate_spot", sp_i16, sp_f32);
     }
 }

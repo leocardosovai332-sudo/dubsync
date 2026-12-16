@@ -83,9 +83,9 @@ pub struct MasterAnchorWindow {
 /// Extract compact local slices of `master_samples` around interior positive-delta
 /// boundaries (after dropping `donor_samples` and right before dropping `master_samples`)
 /// so `[6/7]` preserves exact 5 ms master-energy auditing without keeping any anchor WAV on disk.
-pub fn extract_master_boundary_windows(
+pub fn extract_master_boundary_windows<S: crate::audio::AnchorSample>(
     map: &OffsetMap,
-    master_samples: &[f32],
+    master_samples: &[S],
     sample_rate: u32,
     master_silences: &[SilenceInterval],
     snap_radius_s: f32,
@@ -126,7 +126,10 @@ pub fn extract_master_boundary_windows(
         windows.push(Some(MasterAnchorWindow {
             start_frame: lo_frame,
             sample_rate,
-            samples: master_samples[lo_frame..hi_frame].to_vec(),
+            samples: master_samples[lo_frame..hi_frame]
+                .iter()
+                .map(|&s| s.to_f32())
+                .collect(),
         }));
     }
 
