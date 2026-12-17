@@ -7223,6 +7223,8 @@ struct DualEdgeSeamResult {
     score: f32,
     corr_pre: f32,
     corr_post: f32,
+    wave_pre: f32,
+    wave_post: f32,
     d_pre: f32,
     d_post: f32,
     corr_in_left: f32,
@@ -7237,6 +7239,7 @@ const DUAL_EDGE_INNER_MAX_W_S: f32 = 1.0;
 const DUAL_EDGE_COARSE_BIN_S: f32 = 0.010;
 const DUAL_EDGE_FINE_STEP_S: f32 = 0.005;
 const DUAL_EDGE_FINE_RADIUS_S: f32 = 0.150;
+const DUAL_EDGE_ENV_DB_FLOOR: f64 = -65.0;
 
 /// Compute normalized Pearson correlation between two equal-length positive envelopes.
 fn env_pearson(a: &[f32], b: &[f32]) -> f32 {
@@ -7258,6 +7261,43 @@ fn env_pearson(a: &[f32], b: &[f32]) -> f32 {
     for i in 0..n {
         let xa = f64::from(a[i]) - ma;
         let xb = f64::from(b[i]) - mb;
+        num += xa * xb;
+        da += xa * xa;
+        db += xb * xb;
+    }
+    let denom = (da * db).sqrt();
+    if denom < 1e-12 {
+        0.0
+    } else {
+        (num / denom).clamp(-1.0, 1.0) as f32
+    }
+}
+
+/// Compute normalized Pearson correlation between two equal-length linear-RMS
+/// envelopes mapped to clamped log-dB (`floor = -65 dB`) with zero heap allocation.
+fn env_db_pearson(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    if n < 4 {
+        return 0.0;
+    }
+    let to_db = |v: f32| -> f64 {
+        let lin = f64::from(v).max(1e-6);
+        (20.0 * lin.log10()).max(DUAL_EDGE_ENV_DB_FLOOR)
+    };
+    let mut ma = 0.0_f64;
+    let mut mb = 0.0_f64;
+    for i in 0..n {
+        ma += to_db(a[i]);
+        mb += to_db(b[i]);
+    }
+    ma /= n as f64;
+    mb /= n as f64;
+    let mut num = 0.0_f64;
+    let mut da = 0.0_f64;
+    let mut db = 0.0_f64;
+    for i in 0..n {
+        let xa = to_db(a[i]) - ma;
+        let xb = to_db(b[i]) - mb;
         num += xa * xb;
         da += xa * xa;
         db += xb * xb;
@@ -8052,8 +8092,9 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
         }
     };
 
-    // Sweep every 10 ms bin in O(1), keeping the top 3 distinct local peaks (>= 1.0 s apart).
-    let mut top_peaks: Vec<(f32, usize)> = Vec::with_capacity(4);
+    // Sweep every 10 ms bin in O(1), keeping the top 5 distinct local peaks (>= 1.0 s apart)
+    // so Stage-4 per-candidate vetoes can fall through from a spurious #1 peak to a valid #2+.
+    let mut top_peaks: Vec<(f32, usize)> = Vec::with_capacity(6);
     let sep_bins = (1.0 / bin_s).round() as usize;
 
     for k in k_lo..=k_hi {
@@ -8111,7 +8152,7 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
             if score > existing.0 {
                 *existing = (score, k);
             }
-        } else if top_peaks.len() < 3 {
+        } else if top_peaks.len() < 5 {
             top_peaks.push((score, k));
         } else if let Some((min_idx, &(min_s, _))) = top_peaks
             .iter()
@@ -8124,8 +8165,9 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
         }
     }
 
-    // Stage 2: Fine 5 ms refinement around top Stage-1 peak(s).
-    let mut best_fine: Option<DualEdgeSeamResult> = None;
+    // Stage 2: Fine 5 ms refinement around each top Stage-1 peak, retaining per-peak
+    // winners in `candidates` so Stage 4 evaluates and vetoes each candidate independently.
+    let mut candidates: Vec<DualEdgeSeamResult> = Vec::with_capacity(top_peaks.len() + 4);
     let near_samps = (near_w_s * sr).round().max(16.0) as usize;
     let inner_samps = (inner_w_s * sr).round().max(16.0) as usize;
 
@@ -8194,8 +8236,8 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
             .round()
             .clamp(edge_bins as f32, nb.saturating_sub(edge_bins) as f32) as usize;
 
-        let eval_fine_pair =
-            |start: usize, win: usize, b0: usize, b1: usize| -> (f32, f32) {
+        let eval_fine_pair_with_wave =
+            |start: usize, win: usize, b0: usize, b1: usize| -> (f32, f32, f32, f32) {
                 if is_subsecond {
                     let ha = eval_win_wave_hp(start, win, off_a_eff);
                     let hb = eval_win_wave_hp(start, win, off_b_eff);
@@ -8210,30 +8252,35 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
                         (ha, hb)
                     };
                     if wa.max(wb) >= 0.22 {
-                        return (wa, wb);
+                        return (wa, wb, wa, wb);
                     }
                     let ea = env_corr_cal(b0, b1, true);
                     let eb = env_corr_cal(b0, b1, false);
                     if ea.max(eb) >= 0.30 {
-                        (ea, eb)
+                        (ea, eb, wa, wb)
                     } else {
-                        (wa, wb)
+                        (wa, wb, wa, wb)
                     }
                 } else {
                     let wa = eval_win_wave_raw(start, win, off_a_eff);
                     let wb = eval_win_wave_raw(start, win, off_b_eff);
                     if prefer_env || wa.max(wb) < 0.30 {
-                        (wa.max(env_corr_cal(b0, b1, true)), wb.max(env_corr_cal(b0, b1, false)))
+                        (
+                            wa.max(env_corr_cal(b0, b1, true)),
+                            wb.max(env_corr_cal(b0, b1, false)),
+                            wa,
+                            wb,
+                        )
                     } else {
-                        (wa, wb)
+                        (wa, wb, wa, wb)
                     }
                 }
             };
 
-        let (c_pre_a, c_pre_b) =
-            eval_fine_pair(m_in - edge_samps, edge_samps, k - edge_bins, k);
-        let (c_post_a, c_post_b) =
-            eval_fine_pair(m_out, edge_samps, k_out, k_out + edge_bins);
+        let (c_pre_a, c_pre_b, wave_pre, _) =
+            eval_fine_pair_with_wave(m_in - edge_samps, edge_samps, k - edge_bins, k);
+        let (c_post_a, c_post_b, _, wave_post) =
+            eval_fine_pair_with_wave(m_out, edge_samps, k_out, k_out + edge_bins);
         let c_pre = c_pre_a;
         let c_post = c_post_b;
         let d_pre = c_pre_a - c_pre_b;
@@ -8242,13 +8289,13 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
             return None;
         }
 
-        let (c_near_pre_a, c_near_pre_b) = eval_fine_pair(
+        let (c_near_pre_a, c_near_pre_b, _, _) = eval_fine_pair_with_wave(
             m_in - near_samps,
             near_samps,
             k.saturating_sub(near_bins),
             k,
         );
-        let (c_near_post_a, c_near_post_b) = eval_fine_pair(
+        let (c_near_post_a, c_near_post_b, _, _) = eval_fine_pair_with_wave(
             m_out,
             near_samps,
             k_out,
@@ -8270,8 +8317,8 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
         } else {
             ((k + inner_bins).min(k_out), k_out.saturating_sub(inner_bins).max(k))
         };
-        let (c_in_l, _) = eval_fine_pair(m_in, eff_in, k, in_l_hi);
-        let (_, c_in_r) = eval_fine_pair(m_out - eff_in, eff_in, in_r_lo, k_out);
+        let (c_in_l, _, _, _) = eval_fine_pair_with_wave(m_in, eff_in, k, in_l_hi);
+        let (_, c_in_r, _, _) = eval_fine_pair_with_wave(m_out - eff_in, eff_in, in_r_lo, k_out);
 
         let sil_bonus = if require_silent_interior {
             0.55 + ((sil_gate_db - p85_db).clamp(0.0, 24.0) / 24.0) * 0.25
@@ -8296,6 +8343,8 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
             score,
             corr_pre: c_pre,
             corr_post: c_post,
+            wave_pre,
+            wave_post,
             d_pre,
             d_post,
             corr_in_left: c_in_l,
@@ -8311,13 +8360,17 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
         let f_lo = (center_s - DUAL_EDGE_FINE_RADIUS_S).max(t_in_lo);
         let f_hi = (center_s + DUAL_EDGE_FINE_RADIUS_S).min(t_in_hi);
         let steps = ((f_hi - f_lo) / DUAL_EDGE_FINE_STEP_S).round().max(1.0) as usize;
+        let mut peak_best: Option<DualEdgeSeamResult> = None;
         for s in 0..=steps {
             let t = (f_lo + s as f32 * DUAL_EDGE_FINE_STEP_S).min(f_hi);
             if let Some(res) = eval_fine(t) {
-                if best_fine.map_or(true, |b| res.score > b.score) {
-                    best_fine = Some(res);
+                if peak_best.map_or(true, |b| res.score > b.score) {
+                    peak_best = Some(res);
                 }
             }
+        }
+        if let Some(res) = peak_best {
+            candidates.push(res);
         }
     }
 
@@ -8414,6 +8467,8 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
                 score: cand_score,
                 corr_pre: c_pre,
                 corr_post: c_post,
+                wave_pre: c_pre,
+                wave_post: c_post,
                 d_pre,
                 d_post,
                 corr_in_left: 0.0,
@@ -8421,9 +8476,7 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
                 inside_p85_db: p85_db,
                 in_master_silence: true,
             };
-            if best_fine.map_or(true, |b| cand.score > b.score) {
-                best_fine = Some(cand);
-            }
+            candidates.push(cand);
         }
     } else if is_positive {
         let probe_w_s = if is_subsecond { 2.5_f32 } else { edge_w_s };
@@ -8511,6 +8564,8 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
                 score: cand_score,
                 corr_pre: c_pre,
                 corr_post: c_post,
+                wave_pre: c_pre,
+                wave_post: c_post,
                 d_pre,
                 d_post,
                 corr_in_left: 0.0,
@@ -8518,68 +8573,165 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
                 inside_p85_db: valley_db as f32,
                 in_master_silence: true,
             };
-            if best_fine.map_or(true, |b| cand.score > b.score) {
-                best_fine = Some(cand);
-            }
+            candidates.push(cand);
         }
     }
 
-    let mut chosen = best_fine?;
-
-    // Stage 4: Acceptance gate — both outer edges must correlate, signed directional
-    // contrast must prove A on the left and B on the right, and both internal edges
-    // must diverge (rejecting repetitive music loops and same-offset decoy pauses).
-    if chosen.corr_pre < 0.25 || chosen.corr_post < 0.25 || chosen.score < 0.55 {
+    if candidates.is_empty() {
         return None;
     }
-    if !directional_passes(chosen.d_pre, chosen.d_post, true) {
-        return None;
-    }
-    let left_diverges = chosen.corr_in_left < chosen.corr_pre - 0.08 && chosen.corr_in_left < 0.65;
-    let right_diverges = chosen.corr_in_right < chosen.corr_post - 0.08 && chosen.corr_in_right < 0.65;
-    if !(left_diverges && right_diverges) {
-        return None;
+    candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+    // Stage 4: Per-candidate acceptance gate — evaluate candidates in descending
+    // score order so a vetoed spurious #1 peak cleanly falls through to a valid #2+.
+    let quiet_rms = quiet_msq.sqrt() as f32;
+    let far_pad_bins = (2.0 / bin_s).round() as usize;
+    let far_span_bins = (6.0 / bin_s).round() as usize;
+    let far_min_bins = (2.0 / bin_s).round() as usize;
+
+    for mut chosen in candidates {
+        if chosen.corr_pre < 0.25 || chosen.corr_post < 0.25 || chosen.score < 0.55 {
+            continue;
+        }
+        if !directional_passes(chosen.d_pre, chosen.d_post, true) {
+            continue;
+        }
+        let left_diverges =
+            chosen.corr_in_left < chosen.corr_pre - 0.08 && chosen.corr_in_left < 0.65;
+        let right_diverges =
+            chosen.corr_in_right < chosen.corr_post - 0.08 && chosen.corr_in_right < 0.65;
+        if !(left_diverges && right_diverges) {
+            continue;
+        }
+
+        // Check whether `[t_in, t_out]` sits cleanly inside an act-break master silence
+        // with zero active speech (`>= speech_db`) across the edges.
+        if is_positive {
+            let covering = master_silences.iter().find(|iv| {
+                iv.start_s > 0.15
+                    && iv.start_s <= chosen.t_in_s + 0.15
+                    && iv.end_s >= chosen.t_in_s - 0.15
+            });
+            chosen.in_master_silence = covering.is_some_and(|iv| {
+                let half = ((iv.end_s - iv.start_s) * 0.35).clamp(0.03, 0.05);
+                !edge_has_speech(chosen.t_in_s, half)
+            });
+        } else {
+            let covered_by_silence = master_silences.iter().any(|iv| {
+                iv.start_s <= chosen.t_in_s + 0.25 && iv.end_s >= chosen.t_out_s - 0.25
+            });
+            // In `--fill-extended-scenes` (`!require_silent_interior`), distinguish real
+            // scene ambience (`> -62 dBFS`, e.g. `-39 dBFS` room tone under `--silence-db=-35`)
+            // from true deep black-screen silence (`<= -62 dBFS`), so wide ambient pauses
+            // never pull a locked seam away from the exact acoustic scene cut.
+            let deep_black_screen = require_silent_interior || chosen.inside_p85_db <= -62.0;
+            chosen.in_master_silence = covered_by_silence
+                && deep_black_screen
+                && !edge_has_speech(chosen.t_in_s, 0.25)
+                && !edge_has_speech(chosen.t_out_s, 0.25);
+        }
+
+        // Standard-mode internal energy gate (`!fill_extended_scenes` and `delta_s < -0.15`):
+        // Prohibit marking `seam_locked = true` on a candidate whose interior contains active
+        // Master audio (`inside_p85_db > silence_db + 3.0`, or outside Master silence with active
+        // interior energy). This guarantees Speech Guard never pins a mute hole into an active scene.
+        if require_silent_interior
+            && (chosen.inside_p85_db > sil_gate_db
+                || (!chosen.in_master_silence && chosen.inside_p85_db > silence_db))
+        {
+            continue;
+        }
+
+        // Veto A (full-interior already-matched check): for negative-delta extra scenes
+        // (`L >= 2.0 s`, not inside deep act-break silence), reject any candidate whose
+        // full interior `[t_in..t_out]` still correlates strongly with `off_a` or `off_b`
+        // (linear or log-dB envelope without `quiet_msq` blindfold). Prevents quiet 1 s
+        // edge pockets from hiding an interior that already belongs to Segment A or B.
+        if !is_positive && l_s >= 2.0 && !chosen.in_master_silence {
+            let k_in = ((chosen.t_in_s - region_lo_s) / bin_s)
+                .round()
+                .clamp(0.0, nb as f32) as usize;
+            let k_out = ((chosen.t_out_s - region_lo_s) / bin_s)
+                .round()
+                .clamp(0.0, nb as f32) as usize;
+            if k_out >= k_in + 20 && k_out <= nb {
+                let int_lin_a = env_pearson(&m_env[k_in..k_out], &da_env[k_in..k_out]);
+                let int_lin_b = env_pearson(&m_env[k_in..k_out], &db_env[k_in..k_out]);
+                let int_db_a = env_db_pearson(&m_env[k_in..k_out], &da_env[k_in..k_out]);
+                let int_db_b = env_db_pearson(&m_env[k_in..k_out], &db_env[k_in..k_out]);
+                if int_lin_a.max(int_lin_b) >= 0.55 || int_db_a.max(int_db_b) >= 0.60 {
+                    tracing::debug!(
+                        t_in_s = format!("{:.3}", chosen.t_in_s),
+                        t_out_s = format!("{:.3}", chosen.t_out_s),
+                        int_lin_a = format!("{:+.2}", int_lin_a),
+                        int_lin_b = format!("{:+.2}", int_lin_b),
+                        int_db_a = format!("{:+.2}", int_db_a),
+                        int_db_b = format!("{:+.2}", int_db_b),
+                        "dual-edge seam vetoed: interior already matches segment A or B"
+                    );
+                    continue;
+                }
+            }
+        }
+
+        // Veto B (macroscopic far-context corroboration for pure-envelope locks):
+        // when neither outer edge has real waveform correlation (`wave_pre < 0.15 && wave_post < 0.15`),
+        // a 2 s step-drop into silence can produce a spurious high envelope correlation inside
+        // the wrong segment. Require `FAR_PRE [t_in - 8s .. t_in - 2s]` to corroborate A and
+        // `FAR_POST [t_out + 2s .. t_out + 8s]` to corroborate B whenever in-bounds and active.
+        if !is_positive
+            && !chosen.in_master_silence
+            && chosen.wave_pre < 0.15
+            && chosen.wave_post < 0.15
+        {
+            let k_in = ((chosen.t_in_s - region_lo_s) / bin_s)
+                .round()
+                .clamp(0.0, nb as f32) as usize;
+            let k_out = ((chosen.t_out_s - region_lo_s) / bin_s)
+                .round()
+                .clamp(0.0, nb as f32) as usize;
+            if k_in >= far_pad_bins + far_min_bins {
+                let pre_hi = k_in - far_pad_bins;
+                let pre_lo = pre_hi.saturating_sub(far_span_bins);
+                let pre_active = m_env[pre_lo..pre_hi].iter().any(|&v| v >= quiet_rms);
+                if pre_active {
+                    let pre_a = env_db_pearson(&m_env[pre_lo..pre_hi], &da_env[pre_lo..pre_hi]);
+                    let pre_b = env_db_pearson(&m_env[pre_lo..pre_hi], &db_env[pre_lo..pre_hi]);
+                    if pre_b > pre_a + 0.05 || pre_a < 0.15 {
+                        tracing::debug!(
+                            t_in_s = format!("{:.3}", chosen.t_in_s),
+                            far_pre_a = format!("{:+.2}", pre_a),
+                            far_pre_b = format!("{:+.2}", pre_b),
+                            "dual-edge pure-envelope seam vetoed by FAR_PRE context"
+                        );
+                        continue;
+                    }
+                }
+            }
+            if k_out + far_pad_bins + far_min_bins <= nb {
+                let post_lo = k_out + far_pad_bins;
+                let post_hi = (post_lo + far_span_bins).min(nb);
+                let post_active = m_env[post_lo..post_hi].iter().any(|&v| v >= quiet_rms);
+                if post_active {
+                    let post_a = env_db_pearson(&m_env[post_lo..post_hi], &da_env[post_lo..post_hi]);
+                    let post_b = env_db_pearson(&m_env[post_lo..post_hi], &db_env[post_lo..post_hi]);
+                    if post_a > post_b + 0.05 || post_b < 0.15 {
+                        tracing::debug!(
+                            t_out_s = format!("{:.3}", chosen.t_out_s),
+                            far_post_a = format!("{:+.2}", post_a),
+                            far_post_b = format!("{:+.2}", post_b),
+                            "dual-edge pure-envelope seam vetoed by FAR_POST context"
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+
+        return Some(chosen);
     }
 
-    // Check whether `[t_in, t_out]` sits cleanly inside an act-break master silence
-    // with zero active speech (`>= speech_db`) across the edges.
-    if is_positive {
-        let covering = master_silences.iter().find(|iv| {
-            iv.start_s > 0.15
-                && iv.start_s <= chosen.t_in_s + 0.15
-                && iv.end_s >= chosen.t_in_s - 0.15
-        });
-        chosen.in_master_silence = covering.is_some_and(|iv| {
-            let half = ((iv.end_s - iv.start_s) * 0.35).clamp(0.03, 0.05);
-            !edge_has_speech(chosen.t_in_s, half)
-        });
-    } else {
-        let covered_by_silence = master_silences.iter().any(|iv| {
-            iv.start_s <= chosen.t_in_s + 0.25 && iv.end_s >= chosen.t_out_s - 0.25
-        });
-        // In `--fill-extended-scenes` (`!require_silent_interior`), distinguish real
-        // scene ambience (`> -62 dBFS`, e.g. `-39 dBFS` room tone under `--silence-db=-35`)
-        // from true deep black-screen silence (`<= -62 dBFS`), so wide ambient pauses
-        // never pull a locked seam away from the exact acoustic scene cut.
-        let deep_black_screen = require_silent_interior || chosen.inside_p85_db <= -62.0;
-        chosen.in_master_silence = covered_by_silence
-            && deep_black_screen
-            && !edge_has_speech(chosen.t_in_s, 0.25)
-            && !edge_has_speech(chosen.t_out_s, 0.25);
-    }
-
-    // Standard-mode internal energy gate (`!fill_extended_scenes` and `delta_s < -0.15`):
-    // Prohibit marking `seam_locked = true` on a candidate whose interior contains active
-    // Master audio (`inside_p85_db > silence_db + 3.0`, or outside Master silence with active
-    // interior energy). This guarantees Speech Guard never pins a mute hole into an active scene.
-    if require_silent_interior
-        && (chosen.inside_p85_db > sil_gate_db
-            || (!chosen.in_master_silence && chosen.inside_p85_db > silence_db))
-    {
-        return None;
-    }
-
-    Some(chosen)
+    None
 }
 
 /// 1-pole high-pass (`fc ~ 220 Hz`) normalized waveform cross-correlation of
@@ -9843,12 +9995,15 @@ fn regime_change_sweep<S: AnchorSample>(
     let sil_db = f64::from(silence_db);
     let mut sim_a = Vec::with_capacity(nb);
     let mut sim_b = Vec::with_capacity(nb);
+    let mut active_blocks = 0usize;
+    let mut valid_wave_blocks = 0usize;
     for k in 0..nb {
         if m_db[k] <= q_floor {
             // Truly silent commercial / black-screen block: strictly neutral.
             sim_a.push(0.0);
             sim_b.push(0.0);
         } else if m_db[k] <= sil_db {
+            active_blocks += 1;
             // Quiet foley / low-ambience band (`quiet_floor_db < m_db <= silence_db`):
             // evaluate direct 2-hypothesis correlation (`offset_a` vs `offset_b`) with a
             // clear margin, WITHOUT letting room-tone level similarity bias silent gaps.
@@ -9858,20 +10013,25 @@ fn regime_change_sweep<S: AnchorSample>(
             {
                 sim_a.push(ca[k]);
                 sim_b.push(0.0);
+                valid_wave_blocks += 1;
             } else if cb[k] >= f64::from(FINE_MIN_CORR)
                 && cb[k] >= ca[k] * f64::from(FINE_WIN_RATIO)
                 && (cb[k] - ca[k]) >= f64::from(FINE_MIN_MARGIN)
             {
                 sim_a.push(0.0);
                 sim_b.push(cb[k]);
+                valid_wave_blocks += 1;
             } else {
                 sim_a.push(0.0);
                 sim_b.push(0.0);
             }
         } else if large_jump && ca[k] < 0.20 && cb[k] < 0.20 {
+            active_blocks += 1;
             sim_a.push(0.0);
             sim_b.push(0.0);
         } else {
+            active_blocks += 1;
+            valid_wave_blocks += 1;
             let allow_lvl_a = da_ok[k] && da_db[k] > -70.0 && (db_ok[k] || ca[k] >= 0.20);
             let allow_lvl_b = db_ok[k] && db_db[k] > -70.0 && (da_ok[k] || cb[k] >= 0.20);
             let lvl_a = if allow_lvl_a {
@@ -9907,6 +10067,71 @@ fn regime_change_sweep<S: AnchorSample>(
     }
 
     let gain = best_score - only_a.max(only_b);
+
+    // Cross-language / large-jump O(N) log-dB envelope fallback:
+    // when `large_jump` (`|delta| > 5.0`) leaves waveform blocks sparse (`< 8%` active)
+    // or produces weak waveform gain (`< 5.0`), sweep 2.0 s log-dB envelopes (10 ms bins,
+    // floor -65 dB, ±200 ms micro-jitter in 100 ms steps, strict margin `r >= 0.50 && r > r_other + 0.15`).
+    let wave_sparse = active_blocks > 0 && valid_wave_blocks * 100 < active_blocks * 8;
+    if large_jump && (wave_sparse || !gain.is_finite() || gain < 5.0) {
+        if let Some((env_lo, env_hi, env_gain)) = regime_log_env_fallback(
+            master,
+            donor,
+            sample_rate,
+            lo_samp,
+            nb,
+            win,
+            &m_db,
+            off_a,
+            off_b,
+            is_scaled,
+            donor_scale_ratio,
+            step,
+        ) {
+            if env_gain >= 2.0 && (!gain.is_finite() || gain < REGIME_MIN_GAIN || env_gain > gain) {
+                let last_a_s = ((lo_samp as f32 + env_lo as f32 * win as f32) / sr)
+                    .clamp(seg_lo_bound, seg_hi_bound);
+                let first_b_s = ((lo_samp as f32 + env_hi as f32 * win as f32) / sr)
+                    .clamp(seg_lo_bound, seg_hi_bound);
+                let split_mid = (env_lo + env_hi) as f32 * 0.5;
+                let mut refined_s = ((lo_samp as f32 + split_mid * win as f32) / sr)
+                    .clamp(seg_lo_bound, seg_hi_bound);
+                if first_b_s - last_a_s >= NEUTRAL_GAP_MIN_S {
+                    if let Some(valley_s) = find_silence_valley_in_zone(
+                        master,
+                        sample_rate,
+                        last_a_s,
+                        first_b_s,
+                        delta_s,
+                        silence_db,
+                        master_silences,
+                        seg_lo_bound,
+                        seg_hi_bound,
+                    ) {
+                        if valley_s >= last_a_s && valley_s <= first_b_s {
+                            refined_s = valley_s;
+                        }
+                    }
+                }
+                tracing::debug!(
+                    last_a_s = format!("{:.2}", last_a_s),
+                    first_b_s = format!("{:.2}", first_b_s),
+                    refined_s = format!("{:.2}", refined_s),
+                    env_gain = format!("{:.2}", env_gain),
+                    wave_gain = format!("{:.2}", gain),
+                    valid_wave_blocks,
+                    active_blocks,
+                    "regime_change_sweep used O(N) 2s log-dB envelope fallback for sparse large_jump"
+                );
+                return Some(RegimeChangeResult {
+                    refined_s,
+                    last_a_s,
+                    first_b_s,
+                });
+            }
+        }
+    }
+
     if !gain.is_finite() || gain < REGIME_MIN_GAIN {
         return None;
     }
@@ -9949,6 +10174,219 @@ fn regime_change_sweep<S: AnchorSample>(
         last_a_s,
         first_b_s,
     })
+}
+
+/// O(N) 2.0 s log-dB envelope regime-change fallback for `large_jump` (`|delta| > 5.0`)
+/// boundaries where cross-language waveform blocks are sparse (`< 8%` active or weak gain).
+///
+/// Builds 10 ms log-dB RMS bins (floor `-65 dB`) over `[zone_lo - 2.5s .. zone_hi + 2.5s]`
+/// in one decimated pass, scores each 0.25 s block via `max` 2.0 s envelope Pearson across
+/// `±200 ms` micro-jitter (`100 ms` steps) with strict margin (`r >= 0.50 && r > r_other + 0.15`),
+/// and returns the optimal tied-plateau split `(k_lo, k_hi, gain)`.
+#[allow(clippy::too_many_arguments)]
+fn regime_log_env_fallback<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
+    sample_rate: u32,
+    lo_samp: usize,
+    nb: usize,
+    win: usize,
+    m_db: &[f64],
+    off_a: f32,
+    off_b: f32,
+    is_scaled: bool,
+    donor_scale_ratio: f64,
+    step: usize,
+) -> Option<(usize, usize, f64)> {
+    if nb < 8 || sample_rate == 0 || master.is_empty() || donor.len() < 2 {
+        return None;
+    }
+    let sr_f64 = f64::from(sample_rate);
+    let bin_samps = (0.010 * sr_f64).round().max(16.0) as usize; // 10 ms bin
+    let bins_per_block = (win as f64 / bin_samps as f64).round().max(1.0) as usize; // 25 bins = 0.25 s
+    let env_win_bins = (2.0 / 0.010_f64).round() as usize; // 200 bins = 2.0 s
+    let half_env_bins = env_win_bins / 2; // 100 bins = 1.0 s
+    let max_shift_bins = 20usize; // ±200 ms
+    let pad_bins = half_env_bins + max_shift_bins + 10; // 130 bins = 1.3 s
+    let pad_samps = pad_bins * bin_samps;
+
+    let env_lo_samp = lo_samp.saturating_sub(pad_samps);
+    let zone_end_samp = lo_samp.saturating_add(nb * win);
+    let env_hi_samp = zone_end_samp.saturating_add(pad_samps).min(master.len());
+    let n_env_bins = env_hi_samp.saturating_sub(env_lo_samp) / bin_samps;
+    if n_env_bins <= env_win_bins + 2 * max_shift_bins {
+        return None;
+    }
+
+    let step = step.max(1);
+    let pts_per_bin = (bin_samps + step - 1) / step;
+    let inv_pts = 1.0 / pts_per_bin.max(1) as f64;
+    let inv_ratio = 1.0 / donor_scale_ratio;
+    let off_a_samps = f64::from(off_a) * sr_f64;
+    let off_b_samps = f64::from(off_b) * sr_f64;
+    let lag_a_i = off_a_samps.round() as i64;
+    let lag_b_i = off_b_samps.round() as i64;
+    let donor_len_i = donor.len() as i64;
+    let msq_to_clamped_db = |msq: f64| -> f32 {
+        let db = if msq <= 1e-12 {
+            -120.0
+        } else {
+            10.0 * msq.log10()
+        };
+        db.max(DUAL_EDGE_ENV_DB_FLOOR) as f32
+    };
+
+    let mut m_env_db = vec![DUAL_EDGE_ENV_DB_FLOOR as f32; n_env_bins];
+    let mut da_env_db = vec![DUAL_EDGE_ENV_DB_FLOOR as f32; n_env_bins];
+    let mut db_env_db = vec![DUAL_EDGE_ENV_DB_FLOOR as f32; n_env_bins];
+    let mut da_valid = vec![false; n_env_bins];
+    let mut db_valid = vec![false; n_env_bins];
+
+    for b in 0..n_env_bins {
+        let s0 = env_lo_samp + b * bin_samps;
+        let mut aa = 0.0_f64;
+        let mut ba = 0.0_f64;
+        let mut bb = 0.0_f64;
+        let mut cnt_a = 0usize;
+        let mut cnt_b = 0usize;
+        let mut j = 0usize;
+        if is_scaled {
+            while j < bin_samps {
+                let m_idx = s0 + j;
+                let a = f64::from(master[m_idx].to_f32());
+                aa += a * a;
+                let da_pos = (m_idx as f64 + off_a_samps) * inv_ratio;
+                if da_pos >= 0.0 {
+                    let di = da_pos.floor() as usize;
+                    if di + 1 < donor.len() {
+                        let frac = da_pos - di as f64;
+                        let v = f64::from(donor[di].to_f32()) * (1.0 - frac)
+                            + f64::from(donor[di + 1].to_f32()) * frac;
+                        ba += v * v;
+                        cnt_a += 1;
+                    }
+                }
+                let db_pos = (m_idx as f64 + off_b_samps) * inv_ratio;
+                if db_pos >= 0.0 {
+                    let di = db_pos.floor() as usize;
+                    if di + 1 < donor.len() {
+                        let frac = db_pos - di as f64;
+                        let v = f64::from(donor[di].to_f32()) * (1.0 - frac)
+                            + f64::from(donor[di + 1].to_f32()) * frac;
+                        bb += v * v;
+                        cnt_b += 1;
+                    }
+                }
+                j += step;
+            }
+        } else {
+            while j < bin_samps {
+                let m_idx = s0 + j;
+                let a = f64::from(master[m_idx].to_f32());
+                aa += a * a;
+                let da_i = m_idx as i64 + lag_a_i;
+                if da_i >= 0 && da_i < donor_len_i {
+                    let v = f64::from(donor[da_i as usize].to_f32());
+                    ba += v * v;
+                    cnt_a += 1;
+                }
+                let db_i = m_idx as i64 + lag_b_i;
+                if db_i >= 0 && db_i < donor_len_i {
+                    let v = f64::from(donor[db_i as usize].to_f32());
+                    bb += v * v;
+                    cnt_b += 1;
+                }
+                j += step;
+            }
+        }
+        m_env_db[b] = msq_to_clamped_db(aa * inv_pts);
+        if cnt_a == pts_per_bin {
+            da_env_db[b] = msq_to_clamped_db(ba * inv_pts);
+            da_valid[b] = true;
+        }
+        if cnt_b == pts_per_bin {
+            db_env_db[b] = msq_to_clamped_db(bb * inv_pts);
+            db_valid[b] = true;
+        }
+    }
+
+    let base_bin = (lo_samp - env_lo_samp) / bin_samps;
+    let shifts: [isize; 5] = [-20, -10, 0, 10, 20]; // ±200 ms in 100 ms steps
+    let mut ea = vec![0.0_f64; nb];
+    let mut eb = vec![0.0_f64; nb];
+
+    for k in 0..nb {
+        if m_db[k] <= -55.0 {
+            continue;
+        }
+        let c_bin = base_bin + k * bins_per_block;
+        if c_bin < half_env_bins + max_shift_bins
+            || c_bin + half_env_bins + max_shift_bins > n_env_bins
+        {
+            continue;
+        }
+        let lo_b = c_bin - half_env_bins;
+        let hi_b = c_bin + half_env_bins;
+        let mv = &m_env_db[lo_b..hi_b];
+
+        let mut best_ra = 0.0_f32;
+        let mut best_rb = 0.0_f32;
+        for &sh in &shifts {
+            let s_lo = (lo_b as isize + sh) as usize;
+            let s_hi = (hi_b as isize + sh) as usize;
+            if da_valid[s_lo] && da_valid[s_hi - 1] {
+                let ra = env_pearson(mv, &da_env_db[s_lo..s_hi]);
+                if ra > best_ra {
+                    best_ra = ra;
+                }
+            }
+            if db_valid[s_lo] && db_valid[s_hi - 1] {
+                let rb = env_pearson(mv, &db_env_db[s_lo..s_hi]);
+                if rb > best_rb {
+                    best_rb = rb;
+                }
+            }
+        }
+        if best_ra >= 0.50 && best_ra > best_rb + 0.15 {
+            ea[k] = f64::from(best_ra);
+        } else if best_rb >= 0.50 && best_rb > best_ra + 0.15 {
+            eb[k] = f64::from(best_rb);
+        }
+    }
+
+    let only_a: f64 = ea.iter().sum();
+    let only_b: f64 = eb.iter().sum();
+    let mut best_score = f64::NEG_INFINITY;
+    let mut cur_a = 0.0_f64;
+    let mut cur_b = only_b;
+    let mut scores = Vec::with_capacity(nb.saturating_sub(1));
+    for split in 1..nb {
+        cur_a += ea[split - 1];
+        cur_b -= eb[split - 1];
+        let s = cur_a + cur_b;
+        if s > best_score {
+            best_score = s;
+        }
+        scores.push(s);
+    }
+    let env_gain = best_score - only_a.max(only_b);
+    if !env_gain.is_finite() || env_gain <= 0.0 {
+        return None;
+    }
+
+    let tol = 1e-4;
+    let mut k_lo = None;
+    let mut k_hi = 0usize;
+    for (idx, &s) in scores.iter().enumerate() {
+        let split = idx + 1;
+        if s >= best_score - tol {
+            if k_lo.is_none() {
+                k_lo = Some(split);
+            }
+            k_hi = split;
+        }
+    }
+    Some((k_lo?, k_hi, env_gain))
 }
 
 // Lead-in staircase PCM audit constants (O(1) RAM, < 2 ms CPU).
@@ -14428,6 +14866,209 @@ mod tests {
             removed > 0 && map.segments.len() == 1,
             "incidental 90 ms pause must NOT shield a 1-anchor PCM-unconfirmed blip: removed={removed}, segs={:?}",
             map.segments
+        );
+    }
+
+    #[test]
+    fn dual_edge_seam_lock_vetoes_matched_interior_and_falls_through_to_valid_candidate() {
+        let sr = 4_000u32;
+        let srf = sr as f32;
+        let l_s = 6.66_f32;
+        let off_a = 0.0_f32;
+        let off_b = -l_s;
+        let m_dur_s = 90.0_f32;
+        let d_dur_s = 90.0_f32;
+        let m_len = (m_dur_s * srf) as usize;
+        let d_len = (d_dur_s * srf) as usize;
+
+        // Deterministic rich time-varying envelope (modulated speech-like bursts) on Donor,
+        // rendered with orthogonal carriers in Master vs Donor so waveform corr ≈ 0
+        // (pure cross-language envelope lock regime).
+        let env_at = |t_d: f32| -> f32 {
+            // Around decoy region in Segment B (t_master 58..69 => t_donor 51.34..62.34):
+            // Create two identical loud-to-quiet step drops separated by L=6.66s (at t_d=52.0
+            // and t_d=58.66) plus active B-matched bursts inside t_d=55..57.5, with silent
+            // 1.0s pockets at the decoy's inner edges (t_d=53.34..54.34 and t_d=59.0..60.0)
+            // so `in_left` and `in_right` fall below quiet_msq (-45 dB).
+            if (51.34..=62.50).contains(&t_d) {
+                if t_d < 52.50 {
+                    // Loud ramp down into silence before decoy t_in=60.0 (t_d=53.34)
+                    let frac = ((52.50 - t_d) / 1.16).clamp(0.0, 1.0);
+                    0.002 + 0.30 * frac
+                } else if t_d < 54.40 {
+                    // Deep quiet pocket (-54 dB) covering near_pre & in_left of decoy
+                    0.002
+                } else if t_d < 58.60 {
+                    // Active Segment B bursts inside decoy interior [61.06..65.26] AND
+                    // matching drop at t_d=58.0..59.0 (which equals D@A at t_m=58.0..59.0!)
+                    if t_d < 57.50 {
+                        0.03 + 0.28 * (0.5 + 0.5 * (2.0 * std::f32::consts::PI * 1.9 * t_d).sin())
+                    } else {
+                        let frac = ((58.60 - t_d) / 1.10).clamp(0.0, 1.0);
+                        0.002 + 0.30 * frac
+                    }
+                } else if t_d < 60.00 {
+                    // Deep quiet pocket (-54 dB) covering in_right of decoy [65.26..66.66]
+                    0.002
+                } else {
+                    // Strong rising onset right at decoy t_out=66.66 (t_d=60.0)
+                    0.04 + 0.26 * (0.5 + 0.5 * (2.0 * std::f32::consts::PI * 2.3 * t_d).sin())
+                }
+            } else {
+                // Non-periodic multi-rate syllabic envelope everywhere else.
+                let m1 = 0.5 + 0.5 * (2.0 * std::f32::consts::PI * 0.73 * t_d + 0.4).sin();
+                let m2 = 0.5 + 0.5 * (2.0 * std::f32::consts::PI * 1.61 * t_d + 1.3).cos();
+                let m3 = 0.5 + 0.5 * (2.0 * std::f32::consts::PI * 0.29 * t_d + 2.1).sin();
+                0.02 + 0.26 * (m1 * m2 * 0.75 + m3 * 0.25)
+            }
+        };
+
+        let mut donor = vec![0.0_f32; d_len];
+        for (i, dst) in donor.iter_mut().enumerate() {
+            let t = i as f32 / srf;
+            let carrier = (2.0 * std::f32::consts::PI * 417.0 * t).sin();
+            *dst = env_at(t) * carrier;
+        }
+
+        // Master:
+        // - [0.0 .. 30.0]: Segment A (t_d = t_m)
+        // - [30.0 .. 36.66]: Genuine unmatched Master-only extra scene
+        // - [36.66 .. 90.0]: Segment B (t_d = t_m - 6.66)
+        let mut master = vec![0.0_f32; m_len];
+        for (i, dst) in master.iter_mut().enumerate() {
+            let t_m = i as f32 / srf;
+            // Orthogonal carrier (733 Hz vs 417 Hz) => waveform corr ≈ 0.0.
+            let carrier = (2.0 * std::f32::consts::PI * 733.0 * t_m).sin();
+            let amp = if t_m < 30.0 {
+                env_at(t_m)
+            } else if t_m < 30.0 + l_s {
+                // Unrelated extra scene envelope (no match to A or B).
+                let e = 0.5 + 0.5 * (2.0 * std::f32::consts::PI * 3.17 * t_m + 0.9).sin();
+                0.04 + 0.22 * e
+            } else {
+                env_at(t_m - l_s)
+            };
+            *dst = amp * carrier;
+        }
+
+        // Subtest A: Searching strictly around the Segment-B decoy [52.0..72.0] MUST return None
+        // (vetoed because interior [60.0..66.66] matches Segment B and FAR_PRE contradicts A).
+        let decoy_only = dual_edge_seam_lock(
+            &master,
+            &donor,
+            sr,
+            52.0,
+            72.0,
+            off_a,
+            off_b,
+            1.0,
+            -45.0,
+            -35.0,
+            -30.0,
+            &[],
+            false,
+        );
+        assert!(
+            decoy_only.is_none(),
+            "decoy inside Segment B with matched interior & step-drop must be vetoed, got {decoy_only:?}"
+        );
+
+        // Subtest B: Searching wide [15.0..72.0] containing BOTH the decoy and the genuine seam
+        // MUST skip any vetoed decoy peak and lock onto the genuine extra scene [30.0..36.66].
+        let full = dual_edge_seam_lock(
+            &master,
+            &donor,
+            sr,
+            15.0,
+            72.0,
+            off_a,
+            off_b,
+            1.0,
+            -45.0,
+            -35.0,
+            -30.0,
+            &[],
+            false,
+        )
+        .expect("genuine seam at 30.0..36.66 must survive per-candidate Stage-4 fallback");
+        assert!(
+            (full.t_in_s - 30.0).abs() <= 0.25,
+            "expected t_in ≈ 30.0s, got {:.3}s (t_out={:.3}s)",
+            full.t_in_s,
+            full.t_out_s
+        );
+    }
+
+    #[test]
+    fn regime_change_sweep_large_jump_uses_log_env_fallback_on_cross_language_signal() {
+        let sr = 4_000u32;
+        let srf = sr as f32;
+        let l_s = 6.66_f32;
+        let off_a = 0.0_f32;
+        let off_b = -l_s;
+        let dur_s = 100.0_f32;
+        let n = (dur_s * srf) as usize;
+
+        // Multi-rate envelope with zero waveform correlation between Master and Donor
+        // (orthogonal carriers 417 Hz vs 733 Hz => 0% valid waveform blocks under large_jump).
+        // Furthermore, immediately after the 6.66 s extra scene [40.0..46.66], apply a
+        // +150 ms intermediate offset shift (mimicking real micro-edit drift before settling
+        // onto off_b at t=70s) to exercise the ±200 ms micro-jitter tolerance.
+        let env_at = |t_d: f32| -> f32 {
+            let m1 = 0.5 + 0.5 * (2.0 * std::f32::consts::PI * 0.81 * t_d + 0.3).sin();
+            let m2 = 0.5 + 0.5 * (2.0 * std::f32::consts::PI * 1.73 * t_d + 1.1).cos();
+            let m3 = 0.5 + 0.5 * (2.0 * std::f32::consts::PI * 0.37 * t_d + 2.4).sin();
+            0.015 + 0.25 * (m1 * m2 * 0.7 + m3 * 0.3)
+        };
+
+        let mut donor = vec![0.0_f32; n];
+        for (i, dst) in donor.iter_mut().enumerate() {
+            let t = i as f32 / srf;
+            *dst = env_at(t) * (2.0 * std::f32::consts::PI * 417.0 * t).sin();
+        }
+        let mut master = vec![0.0_f32; n];
+        for (i, dst) in master.iter_mut().enumerate() {
+            let t_m = i as f32 / srf;
+            let amp = if t_m < 40.0 {
+                env_at(t_m)
+            } else if t_m < 40.0 + l_s {
+                0.04 + 0.20 * (0.5 + 0.5 * (2.0 * std::f32::consts::PI * 3.41 * t_m).sin())
+            } else if t_m < 70.0 {
+                // +150 ms intermediate shift relative to off_b
+                env_at(t_m - l_s + 0.15)
+            } else {
+                env_at(t_m - l_s)
+            };
+            *dst = amp * (2.0 * std::f32::consts::PI * 733.0 * t_m).sin();
+        }
+
+        let res = regime_change_sweep(
+            &master,
+            &donor,
+            sr,
+            50.0,
+            5.0,
+            10.0,
+            90.0,
+            0.0,
+            dur_s,
+            None,
+            off_a,
+            off_b,
+            1.0,
+            -35.0,
+            -45.0,
+            &[],
+        )
+        .expect("O(N) 2s log-dB envelope fallback must locate large_jump cross-language transition");
+
+        let true_mid = 40.0 + 0.5 * l_s; // 43.33 s
+        assert!(
+            (res.refined_s - true_mid).abs() <= 2.5,
+            "expected refined_s near {true_mid:.2}s, got {:.2}s (last_a={:.2}, first_b={:.2})",
+            res.refined_s,
+            res.last_a_s,
+            res.first_b_s
         );
     }
 }
