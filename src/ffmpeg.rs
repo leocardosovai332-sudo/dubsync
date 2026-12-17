@@ -4610,6 +4610,37 @@ pub fn reseek_donor_window_cap_bytes(
     target_bytes.clamp(RESEEK_DONOR_WINDOW_BYTES, MAX_RESEEK_DONOR_WINDOW_BYTES)
 }
 
+/// Hard RAM ceiling (`16 MiB`) for the circular post-filter PCM ring buffer on
+/// rendering `main_pipe` when an FPS audio filter (`PureResample`/`KeepPitch`)
+/// is active (where a ring miss requires rewinding FFmpeg to `t = 0`).
+pub const MAX_FILTERED_DONOR_RING_BYTES: usize = MAX_DONOR_WINDOW_BYTES;
+
+/// Target rolling lookback duration (`20.0 s`) retained in `main_pipe`'s
+/// circular PCM ring buffer when an FPS audio filter is active, scaled
+/// proportionally to decoded frame size and hard-capped at
+/// [`MAX_FILTERED_DONOR_RING_BYTES`] (`16 MiB`):
+/// - 2.0 `s16le` @ 48 kHz (`192 KB/s`): `~3.66 MiB` (`20.0 s`)
+/// - 5.1 `s16le` @ 48 kHz (`576 KB/s`): `~10.99 MiB` (`20.0 s`)
+/// - 7.1 `s16le` @ 48 kHz (`768 KB/s`): `~14.65 MiB` (`20.0 s`)
+/// - 2.0 `f32le` @ 48 kHz (`384 KB/s`): `~7.32 MiB` (`20.0 s`)
+/// - 5.1 `f32le` @ 48 kHz (`1152 KB/s`): capped at `16.00 MiB` (`14.56 s`)
+/// - 7.1 `f32le` @ 48 kHz (`1536 KB/s`): capped at `16.00 MiB` (`10.92 s`)
+pub const FILTERED_DONOR_RING_TARGET_S: f64 = 20.0;
+
+/// Compute the format-proportional circular PCM ring buffer size in bytes for a
+/// filtered (`PureResample`/`KeepPitch`) rendering `main_pipe`, clamped to
+/// `[RESEEK_DONOR_WINDOW_BYTES, MAX_FILTERED_DONOR_RING_BYTES]`.
+pub fn filtered_donor_ring_cap_bytes(
+    sample_rate: u32,
+    channels: u16,
+    pcm_format: DubPcmFormat,
+) -> usize {
+    let frame_bytes = (channels as usize).max(1) * pcm_format.bytes_per_sample();
+    let sr = f64::from(sample_rate.max(1));
+    let target_bytes = (FILTERED_DONOR_RING_TARGET_S * sr * frame_bytes as f64).ceil() as usize;
+    target_bytes.clamp(RESEEK_DONOR_WINDOW_BYTES, MAX_FILTERED_DONOR_RING_BYTES)
+}
+
 /// Minimum ring buffer allocation (`256 KiB`) for [`WindowedDonorPipe`].
 pub const MIN_DONOR_WINDOW_BYTES: usize = 256 * 1024;
 
@@ -4816,6 +4847,22 @@ pub struct WindowedDonorPipe {
     scratch: Vec<u8>,
     eof_total_frames: Option<u64>,
     reseek_count: usize,
+    /// Logical end frame of the most recent read (`read_pos`), used to detect
+    /// backward reads served directly out of the circular PCM ring buffer.
+    last_read_pos_frame: u64,
+    /// Number of backward reads satisfied from retained ring history without
+    /// respawning FFmpeg.
+    ring_buffer_hits: usize,
+    /// Total frames served out of the ring buffer on backward hits.
+    ring_buffer_hit_frames: u64,
+    /// Largest backward jump (in frames) served directly from the ring buffer.
+    max_backward_hit_frames: u64,
+    /// Number of `reseek_to` calls that fell back to decoding from `t = 0`.
+    rewinds_to_zero: usize,
+    /// Cumulative wall-clock seconds spent inside `reseek_to`.
+    reseek_elapsed_s: f64,
+    /// Cumulative wall-clock seconds spent inside `rewinds_to_zero`.
+    rewind_to_zero_elapsed_s: f64,
     /// Cached per-file sample offset between container PTS timeline (used by
     /// FFmpeg `-ss`) and sequential decoded frame 0 (which may skip codec
     /// priming samples whose duration isn't an integer Matroska millisecond,
@@ -5148,6 +5195,7 @@ impl WindowedDonorPipe {
         win.pipe_pos_frame = landed_frame;
         win.buf_start_frame = landed_frame;
         win.min_retain_frame = landed_frame;
+        win.last_read_pos_frame = landed_frame;
         win.eof_total_frames = if skipped < discard_frames || win.pipe.hit_eof() {
             Some(landed_frame)
         } else {
@@ -5235,6 +5283,7 @@ impl WindowedDonorPipe {
         win.pipe_pos_frame = landed_frame;
         win.buf_start_frame = landed_frame;
         win.min_retain_frame = landed_frame;
+        win.last_read_pos_frame = landed_frame;
         win.eof_total_frames = if skipped < discard_frames || win.pipe.hit_eof() {
             Some(landed_frame)
         } else {
@@ -5275,6 +5324,13 @@ impl WindowedDonorPipe {
             scratch: vec![0u8; DONOR_DUB_PIPE_BUF_BYTES],
             eof_total_frames: None,
             reseek_count: 0,
+            last_read_pos_frame: 0,
+            ring_buffer_hits: 0,
+            ring_buffer_hit_frames: 0,
+            max_backward_hit_frames: 0,
+            rewinds_to_zero: 0,
+            reseek_elapsed_s: 0.0,
+            rewind_to_zero_elapsed_s: 0.0,
             reseek_pts_offset_frames: None,
             is_scout: false,
             scout_fps_seek: None,
@@ -5330,6 +5386,49 @@ impl WindowedDonorPipe {
         self.reseek_count
     }
 
+    pub fn ring_buffer_hits(&self) -> usize {
+        self.ring_buffer_hits
+    }
+
+    pub fn ring_buffer_hit_frames(&self) -> u64 {
+        self.ring_buffer_hit_frames
+    }
+
+    pub fn max_backward_hit_frames(&self) -> u64 {
+        self.max_backward_hit_frames
+    }
+
+    pub fn rewinds_to_zero(&self) -> usize {
+        self.rewinds_to_zero
+    }
+
+    pub fn reseek_elapsed_s(&self) -> f64 {
+        self.reseek_elapsed_s
+    }
+
+    pub fn rewind_to_zero_elapsed_s(&self) -> f64 {
+        self.rewind_to_zero_elapsed_s
+    }
+
+    /// Log structured ring-buffer observability counters (`-v`) for this pipe.
+    pub fn log_ring_stats(&self, track_id: u32, role: &str) {
+        let sr = f64::from(self.sample_rate().max(1));
+        tracing::info!(
+            track = track_id,
+            role,
+            ring_mib = format!("{:.2}", self.capacity_bytes() as f64 / (1024.0 * 1024.0)),
+            ring_capacity_s = format!("{:.2}", self.cap_frames as f64 / sr),
+            ring_buffer_hits = self.ring_buffer_hits,
+            ring_hit_s = format!("{:.3}", self.ring_buffer_hit_frames as f64 / sr),
+            max_backward_hit_s = format!("{:.3}", self.max_backward_hit_frames as f64 / sr),
+            reseek_count = self.reseek_count,
+            rewinds_to_zero = self.rewinds_to_zero,
+            reseek_elapsed_s = format!("{:.3}", self.reseek_elapsed_s),
+            rewind_to_zero_elapsed_s = format!("{:.3}", self.rewind_to_zero_elapsed_s),
+            "donor pipe ring buffer stats"
+        );
+    }
+
     pub fn cached_pts_offset_frames(&self) -> Option<i64> {
         self.reseek_pts_offset_frames
     }
@@ -5361,6 +5460,7 @@ impl WindowedDonorPipe {
     /// filter is active). For analysis-only `LazyScoutPipe` (`scout_fps_seek == Some`),
     /// uses FPS-aware hybrid fast-seek so backward/forward jumps never rewind to `t = 0`.
     pub fn reseek_to(&mut self, target_frame: u64) -> Result<()> {
+        let t_reseek = std::time::Instant::now();
         let spec = self.pipe.spec().clone();
         let plan = compute_donor_seek_plan(
             target_frame,
@@ -5411,6 +5511,7 @@ impl WindowedDonorPipe {
         self.pipe_pos_frame = landed_frame;
         self.buf_start_frame = landed_frame;
         self.min_retain_frame = landed_frame;
+        self.last_read_pos_frame = landed_frame;
         self.eof_total_frames = if skipped < discard_frames || self.pipe.hit_eof() {
             Some(landed_frame)
         } else {
@@ -5418,6 +5519,13 @@ impl WindowedDonorPipe {
         };
         self.last_input_seek_ms = plan.fast_input_seek_ms;
         self.reseek_count += 1;
+        let elapsed_s = t_reseek.elapsed().as_secs_f64();
+        self.reseek_elapsed_s += elapsed_s;
+        let is_rewind_to_zero = !plan.uses_seek() && discard_frames > 0;
+        if is_rewind_to_zero {
+            self.rewinds_to_zero += 1;
+            self.rewind_to_zero_elapsed_s += elapsed_s;
+        }
         tracing::info!(
             src = %spec.source_path.display(),
             target_frame,
@@ -5426,40 +5534,31 @@ impl WindowedDonorPipe {
             pts_offset_orig,
             discard_frames,
             is_scout = self.is_scout,
+            rewind_to_zero = is_rewind_to_zero,
+            elapsed_s = format!("{elapsed_s:.3}"),
+            ring_buffer_hits = self.ring_buffer_hits,
+            rewinds_to_zero = self.rewinds_to_zero,
             reseek_count = self.reseek_count,
             "re-seeked donor pipe directly on .mka without .wav fallback"
         );
         Ok(())
     }
 
-    /// Advance the monotonic retention floor to `frame` and immediately discard
-    /// any buffered frames strictly earlier than `self.min_retain_frame`.
+    /// Advance the monotonic retention floor to `frame` without eagerly evicting
+    /// already-buffered PCM history from the fixed-size circular ring buffer.
+    ///
+    /// Keeping already-allocated ring history warm until overwritten by newer
+    /// frames uses zero extra RAM and allows short backward reads (`target < read_pos`)
+    /// to hit the ring buffer directly instead of respawning FFmpeg / rewinding to `t = 0`.
     pub fn set_min_retain_frame(&mut self, frame: u64) {
         if frame > self.min_retain_frame {
             self.min_retain_frame = frame;
         }
-        self.discard_below_min_retain();
     }
 
     /// Alias for [`Self::set_min_retain_frame`].
     pub fn discard_before(&mut self, frame: u64) {
         self.set_min_retain_frame(frame);
-    }
-
-    fn discard_below_min_retain(&mut self) {
-        if self.buf_start_frame < self.min_retain_frame {
-            let drop_n = (self.min_retain_frame - self.buf_start_frame)
-                .min(self.len_frames as u64) as usize;
-            if drop_n > 0 {
-                self.head_slot = (self.head_slot + drop_n) % self.cap_frames;
-                self.len_frames -= drop_n;
-                self.buf_start_frame += drop_n as u64;
-            }
-            if self.len_frames == 0 {
-                self.head_slot = 0;
-                self.buf_start_frame = self.pipe_pos_frame;
-            }
-        }
     }
 
     fn evict_front_frames(&mut self, drop_n: usize) {
@@ -5478,66 +5577,7 @@ impl WindowedDonorPipe {
         }
     }
 
-    /// Ensure all donor frames up to `end_frame` (or until EOF) are loaded in the
-    /// ring buffer. If the ring fills up, evicts the oldest frames from the front
-    /// (future backward reads transparently re-seek directly on `.mka`). If the
-    /// forward skip exceeds `30 s`, jumps immediately via direct `.mka` re-seek.
-    pub fn ensure_buffered_until(&mut self, end_frame: u64) -> Result<()> {
-        self.discard_below_min_retain();
-        if self.eof_total_frames.is_some() || end_frame <= self.pipe_pos_frame {
-            return Ok(());
-        }
-
-        // Fast-skip (or direct re-seek for > 30 s jumps) frames strictly before `min_retain_frame`.
-        if self.min_retain_frame > self.pipe_pos_frame {
-            debug_assert_eq!(self.len_frames, 0);
-            let skip_target = self.min_retain_frame.min(end_frame);
-            if self.should_forward_reseek(skip_target) {
-                self.reseek_to(skip_target)?;
-            } else {
-                let to_skip = skip_target - self.pipe_pos_frame;
-                let skipped = self.pipe.skip_frames(to_skip, &mut self.scratch)?;
-                self.pipe_pos_frame += skipped;
-                self.head_slot = 0;
-                self.buf_start_frame = self.pipe_pos_frame;
-                if skipped < to_skip || self.pipe.hit_eof() {
-                    self.eof_total_frames = Some(self.pipe_pos_frame);
-                    return Ok(());
-                }
-            }
-            if self.pipe_pos_frame >= end_frame || self.eof_total_frames.is_some() {
-                return Ok(());
-            }
-        }
-
-        let need = end_frame - self.pipe_pos_frame;
-        if need > self.cap_frames as u64 {
-            // Asking to advance past an entire ring capacity: jump to `end_frame - cap_frames`
-            // via re-seek (if > 30 s) or fast-skip, then fill the trailing window.
-            let keep_start = end_frame - self.cap_frames as u64;
-            self.head_slot = 0;
-            self.len_frames = 0;
-            self.buf_start_frame = self.pipe_pos_frame;
-            self.min_retain_frame = keep_start;
-            if self.should_forward_reseek(keep_start) {
-                self.reseek_to(keep_start)?;
-            } else if keep_start > self.pipe_pos_frame {
-                let to_skip = keep_start - self.pipe_pos_frame;
-                let skipped = self.pipe.skip_frames(to_skip, &mut self.scratch)?;
-                self.pipe_pos_frame += skipped;
-                self.buf_start_frame = self.pipe_pos_frame;
-                if skipped < to_skip || self.pipe.hit_eof() {
-                    self.eof_total_frames = Some(self.pipe_pos_frame);
-                    return Ok(());
-                }
-            }
-        } else {
-            let free = (self.cap_frames - self.len_frames) as u64;
-            if need > free {
-                self.evict_front_frames((need - free) as usize);
-            }
-        }
-
+    fn fill_ring_until(&mut self, end_frame: u64) -> Result<()> {
         let frame_bytes = self.pipe.frame_bytes();
         while self.pipe_pos_frame < end_frame && self.eof_total_frames.is_none() {
             let rem = (end_frame - self.pipe_pos_frame) as usize;
@@ -5565,6 +5605,110 @@ impl WindowedDonorPipe {
             }
         }
         Ok(())
+    }
+
+    /// Advance `pipe_pos_frame` forward to `target_frame` (or EOF) while keeping
+    /// the trailing `<= cap_frames` decoded frames in `self.ring`, preserving
+    /// continuous rolling history with zero extra FFmpeg decoding.
+    fn advance_pipe_preserving_ring(&mut self, target_frame: u64) -> Result<()> {
+        if self.eof_total_frames.is_some() || target_frame <= self.pipe_pos_frame {
+            return Ok(());
+        }
+        let to_advance = target_frame - self.pipe_pos_frame;
+        if to_advance > self.cap_frames as u64 {
+            let fast_skip = to_advance - self.cap_frames as u64;
+            let skipped = self.pipe.skip_frames(fast_skip, &mut self.scratch)?;
+            self.pipe_pos_frame += skipped;
+            self.head_slot = 0;
+            self.len_frames = 0;
+            self.buf_start_frame = self.pipe_pos_frame;
+            if self.buf_start_frame > self.min_retain_frame {
+                self.min_retain_frame = self.buf_start_frame;
+            }
+            if skipped < fast_skip || self.pipe.hit_eof() {
+                self.eof_total_frames = Some(self.pipe_pos_frame);
+                return Ok(());
+            }
+        } else {
+            let free = (self.cap_frames - self.len_frames) as u64;
+            if to_advance > free {
+                self.evict_front_frames((to_advance - free) as usize);
+            }
+        }
+        self.fill_ring_until(target_frame)
+    }
+
+    fn record_ring_hit_if_backward(&mut self, start_frame: u64, req_end: u64) {
+        if start_frame < self.min_retain_frame {
+            self.min_retain_frame = start_frame;
+        }
+        if start_frame < self.last_read_pos_frame && start_frame < self.pipe_pos_frame {
+            let back_frames = self.last_read_pos_frame.saturating_sub(start_frame);
+            let from_ring = req_end.min(self.pipe_pos_frame).saturating_sub(start_frame);
+            self.ring_buffer_hits += 1;
+            self.ring_buffer_hit_frames = self.ring_buffer_hit_frames.saturating_add(from_ring);
+            if back_frames > self.max_backward_hit_frames {
+                self.max_backward_hit_frames = back_frames;
+            }
+            let sr = f64::from(self.sample_rate().max(1));
+            if !self.is_scout && back_frames >= u64::from(self.sample_rate()) / 20 {
+                tracing::info!(
+                    target_frame = start_frame,
+                    prev_read_frame = self.last_read_pos_frame,
+                    write_pos_frame = self.pipe_pos_frame,
+                    backward_s = format!("{:.3}", back_frames as f64 / sr),
+                    ring_hit_s = format!("{:.3}", from_ring as f64 / sr),
+                    ring_buffer_hits = self.ring_buffer_hits,
+                    "served backward donor read directly from circular PCM ring buffer (0 ffmpeg rewind)"
+                );
+            } else {
+                tracing::debug!(
+                    target_frame = start_frame,
+                    prev_read_frame = self.last_read_pos_frame,
+                    write_pos_frame = self.pipe_pos_frame,
+                    backward_s = format!("{:.3}", back_frames as f64 / sr),
+                    ring_hit_s = format!("{:.3}", from_ring as f64 / sr),
+                    is_scout = self.is_scout,
+                    ring_buffer_hits = self.ring_buffer_hits,
+                    "ring buffer backward hit"
+                );
+            }
+        }
+    }
+
+    /// Ensure all donor frames up to `end_frame` (or until EOF) are loaded in the
+    /// ring buffer. If the ring fills up, evicts only the oldest frames from the
+    /// front (future backward reads within `[buf_start_frame .. pipe_pos_frame)`
+    /// hit the ring directly; older reads transparently re-seek). If a forward skip
+    /// exceeds the forward-reseek threshold, jumps immediately via direct `-ss`.
+    pub fn ensure_buffered_until(&mut self, end_frame: u64) -> Result<()> {
+        if self.eof_total_frames.is_some() || end_frame <= self.pipe_pos_frame {
+            return Ok(());
+        }
+
+        // Direct `-ss` re-seek when skipping far forward (`> 30 s` non-filtered or `> 8 s` scout).
+        if self.min_retain_frame > self.pipe_pos_frame {
+            let skip_target = self.min_retain_frame.min(end_frame);
+            if self.should_forward_reseek(skip_target) {
+                self.reseek_to(skip_target)?;
+                if self.pipe_pos_frame >= end_frame || self.eof_total_frames.is_some() {
+                    return Ok(());
+                }
+            }
+        }
+
+        let need = end_frame - self.pipe_pos_frame;
+        if need > self.cap_frames as u64 {
+            let keep_start = end_frame - self.cap_frames as u64;
+            if self.should_forward_reseek(keep_start) {
+                self.reseek_to(keep_start)?;
+                if self.pipe_pos_frame >= end_frame || self.eof_total_frames.is_some() {
+                    return Ok(());
+                }
+            }
+        }
+
+        self.advance_pipe_preserving_ring(end_frame)
     }
 
     /// Return the 1 or 2 contiguous raw byte slices in `self.ring` covering the
@@ -5643,6 +5787,8 @@ impl WindowedDonorPipe {
 
         if avail_req_start < self.buf_start_frame || self.should_forward_reseek(avail_req_start) {
             self.reseek_to(avail_req_start)?;
+        } else {
+            self.record_ring_hit_if_backward(avail_req_start, avail_req_end);
         }
 
         let dst_frame_offset = (avail_req_start as i64 - req_start) as usize;
@@ -5680,6 +5826,7 @@ impl WindowedDonorPipe {
             }
         }
 
+        self.last_read_pos_frame = cur;
         let body_end_samples = out_frame * channels;
         if body_end_samples < total_samples {
             dst[body_end_samples..].fill(0.0_f32);
@@ -5706,10 +5853,12 @@ impl WindowedDonorPipe {
                 return Ok(0);
             }
         }
+        let req_end = start_frame.saturating_add(frame_count as u64);
         if start_frame < self.buf_start_frame || self.should_forward_reseek(start_frame) {
             self.reseek_to(start_frame)?;
+        } else {
+            self.record_ring_hit_if_backward(start_frame, req_end);
         }
-        let req_end = start_frame.saturating_add(frame_count as u64);
         dst.reserve(frame_count.saturating_mul(self.frame_bytes()));
         let mut cur = start_frame;
         let mut copied = 0usize;
@@ -5731,15 +5880,15 @@ impl WindowedDonorPipe {
                 break;
             }
         }
+        self.last_read_pos_frame = cur;
         Ok(copied)
     }
 
     /// Stream up to `frame_count` raw interleaved PCM frames starting at `start_frame`
     /// directly into `writer` (`write_raw_s16le_bytes` / `write_raw_le_f32_bytes`),
-    /// advancing `min_retain_frame` up to `retain_from_frame` as frames are emitted.
-    ///
-    /// Automatically re-seeks directly on `.mka` when `start_frame` is behind the
-    /// ring buffer or jumps far forward (`> 30 s`), never falling back to `.wav`.
+    /// always preserving the trailing `<= cap_frames` frames in the circular ring
+    /// buffer so subsequent backward reads inside the ring window hit RAM directly
+    /// with zero FFmpeg respawn.
     pub fn copy_raw_frames_to<S: PcmBlockSink>(
         &mut self,
         start_frame: u64,
@@ -5755,8 +5904,11 @@ impl WindowedDonorPipe {
                 return Ok(0);
             }
         }
+        let target_end = start_frame.saturating_add(frame_count as u64);
         if start_frame < self.buf_start_frame || self.should_forward_reseek(start_frame) {
             self.reseek_to(start_frame)?;
+        } else {
+            self.record_ring_hit_if_backward(start_frame, target_end);
         }
 
         let pcm_format = self.pcm_format();
@@ -5773,10 +5925,9 @@ impl WindowedDonorPipe {
 
         let mut written = 0usize;
         let mut cur = start_frame;
-        let target_end = start_frame.saturating_add(frame_count as u64);
         let effective_retain = retain_from_frame.max(self.min_retain_frame);
 
-        // 1. Emit any prefix already sitting in `self.ring`.
+        // 1. Emit any prefix already sitting in `self.ring` (up to `write_pos`).
         if cur < self.pipe_pos_frame {
             let from_ring = (target_end.min(self.pipe_pos_frame) - cur) as usize;
             let (s1, s2) = self.ring_slices(cur, from_ring);
@@ -5784,43 +5935,30 @@ impl WindowedDonorPipe {
             write_raw(writer, s2)?;
             cur += from_ring as u64;
             written += from_ring;
-            if cur <= effective_retain {
-                self.set_min_retain_frame(cur);
-            } else if effective_retain > self.min_retain_frame {
-                self.set_min_retain_frame(effective_retain);
-            }
         }
 
         if cur >= target_end || self.eof_total_frames.is_some() {
+            self.last_read_pos_frame = cur;
+            let floor = cur.min(effective_retain);
+            if floor > self.min_retain_frame {
+                self.min_retain_frame = floor;
+            }
             return Ok(written);
         }
 
-        // 2. If `cur > self.pipe_pos_frame`, re-seek (> 30 s), fast-skip, or buffer up to `cur`.
+        // 2. If `cur > self.pipe_pos_frame`, re-seek (> 30 s non-filtered / > 8 s scout)
+        //    or advance forward while keeping the trailing `<= cap_frames` in `self.ring`.
         if cur > self.pipe_pos_frame {
-            if effective_retain >= cur {
-                self.set_min_retain_frame(cur);
-                if self.should_forward_reseek(cur) {
-                    self.reseek_to(cur)?;
-                    if self.eof_total_frames.is_some() {
-                        return Ok(written);
-                    }
-                } else {
-                    let to_skip = cur - self.pipe_pos_frame;
-                    let skipped = self.pipe.skip_frames(to_skip, &mut self.scratch)?;
-                    self.pipe_pos_frame += skipped;
-                    self.head_slot = 0;
-                    self.buf_start_frame = self.pipe_pos_frame;
-                    if skipped < to_skip || self.pipe.hit_eof() {
-                        self.eof_total_frames = Some(self.pipe_pos_frame);
-                        return Ok(written);
-                    }
+            if effective_retain >= cur && self.should_forward_reseek(cur) {
+                self.reseek_to(cur)?;
+                if self.eof_total_frames.is_some() {
+                    self.last_read_pos_frame = self.pipe_pos_frame;
+                    return Ok(written);
                 }
             } else {
-                if effective_retain > self.min_retain_frame {
-                    self.set_min_retain_frame(effective_retain);
-                }
-                self.ensure_buffered_until(cur)?;
-                if self.pipe_pos_frame < cur {
+                self.advance_pipe_preserving_ring(cur)?;
+                if self.pipe_pos_frame < cur || self.eof_total_frames.is_some() {
+                    self.last_read_pos_frame = self.pipe_pos_frame.min(cur);
                     return Ok(written);
                 }
             }
@@ -5828,43 +5966,16 @@ impl WindowedDonorPipe {
 
         debug_assert_eq!(cur, self.pipe_pos_frame);
 
-        // 3. Direct 64 KiB passthrough for frames strictly before `effective_retain`
-        //    (when ring is empty so nothing earlier needs retaining).
-        self.discard_below_min_retain();
-        if self.len_frames == 0 && cur < effective_retain {
-            let direct_end = target_end.min(effective_retain);
-            while cur < direct_end && self.eof_total_frames.is_none() {
-                let rem = (direct_end - cur) as usize;
-                let got = self.pipe.read_frames_raw(&mut self.scratch, rem)?;
-                if got == 0 {
-                    self.eof_total_frames = Some(self.pipe_pos_frame);
-                    break;
-                }
-                let n_bytes = got * frame_bytes;
-                write_raw(writer, &self.scratch[..n_bytes])?;
-                cur += got as u64;
-                self.pipe_pos_frame = cur;
-                self.buf_start_frame = cur;
-                if cur > self.min_retain_frame {
-                    self.min_retain_frame = cur;
-                }
-                written += got;
-                if got < rem && self.pipe.hit_eof() {
-                    self.eof_total_frames = Some(self.pipe_pos_frame);
-                    break;
-                }
-            }
-        }
-
-        // 4. Retained tail: buffer into `self.ring` in chunks and write directly from
-        //    the ring so lookback frames remain available after this span completes.
+        // 3. Stream directly through `self.ring` in <= 256 KiB chunks (zero extra copy
+        //    vs scratch passthrough) so the trailing `cap_frames` of post-filter PCM
+        //    ALWAYS remain hot in RAM for instant backward lookback.
         let chunk_frames = (DONOR_DUB_PIPE_BUF_BYTES / frame_bytes)
             .max(1)
             .min(self.cap_frames);
         while cur < target_end && self.eof_total_frames.is_none() {
             let step = ((target_end - cur) as usize).min(chunk_frames);
             let step_end = cur + step as u64;
-            self.ensure_buffered_until(step_end)?;
+            self.advance_pipe_preserving_ring(step_end)?;
             let avail_end = step_end.min(self.pipe_pos_frame);
             if avail_end <= cur {
                 break;
@@ -5877,6 +5988,11 @@ impl WindowedDonorPipe {
             written += got;
         }
 
+        self.last_read_pos_frame = cur;
+        let floor = cur.min(effective_retain);
+        if floor > self.min_retain_frame {
+            self.min_retain_frame = floor;
+        }
         Ok(written)
     }
 
@@ -9468,5 +9584,460 @@ mod tests {
             2,
             "both late sparse subtitle packets must survive remux: {sub_lines:?}"
         );
+    }
+
+    struct CaptureRawSink {
+        raw: Vec<u8>,
+    }
+
+    impl CaptureRawSink {
+        fn new() -> Self {
+            Self { raw: Vec::new() }
+        }
+    }
+
+    impl PcmBlockSink for CaptureRawSink {
+        fn write_samples(&mut self, samples: &[f32]) -> Result<()> {
+            for &s in samples {
+                self.raw.extend_from_slice(&s.to_le_bytes());
+            }
+            Ok(())
+        }
+
+        fn write_raw_s16le_bytes(&mut self, raw: &[u8]) -> Result<()> {
+            self.raw.extend_from_slice(raw);
+            Ok(())
+        }
+
+        fn write_raw_le_f32_bytes(&mut self, raw: &[u8]) -> Result<()> {
+            self.raw.extend_from_slice(raw);
+            Ok(())
+        }
+
+        fn write_silence_frames(&mut self, _frames: usize) -> Result<()> {
+            Ok(())
+        }
+
+        fn finalize(self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn write_chirp_wav(path: &Path, sr: u32, channels: u16, dur_s: f64) {
+        let total_frames = (dur_s * f64::from(sr)).round() as usize;
+        let ch = channels as usize;
+        let mut samples = Vec::with_capacity(total_frames * ch);
+        for f in 0..total_frames {
+            let t = f as f64 / f64::from(sr);
+            for c in 0..ch {
+                let base_hz = 170.0 + 73.0 * c as f64;
+                let sweep = 11.0 + 3.5 * c as f64;
+                let phase = 2.0 * std::f64::consts::PI * (base_hz * t + sweep * t * t);
+                let amp = 0.25 + 0.06 * (c as f64);
+                samples.push((phase.sin() * amp) as f32);
+            }
+        }
+        let spec = WavSpec {
+            channels,
+            sample_rate: sr,
+            bits_per_sample: 32,
+            sample_format: SampleFormat::Float,
+        };
+        wav::write_interleaved_f32(path, &samples, &spec).expect("write chirp wav");
+    }
+
+    fn decode_full_filtered_raw(
+        path: &Path,
+        sr: u32,
+        channels: u16,
+        pcm_format: DubPcmFormat,
+        af: Option<&str>,
+    ) -> Vec<u8> {
+        let mut pipe =
+            DonorDubPipe::spawn(path, 0, sr, channels, pcm_format, af, Some(2)).expect("spawn ref");
+        let frame_bytes = (channels as usize) * pcm_format.bytes_per_sample();
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let max_f = buf.len() / frame_bytes;
+            let got = pipe.read_frames_raw(&mut buf, max_f).expect("read ref raw");
+            if got == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..got * frame_bytes]);
+        }
+        pipe.close(false).expect("close ref");
+        out
+    }
+
+    /// Verify short (`-0.3 s`) and medium (`-7.0 s`) negative jumps with `PureResample`
+    /// are served 100% by the circular PCM ring buffer with ZERO FFmpeg rewinds and
+    /// bit-for-bit identical output (`max_abs_diff == 0`) against the `t = 0` rewind path.
+    #[test]
+    fn windowed_donor_pipe_pure_resample_short_and_7s_jumps_bit_exact_vs_rewind_to_zero() {
+        if !has_ffmpeg() {
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let channels = 2u16;
+        let wav_path = dir.path().join("chirp_15s.wav");
+        write_chirp_wav(&wav_path, sr, channels, 15.0);
+
+        let ratio = (24_000.0 / 1_001.0) / 24.0;
+        let af = build_fps_audio_filter(sr, ratio, FpsAdjustMethod::PureResample, None);
+        let pcm = DubPcmFormat::S16Le;
+        let fb = (channels as usize) * pcm.bytes_per_sample();
+
+        let ref_raw = decode_full_filtered_raw(&wav_path, sr, channels, pcm, Some(&af));
+
+        let ring_cap = filtered_donor_ring_cap_bytes(sr, channels, pcm);
+        let mut ring_pipe = WindowedDonorPipe::new(
+            DonorDubPipe::spawn(&wav_path, 0, sr, channels, pcm, Some(&af), Some(2))
+                .expect("spawn ring pipe"),
+            ring_cap,
+        );
+        // Tiny 256 KiB (~1.36 s) pipe forces a real rewind-to-t=0 on the -7.0 s jump!
+        let mut rewind_pipe = WindowedDonorPipe::new(
+            DonorDubPipe::spawn(&wav_path, 0, sr, channels, pcm, Some(&af), Some(2))
+                .expect("spawn rewind pipe"),
+            MIN_DONOR_WINDOW_BYTES,
+        );
+
+        let f_12s = (12.0 * f64::from(sr)) as u64;
+        let mut sink_ring = CaptureRawSink::new();
+        let mut sink_rewind = CaptureRawSink::new();
+
+        // Stream 0..12s via raw passthrough (`copy_raw_frames_to` with retain at end):
+        // previously this bypassed `self.ring`, causing 100% miss on ANY backward jump!
+        let n1 = ring_pipe
+            .copy_raw_frames_to(0, f_12s as usize, f_12s, &mut sink_ring)
+            .expect("ring stream 0..12s");
+        let n2 = rewind_pipe
+            .copy_raw_frames_to(0, f_12s as usize, f_12s, &mut sink_rewind)
+            .expect("rewind stream 0..12s");
+        assert_eq!(n1, f_12s as usize);
+        assert_eq!(n2, f_12s as usize);
+        assert_eq!(sink_ring.raw, &ref_raw[..f_12s as usize * fb]);
+
+        // 1. Short negative jump `-0.3 s` (11.7s..12.5s, crossing write_pos=12.0s!).
+        let start_m03 = f_12s - (0.3 * f64::from(sr)) as u64;
+        let len_m03 = (0.8 * f64::from(sr)) as usize;
+        sink_ring.raw.clear();
+        ring_pipe
+            .copy_raw_frames_to(start_m03, len_m03, start_m03 + len_m03 as u64, &mut sink_ring)
+            .expect("ring -0.3s jump");
+        assert_eq!(ring_pipe.ring_buffer_hits(), 1);
+        assert_eq!(ring_pipe.reseek_count(), 0);
+        assert_eq!(ring_pipe.rewinds_to_zero(), 0);
+        let exp_m03 = &ref_raw[start_m03 as usize * fb..(start_m03 as usize + len_m03) * fb];
+        assert_eq!(
+            sink_ring.raw, exp_m03,
+            "-0.3s ring hit must be bit-for-bit identical to continuous PureResample stream"
+        );
+
+        // 2. `-7.0 s` negative jump (from 12.5s back to 5.5s, reading 8.0s through 13.5s,
+        //    spanning both retained ring history [5.5s..12.5s) AND fresh pipe [12.5s..13.5s)!).
+        let start_m7 = (5.5 * f64::from(sr)) as u64;
+        let len_m7 = (8.0 * f64::from(sr)) as usize;
+        sink_ring.raw.clear();
+        sink_rewind.raw.clear();
+        ring_pipe
+            .copy_raw_frames_to(start_m7, len_m7, start_m7 + len_m7 as u64, &mut sink_ring)
+            .expect("ring -7.0s jump");
+        rewind_pipe
+            .copy_raw_frames_to(start_m7, len_m7, start_m7 + len_m7 as u64, &mut sink_rewind)
+            .expect("rewind -7.0s jump");
+
+        assert_eq!(
+            ring_pipe.ring_buffer_hits(),
+            2,
+            "-7.0s jump must hit ring buffer"
+        );
+        assert_eq!(
+            ring_pipe.reseek_count(),
+            0,
+            "-7.0s jump must trigger 0 FFmpeg respawns"
+        );
+        assert_eq!(ring_pipe.rewinds_to_zero(), 0);
+        assert_eq!(
+            rewind_pipe.rewinds_to_zero(),
+            1,
+            "tiny-ring control pipe must have executed 1 real rewind to t=0"
+        );
+
+        // Bit-exact comparison: raw bytes AND decoded f32 max_abs_diff == 0.0!
+        assert_eq!(sink_ring.raw.len(), sink_rewind.raw.len());
+        assert_eq!(
+            sink_ring.raw, sink_rewind.raw,
+            "ring buffer -7.0s output must match rewind-to-t=0 output bit-for-bit"
+        );
+        let max_abs_diff = sink_ring
+            .raw
+            .chunks_exact(2)
+            .zip(sink_rewind.raw.chunks_exact(2))
+            .map(|(a, b)| {
+                let fa = i16::from_le_bytes([a[0], a[1]]) as f32 * S16_TO_F32_SCALE;
+                let fb = i16::from_le_bytes([b[0], b[1]]) as f32 * S16_TO_F32_SCALE;
+                (fa - fb).abs()
+            })
+            .fold(0.0_f32, f32::max);
+        assert_eq!(max_abs_diff, 0.0, "max_abs_diff must be strictly 0.0");
+
+        ring_pipe.close(true).expect("close ring pipe");
+        rewind_pipe.close(true).expect("close rewind pipe");
+    }
+
+    /// Verify multiple consecutive short backward jumps inside the same ring window
+    /// do not corrupt retained history, leave `write_pos` untouched until surpassed,
+    /// and seamlessly resume pulling fresh frames from FFmpeg once past `write_pos`.
+    #[test]
+    fn windowed_donor_pipe_multiple_consecutive_rewinds_and_resume_past_write_pos() {
+        if !has_ffmpeg() {
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let channels = 2u16;
+        let wav_path = dir.path().join("chirp_9s.wav");
+        write_chirp_wav(&wav_path, sr, channels, 9.0);
+
+        let ratio = (24_000.0 / 1_001.0) / 24.0;
+        let af = build_fps_audio_filter(sr, ratio, FpsAdjustMethod::PureResample, None);
+        let pcm = DubPcmFormat::S16Le;
+        let fb = (channels as usize) * pcm.bytes_per_sample();
+
+        let ref_raw = decode_full_filtered_raw(&wav_path, sr, channels, pcm, Some(&af));
+        let mut pipe = WindowedDonorPipe::new(
+            DonorDubPipe::spawn(&wav_path, 0, sr, channels, pcm, Some(&af), Some(2))
+                .expect("spawn pipe"),
+            filtered_donor_ring_cap_bytes(sr, channels, pcm),
+        );
+
+        // Advance to write_pos = 6.0 s.
+        let f_6s = (6.0 * f64::from(sr)) as u64;
+        let mut sink = CaptureRawSink::new();
+        pipe.copy_raw_frames_to(0, f_6s as usize, f_6s, &mut sink)
+            .expect("initial 0..6s");
+        assert_eq!(pipe.buffered_end_frame(), f_6s);
+
+        let mut f32_buf = Vec::new();
+        let assert_f32_exact = |got: &[f32], start: u64, count: usize, label: &str| {
+            let exp_bytes = &ref_raw[start as usize * fb..(start as usize + count) * fb];
+            assert_eq!(got.len(), count * channels as usize);
+            let mut max_diff = 0.0_f32;
+            for (i, (&g, b)) in got.iter().zip(exp_bytes.chunks_exact(2)).enumerate() {
+                let e = i16::from_le_bytes([b[0], b[1]]) as f32 * S16_TO_F32_SCALE;
+                assert_eq!(g.to_bits(), e.to_bits(), "{label}: bit mismatch at sample {i}");
+                max_diff = max_diff.max((g - e).abs());
+            }
+            assert_eq!(max_diff, 0.0);
+        };
+
+        // 3 consecutive backward reads strictly within [0..6.0s): write_pos must stay at 6.0s!
+        let jumps: &[(f64, f64, &str)] = &[
+            (5.2, 0.4, "back #1 (5.2..5.6s)"),
+            (4.0, 0.8, "back #2 (4.0..4.8s)"),
+            (4.3, 0.7, "back #3 (4.3..5.0s)"),
+        ];
+        for (idx, &(s_sec, len_sec, label)) in jumps.iter().enumerate() {
+            let sf = (s_sec * f64::from(sr)) as u64;
+            let nf = (len_sec * f64::from(sr)) as usize;
+            pipe.read_frames_into(sf as i64, nf, &mut f32_buf)
+                .expect(label);
+            assert_f32_exact(&f32_buf, sf, nf, label);
+            assert_eq!(
+                pipe.buffered_end_frame(),
+                f_6s,
+                "{label}: write_pos must not advance during in-ring backward read"
+            );
+            assert_eq!(pipe.ring_buffer_hits(), idx + 1);
+            assert_eq!(pipe.reseek_count(), 0);
+        }
+
+        // 4th backward jump (3.5s..7.2s) crosses write_pos=6.0s and pulls fresh 6.0s..7.2s!
+        let sf4 = (3.5 * f64::from(sr)) as u64;
+        let nf4 = (3.7 * f64::from(sr)) as usize;
+        sink.raw.clear();
+        let got4 = pipe
+            .copy_raw_frames_to(sf4, nf4, sf4 + nf4 as u64, &mut sink)
+            .expect("back #4 crossing write_pos");
+        assert_eq!(got4, nf4);
+        assert_eq!(pipe.ring_buffer_hits(), 4);
+        assert_eq!(pipe.reseek_count(), 0);
+        assert_eq!(pipe.rewinds_to_zero(), 0);
+        assert_eq!(pipe.buffered_end_frame(), sf4 + nf4 as u64);
+        assert_eq!(
+            sink.raw,
+            &ref_raw[sf4 as usize * fb..(sf4 as usize + nf4) * fb],
+            "crossing write_pos after 4 consecutive rewinds must be bit-exact"
+        );
+
+        pipe.close(true).expect("close pipe");
+    }
+
+    /// Verify circular buffer wrap-around across > 15 full buffer cycles on 5.1 (6ch)
+    /// audio in BOTH `S16Le` and `F32Le` preserves exact channel alignment and bit-exact
+    /// samples when reading backward across the physical ring wrap boundary.
+    #[test]
+    fn windowed_donor_pipe_wraparound_preserves_multichannel_alignment() {
+        if !has_ffmpeg() {
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let channels = 6u16;
+        let wav_path = dir.path().join("chirp_51_8s.wav");
+        write_chirp_wav(&wav_path, sr, channels, 8.0);
+
+        for &pcm in &[DubPcmFormat::S16Le, DubPcmFormat::F32Le] {
+            let fb = (channels as usize) * pcm.bytes_per_sample();
+            let ref_raw = decode_full_filtered_raw(&wav_path, sr, channels, pcm, None);
+
+            // 256 KiB ring on 5.1 @ 48 kHz = ~0.45 s (s16le) or ~0.23 s (f32le),
+            // so streaming 7.5 s forces ~16–32 full circular wrap-arounds!
+            let mut pipe = WindowedDonorPipe::new(
+                DonorDubPipe::spawn(&wav_path, 0, sr, channels, pcm, None, Some(2))
+                    .expect("spawn 5.1 pipe"),
+                MIN_DONOR_WINDOW_BYTES,
+            );
+            let cap = pipe.capacity_frames();
+            assert_eq!(pipe.capacity_bytes(), cap * fb);
+            assert!(pipe.capacity_bytes() <= MIN_DONOR_WINDOW_BYTES);
+
+            let mut sink = CaptureRawSink::new();
+            let total_stream = (7.5 * f64::from(sr)) as usize;
+            assert!(
+                total_stream / cap >= 15,
+                "must wrap around >= 15 times (stream={total_stream}, cap={cap})"
+            );
+
+            // Stream in non-aligned steps while forcing wrap-arounds, then read backward
+            // right across the ring's wrap seam.
+            let mut pos = 0u64;
+            let step = (cap * 3) / 2 + 137;
+            while (pos as usize) < total_stream {
+                let take = step.min(total_stream - pos as usize);
+                sink.raw.clear();
+                let got = pipe
+                    .copy_raw_frames_to(pos, take, pos + take as u64, &mut sink)
+                    .expect("stream 5.1 chunk");
+                assert_eq!(got, take);
+                assert_eq!(
+                    sink.raw,
+                    &ref_raw[pos as usize * fb..(pos as usize + take) * fb],
+                    "5.1 {pcm:?} forward stream mismatch at pos={pos}"
+                );
+                pos += take as u64;
+
+                // Backward read inside the last ~75% of the ring (guaranteed to span
+                // the physical wrap-around boundary on most iterations).
+                if pos > cap as u64 {
+                    let back_len = (cap * 3) / 4;
+                    let back_start = pos - back_len as u64;
+                    sink.raw.clear();
+                    let bgot = pipe
+                        .copy_raw_frames_to(back_start, back_len, pos, &mut sink)
+                        .expect("5.1 backward wrap read");
+                    assert_eq!(bgot, back_len);
+                    assert_eq!(
+                        sink.raw,
+                        &ref_raw[back_start as usize * fb..(back_start as usize + back_len) * fb],
+                        "5.1 {pcm:?} wraparound channel alignment mismatch at back_start={back_start}"
+                    );
+                }
+            }
+            assert_eq!(pipe.reseek_count(), 0);
+            assert!(pipe.ring_buffer_hits() >= 5);
+            pipe.close(true).expect("close 5.1 pipe");
+        }
+    }
+
+    /// Verify a backward jump exceeding the ring buffer ceiling cleanly falls back to
+    /// `t = 0` rewind under `PureResample` without panic, RAM growth, or sample drift.
+    #[test]
+    fn windowed_donor_pipe_jump_exceeding_ring_falls_back_cleanly_without_ram_leak() {
+        if !has_ffmpeg() {
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let channels = 2u16;
+        let wav_path = dir.path().join("chirp_6s.wav");
+        write_chirp_wav(&wav_path, sr, channels, 6.0);
+
+        let ratio = (24_000.0 / 1_001.0) / 24.0;
+        let af = build_fps_audio_filter(sr, ratio, FpsAdjustMethod::PureResample, None);
+        let pcm = DubPcmFormat::S16Le;
+        let fb = (channels as usize) * pcm.bytes_per_sample();
+        let ref_raw = decode_full_filtered_raw(&wav_path, sr, channels, pcm, Some(&af));
+
+        let mut pipe = WindowedDonorPipe::new(
+            DonorDubPipe::spawn(&wav_path, 0, sr, channels, pcm, Some(&af), Some(2))
+                .expect("spawn pipe"),
+            MIN_DONOR_WINDOW_BYTES,
+        );
+        let initial_cap_bytes = pipe.capacity_bytes();
+        assert!(initial_cap_bytes <= MIN_DONOR_WINDOW_BYTES);
+
+        // Advance to 5.0 s (ring only retains ~[3.64s .. 5.0s)).
+        let f_5s = (5.0 * f64::from(sr)) as u64;
+        let mut sink = CaptureRawSink::new();
+        pipe.copy_raw_frames_to(0, f_5s as usize, f_5s, &mut sink)
+            .expect("stream 0..5s");
+        assert!(pipe.buffered_start_frame() > (3.0 * f64::from(sr)) as u64);
+
+        // Jump backward to 0.5 s (well outside ring ceiling) -> clean fallback to t=0!
+        let f_05s = (0.5 * f64::from(sr)) as u64;
+        let len_2s = (2.0 * f64::from(sr)) as usize;
+        sink.raw.clear();
+        let got = pipe
+            .copy_raw_frames_to(f_05s, len_2s, f_05s + len_2s as u64, &mut sink)
+            .expect("fallback rewind to 0.5s");
+        assert_eq!(got, len_2s);
+        assert_eq!(pipe.reseek_count(), 1);
+        assert_eq!(pipe.rewinds_to_zero(), 1);
+        assert_eq!(pipe.ring_buffer_hits(), 0);
+        assert_eq!(
+            pipe.capacity_bytes(),
+            initial_cap_bytes,
+            "ring buffer allocation must never grow across fallback rewinds"
+        );
+        assert_eq!(
+            sink.raw,
+            &ref_raw[f_05s as usize * fb..(f_05s as usize + len_2s) * fb],
+            "fallback rewind output must remain bit-exact"
+        );
+
+        pipe.close(true).expect("close pipe");
+    }
+
+    /// Verify strict memory ceiling enforcement for `filtered_donor_ring_cap_bytes`
+    /// across 2.0, 5.1, and 7.1 in both `S16Le` and `F32Le`.
+    #[test]
+    fn filtered_donor_ring_cap_respects_strict_memory_ceiling_2_0_vs_5_1_vs_7_1() {
+        let sr = 48_000u32;
+        let cap_20_s16 = filtered_donor_ring_cap_bytes(sr, 2, DubPcmFormat::S16Le);
+        let cap_51_s16 = filtered_donor_ring_cap_bytes(sr, 6, DubPcmFormat::S16Le);
+        let cap_71_s16 = filtered_donor_ring_cap_bytes(sr, 8, DubPcmFormat::S16Le);
+        let cap_20_f32 = filtered_donor_ring_cap_bytes(sr, 2, DubPcmFormat::F32Le);
+        let cap_51_f32 = filtered_donor_ring_cap_bytes(sr, 6, DubPcmFormat::F32Le);
+        let cap_71_f32 = filtered_donor_ring_cap_bytes(sr, 8, DubPcmFormat::F32Le);
+
+        // Exact expected budgets (20.0 s target, hard-capped at 16 MiB).
+        assert_eq!(cap_20_s16, 3_840_000); // ~3.66 MiB (20.0 s)
+        assert_eq!(cap_51_s16, 11_520_000); // ~10.99 MiB (20.0 s)
+        assert_eq!(cap_71_s16, 15_360_000); // ~14.65 MiB (20.0 s)
+        assert_eq!(cap_20_f32, 7_680_000); // ~7.32 MiB (20.0 s)
+        assert_eq!(cap_51_f32, MAX_FILTERED_DONOR_RING_BYTES); // 16.00 MiB (14.56 s)
+        assert_eq!(cap_71_f32, MAX_FILTERED_DONOR_RING_BYTES); // 16.00 MiB (10.92 s)
+
+        assert!(cap_20_s16 < cap_51_s16 && cap_51_s16 < cap_71_s16);
+        for cap in [
+            cap_20_s16, cap_51_s16, cap_71_s16, cap_20_f32, cap_51_f32, cap_71_f32,
+        ] {
+            assert!(cap >= RESEEK_DONOR_WINDOW_BYTES);
+            assert!(cap <= MAX_FILTERED_DONOR_RING_BYTES);
+        }
     }
 }

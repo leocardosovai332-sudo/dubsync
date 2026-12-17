@@ -23,9 +23,10 @@ use crate::correlation::gcc_phat::{PhatEngine, PhatWorkspace};
 use crate::correlation::OffsetMap;
 use crate::error::{DubsyncError, Result};
 use crate::ffmpeg::{
-    probe_stream_pts_origin_s, probe_stream_pts_sample_offset, reseek_donor_window_cap_bytes,
-    DonorDubPipe, DonorPipeSpec, DubPcmFormat, ExtractedDub, MasterRecapPipe, PipeAudioEncoder,
-    ScoutFpsSeekSpec, WindowedDonorPipe, DONOR_DUB_PIPE_BUF_BYTES, MASTER_RECAP_PIPE_BUF_BYTES,
+    filtered_donor_ring_cap_bytes, probe_stream_pts_origin_s, probe_stream_pts_sample_offset,
+    reseek_donor_window_cap_bytes, DonorDubPipe, DonorPipeSpec, DubPcmFormat, ExtractedDub,
+    MasterRecapPipe, PipeAudioEncoder, ScoutFpsSeekSpec, WindowedDonorPipe,
+    DONOR_DUB_PIPE_BUF_BYTES, MASTER_RECAP_PIPE_BUF_BYTES, MAX_FILTERED_DONOR_RING_BYTES,
     MAX_RESEEK_DONOR_WINDOW_BYTES, MIN_DONOR_WINDOW_BYTES, RESEEK_DONOR_WINDOW_BYTES,
     S16_TO_F32_SCALE,
 };
@@ -8930,6 +8931,32 @@ fn assess_multi_segment_streaming_for_track(
     }
 }
 
+/// Effective circular PCM ring buffer size in bytes for rendering `main_pipe`.
+///
+/// When an FPS audio filter (`PureResample`/`KeepPitch`) is active, a cache miss
+/// cannot use container `-ss` without risking resampler/ATEMPO drift and must
+/// fall back to decoding from `t = 0`. Scaling the ring buffer to
+/// [`filtered_donor_ring_cap_bytes`] (targeting `20.0 s`, strictly capped at
+/// [`MAX_FILTERED_DONOR_RING_BYTES`] = `16 MiB`) keeps short and medium backward
+/// jumps (e.g. `-0.3 s` .. `-10+ s`) 100% in RAM with zero FFmpeg respawns.
+pub(crate) fn main_pipe_window_bytes(
+    plan: &MultiSegmentStreamPlan,
+    sample_rate: u32,
+    channels: u16,
+    pcm_format: DubPcmFormat,
+    has_audio_filter: bool,
+) -> usize {
+    if has_audio_filter {
+        let filtered_cap = filtered_donor_ring_cap_bytes(sample_rate, channels, pcm_format);
+        plan.window_bytes
+            .max(filtered_cap)
+            .max(plan.max_lookback_bytes)
+            .clamp(RESEEK_DONOR_WINDOW_BYTES, MAX_FILTERED_DONOR_RING_BYTES)
+    } else {
+        plan.window_bytes
+    }
+}
+
 /// Tiny pinned raw PCM snapshot (`<= 165 ms`, ~95–190 KiB) of an outgoing segment's
 /// tail across a positive-delta cut so `WindowedDonorPipe` can immediately fast-skip
 /// over multi-minute commercial breaks while preserving bit-exact raw passthrough and
@@ -9199,8 +9226,16 @@ impl LazyScoutPipe {
         self.pipe.is_some()
     }
 
+    #[cfg(test)]
     fn close(mut self) {
         if let Some(p) = self.pipe.take() {
+            let _ = p.close(true);
+        }
+    }
+
+    fn close_with_stats(mut self, track_id: u32) {
+        if let Some(p) = self.pipe.take() {
+            p.log_ring_stats(track_id, "scout_pipe");
             let _ = p.close(true);
         }
     }
@@ -11126,7 +11161,7 @@ fn render_multi_segment_from_windowed_pipe<S: PcmBlockSink>(
 
     writer.finalize()?;
     let effective_cuts_master_s = state.finalize_remaining_strategies_for_report()?;
-    state.scout_pipe.close();
+    state.scout_pipe.close_with_stats(track_id);
     Ok((
         effective_cuts_master_s,
         master_recap_filled_s,
@@ -11253,6 +11288,17 @@ pub fn apply_to_dubs_multi_segment_pipe_with_pcm(
         let fps_seek_spec = fps_stretch_ratio
             .map(|ratio| ScoutFpsSeekSpec::from_fps_ratio(track.sample_rate, ratio, keep_pitch));
 
+        let main_window_bytes = main_pipe_window_bytes(
+            &plan,
+            track.sample_rate,
+            track.channels,
+            dub_pcm,
+            audio_filter.is_some(),
+        );
+        let frame_bytes = (track.channels as usize).max(1) * dub_pcm.bytes_per_sample();
+        let ring_capacity_s = (main_window_bytes / frame_bytes.max(1)) as f64
+            / f64::from(track.sample_rate.max(1));
+
         tracing::info!(
             track = track.donor_index,
             source = %track.source_path.display(),
@@ -11261,7 +11307,8 @@ pub fn apply_to_dubs_multi_segment_pipe_with_pcm(
             channels = track.channels,
             rate = track.sample_rate,
             pcm = dub_pcm.ffmpeg_codec(),
-            window_mib = format!("{:.2}", plan.window_bytes as f64 / (1024.0 * 1024.0)),
+            window_mib = format!("{:.2}", main_window_bytes as f64 / (1024.0 * 1024.0)),
+            ring_capacity_s = format!("{ring_capacity_s:.2}"),
             lazy_scout = plan.uses_lazy_scout,
             fps_filter = ?audio_filter,
             "applying multi-segment offset map via windowed local pipe (0 PCM WAV)"
@@ -11276,7 +11323,7 @@ pub fn apply_to_dubs_multi_segment_pipe_with_pcm(
             audio_filter.as_deref(),
             decode_threads,
         )?;
-        let mut main_pipe = WindowedDonorPipe::new(raw_pipe, plan.window_bytes);
+        let mut main_pipe = WindowedDonorPipe::new(raw_pipe, main_window_bytes);
         let scout_pipe = LazyScoutPipe {
             source_path: track.source_path.clone(),
             stream_index: track.stream_index,
@@ -11360,11 +11407,13 @@ pub fn apply_to_dubs_multi_segment_pipe_with_pcm(
         let (effective_cuts_master_s, master_recap_filled_s, master_filled_intervals) =
             match render_res {
                 Ok(triple) => {
+                    main_pipe.log_ring_stats(track.donor_index, "main_pipe");
                     let allow_early_stop = !main_pipe.hit_eof();
                     main_pipe.close(allow_early_stop)?;
                     triple
                 }
                 Err(e) => {
+                    main_pipe.log_ring_stats(track.donor_index, "main_pipe");
                     let _ = main_pipe.close(true);
                     let _ = std::fs::remove_file(&out_path);
                     return Err(e);
@@ -11476,6 +11525,17 @@ pub fn apply_to_dub_multi_segment_pipe_to_sink<S: PcmBlockSink>(
     let fps_seek_spec = fps_stretch_ratio
         .map(|ratio| ScoutFpsSeekSpec::from_fps_ratio(track.sample_rate, ratio, keep_pitch));
 
+    let main_window_bytes = main_pipe_window_bytes(
+        &plan,
+        track.sample_rate,
+        track.channels,
+        dub_pcm,
+        audio_filter.is_some(),
+    );
+    let frame_bytes = (track.channels as usize).max(1) * dub_pcm.bytes_per_sample();
+    let ring_capacity_s = (main_window_bytes / frame_bytes.max(1)) as f64
+        / f64::from(track.sample_rate.max(1));
+
     tracing::info!(
         track = track.donor_index,
         source = %track.source_path.display(),
@@ -11484,7 +11544,8 @@ pub fn apply_to_dub_multi_segment_pipe_to_sink<S: PcmBlockSink>(
         channels = track.channels,
         rate = track.sample_rate,
         pcm = dub_pcm.ffmpeg_codec(),
-        window_mib = format!("{:.2}", plan.window_bytes as f64 / (1024.0 * 1024.0)),
+        window_mib = format!("{:.2}", main_window_bytes as f64 / (1024.0 * 1024.0)),
+        ring_capacity_s = format!("{ring_capacity_s:.2}"),
         lazy_scout = plan.uses_lazy_scout,
         fps_filter = ?audio_filter,
         "applying multi-segment offset map via fused [6-7/7] windowed pipe (0 PCM WAV)"
@@ -11499,7 +11560,7 @@ pub fn apply_to_dub_multi_segment_pipe_to_sink<S: PcmBlockSink>(
         audio_filter.as_deref(),
         decode_threads,
     )?;
-    let mut main_pipe = WindowedDonorPipe::new(raw_pipe, plan.window_bytes);
+    let mut main_pipe = WindowedDonorPipe::new(raw_pipe, main_window_bytes);
     let scout_pipe = LazyScoutPipe {
         source_path: track.source_path.clone(),
         stream_index: track.stream_index,
@@ -11530,11 +11591,13 @@ pub fn apply_to_dub_multi_segment_pipe_to_sink<S: PcmBlockSink>(
     let (effective_cuts_master_s, master_recap_filled_s, master_filled_intervals) =
         match render_res {
             Ok(triple) => {
+                main_pipe.log_ring_stats(track.donor_index, "main_pipe");
                 let allow_early_stop = !main_pipe.hit_eof();
                 main_pipe.close(allow_early_stop)?;
                 triple
             }
             Err(e) => {
+                main_pipe.log_ring_stats(track.donor_index, "main_pipe");
                 let _ = main_pipe.close(true);
                 return Err(e);
             }
@@ -26238,6 +26301,49 @@ mod tests {
         assert!(
             residual_ms.abs() < 2.0,
             "WindowedDonorPipe + detected offset must align frame-0 anchor within <2ms, got {residual_ms:+.3} ms"
+        );
+    }
+
+    #[test]
+    fn main_pipe_window_bytes_enforces_ram_ceiling_for_2_0_and_5_1() {
+        let small_plan = MultiSegmentStreamPlan {
+            can_stream: true,
+            window_bytes: 556_800, // 0.53 MiB (2.90 s in 2.0 s16le)
+            max_lookback_bytes: 470_400,
+            uses_lazy_scout: true,
+            fallback_reason: None,
+        };
+        let huge_lookback_plan = MultiSegmentStreamPlan {
+            can_stream: true,
+            window_bytes: MAX_RESEEK_DONOR_WINDOW_BYTES,
+            max_lookback_bytes: 100 * 1024 * 1024, // 100 MiB extreme jump
+            uses_lazy_scout: true,
+            fallback_reason: None,
+        };
+
+        // Without FPS filter, preserves compact plan.window_bytes unchanged.
+        assert_eq!(
+            main_pipe_window_bytes(&small_plan, 48_000, 2, DubPcmFormat::S16Le, false),
+            small_plan.window_bytes
+        );
+
+        // With PureResample active: scales to 20s lookback, strictly <= 16 MiB.
+        let b_20_s16 = main_pipe_window_bytes(&small_plan, 48_000, 2, DubPcmFormat::S16Le, true);
+        let b_51_s16 = main_pipe_window_bytes(&small_plan, 48_000, 6, DubPcmFormat::S16Le, true);
+        let b_51_f32 = main_pipe_window_bytes(&small_plan, 48_000, 6, DubPcmFormat::F32Le, true);
+        assert_eq!(b_20_s16, 3_840_000); // ~3.66 MiB = 20.0 s
+        assert_eq!(b_51_s16, 11_520_000); // ~10.99 MiB = 20.0 s
+        assert_eq!(b_51_f32, MAX_FILTERED_DONOR_RING_BYTES); // 16.00 MiB cap
+        assert!(b_20_s16 < b_51_s16 && b_51_s16 < b_51_f32);
+
+        // Extreme lookback (100 MiB) is STILL strictly clamped to 16 MiB for both 2.0 and 5.1!
+        assert_eq!(
+            main_pipe_window_bytes(&huge_lookback_plan, 48_000, 2, DubPcmFormat::S16Le, true),
+            MAX_FILTERED_DONOR_RING_BYTES
+        );
+        assert_eq!(
+            main_pipe_window_bytes(&huge_lookback_plan, 48_000, 6, DubPcmFormat::F32Le, true),
+            MAX_FILTERED_DONOR_RING_BYTES
         );
     }
 }
