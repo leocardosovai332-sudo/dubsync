@@ -106,13 +106,13 @@ struct FftPlan {
 }
 
 impl FftPlan {
-    /// Build a plan using the smallest even `k * 2^a` (`k ∈ {1, 3, 5}`) length
-    /// `>= master_len + donor_len` (strictly `<= next_power_of_two`), keeping
-    /// at most one radix-3/5 stage on top of NEON Radix-4 while preserving clean
-    /// PHAT zero-pad headroom and eliminating 25–37.5% padding waste on Wide/Probe.
+    /// Build a plan using the smallest smooth even `2^a * 3^b * 5^c`
+    /// (`a >= 1`, `b <= 3`, `c <= 2`) length `>= master_len + donor_len`
+    /// (strictly `<= next_power_of_two`), eliminating padding waste on Wide/Probe
+    /// while keeping all factors 2/3/5-smooth for fast NEON FFT butterflies.
     fn new_smooth_wide(master_len: usize, donor_len: usize, sample_rate: u32) -> Self {
         let need = master_len + donor_len;
-        let n = next_fast_radix235_even_len(need);
+        let n = next_smooth_even_len(need);
         Self::with_len(n, sample_rate)
     }
 
@@ -327,7 +327,7 @@ impl PhatEngine {
             let probe_master_len = (FAST_PROBE_WINDOW_S * sr).round().max(1.0) as usize;
             let probe_drift_samps = (FAST_PROBE_DRIFT_S * sr).round() as usize;
             let probe_donor_len = probe_master_len + 2 * probe_drift_samps;
-            let probe_n = next_fast_radix235_even_len(probe_master_len + probe_donor_len);
+            let probe_n = next_smooth_even_len(probe_master_len + probe_donor_len);
             if probe_n < main.n {
                 Some(FftPlan::new_smooth_wide(
                     probe_master_len,
@@ -509,29 +509,8 @@ impl PhatEngine {
     }
 }
 
-/// Smallest even `k * 2^a` (`k ∈ {1, 3, 5}`, `a >= 1`) `>= need`.
-/// Limits mixed-radix overhead to at most one radix-3 or radix-5 stage on top
-/// of NEON Radix-4 while preserving clean PHAT zero-pad headroom.
-fn next_fast_radix235_even_len(need: usize) -> usize {
-    let target = need.max(2);
-    let mut best = target.next_power_of_two();
-    for factor in [3usize, 5usize] {
-        let mut n = factor.saturating_mul(2);
-        while n < target {
-            match n.checked_mul(2) {
-                Some(next) => n = next,
-                None => break,
-            }
-        }
-        if n >= target && n < best {
-            best = n;
-        }
-    }
-    best
-}
-
 /// Smallest even `2^a * 3^b * 5^c` (`a >= 1`, `b <= 3`, `c <= 2`) `>= need`.
-fn next_smooth_even_len(need: usize) -> usize {
+pub(crate) fn next_smooth_even_len(need: usize) -> usize {
     let target = need.max(2);
     let mut best = target.next_power_of_two();
     let mut p5 = 1usize;
@@ -628,7 +607,7 @@ mod tests {
     ) -> (Vec<f32>, PhatResult) {
         use rustfft::FftPlanner;
 
-        let n = next_fast_radix235_even_len(master.len() + donor.len());
+        let n = next_smooth_even_len(master.len() + donor.len());
         let inv_n = 1.0_f32 / n as f32;
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(n);
@@ -1086,7 +1065,7 @@ mod tests {
             open_wide.fft_len(),
             open_pow2
         );
-        assert_eq!(open_wide.fft_len(), 2_621_440);
+        assert_eq!(open_wide.fft_len(), 2_359_296);
 
         // Main Wide: W=30s, max_drift=60s -> need = 480_000 + 2_400_000 = 2_880_000.
         let main_m = 30 * sr as usize;
@@ -1102,7 +1081,7 @@ mod tests {
             main_wide.fft_len(),
             main_pow2
         );
-        assert_eq!(main_wide.fft_len(), 3_145_728);
+        assert_eq!(main_wide.fft_len(), 2_949_120);
 
         // Fast Probe (8.0s ± 1.5s): need = 128_000 + 176_000 = 304_000 < 524_288.
         let probe_need = (8 * sr as usize) + (11 * sr as usize);
@@ -1114,28 +1093,35 @@ mod tests {
             probe_n < probe_pow2,
             "Fast Probe FFT {probe_n} should be strictly smaller than pow2 {probe_pow2}"
         );
-        assert_eq!(probe_n, 327_680);
+        assert_eq!(probe_n, 307_200);
 
         // Spot Verify (4.0s ± 0.25s): need = 136_000 -> 138_240.
         assert_eq!(main_wide.spot_fft_len(), Some(138_240));
 
         // Narrow: Main Narrow (30s ± 2.5s, need=1_040_000) stays optimal at 1_048_576 (2^20);
-        // Opening Narrow (10s ± 2.5s, need=400_000) stays optimal at 524_288 (2^19);
-        // W=20s Narrow (20s ± 2.5s, need=720_000) shrinks 1_048_576 -> 786_432 (3 * 2^18).
+        // Opening Narrow (10s ± 2.5s, need=400_000) shrinks to 409_600 (5^2 * 2^14);
+        // W=20s Narrow (20s ± 2.5s, need=720_000) shrinks to 737_280 (3^2 * 5 * 2^14).
         let open_narrow = PhatEngine::new(open_m, open_m + 2 * (sr as usize * 5 / 2), sr);
-        assert_eq!(open_narrow.fft_len(), 524_288);
+        assert_eq!(open_narrow.fft_len(), 409_600);
         let main_narrow = PhatEngine::new(main_m, main_m + 2 * (sr as usize * 5 / 2), sr);
         assert!(main_narrow.fft_len() >= main_m + (main_m + 2 * (sr as usize * 5 / 2)));
         assert_eq!(main_narrow.fft_len(), 1_048_576);
         let w20_m = 20 * sr as usize;
         let w20_narrow = PhatEngine::new(w20_m, w20_m + 2 * (sr as usize * 5 / 2), sr);
-        assert_eq!(w20_narrow.fft_len(), 786_432);
+        assert_eq!(w20_narrow.fft_len(), 737_280);
+
+        // Cross-language 8 kHz Wide (W=45s, max_drift=60s): need = 1_680_000 -> 1_769_472 (< 2_097_152).
+        let xlang_m = 45 * 8_000usize;
+        let xlang_d = (45 + 2 * 60) * 8_000usize;
+        let xlang_wide = PhatEngine::new(xlang_m, xlang_d, 8_000);
+        assert_eq!(xlang_wide.fft_len(), 1_769_472);
+        assert!(xlang_wide.fft_len() < (xlang_m + xlang_d).next_power_of_two());
 
         // Workspace buffers must be sized to the smaller smooth FFT length, not pow2.
         let ws = main_wide.make_workspace();
-        assert_eq!(ws.time_buf.len(), 3_145_728);
-        assert_eq!(ws.spec_a.len(), 3_145_728 / 2 + 1);
-        assert_eq!(ws.spec_b.len(), 3_145_728 / 2 + 1);
+        assert_eq!(ws.time_buf.len(), 2_949_120);
+        assert_eq!(ws.spec_a.len(), 2_949_120 / 2 + 1);
+        assert_eq!(ws.spec_b.len(), 2_949_120 / 2 + 1);
     }
 
     #[test]

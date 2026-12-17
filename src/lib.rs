@@ -30,7 +30,7 @@ use cli::RunConfig;
 use correlation::OffsetMap;
 use ffmpeg::{ExtractedAnchors, ExtractedDonorSub, ExtractedDub};
 use progress::{PhaseId, PipelineEvent, ProgressReporter};
-use report::{OffsetMapReport, RunSummary};
+use report::{OffsetMapReport, PhaseTimings, RunSummary};
 use sync::SyncedDub;
 use tempdir::Workspace;
 
@@ -113,6 +113,8 @@ pub fn init_tracing() {
 /// through the standard subscriber for free-form line logging.
 pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Result<PathBuf> {
     let started = std::time::Instant::now();
+    let mut phase_timings = PhaseTimings::default();
+    let t_preflight = std::time::Instant::now();
     apply_cfg_overrides(&mut cfg);
     tracing::info!(
         recap = cfg.fill_recap_from_master,
@@ -180,7 +182,9 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         donor_anchor_in_sr,
         &pre_probe_media,
     );
+    phase_timings.preflight_s = t_preflight.elapsed().as_secs_f64();
 
+    let t_extract_anchors = std::time::Instant::now();
     let extract_detail = match &donor_pre_stretch {
         Some(plan) => format!(
             "master #{} + donor #{} (fused FPS ratio {:.6})",
@@ -250,7 +254,9 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         id: PhaseId::ExtractAnchors,
         summary: anchor_summary,
     });
+    phase_timings.extract_anchors_s = t_extract_anchors.elapsed().as_secs_f64();
 
+    let t_extract_dubs = std::time::Instant::now();
     reporter.emit(PipelineEvent::PhaseStarted {
         id: PhaseId::ExtractDubs,
         title: format!("Extracting {} dub track(s)", cfg.donor_dub_tracks.len()),
@@ -310,7 +316,9 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         id: PhaseId::ExtractDubs,
         summary: Some(summary),
     });
+    phase_timings.extract_dubs_s = t_extract_dubs.elapsed().as_secs_f64();
 
+    let t_fps_normalize = std::time::Instant::now();
     let mut anchors = anchors;
     let mut fps_info = match fps_normalize_donor(
         &cfg,
@@ -333,7 +341,9 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             return Err(e);
         }
     };
+    phase_timings.fps_normalize_s = t_fps_normalize.elapsed().as_secs_f64();
 
+    let t_correlate_total = std::time::Instant::now();
     reporter.emit(PipelineEvent::PhaseStarted {
         id: PhaseId::Correlate,
         title: "Correlating anchors".into(),
@@ -350,6 +360,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         donor_samples,
         sample_rate: anchor_sr,
     } = anchors;
+    let mut corr_timings = (0.0_f64, 0.0_f64);
     let (mut offset_map, mut master_silences, mut detected_drift, mut master_anchor_windows) =
         match build_offset_map_from_buffers(
             &cfg,
@@ -359,6 +370,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             &workspace,
             fps_info.master_fps,
             allow_post_drift_detect,
+            &mut corr_timings,
             reporter,
         )
         .context("correlation phase failed")
@@ -372,6 +384,8 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
                 return Err(e);
             }
         };
+    phase_timings.correlate_sliding_s = corr_timings.0;
+    phase_timings.correlate_refine_s = corr_timings.1;
 
     // Automatic PureResample -> KeepPitch recovery for pitch-preserved PAL/NTSC
     // sources (e.g. 25 fps native series converted to 23.976 fps with pitch
@@ -379,6 +393,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
     // `build_offset_map_from_buffers`, so re-extracting the donor anchor with
     // `atempo` never increases peak RSS.
     if should_retry_fps_with_keep_pitch(&fps_info, cfg.keep_pitch, &offset_map) {
+        let t_kp_retry = std::time::Instant::now();
         let ratio = fps_info
             .stretch_ratio
             .expect("retry guard requires stretch_ratio");
@@ -414,6 +429,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             donor_anchor_codec,
         ) {
             Ok(kp_donor_samples) => {
+                let mut kp_corr_timings = (0.0_f64, 0.0_f64);
                 match build_offset_map_from_buffers(
                     &cfg,
                     &master_samples,
@@ -422,6 +438,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
                     &workspace,
                     fps_info.master_fps,
                     false,
+                    &mut kp_corr_timings,
                     reporter,
                 ) {
                     Ok((kp_map, kp_silences, kp_drift, kp_windows)) => {
@@ -501,6 +518,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
                 );
             }
         }
+        phase_timings.correlate_keep_pitch_retry_s = t_kp_retry.elapsed().as_secs_f64();
     }
     // Master anchor PCM is no longer needed once [5/7] (and any KeepPitch retry) finishes.
     drop(master_samples);
@@ -624,7 +642,9 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         id: PhaseId::Correlate,
         summary: Some(correlate_summary),
     });
+    phase_timings.correlate_total_s = t_correlate_total.elapsed().as_secs_f64();
 
+    let t_splice_and_remux = std::time::Instant::now();
     let master_anchor_channels = master_audio_streams
         .iter()
         .find(|s| s.index == cfg.master_anchor_track)
@@ -891,6 +911,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         });
         synced
     };
+    phase_timings.splice_and_remux_s = t_splice_and_remux.elapsed().as_secs_f64();
 
     let master_recap_filled_s = synced
         .first()
@@ -920,6 +941,20 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
     summary.dub_to_anchor_drift_ppm = primary_dub_offset
         .map(|o| o.drift_ppm())
         .filter(|p| p.abs() >= 0.5);
+    tracing::info!(
+        preflight_s = format!("{:.2}", phase_timings.preflight_s),
+        extract_anchors_s = format!("{:.2}", phase_timings.extract_anchors_s),
+        extract_dubs_s = format!("{:.2}", phase_timings.extract_dubs_s),
+        fps_normalize_s = format!("{:.2}", phase_timings.fps_normalize_s),
+        correlate_sliding_s = format!("{:.2}", phase_timings.correlate_sliding_s),
+        correlate_refine_s = format!("{:.2}", phase_timings.correlate_refine_s),
+        correlate_kp_retry_s = format!("{:.2}", phase_timings.correlate_keep_pitch_retry_s),
+        correlate_total_s = format!("{:.2}", phase_timings.correlate_total_s),
+        splice_and_remux_s = format!("{:.2}", phase_timings.splice_and_remux_s),
+        total_s = format!("{:.2}", summary.elapsed_s),
+        "phase timings breakdown"
+    );
+    summary.phase_timings_s = Some(phase_timings);
 
     // Optional detailed report file.
     if let Some(report_path) = cfg.report_path.as_ref() {
@@ -1124,6 +1159,7 @@ fn build_run_summary(
         dub_to_anchor_drift_ppm: None,
         output_file: cfg.output_file.clone(),
         elapsed_s: started.elapsed().as_secs_f64(),
+        phase_timings_s: None,
     }
 }
 
@@ -1853,6 +1889,7 @@ fn build_offset_map(
         donor_samples,
         sample_rate,
     } = anchors;
+    let mut dummy_timings = (0.0_f64, 0.0_f64);
     build_offset_map_from_buffers(
         cfg,
         &master_samples,
@@ -1861,6 +1898,7 @@ fn build_offset_map(
         workspace,
         master_fps,
         allow_post_drift_detect,
+        &mut dummy_timings,
         reporter,
     )
 }
@@ -1874,6 +1912,7 @@ fn build_offset_map_from_buffers(
     workspace: &Workspace,
     master_fps: f64,
     allow_post_drift_detect: bool,
+    stage_timings_s: &mut (f64, f64),
     reporter: &dyn ProgressReporter,
 ) -> Result<(
     OffsetMap,
@@ -1914,6 +1953,7 @@ fn build_offset_map_from_buffers(
     };
 
     let hop_s = cfg.correlation_window_s * 0.5;
+    let t_sliding = std::time::Instant::now();
     let (mut raw, silent_flags) = correlation::correlate_sliding_with_options(
         &master_samples,
         &donor_samples,
@@ -1924,6 +1964,8 @@ fn build_offset_map_from_buffers(
         cfg.fill_extended_scenes,
         &progress_cb,
     );
+    stage_timings_s.0 = t_sliding.elapsed().as_secs_f64();
+    let t_refine = std::time::Instant::now();
 
     if cfg.keep_temp {
         dump_json(&workspace.child("anchors.json"), &raw, "anchors.json");
@@ -2146,6 +2188,7 @@ fn build_offset_map_from_buffers(
     drop(raw);
     // Donor anchor PCM is no longer needed once transitions are refined.
     drop(donor_samples);
+    stage_timings_s.1 = t_refine.elapsed().as_secs_f64();
 
     // Capture compact local master slices around positive-delta boundaries for [6/7]
     // (after donor_samples has already been dropped).
@@ -2764,6 +2807,13 @@ pub fn should_reject_video_fps_ratio(
     }
 }
 
+/// Minimum `|ratio - 1.0|` (1.0%) required before considering an automatic
+/// `PureResample -> KeepPitch` retry. Covers genuine pitch-shift FPS conversions
+/// (e.g. PAL 25 ↔ 24 = 4.17%, 25 ↔ 23.976 = 4.27%) while skipping sub-percent
+/// pull-down ratios like 23.976 ↔ 24.000 (0.10% = 1.7 cents) where `atempo`
+/// cannot improve pitch/correlation and would double `[5/7]` runtime for nothing.
+const AUTO_KEEP_PITCH_MIN_RATIO_DELTA: f64 = 0.01;
+
 /// Minimum active (non-silent) anchors required before considering an automatic
 /// `PureResample -> KeepPitch` correlation retry.
 const AUTO_KEEP_PITCH_MIN_ACTIVE_ANCHORS: usize = 6;
@@ -2832,6 +2882,9 @@ fn should_retry_fps_with_keep_pitch(
     let Some(ratio) = fps_info.stretch_ratio else {
         return false;
     };
+    if (ratio - 1.0).abs() < AUTO_KEEP_PITCH_MIN_RATIO_DELTA {
+        return false;
+    }
     if ffmpeg::select_fps_adjust_method(ratio, false) != ffmpeg::FpsAdjustMethod::PureResample {
         return false;
     }
@@ -5123,6 +5176,30 @@ mod tests {
             false,
             &map_s02e04_pure
         ));
+
+        // 10. Sub-1% pull-down ratios (23.976 <-> 24.000, ~0.10% = 1.7 cents):
+        //     must NEVER trigger a wasted KeepPitch retry, while PAL 25 <-> 24 (4.17%)
+        //     and 25 <-> 23.976 (4.27%) continue triggering normally.
+        let fps_23976_to_24 = make_fps(Some(1000.0 / 1001.0), false, false);
+        let fps_24_to_23976 = make_fps(Some(1001.0 / 1000.0), false, false);
+        assert!(
+            !super::should_retry_fps_with_keep_pitch(&fps_23976_to_24, false, &map_s02e06_pure),
+            "23.976/24.000 (0.10%) must NOT trigger KeepPitch retry"
+        );
+        assert!(
+            !super::should_retry_fps_with_keep_pitch(&fps_24_to_23976, false, &map_s02e06_pure),
+            "24.000/23.976 (0.10%) must NOT trigger KeepPitch retry"
+        );
+        let fps_pal_25_24 = make_fps(Some(25.0 / 24.0), false, false);
+        let fps_pal_24_25 = make_fps(Some(24.0 / 25.0), false, false);
+        assert!(
+            super::should_retry_fps_with_keep_pitch(&fps_pal_25_24, false, &map_s02e06_pure),
+            "PAL 25/24 (4.17%) must still trigger KeepPitch retry"
+        );
+        assert!(
+            super::should_retry_fps_with_keep_pitch(&fps_pal_24_25, false, &map_s02e06_pure),
+            "PAL 24/25 (4.00%) must still trigger KeepPitch retry"
+        );
     }
 
     #[test]

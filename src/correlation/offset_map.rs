@@ -2,10 +2,68 @@ use super::gcc_phat::PhatEngine;
 use super::sliding::AnchorPoint;
 use crate::audio::AnchorSample;
 use crate::error::Result;
+use rayon::prelude::*;
 use realfft::num_complex::Complex;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
+
+/// Minimum peak-to-second ratio (`p2s`) required for real sliding anchors
+/// (`peak_to_second_ratio > 0.0`) before entering `OffsetMap::build` median
+/// smoothing. Uncorrelated cross-language noise over `±60 s` routinely hits
+/// `confidence ≈ 6..9.5` while staying at `p2s ≈ 1.00..1.20`.
+/// Legacy/synthetic anchors with `peak_to_second_ratio == 0.0` are exempt.
+const ANCHOR_MIN_P2S: f32 = 1.25;
+
+/// High-confidence exception for genuinely periodic audio (e.g. repetitive
+/// theme music) whose secondary peak slightly lowers `p2s` below `1.25` while
+/// SNR confidence remains decisively strong.
+const ANCHOR_PERIODIC_HIGH_CONF: f32 = 12.0;
+const ANCHOR_PERIODIC_MIN_P2S: f32 = 1.12;
+
+/// Shared anchor quality gate combining SNR `confidence >= min_confidence` with
+/// `peak_to_second_ratio` (`p2s`) rejection of broad-search noise peaks.
+#[inline]
+pub(crate) fn anchor_passes_quality(a: AnchorPoint, min_confidence: f32) -> bool {
+    if !a.master_time_s.is_finite()
+        || !a.offset_s.is_finite()
+        || !a.confidence.is_finite()
+        || a.confidence < min_confidence
+    {
+        return false;
+    }
+    if a.peak_to_second_ratio.is_nan() {
+        return false;
+    }
+    if a.peak_to_second_ratio <= 0.0 || a.peak_to_second_ratio.is_infinite() {
+        return true;
+    }
+    if a.peak_to_second_ratio >= ANCHOR_MIN_P2S {
+        return true;
+    }
+    a.confidence >= ANCHOR_PERIODIC_HIGH_CONF
+        && a.peak_to_second_ratio >= ANCHOR_PERIODIC_MIN_P2S
+}
+
+/// Estimate typical intra-plateau consecutive anchor jitter (median `|Δoff|`
+/// over pairs agreeing within `<= 0.25 s`). Returns `0.0` for clean/synthetic
+/// tracks with fewer than 6 intra-plateau pairs.
+fn estimate_intra_plateau_jitter_mad(kept: &[AnchorPoint]) -> f32 {
+    if kept.len() < 7 {
+        return 0.0;
+    }
+    let mut diffs: Vec<f64> = Vec::with_capacity(kept.len());
+    for w in kept.windows(2) {
+        let d = (w[1].offset_s - w[0].offset_s).abs();
+        if d <= 0.25 {
+            diffs.push(f64::from(d));
+        }
+    }
+    if diffs.len() < 6 {
+        return 0.0;
+    }
+    median_f64(&mut diffs).unwrap_or(0.0) as f32
+}
 
 /// Failure modes for `OffsetMap::build`. Surfaced to the caller (instead of returning
 /// a dummy `OffsetMap` with zero-length valid range) so the binary can fail with a
@@ -387,7 +445,7 @@ impl OffsetMap {
         let kept: Vec<AnchorPoint> = anchors
             .iter()
             .copied()
-            .filter(|a| a.confidence >= min_confidence)
+            .filter(|&a| anchor_passes_quality(a, min_confidence))
             .collect();
         let rejected_count = total - kept.len();
 
@@ -401,8 +459,27 @@ impl OffsetMap {
         let smoothed = median_filter_offsets(&kept, 5);
         let global_dom = find_global_dominant_plateau(&kept, correlation_window_s);
 
+        let active_total = anchors
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !silent_flags.get(i).copied().unwrap_or(false))
+            .count()
+            .max(kept.len());
+        let kept_active_frac = if active_total > 0 {
+            kept.len() as f32 / active_total as f32
+        } else {
+            1.0
+        };
+        let intra_plateau_mad_s = estimate_intra_plateau_jitter_mad(&kept);
+        let noisy_cross_lang = kept_active_frac < 0.70 || intra_plateau_mad_s > 0.015;
+
         let frame_threshold = 1.0 / frame_rate;
         let plateau_tol = frame_threshold.max(0.05);
+        let short_jitter_tol = if noisy_cross_lang {
+            frame_threshold.max((intra_plateau_mad_s * 4.0).clamp(0.08, 0.18))
+        } else {
+            frame_threshold
+        };
         let mut segments: Vec<Segment> = Vec::new();
         let mut run_ranges: Vec<(usize, usize)> = Vec::new();
         let mut run_start_idx = 0usize;
@@ -412,6 +489,7 @@ impl OffsetMap {
         let mut suppressed_log: Vec<SuppressedJump> = Vec::new();
         let mut accepted_extended_jumps: Vec<AcceptedExtendedJumpDiag> = Vec::new();
         let mut alias_suppress_until = 0usize;
+        let mut noise_skip_until = 0usize;
         let mut visited_global_dom = global_dom.is_some_and(|d| {
             d.is_clearly_dominant
                 && (current_offset - d.offset_s).abs() <= DOMINANT_PLATEAU_CLUSTER_TOL_S
@@ -441,6 +519,9 @@ impl OffsetMap {
         for idx in 1..smoothed.len() {
             if idx < alias_suppress_until {
                 suppressed_jumps += 1;
+                continue;
+            }
+            if idx < noise_skip_until {
                 continue;
             }
             let prev = smoothed[idx - 1];
@@ -580,6 +661,87 @@ impl OffsetMap {
                     );
                 }
             } else if cur_agree_count >= 2 {
+                // Anti-fragmentation guard on candidate transitions (`<= max_jump_s`)
+                // once we are on an established plateau (`cur_agree_count >= 2`):
+                // 1. Block 0-raw-anchor "ghost medians" fabricated by the 5-wide median
+                //    filter across noisy outlier bursts (zero raw anchors in the run
+                //    actually measured `curr.offset_s`).
+                // 2. In noisy/cross-language tracks, absorb short intra-plateau jitter
+                //    oscillations (`<= short_jitter_tol`, `<= 2` raw anchors) while
+                //    preserving sustained `>= 3`-anchor reel micro-cuts and clean-audio
+                //    1–2 frame cuts.
+                // 3. Block isolated 1-raw-anchor interior excursions that bounce back
+                //    to `current_offset` (or fail to form a plateau in noisy tracks),
+                //    while always preserving real short scenes with `>= 2` anchors.
+                let mut cand_run_end = idx + 1;
+                while cand_run_end < smoothed.len()
+                    && (smoothed[cand_run_end].offset_s - curr.offset_s).abs() <= plateau_tol
+                {
+                    cand_run_end += 1;
+                }
+                let cand_raw_count =
+                    count_agreeing_raw_anchors(&kept[idx..cand_run_end], curr.offset_s, plateau_tol);
+                if cand_raw_count == 0 && cand_run_end < smoothed.len() {
+                    tracing::debug!(
+                        master_time_s = curr.master_time_s,
+                        proposed_offset_s = curr.offset_s,
+                        current_offset_s = current_offset,
+                        run_smoothed_len = cand_run_end - idx,
+                        "skipping 0-raw-anchor ghost median step"
+                    );
+                    noise_skip_until = cand_run_end;
+                    continue;
+                }
+                if noisy_cross_lang
+                    && jump_abs <= short_jitter_tol
+                    && cand_raw_count <= 2
+                    && cand_run_end < smoothed.len()
+                {
+                    tracing::debug!(
+                        master_time_s = curr.master_time_s,
+                        proposed_offset_s = curr.offset_s,
+                        current_offset_s = current_offset,
+                        jump_s = jump,
+                        short_jitter_tol,
+                        cand_raw_count,
+                        "absorbing cross-language intra-plateau jitter oscillation"
+                    );
+                    noise_skip_until = cand_run_end;
+                    continue;
+                }
+                if cand_raw_count == 1 && cand_run_end < smoothed.len() {
+                    let returns_to_plateau = smoothed[cand_run_end
+                        ..(cand_run_end + 4).min(smoothed.len())]
+                        .iter()
+                        .any(|a| {
+                            (a.offset_s - current_offset).abs() <= SYMMETRIC_ISLAND_PLATEAU_TOL_S
+                        });
+                    let next_agrees = (smoothed[cand_run_end].offset_s - curr.offset_s).abs()
+                        <= SYMMETRIC_ISLAND_PLATEAU_TOL_S;
+                    let raw_strong = kept[idx..cand_run_end]
+                        .iter()
+                        .filter(|a| (a.offset_s - curr.offset_s).abs() <= plateau_tol)
+                        .any(|&a| {
+                            a.confidence >= 14.0
+                                && (a.peak_to_second_ratio <= 0.0
+                                    || a.peak_to_second_ratio.is_infinite()
+                                    || a.peak_to_second_ratio >= 2.5)
+                        });
+                    if returns_to_plateau || (noisy_cross_lang && !next_agrees && !raw_strong) {
+                        tracing::debug!(
+                            master_time_s = curr.master_time_s,
+                            proposed_offset_s = curr.offset_s,
+                            current_offset_s = current_offset,
+                            jump_s = jump,
+                            returns_to_plateau,
+                            noisy_cross_lang,
+                            "skipping isolated 1-raw-anchor interior excursion"
+                        );
+                        noise_skip_until = cand_run_end;
+                        continue;
+                    }
+                }
+
                 // Defense 1: block short runs (<= 2 RAW anchors) adjacent to suppressed
                 // (`> max_jump_s`) windows when they exhibit window-boundary aliasing
                 // (e.g. `|suppressed_jump - jump| ≈ k * 0.5 * W`) or jump briefly at the
@@ -843,11 +1005,7 @@ impl OffsetMap {
                 classes.push(WindowClass::NonOutlierRejected);
                 continue;
             }
-            if !a.master_time_s.is_finite()
-                || !a.offset_s.is_finite()
-                || !a.confidence.is_finite()
-                || a.confidence < min_confidence
-            {
+            if !anchor_passes_quality(a, min_confidence) {
                 breakdown.low_conf += 1;
                 rejected_windows.push(RejectedAnchorDiag {
                     master_s: a.master_time_s,
@@ -925,10 +1083,7 @@ impl OffsetMap {
                     .filter(|&(idx, a)| {
                         let is_silent = silent_flags.get(idx).copied().unwrap_or(false);
                         !is_silent
-                            && a.master_time_s.is_finite()
-                            && a.offset_s.is_finite()
-                            && a.confidence.is_finite()
-                            && a.confidence >= min_confidence
+                            && anchor_passes_quality(*a, min_confidence)
                             && !in_opening_or_collapsed_recap(a.master_time_s)
                             && a.master_time_s >= ev.master_time_s - pad_s
                             && a.master_time_s <= span_hi
@@ -1064,11 +1219,7 @@ impl OffsetMap {
         let kept: Vec<AnchorPoint> = anchors
             .iter()
             .copied()
-            .filter(|a| {
-                a.confidence >= min_confidence
-                    && a.master_time_s.is_finite()
-                    && a.offset_s.is_finite()
-            })
+            .filter(|&a| anchor_passes_quality(a, min_confidence))
             .collect();
         if kept.is_empty() {
             return;
@@ -1446,27 +1597,54 @@ impl OffsetMap {
         // lower energy floor so quiet scene openings classify cleanly as `B`.
         let quiet_floor_db = (silence_db - 10.0).min(QUIET_FOLEY_FLOOR_MAX_DB);
 
-        for i in 0..num_boundaries {
-            let original = self.segments[i].master_end_s;
-            let off_a = self.segments[i].donor_offset_s;
-            let off_b = self.segments[i + 1].donor_offset_s;
+        // Precompute per-boundary effective correlation windows so we can safely
+        // decide whether boundaries are mutually independent for deterministic
+        // rayon parallelization (bit-identical to sequential execution).
+        let base_map_win_s = self.correlation_window_s();
+        let per_boundary_win_s: Vec<f32> = (0..num_boundaries)
+            .map(|i| {
+                let g = self.boundary_guards.get(i).copied();
+                base_map_win_s
+                    .max(g.map_or(0.0, |g| g.prev_anchor_window_s.max(g.next_anchor_window_s)))
+                    .max(half_hop_s * 4.0)
+            })
+            .collect();
+        if self.diagnostics.correlation_window_s <= 0.0 {
+            if let Some(&w0) = per_boundary_win_s.first() {
+                if w0 > 0.0 {
+                    self.diagnostics.correlation_window_s = w0;
+                }
+            }
+        }
+
+        struct LinearBoundaryOutcome {
+            original: f32,
+            delta_s: f32,
+            abs_delta: f32,
+            scaled_half_bracket_s: f32,
+            chosen_boundary: Option<f32>,
+            zone: BoundaryTransitionZone,
+            trace: BoundaryTrace,
+        }
+
+        let eval_boundary = |i: usize,
+                             seg_a: Segment,
+                             seg_b: Segment,
+                             guard: Option<BoundaryAnchorGuard>,
+                             corr_win_s: f32|
+         -> Option<LinearBoundaryOutcome> {
+            let original = seg_a.master_end_s;
+            let off_a = seg_a.donor_offset_s;
+            let off_b = seg_b.donor_offset_s;
             let delta_s = off_b - off_a;
             let abs_delta = delta_s.abs();
-            let seg_lo_bound = self.segments[i].master_start_s.max(0.0);
-            let seg_hi_bound = self.segments[i + 1].master_end_s.min(master_dur_s);
-            let guard = self.boundary_guards.get(i).copied();
+            let seg_lo_bound = seg_a.master_start_s.max(0.0);
+            let seg_hi_bound = seg_b.master_end_s.min(master_dur_s);
 
             // Automatically scale refinement bracket with `correlation_window_s` and
             // `|delta_s|` (`±max(15.0, 0.85 * W + |delta_s|)`) so wide windows (e.g. 25 s)
             // around loud act-ends + commercial silence + quiet openings always cover
             // the true transition.
-            let corr_win_s = self
-                .correlation_window_s()
-                .max(guard.map_or(0.0, |g| g.prev_anchor_window_s.max(g.next_anchor_window_s)))
-                .max(half_hop_s * 4.0);
-            if self.diagnostics.correlation_window_s <= 0.0 && corr_win_s > 0.0 {
-                self.diagnostics.correlation_window_s = corr_win_s;
-            }
             let scaled_half_bracket_s =
                 MIN_SCALED_HALF_BRACKET_S.max(REGIME_ZONE_WINDOW_FRAC * corr_win_s + abs_delta);
             let scaled_lo = (original - scaled_half_bracket_s)
@@ -1543,7 +1721,7 @@ impl OffsetMap {
                 (scaled_lo, scaled_hi)
             };
             if initial_hi <= initial_lo {
-                continue;
+                return None;
             }
 
             // Adaptive bracket extension: if the first sweep saw only one side win
@@ -2005,7 +2183,7 @@ impl OffsetMap {
                 }
             }
 
-            self.diagnostics.transition_zones[i] = BoundaryTransitionZone {
+            let zone = BoundaryTransitionZone {
                 last_a_s: zone_last_a,
                 first_b_s: zone_first_b,
                 dual_edge_seam_s,
@@ -2043,15 +2221,6 @@ impl OffsetMap {
                             .unwrap_or_else(|| "—".into()),
                         "transition refined"
                     );
-                    self.segments[i].master_end_s = refined;
-                    self.segments[i + 1].master_start_s = refined;
-                    for ext in &mut self.diagnostics.accepted_extended_jumps {
-                        if (ext.delta_s - delta_s).abs() <= 0.15
-                            && (ext.master_time_s - original).abs() <= scaled_half_bracket_s + abs_delta + 5.0
-                        {
-                            ext.master_time_s = refined;
-                        }
-                    }
                 }
                 None => {
                     let reason = match (coarse.last_a_center, coarse.first_b_center) {
@@ -2078,7 +2247,7 @@ impl OffsetMap {
                 }
             }
 
-            traces.push(BoundaryTrace {
+            let trace = BoundaryTrace {
                 boundary_idx: i,
                 coarse_boundary_s: original,
                 bracket_s: (bracket_lo, bracket_hi),
@@ -2089,7 +2258,86 @@ impl OffsetMap {
                 first_b_center_s: zone_first_b.or(coarse.first_b_center),
                 trace: coarse.trace,
                 subframe_trace,
+            };
+
+            Some(LinearBoundaryOutcome {
+                original,
+                delta_s,
+                abs_delta,
+                scaled_half_bracket_s,
+                chosen_boundary,
+                zone,
+                trace,
+            })
+        };
+
+        // Parallelize across independent boundaries via rayon (respecting configured
+        // thread pool, O(1) extra RAM per worker) whenever consecutive coarse cuts
+        // are well separated so no refinement bracket can reach a neighbor cut.
+        let can_parallelize = num_boundaries >= 2
+            && (0..(num_boundaries - 1)).all(|i| {
+                let d0 = (self.segments[i + 1].donor_offset_s - self.segments[i].donor_offset_s).abs();
+                let d1 = (self.segments[i + 2].donor_offset_s - self.segments[i + 1].donor_offset_s).abs();
+                let min_sep = 4.0 * per_boundary_win_s[i].max(per_boundary_win_s[i + 1]).max(30.0)
+                    + d0.max(d1);
+                (self.segments[i + 1].master_end_s - self.segments[i].master_end_s) >= min_sep
             });
+
+        let apply_outcome = |this: &mut OffsetMap,
+                             traces: &mut Vec<BoundaryTrace>,
+                             i: usize,
+                             out: LinearBoundaryOutcome| {
+            this.diagnostics.transition_zones[i] = out.zone;
+            if let Some(refined) = out.chosen_boundary {
+                if refined > this.segments[i].master_start_s
+                    && refined < this.segments[i + 1].master_end_s
+                {
+                    this.segments[i].master_end_s = refined;
+                    this.segments[i + 1].master_start_s = refined;
+                    for ext in &mut this.diagnostics.accepted_extended_jumps {
+                        if (ext.delta_s - out.delta_s).abs() <= 0.15
+                            && (ext.master_time_s - out.original).abs()
+                                <= out.scaled_half_bracket_s + out.abs_delta + 5.0
+                        {
+                            ext.master_time_s = refined;
+                        }
+                    }
+                }
+            }
+            traces.push(out.trace);
+        };
+
+        if can_parallelize {
+            let segs_snap = self.segments.clone();
+            let guards_snap = self.boundary_guards.clone();
+            let outcomes: Vec<Option<LinearBoundaryOutcome>> = (0..num_boundaries)
+                .into_par_iter()
+                .map(|i| {
+                    eval_boundary(
+                        i,
+                        segs_snap[i],
+                        segs_snap[i + 1],
+                        guards_snap.get(i).copied(),
+                        per_boundary_win_s[i],
+                    )
+                })
+                .collect();
+            for (i, outcome) in outcomes.into_iter().enumerate() {
+                if let Some(out) = outcome {
+                    apply_outcome(self, &mut traces, i, out);
+                }
+            }
+        } else {
+            for i in 0..num_boundaries {
+                let seg_a = self.segments[i];
+                let seg_b = self.segments[i + 1];
+                let guard = self.boundary_guards.get(i).copied();
+                if let Some(out) =
+                    eval_boundary(i, seg_a, seg_b, guard, per_boundary_win_s[i])
+                {
+                    apply_outcome(self, &mut traces, i, out);
+                }
+            }
         }
         traces
     }
@@ -2153,7 +2401,7 @@ impl OffsetMap {
         loop {
             let mut changed_any = false;
 
-            'excursion: for excursion_len in 1..=2usize {
+            'excursion: for excursion_len in 1..=3usize {
                 let mut i = 0usize;
                 while i + excursion_len + 1 < self.segments.len() {
                     let j = i + excursion_len + 1;
@@ -2187,8 +2435,43 @@ impl OffsetMap {
                         continue;
                     }
 
-                    // Absolute master-silence shield: if ANY of the `m + 1` boundaries
-                    // has a qualifying master silence, preserve the excursion untouched.
+                    // Count quality-passing raw anchors whose center falls inside the
+                    // intermediate excursion segments and agrees with each segment's offset.
+                    let exc_raw_anchors: usize = ((i + 1)..j)
+                        .map(|k| {
+                            let sk = self.segments[k];
+                            anchors
+                                .iter()
+                                .filter(|&&a| {
+                                    if !anchor_passes_quality(a, min_confidence) {
+                                        return false;
+                                    }
+                                    let c = a.master_time_s
+                                        + a.effective_window_s(eff_window_s) * 0.5;
+                                    c >= sk.master_start_s
+                                        && c <= sk.master_end_s
+                                        && (a.offset_s - sk.donor_offset_s).abs() <= plateau_tol
+                                })
+                                .count()
+                        })
+                        .sum();
+
+                    // For 3-segment excursions, only attempt collapse when weakly supported
+                    // (`<= 2` raw anchors across all 3 segments) and Case A applies.
+                    if excursion_len >= 3 && (exc_raw_anchors > 2 || plateau_diff > plateau_tol) {
+                        i += 1;
+                        continue;
+                    }
+
+                    // Calibrated master-silence shield:
+                    // - Preserves genuine anchor-supported edits (`exc_raw_anchors >= 2`,
+                    //   or legacy callers with empty `anchors`) when a real master silence
+                    //   (`dual_edge_seam_in_master_silence` OR `width >= 0.25 s` within
+                    //   `10 s` of the refined boundary) sits on any of the `m + 1` boundaries.
+                    // - Never lets incidental micro-pauses (`< 0.25 s`, e.g. from
+                    //   `--silence-min-ms 30`) or distant pauses shield 0–1 anchor spurious
+                    //   excursions from PCM verification: those still undergo PCM audit so
+                    //   real edits confirmed by PCM survive while false noise collapses.
                     let boundary_checks: Vec<(usize, bool, Option<(f64, f64)>)> = (i..j)
                         .map(|b| {
                             let dual = self.dual_edge_seam_in_master_silence(b);
@@ -2201,9 +2484,21 @@ impl OffsetMap {
                             (b, dual, snap)
                         })
                         .collect();
-                    let has_master_silence = boundary_checks
-                        .iter()
-                        .any(|&(_, dual, snap)| dual || snap.is_some());
+                    let has_qualifying_master_silence =
+                        boundary_checks.iter().any(|&(b, dual, snap)| {
+                            if dual {
+                                return true;
+                            }
+                            let Some((snap_s, width_s)) = snap else {
+                                return false;
+                            };
+                            let dist_s = (snap_s - f64::from(self.segments[b].master_end_s)).abs();
+                            width_s >= POST_REFINE_SHIELD_MIN_SILENCE_S
+                                && dist_s <= POST_REFINE_SHIELD_MAX_DIST_S
+                        });
+                    let anchor_supported_for_shield = anchors.is_empty() || exc_raw_anchors >= 2;
+                    let has_master_silence =
+                        has_qualifying_master_silence && anchor_supported_for_shield;
                     if has_master_silence {
                         if tracing::enabled!(tracing::Level::DEBUG) {
                             let details: Vec<String> = boundary_checks
@@ -2247,7 +2542,12 @@ impl OffsetMap {
 
                     if plateau_diff <= plateau_tol {
                         // Case A: Full collapse (`A + B_1..B_m + C`) into 1 continuous segment.
-                        if exc_dur_s > max_unanchored_dur_s {
+                        let eff_max_dur_s = if !anchors.is_empty() && exc_raw_anchors <= 1 {
+                            (4.0 * eff_window_s).max(max_unanchored_dur_s)
+                        } else {
+                            max_unanchored_dur_s
+                        };
+                        if exc_dur_s > eff_max_dur_s {
                             tracing::debug!(
                                 range = format!("{}..{}", i, j),
                                 excursion_segments = excursion_len,
@@ -4312,11 +4612,7 @@ pub fn detect_linear_drift(
     let mut kept: Vec<AnchorPoint> = anchors
         .iter()
         .copied()
-        .filter(|a| {
-            a.confidence >= min_confidence
-                && a.master_time_s.is_finite()
-                && a.offset_s.is_finite()
-        })
+        .filter(|&a| anchor_passes_quality(a, min_confidence))
         .collect();
     if kept.len() < MIN_VALID_ANCHORS_FOR_DRIFT {
         return None;
@@ -4589,9 +4885,15 @@ const SYMMETRIC_ISLAND_MIN_DUR_WIN_MULT: f32 = 1.45;
 const SYMMETRIC_ISLAND_LARGE_JUMP_S: f32 = 5.0;
 
 /// Maximum number of contiguous intermediate segments collapsed by the monotonic
-/// short round-trip excursion guard (covers 1-segment islands and 2..=4-segment
+/// short round-trip excursion guard (covers 1-segment islands and 2..=8-segment
 /// step/zigzag excursions returning to the prior plateau).
-const SYMMETRIC_EXCURSION_MAX_SEGMENTS: usize = 4;
+const SYMMETRIC_EXCURSION_MAX_SEGMENTS: usize = 8;
+
+/// Maximum total duration (in multiples of effective correlation window) for a
+/// multi-segment round-trip excursion where every sub-segment has `<= 1` raw anchor
+/// (e.g. a long cross-language dialog stretch with no real anchors between two
+/// confirmed segments on the same plateau).
+const SYMMETRIC_MULTI_WEAK_EXCURSION_MAX_DUR_WIN_MULT: f32 = 8.0;
 
 /// Maximum total duration (in multiples of effective correlation window) for a
 /// multi-segment round-trip excursion where every sub-segment has `<= 2` raw anchors.
@@ -5247,7 +5549,11 @@ fn filter_spurious_symmetric_islands_inner(
                     seg_c.donor_offset_s,
                     plateau_tol,
                 );
-                if a_raw_anchors < 2 || c_raw_anchors < 2 {
+                let flanks_strong = a_raw_anchors >= 2 && c_raw_anchors >= 2;
+                let flanks_asymmetric_ok = a_raw_anchors >= 1
+                    && c_raw_anchors >= 1
+                    && a_raw_anchors + c_raw_anchors >= 3;
+                if !flanks_strong && !flanks_asymmetric_ok {
                     i += 1;
                     continue;
                 }
@@ -5289,17 +5595,22 @@ fn filter_spurious_symmetric_islands_inner(
                     let delta_ab = seg_b.donor_offset_s - seg_a.donor_offset_s;
                     let delta_bc = seg_c.donor_offset_s - seg_b.donor_offset_s;
                     let min_reliable_dur_s = SYMMETRIC_ISLAND_MIN_DUR_WIN_MULT * exc_eff_window_s;
-                    let spurious = b_raw_anchors <= 2
-                        || exc_duration_s < min_reliable_dur_s
-                        || (b_raw_anchors <= 3
-                            && (delta_ab.abs() >= SYMMETRIC_ISLAND_LARGE_JUMP_S
-                                || exc_adjacent_suppressed));
+                    let spurious = if !flanks_strong {
+                        // Asymmetric flank (`1` + `2+`): only collapse clearly weaker `0..1`-anchor blips.
+                        b_raw_anchors <= 1
+                    } else {
+                        b_raw_anchors <= 2
+                            || exc_duration_s < min_reliable_dur_s
+                            || (b_raw_anchors <= 3
+                                && (delta_ab.abs() >= SYMMETRIC_ISLAND_LARGE_JUMP_S
+                                    || exc_adjacent_suppressed))
+                    };
                     (spurious, b_raw_anchors, delta_ab.abs().max(delta_bc.abs()))
                 } else {
                     // Multi-segment round-trip excursion (`m >= 2`):
-                    // 1. Must be irreducible — no intermediate segment already sits on
-                    //    plateau `A` or `C` (otherwise the true excursion is shorter or
-                    //    starts/ends at that intermediate plateau).
+                    // 1. Must be irreducible wrt established intermediate plateaus (`raw_k >= 2`
+                    //    sitting on `A` or `C`); a stray 0–1 anchor touch of `A`/`C` inside a
+                    //    noisy zigzag must NOT deadlock the outer collapse.
                     let mut irreducible = true;
                     let mut max_raw = 0usize;
                     let mut sum_raw = 0usize;
@@ -5308,14 +5619,15 @@ fn filter_spurious_symmetric_islands_inner(
                     let mut has_neg_dev = false;
                     for k in (i + 1)..j {
                         let off_k = segments[k].donor_offset_s;
-                        if (off_k - seg_a.donor_offset_s).abs() <= plateau_tol
-                            || (off_k - seg_c.donor_offset_s).abs() <= plateau_tol
+                        let (lo_k, hi_k) = run_ranges[k];
+                        let raw_k = count_agreeing_raw_anchors(&kept[lo_k..hi_k], off_k, plateau_tol);
+                        if raw_k >= 2
+                            && ((off_k - seg_a.donor_offset_s).abs() <= plateau_tol
+                                || (off_k - seg_c.donor_offset_s).abs() <= plateau_tol)
                         {
                             irreducible = false;
                             break;
                         }
-                        let (lo_k, hi_k) = run_ranges[k];
-                        let raw_k = count_agreeing_raw_anchors(&kept[lo_k..hi_k], off_k, plateau_tol);
                         max_raw = max_raw.max(raw_k);
                         sum_raw += raw_k;
                         let dev = off_k - seg_a.donor_offset_s;
@@ -5351,17 +5663,30 @@ fn filter_spurious_symmetric_islands_inner(
                     let has_zigzag = (has_pos_dev && has_neg_dev) || sign_reversals >= 2;
                     let min_reliable_dur_s = SYMMETRIC_ISLAND_MIN_DUR_WIN_MULT * exc_eff_window_s;
                     let spurious = irreducible
-                        && max_raw <= 3
-                        && ((max_raw <= 2
-                            && exc_duration_s
-                                <= SYMMETRIC_MULTI_EXCURSION_MAX_DUR_WIN_MULT * exc_eff_window_s)
-                            || (exc_duration_s
-                                <= SYMMETRIC_MULTI_ZIGZAG_MAX_DUR_WIN_MULT * exc_eff_window_s
-                                && (has_zigzag
-                                    || max_step >= SYMMETRIC_MULTI_SIGNIFICANT_JUMP_S
-                                    || max_dev_s >= SYMMETRIC_MULTI_SIGNIFICANT_JUMP_S
-                                    || exc_adjacent_suppressed
-                                    || exc_duration_s < min_reliable_dur_s)));
+                        && if !flanks_strong {
+                            max_raw <= 1
+                                && exc_duration_s
+                                    <= SYMMETRIC_MULTI_WEAK_EXCURSION_MAX_DUR_WIN_MULT
+                                        * exc_eff_window_s
+                        } else {
+                            max_raw <= 3
+                                && ((max_raw <= 1
+                                    && exc_duration_s
+                                        <= SYMMETRIC_MULTI_WEAK_EXCURSION_MAX_DUR_WIN_MULT
+                                            * exc_eff_window_s)
+                                    || (max_raw <= 2
+                                        && exc_duration_s
+                                            <= SYMMETRIC_MULTI_EXCURSION_MAX_DUR_WIN_MULT
+                                                * exc_eff_window_s)
+                                    || (exc_duration_s
+                                        <= SYMMETRIC_MULTI_ZIGZAG_MAX_DUR_WIN_MULT
+                                            * exc_eff_window_s
+                                        && (has_zigzag
+                                            || max_step >= SYMMETRIC_MULTI_SIGNIFICANT_JUMP_S
+                                            || max_dev_s >= SYMMETRIC_MULTI_SIGNIFICANT_JUMP_S
+                                            || exc_adjacent_suppressed
+                                            || exc_duration_s < min_reliable_dur_s)))
+                        };
                     (spurious, sum_raw, max_step)
                 };
 
@@ -5486,6 +5811,15 @@ fn filter_isolated_terminal_anchor_jump(
     discarded
 }
 
+/// Minimum master-silence width (seconds) required to shield a post-refinement
+/// symmetric island from PCM auditing (prevents incidental micro-pauses under
+/// `--silence-min-ms 30` from shielding noise blips).
+const POST_REFINE_SHIELD_MIN_SILENCE_S: f64 = 0.25;
+
+/// Maximum distance (seconds) from a refined boundary for a master silence to
+/// count as a post-refinement shield against PCM auditing.
+const POST_REFINE_SHIELD_MAX_DIST_S: f64 = 10.0;
+
 /// Maximum excursion duration (in multiples of `eff_window_s`) eligible for
 /// post-refinement full collapse when unanchored in master silences.
 const POST_REFINE_UNANCHORED_MAX_DUR_WIN_MULT: f32 = 2.0;
@@ -5520,11 +5854,7 @@ fn compute_post_refine_merged_offset(
         let mut kept_a = Vec::new();
         let mut kept_c = Vec::new();
         for &a in anchors {
-            if !a.master_time_s.is_finite()
-                || !a.offset_s.is_finite()
-                || !a.confidence.is_finite()
-                || a.confidence < min_confidence
-            {
+            if !anchor_passes_quality(a, min_confidence) {
                 continue;
             }
             let center = a.master_time_s + a.effective_window_s(default_window_s) * 0.5;
@@ -5748,6 +6078,7 @@ fn median_filter_offsets(anchors: &[AnchorPoint], k: usize) -> Vec<AnchorPoint> 
             offset_s: median,
             confidence: anchors[i].confidence,
             window_s: anchors[i].window_s,
+            peak_to_second_ratio: anchors[i].peak_to_second_ratio,
         });
     }
     out
@@ -10153,6 +10484,7 @@ mod tests {
                 offset_s: if i < 10 { 0.5 } else { 1.7 },
                 confidence: 50.0,
                 window_s: 0.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         let map = OffsetMap::build(&anchors, 25.0, 300.0, 30.0, 6.0, 10.0).expect("build");
@@ -10181,6 +10513,7 @@ mod tests {
                 offset_s: if i < 13 { 0.0 } else { -58.0 },
                 confidence: 50.0,
                 window_s: 0.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         let map = OffsetMap::build(&anchors, 25.0, 300.0, 30.0, 6.0, 10.0).expect("build");
@@ -10211,6 +10544,7 @@ mod tests {
                 offset_s: if i < 10 { 0.0 } else { 5.0 },
                 confidence: 50.0,
                 window_s: 0.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         let map = OffsetMap::build(&anchors, 25.0, 300.0, 30.0, 6.0, 10.0).expect("build");
@@ -10232,6 +10566,7 @@ mod tests {
                 offset_s: 0.5 + jitter,
                 confidence: 50.0,
                 window_s: 0.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         let map = OffsetMap::build(&anchors, 25.0, 300.0, 30.0, 6.0, 10.0).expect("build");
@@ -10246,18 +10581,21 @@ mod tests {
                 offset_s: 0.5,
                 confidence: 50.0,
                 window_s: 0.0,
+                peak_to_second_ratio: 0.0,
             },
             AnchorPoint {
                 master_time_s: 15.0,
                 offset_s: 100.0,
                 confidence: 1.0,
                 window_s: 0.0,
+                peak_to_second_ratio: 0.0,
             }, // outlier
             AnchorPoint {
                 master_time_s: 30.0,
                 offset_s: 0.5,
                 confidence: 50.0,
                 window_s: 0.0,
+                peak_to_second_ratio: 0.0,
             },
         ];
         let map = OffsetMap::build(&anchors, 25.0, 60.0, 30.0, 6.0, 10.0).expect("build");
@@ -10273,24 +10611,28 @@ mod tests {
                 offset_s: 0.5,
                 confidence: 1.0, // dropped
                 window_s: 0.0,
+                peak_to_second_ratio: 0.0,
             },
             AnchorPoint {
                 master_time_s: 60.0,
                 offset_s: 0.5,
                 confidence: 50.0, // first kept
                 window_s: 0.0,
+                peak_to_second_ratio: 0.0,
             },
             AnchorPoint {
                 master_time_s: 240.0,
                 offset_s: 0.5,
                 confidence: 50.0, // last kept
                 window_s: 0.0,
+                peak_to_second_ratio: 0.0,
             },
             AnchorPoint {
                 master_time_s: 300.0,
                 offset_s: 99.0,
                 confidence: 0.5, // dropped
                 window_s: 0.0,
+                peak_to_second_ratio: 0.0,
             },
         ];
         let map = OffsetMap::build(&anchors, 25.0, 360.0, 30.0, 6.0, 10.0).expect("build");
@@ -10526,6 +10868,7 @@ mod tests {
                 offset_s: (t_d - t_m) as f32,
                 confidence: 40.0,
                 window_s: 0.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         let est = detect_linear_drift(&anchors, 6.0).expect("should detect 24->23.976 drift");
@@ -10571,6 +10914,7 @@ mod tests {
                 offset_s: (t_d - t_m) as f32,
                 confidence: 45.0,
                 window_s: 0.0,
+                peak_to_second_ratio: 0.0,
             });
         }
 
@@ -10609,6 +10953,7 @@ mod tests {
                 offset_s: seg * 2.0,
                 confidence: 50.0,
                 window_s: 0.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         assert!(
@@ -10626,6 +10971,7 @@ mod tests {
                 offset_s: 1.0 + if i % 2 == 0 { 0.005 } else { -0.005 },
                 confidence: 50.0,
                 window_s: 0.0,
+                peak_to_second_ratio: 0.0,
             })
             .collect();
         assert!(detect_linear_drift(&noisy, 6.0).is_none());
@@ -10639,6 +10985,7 @@ mod tests {
                     offset_s: 0.00005 * t,
                     confidence: 50.0,
                     window_s: 0.0,
+                    peak_to_second_ratio: 0.0,
                 }
             })
             .collect();
@@ -10653,6 +11000,7 @@ mod tests {
                     offset_s: -0.08 * t,
                     confidence: 50.0,
                     window_s: 0.0,
+                    peak_to_second_ratio: 0.0,
                 }
             })
             .collect();
@@ -11142,6 +11490,7 @@ mod tests {
                     offset_s: plateau_a,
                     confidence: 45.0,
                     window_s,
+                    peak_to_second_ratio: 0.0,
                 });
                 t += step_s;
             }
@@ -11151,6 +11500,7 @@ mod tests {
                     offset_s: off,
                     confidence: 18.0,
                     window_s,
+                    peak_to_second_ratio: 0.0,
                 });
                 t += step_s;
             }
@@ -11160,6 +11510,7 @@ mod tests {
                     offset_s: plateau_c,
                     confidence: 45.0,
                     window_s,
+                    peak_to_second_ratio: 0.0,
                 });
                 t += step_s;
             }
@@ -11197,6 +11548,7 @@ mod tests {
                 offset_s: plateau_a,
                 confidence: 40.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
         }
         kept.push(AnchorPoint {
@@ -11204,6 +11556,7 @@ mod tests {
             offset_s: alias_off,
             confidence: 15.0,
             window_s,
+            peak_to_second_ratio: 0.0,
         });
         for i in 0..6 {
             kept.push(AnchorPoint {
@@ -11211,6 +11564,7 @@ mod tests {
                 offset_s: plateau_c,
                 confidence: 40.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
         }
         let mut segments = vec![
@@ -11272,6 +11626,7 @@ mod tests {
                 offset_s: plateau,
                 confidence: 45.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -11281,6 +11636,7 @@ mod tests {
                 offset_s: plateau + delta,
                 confidence: 20.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -11290,6 +11646,7 @@ mod tests {
                 offset_s: plateau,
                 confidence: 45.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -11318,6 +11675,7 @@ mod tests {
                 offset_s: off,
                 confidence: 40.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
         }
         let map_b = OffsetMap::build(&anchors_b, 23.976, 220.0, window_s, 6.0, 15.0)
@@ -11343,6 +11701,7 @@ mod tests {
                 offset_s: off,
                 confidence: 40.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
         }
         let map_c = OffsetMap::build(&anchors_c, 23.976, 280.0, window_s, 6.0, 15.0)
@@ -11376,6 +11735,7 @@ mod tests {
                     offset_s: plateau_a,
                     confidence: 45.0,
                     window_s,
+                    peak_to_second_ratio: 0.0,
                 });
                 t += step_s;
             }
@@ -11385,6 +11745,7 @@ mod tests {
                     offset_s: offset_b,
                     confidence: 45.0,
                     window_s,
+                    peak_to_second_ratio: 0.0,
                 });
                 t += step_s;
             }
@@ -11394,6 +11755,7 @@ mod tests {
                     offset_s: plateau_c,
                     confidence: 45.0,
                     window_s,
+                    peak_to_second_ratio: 0.0,
                 });
                 t += step_s;
             }
@@ -11436,6 +11798,7 @@ mod tests {
                 offset_s: if i < 15 { -12.9635 } else { -9.4635 },
                 confidence: 45.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
         }
         let comm_map = OffsetMap::build(&comm_anchors, 23.976, 420.0, window_s, 6.0, 15.0)
@@ -11453,6 +11816,7 @@ mod tests {
                 offset_s: -18.5,
                 confidence: 45.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
         }
         let recap_single_map =
@@ -11471,6 +11835,7 @@ mod tests {
                 offset_s: 0.0,
                 confidence: 45.0,
                 window_s: 10.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         for i in 0..16 {
@@ -11479,6 +11844,7 @@ mod tests {
                 offset_s: -22.0,
                 confidence: 45.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
         }
         let recap_cold_map = OffsetMap::build(&recap_cold, 23.976, 280.0, window_s, 6.0, 15.0)
@@ -11562,6 +11928,7 @@ mod tests {
                 offset_s: 142.91,
                 confidence: 22.0,
                 window_s: 25.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         anchors.sort_by(|a, b| a.master_time_s.total_cmp(&b.master_time_s));
@@ -11685,6 +12052,7 @@ mod tests {
                 offset_s: off,
                 confidence: conf,
                 window_s: 25.0,
+                peak_to_second_ratio: 0.0,
             });
             silent_flags.push(is_silent);
         }
@@ -11736,6 +12104,7 @@ mod tests {
                 offset_s: if i < 10 { 0.0 } else { 22.4 },
                 confidence: 45.0,
                 window_s: 25.0,
+                peak_to_second_ratio: 0.0,
             });
         }
 
@@ -11804,12 +12173,12 @@ mod tests {
             diagnostics: AnchorDiagnostics::default(),
         };
         let cluster_anchors = vec![
-            AnchorPoint { master_time_s: 1092.0, offset_s: 0.0, confidence: 40.0, window_s: 25.0 },
-            AnchorPoint { master_time_s: 1107.0, offset_s: 0.0, confidence: 40.0, window_s: 25.0 },
-            AnchorPoint { master_time_s: 1122.0, offset_s: 22.35, confidence: 40.0, window_s: 25.0 },
-            AnchorPoint { master_time_s: 1137.0, offset_s: 22.40, confidence: 40.0, window_s: 25.0 },
-            AnchorPoint { master_time_s: 1152.0, offset_s: 22.50, confidence: 40.0, window_s: 25.0 },
-            AnchorPoint { master_time_s: 1167.0, offset_s: 0.0, confidence: 40.0, window_s: 25.0 },
+            AnchorPoint { master_time_s: 1092.0, offset_s: 0.0, confidence: 40.0, window_s: 25.0, peak_to_second_ratio: 0.0 },
+            AnchorPoint { master_time_s: 1107.0, offset_s: 0.0, confidence: 40.0, window_s: 25.0, peak_to_second_ratio: 0.0 },
+            AnchorPoint { master_time_s: 1122.0, offset_s: 22.35, confidence: 40.0, window_s: 25.0, peak_to_second_ratio: 0.0 },
+            AnchorPoint { master_time_s: 1137.0, offset_s: 22.40, confidence: 40.0, window_s: 25.0, peak_to_second_ratio: 0.0 },
+            AnchorPoint { master_time_s: 1152.0, offset_s: 22.50, confidence: 40.0, window_s: 25.0, peak_to_second_ratio: 0.0 },
+            AnchorPoint { master_time_s: 1167.0, offset_s: 0.0, confidence: 40.0, window_s: 25.0, peak_to_second_ratio: 0.0 },
         ];
         synth_map.refresh_anchor_diagnostics(
             &cluster_anchors,
@@ -11857,6 +12226,7 @@ mod tests {
                 offset_s: 0.0,
                 confidence: 25.0,
                 window_s: 10.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         // Isolated 2-window spike at -32.0 s (t = 100..120 s), returning to 0.0 s.
@@ -11865,12 +12235,14 @@ mod tests {
             offset_s: -32.0,
             confidence: 20.0,
             window_s: 10.0,
+            peak_to_second_ratio: 0.0,
         });
         anchors.push(AnchorPoint {
             master_time_s: 110.0,
             offset_s: -32.0,
             confidence: 20.0,
             window_s: 10.0,
+            peak_to_second_ratio: 0.0,
         });
         for k in 12..18 {
             anchors.push(AnchorPoint {
@@ -11878,6 +12250,7 @@ mod tests {
                 offset_s: 0.0,
                 confidence: 25.0,
                 window_s: 10.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         // Real 32 s extended scene jump followed by 5 coherent windows at -32.0 s (<= 0.25 s spread).
@@ -11887,6 +12260,7 @@ mod tests {
                 offset_s: *off,
                 confidence: 22.0,
                 window_s: 10.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         let silent = vec![false; anchors.len()];
@@ -11943,6 +12317,7 @@ mod tests {
                 offset_s: 0.0,
                 confidence: 25.0,
                 window_s: 10.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         for k in 8..10 {
@@ -11951,6 +12326,7 @@ mod tests {
                 offset_s: -32.0,
                 confidence: 20.0,
                 window_s: 10.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         let map_tail_spike = OffsetMap::build_with_options(
@@ -12199,6 +12575,7 @@ mod tests {
                 offset_s: bad_off,
                 confidence: 8.5,
                 window_s: 20.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         for k in 0..7 {
@@ -12207,6 +12584,7 @@ mod tests {
                 offset_s: -25.0,
                 confidence: 45.0,
                 window_s: 20.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         for k in 0..10 {
@@ -12215,6 +12593,7 @@ mod tests {
                 offset_s: -26.2,
                 confidence: 48.0,
                 window_s: 20.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         for k in 0..16 {
@@ -12223,6 +12602,7 @@ mod tests {
                 offset_s: -27.5,
                 confidence: 52.0,
                 window_s: 20.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         let silent_flags = vec![false; anchors.len()];
@@ -12309,6 +12689,7 @@ mod tests {
                 offset_s: 12.0,
                 confidence: 25.0,
                 window_s: 10.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         for k in 0..40 {
@@ -12325,6 +12706,7 @@ mod tests {
                 offset_s: off,
                 confidence: 45.0,
                 window_s: 20.0,
+                peak_to_second_ratio: 0.0,
             });
         }
         let silent = vec![false; anchors.len()];
@@ -12415,6 +12797,7 @@ mod tests {
                 offset_s: plateau_a,
                 confidence: 45.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -12424,6 +12807,7 @@ mod tests {
                 offset_s: off,
                 confidence: 20.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -12433,6 +12817,7 @@ mod tests {
                 offset_s: plateau_c,
                 confidence: 45.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -12463,6 +12848,7 @@ mod tests {
                 offset_s: drift_prev,
                 confidence: 45.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -12472,6 +12858,7 @@ mod tests {
                 offset_s: plateau_a,
                 confidence: 45.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -12495,6 +12882,7 @@ mod tests {
                 offset_s: off,
                 confidence: 18.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -12504,6 +12892,7 @@ mod tests {
                 offset_s: plateau_c,
                 confidence: 45.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -12534,6 +12923,7 @@ mod tests {
                 offset_s: plateau_a,
                 confidence: 45.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -12543,6 +12933,7 @@ mod tests {
                 offset_s: -2.0628085,
                 confidence: 20.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -12552,6 +12943,7 @@ mod tests {
                 offset_s: -6.4539413,
                 confidence: 20.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -12561,6 +12953,7 @@ mod tests {
                 offset_s: plateau_c,
                 confidence: 45.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -12612,6 +13005,7 @@ mod tests {
                 offset_s: plateau_a,
                 confidence: 40.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -12628,6 +13022,7 @@ mod tests {
                 offset_s: off,
                 confidence: 15.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -12637,6 +13032,7 @@ mod tests {
                 offset_s: plateau_c,
                 confidence: 40.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -12695,6 +13091,7 @@ mod tests {
                     offset_s: plateau,
                     confidence: 45.0,
                     window_s,
+                    peak_to_second_ratio: 0.0,
                 });
                 t += step_s;
             }
@@ -12704,6 +13101,7 @@ mod tests {
                     offset_s: off,
                     confidence: 18.0,
                     window_s,
+                    peak_to_second_ratio: 0.0,
                 });
                 t += step_s;
             }
@@ -12746,6 +13144,7 @@ mod tests {
                     offset_s: plateau,
                     confidence: 45.0,
                     window_s,
+                    peak_to_second_ratio: 0.0,
                 });
                 t += step_s;
             }
@@ -12755,6 +13154,7 @@ mod tests {
                     offset_s: plateau + delta,
                     confidence: 40.0,
                     window_s,
+                    peak_to_second_ratio: 0.0,
                 });
                 t += step_s;
             }
@@ -12782,6 +13182,7 @@ mod tests {
                     offset_s: plateau,
                     confidence: 45.0,
                     window_s,
+                    peak_to_second_ratio: 0.0,
                 });
                 t += step_s;
             }
@@ -12790,6 +13191,7 @@ mod tests {
                 offset_s: plateau + delta,
                 confidence: 30.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
             anchors.push(AnchorPoint {
@@ -12797,6 +13199,7 @@ mod tests {
                 offset_s: plateau - 5.0,
                 confidence: 20.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             let total_s = t + window_s;
             let map = OffsetMap::build(&anchors, 25.0, total_s, window_s, 6.0, max_jump_s)
@@ -12820,6 +13223,7 @@ mod tests {
                 offset_s: -2.675,
                 confidence: 45.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -12829,6 +13233,7 @@ mod tests {
                 offset_s: 1.100,
                 confidence: 45.0,
                 window_s,
+                peak_to_second_ratio: 0.0,
             });
             t += step_s;
         }
@@ -13803,6 +14208,226 @@ mod tests {
             "expected t_in_s near {cut_m:.2}s despite +42ms pre-break jitter, got {:.3}s (score={:.3})",
             res.t_in_s,
             res.score
+        );
+    }
+
+    #[test]
+    fn p2s_filter_blocks_cross_language_noise_while_preserving_periodic_legacy_and_short_real_scenes() {
+        let mk = |t: f32, off: f32, conf: f32, p2s: f32| AnchorPoint {
+            master_time_s: t,
+            offset_s: off,
+            confidence: conf,
+            window_s: 45.0,
+            peak_to_second_ratio: p2s,
+        };
+
+        // 1. Quality gate unit checks:
+        //    - Pure cross-language noise (conf=7.5, p2s=1.08) -> rejected
+        assert!(!anchor_passes_quality(mk(100.0, -45.0, 7.5, 1.08), 6.0));
+        //    - Genuine match (conf=7.5, p2s=1.35) -> accepted
+        assert!(anchor_passes_quality(mk(100.0, -10.1, 7.5, 1.35), 6.0));
+        //    - Periodic music high-conf exception (conf=13.5, p2s=1.15) -> accepted
+        assert!(anchor_passes_quality(mk(100.0, -10.1, 13.5, 1.15), 6.0));
+        //    - Legacy/synthetic p2s==0.0 -> accepted
+        assert!(anchor_passes_quality(mk(100.0, -10.1, 7.0, 0.0), 6.0));
+        //    - Clean zero-sidelobe match (p2s == +inf) -> accepted
+        assert!(anchor_passes_quality(mk(100.0, -10.1, 20.0, f32::INFINITY), 6.0));
+
+        // 2. End-to-end map with heavy cross-language noise bursts + one real -6.7s cut:
+        //    Noise anchors have conf 6.5..8.8 but p2s 1.02..1.18 -> must be filtered BEFORE
+        //    median smoothing so they never fabricate ghost medians or false segments.
+        let mut anchors = Vec::new();
+        let noise_offs = [-52.3_f32, -25.1, 39.2, -18.4, 12.6, -47.2, 22.1, -11.3];
+        for i in 0..40 {
+            let t = i as f32 * 22.5;
+            let in_plateau_1 = i < 20;
+            let is_noise = matches!(i, 5..=9 | 14..=16 | 24..=28 | 33..=35);
+            if is_noise {
+                anchors.push(mk(t, noise_offs[i % noise_offs.len()], 7.6, 1.07));
+            } else {
+                let off = if in_plateau_1 { -10.12 } else { -16.82 };
+                anchors.push(mk(t, off, 14.0, 3.2));
+            }
+        }
+        let map = OffsetMap::build(&anchors, 24.0, 950.0, 45.0, 6.0, 10.0)
+            .expect("build must succeed on p2s-filtered anchors");
+        assert_eq!(
+            map.segments.len(),
+            2,
+            "noise bursts must not shatter the two real plateaus: {:?}",
+            map.segments
+        );
+        assert!((map.segments[0].donor_offset_s - (-10.12)).abs() < 0.05);
+        assert!((map.segments[1].donor_offset_s - (-16.82)).abs() < 0.05);
+
+        // 3. Clean short real scene (e.g. 2 strong anchors in a 60s opening at a different offset)
+        //    and 2-frame (83 ms) clean same-language edit MUST be preserved.
+        let clean_short_scene = vec![
+            mk(0.0, -30.0, 28.0, 8.0),
+            mk(25.0, -30.0, 26.0, 7.5),
+            mk(60.0, 0.0, 35.0, 12.0),
+            mk(85.0, 0.0, 35.0, 12.0),
+            mk(110.0, 0.0, 35.0, 12.0),
+            mk(135.0, 0.0, 35.0, 12.0),
+            mk(160.0, 0.083, 35.0, 12.0),
+            mk(185.0, 0.083, 35.0, 12.0),
+            mk(210.0, 0.083, 35.0, 12.0),
+            mk(235.0, 0.083, 35.0, 12.0),
+        ];
+        let clean_map = OffsetMap::build(&clean_short_scene, 24.0, 300.0, 25.0, 6.0, 40.0)
+            .expect("clean short-scene map must build");
+        assert_eq!(
+            clean_map.segments.len(),
+            3,
+            "2-anchor strong opening scene and 2-frame (83ms) clean edit must both survive: {:?}",
+            clean_map.segments
+        );
+        assert!((clean_map.segments[0].donor_offset_s - (-30.0)).abs() < 0.02);
+        assert!((clean_map.segments[1].donor_offset_s - 0.0).abs() < 0.02);
+        assert!((clean_map.segments[2].donor_offset_s - 0.083).abs() < 0.02);
+    }
+
+    #[test]
+    fn ghost_medians_and_long_zigzag_deadlock_collapsed_while_preserving_real_cut_and_short_scene() {
+        let mk = |t: f32, off: f32, conf: f32, p2s: f32| AnchorPoint {
+            master_time_s: t,
+            offset_s: off,
+            confidence: conf,
+            window_s: 45.0,
+            peak_to_second_ratio: p2s,
+        };
+
+        // Case 1: Long 6-segment zigzag (0-1 raw anchor per sub-segment, including a 1-anchor
+        // brief return to plateau A that used to deadlock Defense 2 via `raw < 2` + `!irreducible`).
+        let mut anchors = Vec::new();
+        let plateau = -16.90_f32;
+        for i in 0..6 {
+            anchors.push(mk(i as f32 * 22.5, plateau, 14.0, 2.5));
+        }
+        // Noisy zigzag excursion where every sub-step has <= 1 raw agreeing anchor,
+        // even if p2s barely cleared 1.25.
+        let zigzag = [-24.5_f32, -18.4, -16.91, -18.4, -11.7, -22.8, -11.4];
+        for (k, &off) in zigzag.iter().enumerate() {
+            anchors.push(mk((6 + k) as f32 * 22.5, off, 8.0, 1.30));
+        }
+        for i in 0..6 {
+            anchors.push(mk((13 + i) as f32 * 22.5, plateau, 14.0, 2.5));
+        }
+        let map = OffsetMap::build(&anchors, 24.0, 600.0, 45.0, 6.0, 10.0)
+            .expect("zigzag map must build");
+        assert_eq!(
+            map.segments.len(),
+            1,
+            "spurious 1-anchor zigzag returning to same plateau must collapse to 1 segment: {:?}",
+            map.segments
+        );
+        assert!((map.segments[0].donor_offset_s - plateau).abs() < 0.05);
+
+        // Case 2: Defense 2 directly on a 6-segment weak excursion (`m = 6 > old max 4`)
+        // spanning > 180s with 1-anchor intermediate touch of plateau A.
+        let mut kept_d2 = Vec::new();
+        for i in 0..3 {
+            kept_d2.push(mk(i as f32 * 45.0, -16.9, 15.0, 3.0));
+        }
+        for (k, &off) in [-24.0_f32, -18.4, -16.9, -18.4, -11.7, -23.1].iter().enumerate() {
+            kept_d2.push(mk((3 + k) as f32 * 45.0, off, 8.0, 1.3));
+        }
+        for i in 0..3 {
+            kept_d2.push(mk((9 + i) as f32 * 45.0, -16.9, 15.0, 3.0));
+        }
+        let mut segs = vec![
+            Segment { master_start_s: 0.0, master_end_s: 135.0, donor_offset_s: -16.9 },
+            Segment { master_start_s: 135.0, master_end_s: 180.0, donor_offset_s: -24.0 },
+            Segment { master_start_s: 180.0, master_end_s: 225.0, donor_offset_s: -18.4 },
+            Segment { master_start_s: 225.0, master_end_s: 270.0, donor_offset_s: -16.9 },
+            Segment { master_start_s: 270.0, master_end_s: 315.0, donor_offset_s: -18.4 },
+            Segment { master_start_s: 315.0, master_end_s: 360.0, donor_offset_s: -11.7 },
+            Segment { master_start_s: 360.0, master_end_s: 405.0, donor_offset_s: -23.1 },
+            Segment { master_start_s: 405.0, master_end_s: 540.0, donor_offset_s: -16.9 },
+        ];
+        let mut ranges = vec![
+            (0, 3),
+            (3, 4),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 8),
+            (8, 9),
+            (9, 12),
+        ];
+        let collapsed = filter_spurious_symmetric_islands(
+            &mut segs, &mut ranges, &kept_d2, &[], 0.05, 45.0, 10.0,
+        );
+        assert!(collapsed > 0);
+        assert_eq!(
+            segs.len(),
+            1,
+            "6-segment 1-anchor zigzag (>180s) with intermediate plateau touch must collapse: {segs:?}"
+        );
+    }
+
+    #[test]
+    fn master_silence_shield_ignores_short_incidental_pause_for_unanchored_blip() {
+        let sr = 4_000u32;
+        let dur_s = 120usize;
+        let n = dur_s * sr as usize;
+        // Continuous matching signal at offset = 0.0s across the whole 120s clip.
+        let mut master = vec![0.0_f32; n];
+        for (i, s) in master.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            *s = 0.25 * (2.0 * std::f32::consts::PI * 310.0 * t).sin()
+                + 0.15 * (2.0 * std::f32::consts::PI * 733.0 * t).sin();
+        }
+        let donor = master.clone();
+
+        // Spurious 1-segment island B [50..62s] at wrong offset +0.08s (only 1 raw anchor).
+        // Under `--silence-min-ms 30`, an incidental 80 ms pause sits near the boundary.
+        // The calibrated shield MUST NOT let an 80 ms pause shield a 1-anchor unconfirmed blip!
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment { master_start_s: 0.0, master_end_s: 50.0, donor_offset_s: 0.0 },
+                Segment { master_start_s: 50.0, master_end_s: 62.0, donor_offset_s: 0.08 },
+                Segment { master_start_s: 62.0, master_end_s: 120.0, donor_offset_s: 0.0 },
+            ],
+            master_duration_s: dur_s as f32,
+            anchor_count: 8,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: dur_s as f32,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics::default(),
+        };
+        let anchors = vec![
+            AnchorPoint { master_time_s: 10.0, offset_s: 0.0, confidence: 20.0, window_s: 15.0, peak_to_second_ratio: 5.0 },
+            AnchorPoint { master_time_s: 30.0, offset_s: 0.0, confidence: 20.0, window_s: 15.0, peak_to_second_ratio: 5.0 },
+            AnchorPoint { master_time_s: 48.0, offset_s: 0.08, confidence: 7.0, window_s: 15.0, peak_to_second_ratio: 1.3 },
+            AnchorPoint { master_time_s: 80.0, offset_s: 0.0, confidence: 20.0, window_s: 15.0, peak_to_second_ratio: 5.0 },
+            AnchorPoint { master_time_s: 100.0, offset_s: 0.0, confidence: 20.0, window_s: 15.0, peak_to_second_ratio: 5.0 },
+        ];
+        // Short 90 ms silence right at boundary 50.0s (qualifies for delta=+0.08s under --silence-min-ms 30,
+        // but < 0.25s shield floor).
+        let short_silences = vec![crate::audio::vad::SilenceInterval {
+            start_s: 49.955,
+            end_s: 50.045,
+        }];
+        let removed = map.suppress_post_refinement_unanchored_symmetric_islands(
+            &master,
+            &donor,
+            sr,
+            &anchors,
+            24.0,
+            15.0,
+            6.0,
+            1.0,
+            &short_silences,
+            30.0,
+        );
+        assert!(
+            removed > 0 && map.segments.len() == 1,
+            "incidental 90 ms pause must NOT shield a 1-anchor PCM-unconfirmed blip: removed={removed}, segs={:?}",
+            map.segments
         );
     }
 }

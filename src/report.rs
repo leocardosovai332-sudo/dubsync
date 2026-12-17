@@ -333,8 +333,28 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+/// Per-phase wall-clock breakdown (seconds) recorded in `RunSummary` and
+/// `--report` JSON for end-to-end performance profiling.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PhaseTimings {
+    pub preflight_s: f64,
+    pub extract_anchors_s: f64,
+    pub extract_dubs_s: f64,
+    pub fps_normalize_s: f64,
+    pub correlate_sliding_s: f64,
+    pub correlate_refine_s: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub correlate_keep_pitch_retry_s: f64,
+    pub correlate_total_s: f64,
+    pub splice_and_remux_s: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,6 +429,9 @@ pub struct RunSummary {
     pub dub_to_anchor_drift_ppm: Option<f64>,
     pub output_file: PathBuf,
     pub elapsed_s: f64,
+    /// Per-phase wall-clock breakdown (seconds) for performance diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_timings_s: Option<PhaseTimings>,
 }
 
 impl RunSummary {
@@ -1024,6 +1047,7 @@ mod tests {
             dub_to_anchor_drift_ppm: None,
             output_file: output,
             elapsed_s: 312.7,
+            phase_timings_s: None,
         }
     }
 
@@ -1686,5 +1710,35 @@ mod tests {
                 .any(|l| l.contains("forced --donor-fps") && l.contains("23.976")),
             "expected forced --donor-fps line, got {lines_forced:?}"
         );
+    }
+
+    #[test]
+    fn phase_timings_s_round_trips_in_json_and_omits_when_none() {
+        let mut s = fake_summary(PathBuf::from("/tmp/out.mkv"));
+        let json_none: serde_json::Value = serde_json::to_value(&s).unwrap();
+        assert!(
+            json_none.get("phase_timings_s").is_none(),
+            "phase_timings_s must be omitted when None"
+        );
+
+        let pt = PhaseTimings {
+            preflight_s: 0.42,
+            extract_anchors_s: 12.5,
+            extract_dubs_s: 0.05,
+            fps_normalize_s: 14.3,
+            correlate_sliding_s: 88.2,
+            correlate_refine_s: 4.1,
+            correlate_keep_pitch_retry_s: 0.0,
+            correlate_total_s: 92.4,
+            splice_and_remux_s: 110.8,
+        };
+        s.phase_timings_s = Some(pt.clone());
+        let json_some = serde_json::to_string(&s).unwrap();
+        assert!(
+            !json_some.contains("correlate_keep_pitch_retry_s"),
+            "zero keep_pitch_retry_s should be omitted from JSON"
+        );
+        let parsed: RunSummary = serde_json::from_str(&json_some).unwrap();
+        assert_eq!(parsed.phase_timings_s, Some(pt));
     }
 }

@@ -20097,6 +20097,7 @@ mod tests {
                 dub_to_anchor_drift_ppm: None,
                 output_file: PathBuf::from("/tmp/jericho_out.mkv"),
                 elapsed_s: 1.0,
+                phase_timings_s: None,
             };
             let report = OffsetMapReport::build(summary, &map, master_silences, 10.0);
             assert!(
@@ -20350,6 +20351,7 @@ mod tests {
             dub_to_anchor_drift_ppm: None,
             output_file: PathBuf::from("/tmp/dark_winds.mkv"),
             elapsed_s: 1.0,
+            phase_timings_s: None,
         };
         let lines_with_fb = summary.human_lines();
         assert!(
@@ -21317,6 +21319,7 @@ mod tests {
             dub_to_anchor_drift_ppm: None,
             output_file: PathBuf::from("out.mkv"),
             elapsed_s: 12.0,
+            phase_timings_s: None,
         };
         let lines = summary.human_lines();
         assert!(

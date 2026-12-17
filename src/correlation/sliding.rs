@@ -128,7 +128,7 @@ pub const OPENING_MAX_WINDOW_S: f32 = 10.0;
 /// Maximum effective hop/step (seconds) in the opening 90 s.
 pub const OPENING_MAX_HOP_S: f32 = 4.0;
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct AnchorPoint {
     pub master_time_s: f32,
     pub offset_s: f32,
@@ -138,6 +138,10 @@ pub struct AnchorPoint {
     /// `correlation_window_s` by `OffsetMap::build`).
     #[serde(default)]
     pub window_s: f32,
+    /// Ratio of winning GCC-PHAT peak to highest secondary peak outside ±20 ms.
+    /// Defaults to 0.0 for legacy/synthetic anchors (exempt from `p2s` gating).
+    #[serde(default)]
+    pub peak_to_second_ratio: f32,
 }
 
 impl AnchorPoint {
@@ -378,7 +382,7 @@ fn eval_spot_half<S: AnchorSample>(
     spot_edge_margin: usize,
     sr: f32,
     ws: &mut PhatWorkspace,
-) -> Option<(f32, f32)> {
+) -> Option<(f32, f32, f32)> {
     let sub_master = &master[sub_master_start..sub_master_start + spot_samps];
     let target: i64 = sub_master_start as i64 + pred_samps - spot_drift_samps as i64;
     let donor_start = target.max(0) as usize;
@@ -407,7 +411,7 @@ fn eval_spot_half<S: AnchorSample>(
     if (offset_s - pred_offset_s).abs() > SPOT_AGREE_TOL_S {
         return None;
     }
-    Some((offset_s, res.confidence))
+    Some((offset_s, res.confidence, res.peak_to_second_ratio))
 }
 
 /// Predict the next donor offset (in samples) for the 8.0 s Fast Lock-Probe
@@ -1131,6 +1135,13 @@ fn correlate_sliding_full<S: AnchorSample>(
     let mut anchors: Vec<AnchorPoint> = Vec::with_capacity(total_windows);
     let mut silent_flags: Vec<bool> = Vec::with_capacity(total_windows);
     let mut seed_offset_samps: i64 = 0;
+    // Persistent plateau seed used for strict Tier 1 Fast Lock-Probe pre-checks
+    // after intermittent dialog/no-match windows break the consecutive-2 streak
+    // (e.g. cross-language movies). Updated only once a plateau has confirmed
+    // `>= 2` agreeing reliable anchors, and gated strictly (`conf >= 12.0`,
+    // `p2s >= 2.2`, `|dev| <= 0.15 s`) so any real cut falls through to Wide FFT.
+    let mut last_reliable_seed: Option<i64> = None;
+    let mut prev_reliable_offset_s: Option<f32> = None;
     let mut global_hint_samps: Option<i64> = None;
     let mut global_probe_attempted = false;
 
@@ -1255,7 +1266,13 @@ fn correlate_sliding_full<S: AnchorSample>(
                 None
             };
             let fast_probe_pred = if enable_predictive && wide_engine.has_probe() {
-                predict_fast_probe_offset_samps(&anchors, sr)
+                predict_fast_probe_offset_samps(&anchors, sr).or_else(|| {
+                    if !is_opening_group {
+                        last_reliable_seed
+                    } else {
+                        None
+                    }
+                })
             } else {
                 None
             };
@@ -1272,7 +1289,9 @@ fn correlate_sliding_full<S: AnchorSample>(
                     .saturating_sub(consecutive_stable_lock_len(&anchors))
                     .max(1);
                 needed.min(bootstrap_chunk_size)
-            } else if predicted_offset.is_some() || fast_probe_pred.is_some() || spot_pred.is_some()
+            } else if predicted_offset.is_some()
+                || predict_fast_probe_offset_samps(&anchors, sr).is_some()
+                || spot_pred.is_some()
             {
                 steady_chunk_size
             } else {
@@ -1302,6 +1321,7 @@ fn correlate_sliding_full<S: AnchorSample>(
                                     offset_s: (seed_offset_samps as f64 / f64::from(sr)) as f32,
                                     confidence: 0.0,
                                     window_s: spec.window_s,
+                                    peak_to_second_ratio: 0.0,
                                 },
                                 false,
                                 true,
@@ -1340,7 +1360,7 @@ fn correlate_sliding_full<S: AnchorSample>(
                                     sr,
                                     ws,
                                 );
-                                if let Some((off1, conf1)) = h1 {
+                                if let Some((off1, conf1, p2s1)) = h1 {
                                     let h2 = eval_spot_half(
                                         &wide_engine,
                                         master,
@@ -1355,10 +1375,11 @@ fn correlate_sliding_full<S: AnchorSample>(
                                         sr,
                                         ws,
                                     );
-                                    if let Some((off2, conf2)) = h2 {
+                                    if let Some((off2, conf2, p2s2)) = h2 {
                                         if (off1 - off2).abs() <= SPOT_AGREE_TOL_S {
                                             spot_hits.fetch_add(1, Ordering::Relaxed);
                                             report(&done);
+                                            let p2s = p2s1.min(p2s2);
                                             return (
                                                 AnchorPoint {
                                                     master_time_s: (spec.master_start as f64
@@ -1367,10 +1388,11 @@ fn correlate_sliding_full<S: AnchorSample>(
                                                     offset_s: 0.5 * (off1 + off2),
                                                     confidence: conf1.min(conf2),
                                                     window_s: spec.window_s,
+                                                    peak_to_second_ratio: p2s,
                                                 },
                                                 true,
                                                 false,
-                                                SPOT_MIN_PEAK_TO_SECOND,
+                                                p2s,
                                             );
                                         }
                                     }
@@ -1440,6 +1462,7 @@ fn correlate_sliding_full<S: AnchorSample>(
                                                     offset_s,
                                                     confidence: res.confidence,
                                                     window_s: spec.window_s,
+                                                    peak_to_second_ratio: res.peak_to_second_ratio,
                                                 },
                                                 true,
                                                 false,
@@ -1530,6 +1553,7 @@ fn correlate_sliding_full<S: AnchorSample>(
                                     offset_s: (seed_offset_samps as f64 / f64::from(sr)) as f32,
                                     confidence: 0.0,
                                     window_s: spec.window_s,
+                                    peak_to_second_ratio: 0.0,
                                 },
                                 false,
                                 false,
@@ -1552,6 +1576,17 @@ fn correlate_sliding_full<S: AnchorSample>(
                 .collect();
 
             let chunk_had_reliable = chunk.iter().any(|(_, r, _, _)| *r);
+            for &(a, reliable, _, _) in &chunk {
+                if reliable {
+                    if let Some(prev_off) = prev_reliable_offset_s {
+                        if (a.offset_s - prev_off).abs() <= PREDICT_AGREE_TOL_S {
+                            last_reliable_seed =
+                                Some((f64::from(a.offset_s) * f64::from(sr)).round() as i64);
+                        }
+                    }
+                    prev_reliable_offset_s = Some(a.offset_s);
+                }
+            }
             if let Some((last_good, _, _, _)) = chunk.iter().rev().find(|(_, reliable, _, _)| *reliable) {
                 let new_seed = (f64::from(last_good.offset_s) * f64::from(sr)).round() as i64;
                 // If a global dominant plateau hint was discovered and we are still in
@@ -1773,6 +1808,7 @@ fn anchor_from_phat(
         offset_s: (offset_samps / f64::from(sr)) as f32,
         confidence: res.confidence,
         window_s,
+        peak_to_second_ratio: res.peak_to_second_ratio,
     }
 }
 
@@ -2414,6 +2450,7 @@ mod tests {
                     offset_s: off,
                     confidence: conf,
                     window_s: win,
+                    peak_to_second_ratio: p2s,
                 },
                 false,
                 false,
@@ -2462,5 +2499,64 @@ mod tests {
             mk(157.5, 92.0, 7.1, 45.0, 1.25),
         ];
         assert_eq!(select_fallback_seed_offset_s(&marginal_overlap), None);
+    }
+
+    #[test]
+    fn last_reliable_seed_probe_recovers_after_dialog_gap_and_falls_back_on_cut() {
+        let sr = 2_000u32;
+        let total_s = 260usize;
+        let master_n = total_s * sr as usize;
+        let off_a_s = 1.0_f32;
+        let off_b_s = 3.25_f32; // +2.25s real cut
+        let off_a_samp = (off_a_s * sr as f32).round() as usize;
+        let off_b_samp = (off_b_s * sr as f32).round() as usize;
+
+        let mut rng = StdRng::seed_from_u64(0x5EED_9808);
+        let master: Vec<f32> = (0..master_n)
+            .map(|_| rng.gen_range(-0.45_f32..0.45))
+            .collect();
+        let mut donor: Vec<f32> = (0..master_n + off_b_samp + 4 * sr as usize)
+            .map(|_| rng.gen_range(-0.45_f32..0.45))
+            .collect();
+
+        // [0..90s): strong match at off_a -> establishes `last_reliable_seed = off_a`.
+        for i in 0..90 * sr as usize {
+            donor[off_a_samp + i] = master[i] + rng.gen_range(-0.02_f32..0.02);
+        }
+        // [90..130s): uncorrelated cross-language dialog gap -> breaks consecutive streak!
+        // (donor already holds independent random audio here).
+        // [130..195s): matching audio resumes at off_a -> `last_reliable_seed` Fast Probe hits!
+        for i in 130 * sr as usize..195 * sr as usize {
+            donor[off_a_samp + i] = master[i] + rng.gen_range(-0.02_f32..0.02);
+        }
+        // [195..260s): real cut (+2.25s) to off_b -> probe fails strict ±0.15s gate & falls back to Wide!
+        for i in 195 * sr as usize..master_n {
+            donor[off_b_samp + i] = master[i] + rng.gen_range(-0.02_f32..0.02);
+        }
+
+        let (anchors, stats) =
+            correlate_sliding_with_stats(&master, &donor, sr, 16.0, 8.0, 12.0, true, &|_| {});
+
+        assert!(
+            stats.fast_probe_hits > 0,
+            "last_reliable_seed should allow Fast Probe hits after dialog gap: {stats:?}"
+        );
+        // Verify post-gap anchors at off_a and post-cut anchors at off_b both carry valid p2s and offsets.
+        let post_gap_ok = anchors.iter().any(|a| {
+            a.master_time_s >= 132.0
+                && a.master_time_s <= 175.0
+                && a.confidence >= 10.0
+                && a.peak_to_second_ratio >= 2.0
+                && (a.offset_s - off_a_s).abs() < 0.02
+        });
+        assert!(post_gap_ok, "must recover off_a cleanly after uncorrelated dialog gap");
+
+        let post_cut_ok = anchors.iter().any(|a| {
+            a.master_time_s >= 200.0
+                && a.confidence >= 10.0
+                && a.peak_to_second_ratio >= 2.0
+                && (a.offset_s - off_b_s).abs() < 0.02
+        });
+        assert!(post_cut_ok, "real +2.25s cut must bypass probe and lock off_b via Wide FFT");
     }
 }
