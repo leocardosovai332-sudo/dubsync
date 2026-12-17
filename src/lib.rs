@@ -103,6 +103,41 @@ pub fn init_tracing() {
     let _ = fmt().with_env_filter(filter).with_target(false).try_init();
 }
 
+/// RAII cleanup guard for the decoupled `master_subs.mks` cache extracted during
+/// `[2/7]`. Always removes the `.mks` file immediately when dropped (both on
+/// remux completion and on any early error path).
+struct MasterSubsMksGuard(Option<PathBuf>);
+
+impl MasterSubsMksGuard {
+    fn as_deref(&self) -> Option<&std::path::Path> {
+        self.0.as_deref()
+    }
+}
+
+impl Drop for MasterSubsMksGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Returns `true` when master subtitles should be stream-copied into a decoupled
+/// `<workspace>/master_subs.mks` cache during `[2/7]` so sparse forced subtitle
+/// tracks never cause FFmpeg's scheduler to skew video vs Opus interleaving.
+fn should_decouple_master_subs(
+    cfg: &RunConfig,
+    master_subs: &[ffprobe::SubtitleStream],
+) -> bool {
+    cfg.keep_master_subs
+        && !cfg.anchor_only_validation
+        && ffmpeg::final_mux_container_format(&cfg.output_file) == Some("matroska")
+        && !master_subs.is_empty()
+        && master_subs
+            .iter()
+            .all(ffprobe::SubtitleStream::is_matroska_copyable)
+}
+
 /// Run every dubsync phase end-to-end. Returns the path of the produced MKV on
 /// success. The caller is responsible for tracing-subscriber initialisation and for
 /// any user-facing "done" output.
@@ -125,17 +160,30 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
 
     // Validate codec × donor channel count before doing any work. Catches
     // "ac3 + 7.1 source" upfront so a config typo fails in <1 s instead of
-    // after a 30-minute pipeline run. Probe master audio streams in parallel
-    // so both anchor codecs are reused directly in [2/7] with zero added latency.
-    let (donor_audio_streams_res, master_audio_streams) = std::thread::scope(|scope| {
-        let d = scope.spawn(|| validate_codec_against_channels(&cfg));
-        let m = scope.spawn(|| ffprobe::list_audio_streams(&cfg.master_file).ok());
-        (
-            d.join()
-                .unwrap_or_else(|_| Err(anyhow!("donor stream validation panicked"))),
-            m.join().unwrap_or(None).unwrap_or_default(),
-        )
-    });
+    // after a 30-minute pipeline run. Probe master audio and (when Matroska
+    // output keeps master subs) master subtitle streams in parallel so both
+    // anchor codecs and `.mks` eligibility are ready in [2/7] with zero added latency.
+    let probe_master_subs = cfg.keep_master_subs
+        && !cfg.anchor_only_validation
+        && ffmpeg::final_mux_container_format(&cfg.output_file) == Some("matroska");
+    let (donor_audio_streams_res, master_audio_streams, master_sub_streams) =
+        std::thread::scope(|scope| {
+            let d = scope.spawn(|| validate_codec_against_channels(&cfg));
+            let m = scope.spawn(|| ffprobe::list_audio_streams(&cfg.master_file).ok());
+            let s = scope.spawn(|| {
+                if probe_master_subs {
+                    ffprobe::list_subtitle_streams(&cfg.master_file).ok()
+                } else {
+                    None
+                }
+            });
+            (
+                d.join()
+                    .unwrap_or_else(|_| Err(anyhow!("donor stream validation panicked"))),
+                m.join().unwrap_or(None).unwrap_or_default(),
+                s.join().unwrap_or(None).unwrap_or_default(),
+            )
+        });
     let donor_audio_streams =
         donor_audio_streams_res.context("output codec validation failed")?;
     // Validate explicit donor subtitle picks (existence + non-image-based).
@@ -201,25 +249,39 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         eta_hint: None,
         detail: Some(extract_detail),
     });
-    let (anchors, pre_extracted_dubs) = match extract_anchors_and_maybe_dubs(
-        &cfg,
-        &workspace,
-        &master_audio_streams,
-        &donor_audio_streams,
-        &pre_probe_media,
-        donor_pre_stretch.as_ref(),
-    )
-    .context("anchor extraction failed")
-    {
-        Ok(pair) => pair,
-        Err(e) => {
-            reporter.emit(PipelineEvent::PhaseFailed {
-                id: PhaseId::ExtractAnchors,
-                error: format!("{e:#}"),
-            });
-            return Err(e);
+    let master_subs_mks_path = should_decouple_master_subs(&cfg, &master_sub_streams)
+        .then(|| workspace.child("master_subs.mks"));
+    let master_subs_clear_default = !master_sub_streams
+        .iter()
+        .any(ffprobe::SubtitleStream::is_default);
+    let master_subs_mks_target = master_subs_mks_path.as_deref().map(|out_path| {
+        ffmpeg::MasterSubsMksOutput {
+            out_path,
+            clear_default_flag: master_subs_clear_default,
         }
-    };
+    });
+    let (anchors, pre_extracted_dubs, extracted_master_subs_mks) =
+        match extract_anchors_and_maybe_dubs(
+            &cfg,
+            &workspace,
+            &master_audio_streams,
+            &donor_audio_streams,
+            &pre_probe_media,
+            donor_pre_stretch.as_ref(),
+            master_subs_mks_target,
+        )
+        .context("anchor extraction failed")
+        {
+            Ok(triple) => triple,
+            Err(e) => {
+                reporter.emit(PipelineEvent::PhaseFailed {
+                    id: PhaseId::ExtractAnchors,
+                    error: format!("{e:#}"),
+                });
+                return Err(e);
+            }
+        };
+    let master_subs_mks = MasterSubsMksGuard(extracted_master_subs_mks);
     tracing::info!(
         master_samples = anchors.master_samples.len(),
         donor_samples = anchors.donor_samples.len(),
@@ -708,10 +770,14 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             &splice_cfg,
             &fps_info,
             &donor_selected_subs,
+            master_subs_mks.as_deref(),
             &workspace,
             total_duration_s,
             reporter,
         );
+        // Clean up decoupled `master_subs.mks` immediately after fused remux
+        // finishes (both on success and before returning on error).
+        drop(master_subs_mks);
         let one_synced = match fused_res {
             Ok(s) => s,
             Err(e) => {
@@ -888,17 +954,21 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
                 cfg.dub_codec.as_token().to_uppercase()
             )),
         });
-        if let Err(e) = remux_final(
+        let remux_res = remux_final(
             &cfg,
             &synced,
             total_duration_s,
             reporter,
             &donor_selected_subs,
+            master_subs_mks.as_deref(),
             &offset_map,
             &workspace,
         )
-        .context("remux phase failed")
-        {
+        .context("remux phase failed");
+        // Clean up decoupled `master_subs.mks` immediately after remux finishes
+        // (both on success and on error).
+        drop(master_subs_mks);
+        if let Err(e) = remux_res {
             reporter.emit(PipelineEvent::PhaseFailed {
                 id: PhaseId::Remux,
                 error: format!("{e:#}"),
@@ -1513,6 +1583,7 @@ fn build_fused_mux_config(
     cfg: &RunConfig,
     donor_index: u32,
     fallback_channels: u32,
+    master_subs_mks: Option<&std::path::Path>,
     donor_synced_subs: Vec<ffmpeg::DonorSyncedSub>,
 ) -> Result<ffmpeg::FusedMuxConfig> {
     let master_streams = ffprobe::list_audio_streams(&cfg.master_file)?;
@@ -1551,6 +1622,7 @@ fn build_fused_mux_config(
         opus_complexity: cfg.opus_complexity,
         audio_filter: None,
         keep_master_subs: cfg.keep_master_subs,
+        master_subs_mks: master_subs_mks.map(std::path::Path::to_path_buf),
         donor_synced_subs,
     })
 }
@@ -1568,6 +1640,7 @@ fn run_fused_splice_and_remux(
     splice_cfg: &sync::SpliceConfig,
     fps_info: &FpsInfo,
     donor_selected_subs: &[ExtractedDonorSub],
+    master_subs_mks: Option<&std::path::Path>,
     workspace: &Workspace,
     total_duration_s: f64,
     reporter: &dyn ProgressReporter,
@@ -1649,6 +1722,7 @@ fn run_fused_splice_and_remux(
                 cfg,
                 donor_index,
                 channels as u32,
+                master_subs_mks,
                 donor_synced_subs.clone(),
             )?;
             let progress = sync::ParallelOpusProgress::new(total_frames, reporter);
@@ -1728,6 +1802,7 @@ fn run_fused_splice_and_remux(
                 cfg,
                 c.donor_index,
                 c.channels as u32,
+                master_subs_mks,
                 donor_synced_subs,
             )?;
             let encoder =
@@ -1777,6 +1852,7 @@ fn run_fused_splice_and_remux(
                 cfg,
                 dub.donor_index,
                 channels as u32,
+                master_subs_mks,
                 donor_synced_subs,
             )?;
             let encoder =
@@ -1805,6 +1881,7 @@ fn remux_final(
     total_duration_s: f64,
     reporter: &dyn ProgressReporter,
     donor_selected_subs: &[ExtractedDonorSub],
+    master_subs_mks: Option<&std::path::Path>,
     offset_map: &OffsetMap,
     workspace: &Workspace,
 ) -> Result<()> {
@@ -1864,6 +1941,7 @@ fn remux_final(
         &bitrate_per_dub,
         cfg.opus_complexity,
         cfg.keep_master_subs,
+        master_subs_mks,
         &donor_synced_subs,
     )
     .context("ffmpeg remux invocation")?;
@@ -2446,7 +2524,8 @@ fn extract_anchors_and_maybe_dubs(
     donor_streams: &[ffprobe::AudioStream],
     media: &PreProbeMediaInfo,
     donor_pre_stretch: Option<&DonorAnchorPreStretch>,
-) -> Result<(AnchorPcm, Option<PreparedDubs>)> {
+    master_subs_mks_target: Option<ffmpeg::MasterSubsMksOutput<'_>>,
+) -> Result<(AnchorPcm, Option<PreparedDubs>, Option<PathBuf>)> {
     let master_anchor_codec = master_streams
         .iter()
         .find(|s| s.index == cfg.master_anchor_track)
@@ -2460,12 +2539,12 @@ fn extract_anchors_and_maybe_dubs(
         None => media.donor_est_dur_s,
     };
 
-    // Extract master anchor and donor (single-pass s16le anchor pipe + compressed
-    // `.mka` `-c:a copy` dub caches) concurrently on two distinct input MKVs using
-    // `-threads 2` each to share ARM64 cores cleanly with zero temporary anchor WAVs
-    // and zero giant raw PCM dub WAVs written to disk.
+    // Extract master anchor (plus optional zero-I/O `master_subs.mks` subtitle
+    // cache in the exact same demux pass) and donor (single-pass s16le anchor
+    // pipe + compressed `.mka` `-c:a copy` dub caches) concurrently on two
+    // distinct input MKVs using `-threads 2` each.
     let (master_res, donor_res) = std::thread::scope(|scope| {
-        let master_handle = scope.spawn(move || -> Result<Vec<i16>> {
+        let master_handle = scope.spawn(move || -> Result<(Vec<i16>, Option<PathBuf>)> {
             let downmix_mono = ffmpeg::supports_native_mono_downmix(master_anchor_codec);
             tracing::info!(
                 track = cfg.master_anchor_track,
@@ -2474,15 +2553,17 @@ fn extract_anchors_and_maybe_dubs(
                 downmix_mono,
                 filter_size = ffmpeg::ANCHOR_RESAMPLE_FILTER_SIZE,
                 est_dur_s = ?master_est_dur_s,
+                decouple_subs_mks = master_subs_mks_target.is_some(),
                 "streaming master anchor via s16le pipe"
             );
-            ffmpeg::extract_anchor_s16le_pipe_with_threads(
+            ffmpeg::extract_anchor_s16le_pipe_with_master_subs(
                 &cfg.master_file,
                 cfg.master_anchor_track,
                 cfg.anchor_rate,
                 Some(2),
                 master_est_dur_s,
                 master_anchor_codec,
+                master_subs_mks_target,
             )
             .context("extract master anchor via s16le pipe")
         });
@@ -2661,8 +2742,12 @@ fn extract_anchors_and_maybe_dubs(
         (m, d)
     });
 
-    let master_samples = master_res?;
+    let (master_samples, master_subs_mks) = master_res?;
+    // Ensure a freshly created `master_subs.mks` is cleaned up immediately if
+    // the concurrent donor extraction fails.
+    let mut mks_guard = MasterSubsMksGuard(master_subs_mks);
     let (donor_samples, pre_extracted_dubs) = donor_res?;
+    let master_subs_mks = mks_guard.0.take();
 
     Ok((
         AnchorPcm {
@@ -2671,6 +2756,7 @@ fn extract_anchors_and_maybe_dubs(
             sample_rate: cfg.anchor_rate,
         },
         pre_extracted_dubs,
+        master_subs_mks,
     ))
 }
 
@@ -5506,6 +5592,7 @@ mod tests {
                 &splice_cfg,
                 &fps_info,
                 &[],
+                None,
                 &ws,
                 4.0,
                 &reporter,
@@ -5590,5 +5677,79 @@ mod tests {
             (wav_dur_s - expected_dur_s).abs() < 0.10,
             "KeepPitch WAV duration mismatch: got {wav_dur_s:.3}s, expected ~{expected_dur_s:.3}s"
         );
+    }
+
+    #[test]
+    fn should_decouple_master_subs_gating_rules() {
+        let mk_sub = |codec: &str| crate::ffprobe::SubtitleStream {
+            index: 3,
+            codec_name: codec.to_string(),
+            tags: Default::default(),
+            disposition: Default::default(),
+        };
+        let base_cfg = crate::cli::RunConfig {
+            master_file: std::path::PathBuf::from("/tmp/master.mkv"),
+            donor_file: std::path::PathBuf::from("/tmp/donor.ac3"),
+            output_file: std::path::PathBuf::from("/tmp/out.mkv"),
+            master_anchor_track: 2,
+            donor_anchor_track: 0,
+            donor_dub_tracks: vec![0],
+            include_donor_anchor: false,
+            solo_dub: false,
+            temp_dir: None,
+            keep_temp: false,
+            threads: Some(2),
+            silence_db: -35.0,
+            silence_min_ms: 30,
+            snap_radius_s: 10.0,
+            crossfade_ms: 10,
+            correlation_window_s: 45.0,
+            max_drift_s: 60.0,
+            max_segment_jump_s: 10.0,
+            anchor_rate: 8_000,
+            smooth_gaps: true,
+            fill_recap_from_master: false,
+            fill_extended_scenes: false,
+            reordered_scenes: false,
+            gap_fill_margin_s: 1.0,
+            speech_db: -35.0,
+            gap_fill_max_ratio: 1.35,
+            gap_fill_silence_fade_ms: 15,
+            pal_pitch_correction: false,
+            keep_pitch: false,
+            anchor_only_validation: false,
+            report_path: None,
+            dub_codec: crate::cli::DubCodec::Opus,
+            dub_bitrate_kbps: None,
+            opus_complexity: 5,
+            fps_mode: crate::cli::FpsMode::Auto,
+            keep_master_subs: true,
+            include_donor_forced_subs: false,
+            donor_subs_explicit: Vec::new(),
+            no_fused_mux: false,
+            keep_tail: false,
+        };
+
+        let copyable = [mk_sub("ass"), mk_sub("subrip"), mk_sub("hdmv_pgs_subtitle")];
+        assert!(super::should_decouple_master_subs(&base_cfg, &copyable));
+        assert!(!super::should_decouple_master_subs(&base_cfg, &[]));
+
+        let mixed_mov_text = [mk_sub("subrip"), mk_sub("mov_text")];
+        assert!(!super::should_decouple_master_subs(&base_cfg, &mixed_mov_text));
+
+        let mut no_subs_cfg = base_cfg.clone();
+        no_subs_cfg.keep_master_subs = false;
+        assert!(!super::should_decouple_master_subs(&no_subs_cfg, &copyable));
+
+        let mut anchor_only_cfg = base_cfg.clone();
+        anchor_only_cfg.anchor_only_validation = true;
+        assert!(!super::should_decouple_master_subs(
+            &anchor_only_cfg,
+            &copyable
+        ));
+
+        let mut mp4_cfg = base_cfg;
+        mp4_cfg.output_file = std::path::PathBuf::from("/tmp/out.mp4");
+        assert!(!super::should_decouple_master_subs(&mp4_cfg, &copyable));
     }
 }

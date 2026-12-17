@@ -19808,6 +19808,7 @@ mod tests {
                 opus_complexity: 0,
                 audio_filter: None,
                 keep_master_subs: false,
+                master_subs_mks: None,
                 donor_synced_subs: Vec::new(),
             };
             let single_enc =

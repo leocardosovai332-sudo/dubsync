@@ -29,6 +29,18 @@ pub struct DonorDubOutput<'a> {
     pub out_path: &'a Path,
 }
 
+/// Output specification for the decoupled master subtitle cache (`master_subs.mks`)
+/// extracted in `[2/7]` alongside the master anchor.
+#[derive(Debug, Clone, Copy)]
+pub struct MasterSubsMksOutput<'a> {
+    pub out_path: &'a Path,
+    /// True when NONE of the master's subtitle streams has `disposition.default == 1`.
+    /// Passing `-disposition:s -default` prevents the `ffmpeg` CLI's `set_dispositions`
+    /// from auto-marking subtitle #0 as `default=1` in a subtitle-only `.mks` container,
+    /// while leaving all other disposition flags (`forced`, `hearing_impaired`, etc.) intact.
+    pub clear_default_flag: bool,
+}
+
 /// One donor subtitle stream extracted as SRT, ready for offset-map shifting.
 /// Phase B input — produced by [`crate::lib::extract_donor_forced_subs`] (an
 /// internal helper) and consumed by `remux_final` which reads/shifts/writes
@@ -217,16 +229,19 @@ fn build_anchor_resample_af(anchor_rate: u32, audio_filter: Option<&str>) -> Str
 }
 
 /// Build the FFmpeg argument vector for streaming a mono `s16le` anchor directly
-/// to `pipe:1` (zero temporary anchor WAV on disk). Places `-threads <N>` and
-/// conditional `-downmix:<stream_index> mono` (for `ac3`/`eac3` only) strictly
-/// before `-i`.
-pub(crate) fn build_extract_anchor_s16le_pipe_args(
+/// to `pipe:1` (zero temporary anchor WAV on disk), optionally stream-copying
+/// all subtitle streams (`-c:s copy`) into a lightweight Matroska Subtitle cache
+/// (`master_subs.mks`) in the exact same demux pass (zero extra master I/O).
+/// Places `-threads <N>` and conditional `-downmix:<stream_index> mono` (for
+/// `ac3`/`eac3` only) strictly before `-i`.
+pub(crate) fn build_extract_anchor_s16le_pipe_with_subs_args(
     src: &Path,
     stream_index: u32,
     anchor_rate: u32,
     threads: Option<u32>,
     audio_filter: Option<&str>,
     anchor_codec: Option<&str>,
+    master_subs_out: Option<MasterSubsMksOutput<'_>>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
@@ -241,8 +256,14 @@ pub(crate) fn build_extract_anchor_s16le_pipe_args(
         push(&mut args, &format!("-downmix:{stream_index}"));
         push(&mut args, "mono");
     }
-    for a in ["-vn", "-sn", "-dn", "-i"] {
-        push(&mut args, a);
+    if master_subs_out.is_some() {
+        for a in ["-vn", "-dn", "-i"] {
+            push(&mut args, a);
+        }
+    } else {
+        for a in ["-vn", "-sn", "-dn", "-i"] {
+            push(&mut args, a);
+        }
     }
     args.push(src.as_os_str().to_os_string());
     for a in [
@@ -270,7 +291,51 @@ pub(crate) fn build_extract_anchor_s16le_pipe_args(
     ] {
         push(&mut args, a);
     }
+    if let Some(subs_out) = master_subs_out {
+        for a in [
+            "-map",
+            "0:s",
+            "-vn",
+            "-an",
+            "-dn",
+            "-c:s",
+            "copy",
+        ] {
+            push(&mut args, a);
+        }
+        if subs_out.clear_default_flag {
+            push(&mut args, "-disposition:s");
+            push(&mut args, "-default");
+        }
+        for a in ["-default_mode", "passthrough", "-f", "matroska"] {
+            push(&mut args, a);
+        }
+        args.push(subs_out.out_path.as_os_str().to_os_string());
+    }
     args
+}
+
+/// Build the FFmpeg argument vector for streaming a mono `s16le` anchor directly
+/// to `pipe:1` (zero temporary anchor WAV on disk). Places `-threads <N>` and
+/// conditional `-downmix:<stream_index> mono` (for `ac3`/`eac3` only) strictly
+/// before `-i`.
+pub(crate) fn build_extract_anchor_s16le_pipe_args(
+    src: &Path,
+    stream_index: u32,
+    anchor_rate: u32,
+    threads: Option<u32>,
+    audio_filter: Option<&str>,
+    anchor_codec: Option<&str>,
+) -> Vec<OsString> {
+    build_extract_anchor_s16le_pipe_with_subs_args(
+        src,
+        stream_index,
+        anchor_rate,
+        threads,
+        audio_filter,
+        anchor_codec,
+        None,
+    )
 }
 
 /// Build the FFmpeg argument vector for single-pass donor extraction where the
@@ -510,6 +575,89 @@ pub fn extract_anchor_s16le_pipe_with_threads(
     );
     let cap = estimate_anchor_capacity(estimated_duration_s, anchor_rate);
     run_ffmpeg_s16le_pipe(&args, cap)
+}
+
+/// Stream the master mono `s16le` anchor via `pipe:1` AND, when
+/// `master_subs_out` is `Some(path)`, copy all master subtitle streams
+/// (`-c:s copy`) into `path` (`.mks`) in the exact same demux pass with zero
+/// extra I/O over the multi-GB master container.
+///
+/// Decoupling master subtitles into a tiny `.mks` file prevents FFmpeg's
+/// multithreaded scheduler from reading hundreds of megabytes of video ahead of
+/// the dub audio track whenever a sparse forced subtitle has a multi-minute gap.
+/// If copying subtitles fails or yields an empty file, removes the partial
+/// `.mks` and transparently falls back to standalone anchor extraction so final
+/// remux falls back to `-map 0:s`.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_anchor_s16le_pipe_with_master_subs(
+    src: &Path,
+    stream_index: u32,
+    anchor_rate: u32,
+    threads: Option<u32>,
+    estimated_duration_s: Option<f64>,
+    anchor_codec: Option<&str>,
+    master_subs_out: Option<MasterSubsMksOutput<'_>>,
+) -> Result<(Vec<i16>, Option<PathBuf>)> {
+    let Some(subs_out) = master_subs_out else {
+        let samples = extract_anchor_s16le_pipe_with_threads(
+            src,
+            stream_index,
+            anchor_rate,
+            threads,
+            estimated_duration_s,
+            anchor_codec,
+        )?;
+        return Ok((samples, None));
+    };
+    let subs_path = subs_out.out_path;
+
+    let args = build_extract_anchor_s16le_pipe_with_subs_args(
+        src,
+        stream_index,
+        anchor_rate,
+        threads,
+        None,
+        anchor_codec,
+        Some(subs_out),
+    );
+    let cap = estimate_anchor_capacity(estimated_duration_s, anchor_rate);
+    match run_ffmpeg_s16le_pipe(&args, cap) {
+        Ok(samples) => {
+            let len = std::fs::metadata(subs_path).map(|m| m.len()).unwrap_or(0);
+            if len > 0 {
+                tracing::info!(
+                    mks = %subs_path.display(),
+                    bytes = len,
+                    "cached master subtitles into decoupled .mks during [2/7] single-pass demux"
+                );
+                Ok((samples, Some(subs_path.to_path_buf())))
+            } else {
+                let _ = std::fs::remove_file(subs_path);
+                tracing::warn!(
+                    mks = %subs_path.display(),
+                    "single-pass master_subs.mks was missing or empty — falling back to -map 0:s at remux"
+                );
+                Ok((samples, None))
+            }
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(subs_path);
+            tracing::warn!(
+                error = %err,
+                mks = %subs_path.display(),
+                "single-pass master anchor + .mks subtitle copy failed — retrying anchor-only and falling back to -map 0:s"
+            );
+            let samples = extract_anchor_s16le_pipe_with_threads(
+                src,
+                stream_index,
+                anchor_rate,
+                threads,
+                estimated_duration_s,
+                anchor_codec,
+            )?;
+            Ok((samples, None))
+        }
+    }
 }
 
 /// Stream one mono `s16le` anchor with an audio filter (e.g. FPS normalization)
@@ -1157,23 +1305,20 @@ pub(crate) fn final_mux_container_format(output_target: &Path) -> Option<&'stati
     }
 }
 
-/// Append final remux output options (`-avoid_negative_ts make_zero`, Matroska
-/// fast-seek/streaming muxer flags when targeting Matroska, optional `-f <fmt>`,
-/// and `output_target`) to `args`.
+/// Append final remux output options (`-avoid_negative_ts auto` for Matroska,
+/// `make_zero` for non-Matroska containers, Matroska fast-seek/streaming muxer
+/// flags when targeting Matroska, optional `-f <fmt>`, and `output_target`) to
+/// `args`.
 ///
-/// Used exclusively by the final remux builders (`build_remux_args` and
-/// `build_fused_mux_args`) so intermediate PCM pipes and temporary `.mka` caches
-/// remain untouched.
+/// Used exclusively by the final remux builders (`build_remux_args`,
+/// `build_fused_mux_args`, and `build_fused_preencoded_remux_args`) so
+/// intermediate PCM pipes and temporary `.mka`/`.mks` caches remain untouched.
 pub(crate) fn push_final_mux_output_args(
     args: &mut Vec<OsString>,
     output_target: &Path,
     explicit_format: Option<&str>,
 ) {
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
-
-    // Shift negative starting timestamps to zero for clean seek/playback.
-    push(args, "-avoid_negative_ts");
-    push(args, "make_zero");
 
     let is_matroska = explicit_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("matroska"))
         || (explicit_format.is_none()
@@ -1182,20 +1327,32 @@ pub(crate) fn push_final_mux_output_args(
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv")));
 
-    // Matroska fast-seek and streaming optimizations (Cues at front, bounded clusters,
-    // and skipping per-cluster CRC32 hashing for faster final mux I/O).
+    // For Matroska, `auto` preserves exact `start_time = 0.000000` without
+    // shifting every stream by H.264 B-frame reorder DTS (e.g. +83 ms at 24 fps
+    // with `has_b_frames=2`) while still handling codecs with CodecDelay (AC3/Opus).
+    // For non-Matroska targets (e.g. MP4), keep `make_zero`.
+    push(args, "-avoid_negative_ts");
+    push(args, if is_matroska { "auto" } else { "make_zero" });
+
+    // Matroska fast-seek and streaming optimizations (Cues at front with 1000 KiB
+    // reserved head space so long multi-sub films never rewrite GBs on FUSE,
+    // bounded clusters, passthrough FlagDefault so non-default master subtitles
+    // never get promoted to default=1 across FFmpeg versions, and skipping
+    // per-cluster CRC32 hashing for faster final mux I/O).
     if is_matroska {
         for a in [
             "-cues_to_front",
             "1",
             "-reserve_index_space",
-            "256k",
+            "1000k",
             "-cluster_size_limit",
             "2M",
             "-cluster_time_limit",
             "3000",
             "-write_crc32",
             "0",
+            "-default_mode",
+            "passthrough",
         ] {
             push(args, a);
         }
@@ -1208,9 +1365,35 @@ pub(crate) fn push_final_mux_output_args(
     args.push(output_target.as_os_str().to_os_string());
 }
 
+/// Filter `master_subs_mks` at runtime: returns `Some(path)` only when
+/// `keep_master_subs && master_sub_count > 0` and the `.mks` file actually
+/// exists with non-zero length; otherwise logs a warning (if a path was
+/// supplied) and returns `None` so callers fall back cleanly to `-map 0:s`.
+fn validate_runtime_master_subs_mks<'a>(
+    keep_master_subs: bool,
+    master_sub_count: usize,
+    master_subs_mks: Option<&'a Path>,
+) -> Option<&'a Path> {
+    if !keep_master_subs || master_sub_count == 0 {
+        return None;
+    }
+    let path = master_subs_mks?;
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if len > 0 {
+        Some(path)
+    } else {
+        tracing::warn!(
+            mks = %path.display(),
+            "master_subs.mks missing or empty at remux time — falling back to -map 0:s"
+        );
+        None
+    }
+}
+
 /// Build the full FFmpeg argument vector for the `[7/7]` final MKV remux.
 /// Extracted so unit tests can inspect exact I/O queue, probe, stream-copy,
-/// metadata/chapter/attachment, and output arguments without spawning FFmpeg.
+/// decoupled `.mks` subtitle input, metadata/chapter/attachment, and output
+/// arguments without spawning FFmpeg.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_remux_args(
     master_file: &Path,
@@ -1224,11 +1407,17 @@ pub(crate) fn build_remux_args(
     opus_complexity: u8,
     keep_master_subs: bool,
     master_sub_count: usize,
+    master_subs_mks: Option<&Path>,
     donor_synced_subs: &[DonorSyncedSub],
     tq: ThreadQueueSupport,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    let decoupled_master_subs = if keep_master_subs && master_sub_count > 0 {
+        master_subs_mks
+    } else {
+        None
+    };
 
     for a in ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"] {
         push(&mut args, a);
@@ -1242,10 +1431,15 @@ pub(crate) fn build_remux_args(
 
     // Master input: decouple FUSE reads when input `-thread_queue_size` is
     // supported, without restricting `-probesize` or `-analyzeduration` so
-    // complex HDR10+/DV/PGS/font headers are probed losslessly.
+    // complex HDR10+/DV/PGS/font headers are probed losslessly. When master
+    // subtitles are decoupled into `master_subs.mks`, pass `-sn` before `-i`
+    // so sparse subtitle gaps never drag Input 0 ahead of audio inputs.
     if tq.input {
         push(&mut args, "-thread_queue_size");
         push(&mut args, "4096");
+    }
+    if decoupled_master_subs.is_some() {
+        push(&mut args, "-sn");
     }
     push(&mut args, "-i");
     args.push(master_file.as_os_str().to_os_string());
@@ -1265,13 +1459,29 @@ pub(crate) fn build_remux_args(
         args.push(d.synced.wav.as_os_str().to_os_string());
     }
 
-    // Donor synced subtitles are appended AFTER all dub inputs; their input
-    // index is `1 + synced.len() + i` for the i-th donor sub.
+    // Dedicated decoupled master subtitles input (`.mks`), deliberately WITHOUT
+    // `-probesize` / `-analyzeduration` caps so bitmap PGS/VobSub headers and
+    // resolutions are always detected losslessly.
+    let master_subs_input_idx = if let Some(mks_path) = decoupled_master_subs {
+        if tq.input {
+            push(&mut args, "-thread_queue_size");
+            push(&mut args, "1024");
+        }
+        push(&mut args, "-i");
+        args.push(mks_path.as_os_str().to_os_string());
+        Some(1 + synced.len())
+    } else {
+        None
+    };
+
+    // Donor synced subtitles are appended AFTER all dub inputs (and after the
+    // optional decoupled master_subs.mks input).
     for sub in donor_synced_subs {
         push(&mut args, "-i");
         args.push(sub.srt_path.as_os_str().to_os_string());
     }
-    let donor_subs_first_input = 1 + synced.len();
+    let donor_subs_first_input =
+        1 + synced.len() + usize::from(master_subs_input_idx.is_some());
 
     // Output stream layout: 0 = master video, then (optionally) master anchor, then
     // synced dubs in order, then subtitles (master pass-through + donor synced),
@@ -1289,7 +1499,10 @@ pub(crate) fn build_remux_args(
     }
     if keep_master_subs && master_sub_count > 0 {
         push(&mut args, "-map");
-        push(&mut args, "0:s");
+        match master_subs_input_idx {
+            Some(idx) => push(&mut args, &format!("{idx}:s")),
+            None => push(&mut args, "0:s"),
+        }
     }
     for i in 0..donor_synced_subs.len() {
         push(&mut args, "-map");
@@ -1414,13 +1627,17 @@ pub(crate) fn build_remux_args(
         push(&mut args, &disposition);
     }
 
-    // Disable the muxer's per-stream interleave-delta gate (output option, so it
-    // must sit immediately before the output path). With sparse subtitle packets
-    // (one SubRip event every few minutes) and audio coming from a second input
-    // while video copies from the master, the default 10 s gate makes the MKV
-    // muxer back-load whole minutes of audio into giant trailing blocks.
+    // When master subtitles are decoupled into `master_subs.mks`, Input 0 only
+    // carries continuous video+audio so a bounded 2 s interleave delta keeps RAM
+    // strictly O(1) while preserving tight A/V interleaving. On fallback without
+    // `.mks`, keep `0` so sparse subtitles on Input 0 cannot cause multi-minute
+    // out-of-order audio dumps.
     push(&mut args, "-max_interleave_delta");
-    push(&mut args, "0");
+    if master_subs_input_idx.is_some() {
+        push(&mut args, &FUSED_MUX_MAX_INTERLEAVE_DELTA_US.to_string());
+    } else {
+        push(&mut args, "0");
+    }
 
     // Decouple muxer output writes on FUSE when FFmpeg >= 7 supports output
     // `-thread_queue_size`.
@@ -1456,6 +1673,7 @@ pub fn remux(
     bitrate_per_dub_kbps: &[Option<u32>],
     opus_complexity: u8,
     keep_master_subs: bool,
+    master_subs_mks: Option<&Path>,
     donor_synced_subs: &[DonorSyncedSub],
 ) -> Result<()> {
     debug_assert_eq!(
@@ -1480,6 +1698,8 @@ pub fn remux(
     } else {
         0
     };
+    let usable_mks =
+        validate_runtime_master_subs_mks(keep_master_subs, master_sub_count, master_subs_mks);
 
     let staging = StagingFileGuard::new(remux_staging_path(output));
     let tq = thread_queue_support();
@@ -1495,6 +1715,7 @@ pub fn remux(
         opus_complexity,
         keep_master_subs,
         master_sub_count,
+        usable_mks,
         donor_synced_subs,
         tq,
     );
@@ -2558,6 +2779,11 @@ pub struct FusedMuxConfig {
     pub opus_complexity: u8,
     pub audio_filter: Option<String>,
     pub keep_master_subs: bool,
+    /// Optional decoupled Matroska subtitle cache (`master_subs.mks`) extracted
+    /// in `[2/7]` with zero extra master I/O. When present, Input 0 passes `-sn`
+    /// and master subtitles are mapped from this dedicated input so sparse
+    /// subtitle gaps never skew video/Opus interleaving.
+    pub master_subs_mks: Option<PathBuf>,
     pub donor_synced_subs: Vec<DonorSyncedSub>,
 }
 
@@ -2577,16 +2803,25 @@ pub(crate) fn build_fused_mux_args(
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
     let sample_format = PipeSampleFormat::for_codec(cfg.dub_codec);
     let tq_str = FUSED_MUX_THREAD_QUEUE_SIZE.to_string();
+    let decoupled_master_subs = if cfg.keep_master_subs && master_sub_count > 0 {
+        cfg.master_subs_mks.as_deref()
+    } else {
+        None
+    };
 
     for a in ["-hide_banner", "-loglevel", "error", "-y"] {
         push(&mut args, a);
     }
 
     // Input 0: master MKV (bounded thread_queue_size when supported so video
-    // demux never reads far ahead of the live audio encoder).
+    // demux never reads far ahead of the live audio encoder). Pass `-sn` when
+    // master subtitles are fed from the decoupled `.mks` input.
     if tq.input {
         push(&mut args, "-thread_queue_size");
         push(&mut args, &tq_str);
+    }
+    if decoupled_master_subs.is_some() {
+        push(&mut args, "-sn");
     }
     push(&mut args, "-i");
     args.push(cfg.master_file.as_os_str().to_os_string());
@@ -2615,12 +2850,27 @@ pub(crate) fn build_fused_mux_args(
     push(&mut args, "-i");
     push(&mut args, "pipe:0");
 
-    // Inputs 2..: shifted donor subtitles (SRT), identical to build_remux_args.
+    // Optional Input 2: decoupled master subtitles (`.mks`), deliberately
+    // without `-probesize` / `-analyzeduration` limits so PGS/VobSub bitmap
+    // subtitles keep exact extradata/resolution detection.
+    let master_subs_input_idx = if let Some(mks_path) = decoupled_master_subs {
+        if tq.input {
+            push(&mut args, "-thread_queue_size");
+            push(&mut args, &tq_str);
+        }
+        push(&mut args, "-i");
+        args.push(mks_path.as_os_str().to_os_string());
+        Some(2usize)
+    } else {
+        None
+    };
+
+    // Shifted donor subtitles (SRT), shifted past Input 2 when `.mks` is present.
     for sub in &cfg.donor_synced_subs {
         push(&mut args, "-i");
         args.push(sub.srt_path.as_os_str().to_os_string());
     }
-    let donor_subs_first_input = 2usize;
+    let donor_subs_first_input = 2usize + usize::from(master_subs_input_idx.is_some());
 
     // Stream layout: master video, optional master anchor, synced dub (input 1),
     // master subtitles, donor synced subtitles, attachments, metadata, chapters.
@@ -2635,7 +2885,10 @@ pub(crate) fn build_fused_mux_args(
     push(&mut args, "1:a");
     if cfg.keep_master_subs && master_sub_count > 0 {
         push(&mut args, "-map");
-        push(&mut args, "0:s");
+        match master_subs_input_idx {
+            Some(idx) => push(&mut args, &format!("{idx}:s")),
+            None => push(&mut args, "0:s"),
+        }
     }
     for i in 0..cfg.donor_synced_subs.len() {
         push(&mut args, "-map");
@@ -2795,11 +3048,18 @@ impl PipeFusedMuxEncoder {
         } else {
             0
         };
+        let mut effective_cfg = cfg.clone();
+        effective_cfg.master_subs_mks = validate_runtime_master_subs_mks(
+            cfg.keep_master_subs,
+            master_sub_count,
+            cfg.master_subs_mks.as_deref(),
+        )
+        .map(Path::to_path_buf);
         let staging = StagingFileGuard::new(remux_staging_path(&cfg.output_file));
         let tq = thread_queue_support();
         let sample_format = PipeSampleFormat::for_codec(cfg.dub_codec);
         let args = build_fused_mux_args(
-            cfg,
+            &effective_cfg,
             sample_rate,
             channels,
             master_sub_count,
@@ -3092,6 +3352,11 @@ pub(crate) fn build_fused_preencoded_remux_args(
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    let decoupled_master_subs = if cfg.keep_master_subs && master_sub_count > 0 {
+        cfg.master_subs_mks.as_deref()
+    } else {
+        None
+    };
 
     for a in ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"] {
         push(&mut args, a);
@@ -3104,6 +3369,9 @@ pub(crate) fn build_fused_preencoded_remux_args(
     if tq.input {
         push(&mut args, "-thread_queue_size");
         push(&mut args, "4096");
+    }
+    if decoupled_master_subs.is_some() {
+        push(&mut args, "-sn");
     }
     push(&mut args, "-i");
     args.push(cfg.master_file.as_os_str().to_os_string());
@@ -3119,11 +3387,26 @@ pub(crate) fn build_fused_preencoded_remux_args(
     push(&mut args, "-i");
     args.push(stitched_dub_path.as_os_str().to_os_string());
 
+    // Dedicated decoupled master subtitles input (`.mks`), deliberately WITHOUT
+    // `-probesize` / `-analyzeduration` caps so bitmap PGS/VobSub headers are
+    // probed cleanly.
+    let master_subs_input_idx = if let Some(mks_path) = decoupled_master_subs {
+        if tq.input {
+            push(&mut args, "-thread_queue_size");
+            push(&mut args, "1024");
+        }
+        push(&mut args, "-i");
+        args.push(mks_path.as_os_str().to_os_string());
+        Some(2usize)
+    } else {
+        None
+    };
+
     for sub in &cfg.donor_synced_subs {
         push(&mut args, "-i");
         args.push(sub.srt_path.as_os_str().to_os_string());
     }
-    let donor_subs_first_input = 2usize;
+    let donor_subs_first_input = 2usize + usize::from(master_subs_input_idx.is_some());
 
     push(&mut args, "-map");
     push(&mut args, "0:v");
@@ -3136,7 +3419,10 @@ pub(crate) fn build_fused_preencoded_remux_args(
     push(&mut args, "1:a");
     if cfg.keep_master_subs && master_sub_count > 0 {
         push(&mut args, "-map");
-        push(&mut args, "0:s");
+        match master_subs_input_idx {
+            Some(idx) => push(&mut args, &format!("{idx}:s")),
+            None => push(&mut args, "0:s"),
+        }
     }
     for i in 0..cfg.donor_synced_subs.len() {
         push(&mut args, "-map");
@@ -3254,11 +3540,18 @@ pub fn remux_fused_preencoded_dub(
     } else {
         0
     };
+    let mut effective_cfg = cfg.clone();
+    effective_cfg.master_subs_mks = validate_runtime_master_subs_mks(
+        cfg.keep_master_subs,
+        master_sub_count,
+        cfg.master_subs_mks.as_deref(),
+    )
+    .map(Path::to_path_buf);
 
     let staging = StagingFileGuard::new(remux_staging_path(&cfg.output_file));
     let tq = thread_queue_support();
     let args = build_fused_preencoded_remux_args(
-        cfg,
+        &effective_cfg,
         stitched_dub_path,
         total_duration_s,
         master_sub_count,
@@ -6094,6 +6387,7 @@ mod tests {
             0,
             true,
             1,
+            None,
             &[],
             ThreadQueueSupport {
                 input: true,
@@ -6158,7 +6452,7 @@ mod tests {
         assert!(args_both.windows(2).any(|w| w == ["-c:t", "copy"]));
 
         // Output queue + timestamp/Matroska fast-seek flags + matroska muxer directly before staging output path.
-        let tail = &args_both[args_both.len() - 19..];
+        let tail = &args_both[args_both.len() - 21..];
         assert_eq!(
             tail,
             [
@@ -6167,17 +6461,19 @@ mod tests {
                 "-thread_queue_size",
                 "4096",
                 "-avoid_negative_ts",
-                "make_zero",
+                "auto",
                 "-cues_to_front",
                 "1",
                 "-reserve_index_space",
-                "256k",
+                "1000k",
                 "-cluster_size_limit",
                 "2M",
                 "-cluster_time_limit",
                 "3000",
                 "-write_crc32",
                 "0",
+                "-default_mode",
+                "passthrough",
                 "-f",
                 "matroska",
                 out_part.to_str().unwrap()
@@ -6197,6 +6493,7 @@ mod tests {
             0,
             false,
             0,
+            None,
             &[],
             ThreadQueueSupport {
                 input: false,
@@ -6220,22 +6517,24 @@ mod tests {
             .windows(2)
             .any(|w| w == ["-analyzeduration", "500000"]));
         assert_eq!(
-            &args_out_only[args_out_only.len() - 17..],
+            &args_out_only[args_out_only.len() - 19..],
             [
                 "-thread_queue_size",
                 "4096",
                 "-avoid_negative_ts",
-                "make_zero",
+                "auto",
                 "-cues_to_front",
                 "1",
                 "-reserve_index_space",
-                "256k",
+                "1000k",
                 "-cluster_size_limit",
                 "2M",
                 "-cluster_time_limit",
                 "3000",
                 "-write_crc32",
                 "0",
+                "-default_mode",
+                "passthrough",
                 "-f",
                 "matroska",
                 out_part.to_str().unwrap()
@@ -6334,6 +6633,7 @@ mod tests {
             &[Some(128)],
             0,
             true,
+            None,
             &[],
         )
         .expect("real remux must succeed");
@@ -6375,6 +6675,7 @@ mod tests {
             &[Some(128)],
             0,
             false,
+            None,
             &[],
         );
         assert!(res.is_err(), "remux with missing input must fail");
@@ -7140,6 +7441,7 @@ mod tests {
             opus_complexity: 0,
             audio_filter: None,
             keep_master_subs: true,
+            master_subs_mks: None,
             donor_synced_subs: vec![DonorSyncedSub {
                 srt_path: PathBuf::from("/tmp/sub.srt"),
                 language: Some("por".into()),
@@ -7180,24 +7482,26 @@ mod tests {
             "48 kHz native Opus must NOT emit redundant output -ar:a:1"
         );
         assert_eq!(
-            &args_48k[args_48k.len() - 19..],
+            &args_48k[args_48k.len() - 21..],
             [
                 "-max_interleave_delta",
                 "2000000",
                 "-thread_queue_size",
                 "64",
                 "-avoid_negative_ts",
-                "make_zero",
+                "auto",
                 "-cues_to_front",
                 "1",
                 "-reserve_index_space",
-                "256k",
+                "1000k",
                 "-cluster_size_limit",
                 "2M",
                 "-cluster_time_limit",
                 "3000",
                 "-write_crc32",
                 "0",
+                "-default_mode",
+                "passthrough",
                 "-f",
                 "matroska",
                 "/tmp/.out.part.mkv",
@@ -7239,6 +7543,7 @@ mod tests {
                 opus_complexity: 0,
                 audio_filter: None,
                 keep_master_subs: false,
+                master_subs_mks: None,
                 donor_synced_subs: Vec::new(),
             };
             let enc = PipeFusedMuxEncoder::spawn(&bad_cfg, 48_000, 2).expect("spawn");
@@ -7257,20 +7562,23 @@ mod tests {
             "-cluster_size_limit",
             "-cluster_time_limit",
             "-write_crc32",
+            "-default_mode",
         ];
         let expected_mkv_tail_flags = [
             "-avoid_negative_ts",
-            "make_zero",
+            "auto",
             "-cues_to_front",
             "1",
             "-reserve_index_space",
-            "256k",
+            "1000k",
             "-cluster_size_limit",
             "2M",
             "-cluster_time_limit",
             "3000",
             "-write_crc32",
             "0",
+            "-default_mode",
+            "passthrough",
             "-f",
             "matroska",
         ];
@@ -7307,15 +7615,16 @@ mod tests {
             0,
             false,
             0,
+            None,
             &[],
             tq,
         )
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
-        let classic_tail = &classic_mkv[classic_mkv.len() - 15..];
-        assert_eq!(&classic_tail[..14], expected_mkv_tail_flags);
-        assert_eq!(classic_tail[14], "/tmp/final.mkv");
+        let classic_tail = &classic_mkv[classic_mkv.len() - 17..];
+        assert_eq!(&classic_tail[..16], expected_mkv_tail_flags);
+        assert_eq!(classic_tail[16], "/tmp/final.mkv");
 
         // 2. Classic [7/7] remux targeting non-MKV (.mp4) keeps -avoid_negative_ts make_zero
         //    and omits Matroska-only muxer flags.
@@ -7331,6 +7640,7 @@ mod tests {
             0,
             false,
             0,
+            None,
             &[],
             tq,
         )
@@ -7366,6 +7676,7 @@ mod tests {
             opus_complexity: 0,
             audio_filter: None,
             keep_master_subs: false,
+            master_subs_mks: None,
             donor_synced_subs: Vec::new(),
         };
 
@@ -7380,9 +7691,9 @@ mod tests {
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
-        let fused_tail = &fused_mkv[fused_mkv.len() - 15..];
-        assert_eq!(&fused_tail[..14], expected_mkv_tail_flags);
-        assert_eq!(fused_tail[14], "/tmp/final.mkv");
+        let fused_tail = &fused_mkv[fused_mkv.len() - 17..];
+        assert_eq!(&fused_tail[..16], expected_mkv_tail_flags);
+        assert_eq!(fused_tail[16], "/tmp/final.mkv");
 
         let fused_mp4: Vec<String> = build_fused_mux_args(
             &cfg,
@@ -7925,6 +8236,7 @@ mod tests {
             opus_complexity: 0,
             audio_filter: None,
             keep_master_subs: true,
+            master_subs_mks: None,
             donor_synced_subs: Vec::new(),
         };
         let remux_args: Vec<String> = build_fused_preencoded_remux_args(
@@ -7947,11 +8259,12 @@ mod tests {
             ["-c:a:0", "copy"],
             ["-c:a:1", "copy"],
             ["-write_crc32", "0"],
+            ["-default_mode", "passthrough"],
             ["-cues_to_front", "1"],
-            ["-reserve_index_space", "256k"],
+            ["-reserve_index_space", "1000k"],
             ["-cluster_size_limit", "2M"],
             ["-cluster_time_limit", "3000"],
-            ["-avoid_negative_ts", "make_zero"],
+            ["-avoid_negative_ts", "auto"],
             ["-max_interleave_delta", "2000000"],
         ] {
             assert!(
@@ -8454,6 +8767,706 @@ mod tests {
         assert!(
             (origin_s1 - 0.600).abs() < 0.005,
             "expected stream 1 origin ~+0.600s (>250ms cap), got {origin_s1:.6}s"
+        );
+    }
+
+    #[test]
+    fn decoupled_master_subs_mks_args_for_all_three_builders_and_fallback() {
+        let master = Path::new("/storage/emulated/0/Movies/master.mkv");
+        let mks = Path::new("/tmp/dubsync-ws/master_subs.mks");
+        let dub1 = SyncedDub {
+            donor_index: 1,
+            wav: PathBuf::from("/tmp/dubsync-ws/dub1.mka"),
+            pre_encoded: true,
+            effective_cuts_master_s: Vec::new(),
+            master_recap_filled_s: 0.0,
+            master_filled_intervals: Vec::new(),
+        };
+        let dub2 = SyncedDub {
+            donor_index: 2,
+            wav: PathBuf::from("/tmp/dubsync-ws/dub2.mka"),
+            pre_encoded: true,
+            effective_cuts_master_s: Vec::new(),
+            master_recap_filled_s: 0.0,
+            master_filled_intervals: Vec::new(),
+        };
+        let dubs = [
+            DubForRemux {
+                synced: &dub1,
+                language: Some("por".into()),
+                title: Some("PT-BR".into()),
+            },
+            DubForRemux {
+                synced: &dub2,
+                language: Some("spa".into()),
+                title: Some("ES".into()),
+            },
+        ];
+        let donor_subs = vec![
+            DonorSyncedSub {
+                srt_path: PathBuf::from("/tmp/dubsync-ws/donor_sub_0.srt"),
+                language: Some("por".into()),
+                title: Some("Forced PT".into()),
+                forced: true,
+                default: false,
+            },
+            DonorSyncedSub {
+                srt_path: PathBuf::from("/tmp/dubsync-ws/donor_sub_1.srt"),
+                language: Some("eng".into()),
+                title: Some("SDH".into()),
+                forced: false,
+                default: true,
+            },
+        ];
+        let tq = ThreadQueueSupport {
+            input: true,
+            output: true,
+        };
+        let to_strings = |v: Vec<OsString>| -> Vec<String> {
+            v.into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // 0. [2/7] single-pass anchor + master_subs.mks extraction args:
+        let ext_args_clear = to_strings(build_extract_anchor_s16le_pipe_with_subs_args(
+            master,
+            2,
+            8_000,
+            Some(2),
+            None,
+            Some("ac3"),
+            Some(MasterSubsMksOutput {
+                out_path: mks,
+                clear_default_flag: true,
+            }),
+        ));
+        let ext_i = ext_args_clear.iter().position(|a| a == "-i").expect("-i");
+        assert!(
+            !ext_args_clear[..ext_i].iter().any(|a| a == "-sn"),
+            "input flags must NOT strip subtitles when caching master_subs.mks: {ext_args_clear:?}"
+        );
+        assert!(ext_args_clear[..ext_i].iter().any(|a| a == "-vn"));
+        assert!(ext_args_clear[..ext_i].iter().any(|a| a == "-dn"));
+        assert_eq!(
+            &ext_args_clear[ext_args_clear.len() - 14..],
+            [
+                "-map",
+                "0:s",
+                "-vn",
+                "-an",
+                "-dn",
+                "-c:s",
+                "copy",
+                "-disposition:s",
+                "-default",
+                "-default_mode",
+                "passthrough",
+                "-f",
+                "matroska",
+                mks.to_str().unwrap(),
+            ]
+        );
+        // When a master subtitle IS default=1, omit `-disposition:s -default` and keep `-default_mode passthrough`.
+        let ext_args_keep = to_strings(build_extract_anchor_s16le_pipe_with_subs_args(
+            master,
+            2,
+            8_000,
+            Some(2),
+            None,
+            Some("ac3"),
+            Some(MasterSubsMksOutput {
+                out_path: mks,
+                clear_default_flag: false,
+            }),
+        ));
+        assert!(
+            !ext_args_keep.iter().any(|a| a == "-disposition:s"),
+            "must NOT clear default flag when a master sub is explicitly default=1: {ext_args_keep:?}"
+        );
+        assert_eq!(
+            &ext_args_keep[ext_args_keep.len() - 12..],
+            [
+                "-map",
+                "0:s",
+                "-vn",
+                "-an",
+                "-dn",
+                "-c:s",
+                "copy",
+                "-default_mode",
+                "passthrough",
+                "-f",
+                "matroska",
+                mks.to_str().unwrap(),
+            ]
+        );
+
+        // Helper: verify `mks` input has NO -probesize/-analyzeduration directly before it (PGS/VobSub safety).
+        let assert_mks_input_unrestricted = |args: &[String], label: &str| {
+            let mks_pos = args
+                .iter()
+                .position(|a| a == mks.to_str().unwrap())
+                .unwrap_or_else(|| panic!("{label}: missing master_subs.mks input"));
+            assert_eq!(args[mks_pos - 1], "-i", "{label}: -i must precede mks");
+            // Walk back to the previous `-i` (or start) and ensure no probesize/analyzeduration belongs to mks.
+            let prev_input = args[..mks_pos - 1]
+                .iter()
+                .rposition(|a| a == "-i")
+                .map(|p| p + 2)
+                .unwrap_or(0);
+            let mks_opts = &args[prev_input..mks_pos - 1];
+            assert!(
+                !mks_opts
+                    .iter()
+                    .any(|a| a == "-probesize" || a == "-analyzeduration"),
+                "{label}: master_subs.mks must NOT restrict probesize/analyzeduration (PGS/VobSub): {mks_opts:?}"
+            );
+        };
+
+        // 1. `build_remux_args` with 2 dubs + decoupled master_subs.mks + 2 donor subs.
+        let remux_mks = to_strings(build_remux_args(
+            master,
+            Some(2),
+            Some("chi"),
+            &dubs,
+            Path::new("/tmp/.out.part.mkv"),
+            Some(300.0),
+            DubCodec::Opus,
+            &[Some(128), Some(128)],
+            5,
+            true,
+            5,
+            Some(mks),
+            &donor_subs,
+            tq,
+        ));
+        let master_pos = remux_mks
+            .iter()
+            .position(|a| a == master.to_str().unwrap())
+            .expect("master pos");
+        assert_eq!(
+            &remux_mks[master_pos - 2..=master_pos],
+            ["-sn", "-i", master.to_str().unwrap()]
+        );
+        assert_mks_input_unrestricted(&remux_mks, "build_remux_args");
+        // Inputs: 0=master, 1=dub1, 2=dub2, 3=master_subs.mks, 4=donor_sub_0, 5=donor_sub_1.
+        assert!(remux_mks.windows(2).any(|w| w == ["-map", "3:s"]));
+        assert!(!remux_mks.windows(2).any(|w| w == ["-map", "0:s"]));
+        assert!(remux_mks.windows(2).any(|w| w == ["-map", "4:0"]));
+        assert!(remux_mks.windows(2).any(|w| w == ["-map", "5:0"]));
+        assert!(remux_mks.windows(2).any(|w| w == ["-map", "0:t?"]));
+        assert!(remux_mks.windows(2).any(|w| w == ["-c:s:0", "copy"]));
+        assert!(remux_mks.windows(2).any(|w| w == ["-c:s:6", "copy"]));
+        assert!(remux_mks.windows(2).any(|w| w == ["-disposition:s:5", "forced"]));
+        assert!(remux_mks.windows(2).any(|w| w == ["-disposition:s:6", "default"]));
+        assert!(remux_mks.windows(2).any(|w| w == ["-max_interleave_delta", "2000000"]));
+        assert!(remux_mks.windows(2).any(|w| w == ["-avoid_negative_ts", "auto"]));
+        assert!(remux_mks.windows(2).any(|w| w == ["-reserve_index_space", "1000k"]));
+
+        // 1b. `build_remux_args` fallback without `.mks`: no `-sn`, `-map 0:s`, donor subs at 3 & 4, delta=0.
+        let remux_fb = to_strings(build_remux_args(
+            master,
+            Some(2),
+            Some("chi"),
+            &dubs,
+            Path::new("/tmp/.out.part.mkv"),
+            Some(300.0),
+            DubCodec::Opus,
+            &[Some(128), Some(128)],
+            5,
+            true,
+            5,
+            None,
+            &donor_subs,
+            tq,
+        ));
+        assert!(!remux_fb.iter().any(|a| a == "-sn"));
+        assert!(remux_fb.windows(2).any(|w| w == ["-map", "0:s"]));
+        assert!(remux_fb.windows(2).any(|w| w == ["-map", "3:0"]));
+        assert!(remux_fb.windows(2).any(|w| w == ["-map", "4:0"]));
+        assert!(remux_fb.windows(2).any(|w| w == ["-max_interleave_delta", "0"]));
+
+        // 2. `build_fused_mux_args` with decoupled master_subs.mks + 2 donor subs.
+        let fused_cfg = FusedMuxConfig {
+            master_file: master.to_path_buf(),
+            master_anchor_track: Some(2),
+            master_anchor_lang: Some("chi".into()),
+            donor_index: 0,
+            dub_language: Some("por".into()),
+            dub_title: Some("PT-BR".into()),
+            output_file: PathBuf::from("/tmp/out.mkv"),
+            dub_codec: DubCodec::Opus,
+            bitrate_kbps: Some(128),
+            opus_complexity: 5,
+            audio_filter: None,
+            keep_master_subs: true,
+            master_subs_mks: Some(mks.to_path_buf()),
+            donor_synced_subs: donor_subs.clone(),
+        };
+        let fused_args = to_strings(build_fused_mux_args(
+            &fused_cfg,
+            48_000,
+            2,
+            5,
+            Path::new("/tmp/.out.part.mkv"),
+            tq,
+        ));
+        let f_master_pos = fused_args
+            .iter()
+            .position(|a| a == master.to_str().unwrap())
+            .expect("fused master pos");
+        assert_eq!(
+            &fused_args[f_master_pos - 2..=f_master_pos],
+            ["-sn", "-i", master.to_str().unwrap()]
+        );
+        assert_mks_input_unrestricted(&fused_args, "build_fused_mux_args");
+        // Inputs: 0=master, 1=pipe:0, 2=master_subs.mks, 3=donor_sub_0, 4=donor_sub_1.
+        assert!(fused_args.windows(2).any(|w| w == ["-map", "2:s"]));
+        assert!(!fused_args.windows(2).any(|w| w == ["-map", "0:s"]));
+        assert!(fused_args.windows(2).any(|w| w == ["-map", "3:0"]));
+        assert!(fused_args.windows(2).any(|w| w == ["-map", "4:0"]));
+        assert!(fused_args.windows(2).any(|w| w == ["-disposition:s:5", "forced"]));
+        assert!(fused_args.windows(2).any(|w| w == ["-disposition:s:6", "default"]));
+
+        // 2b. `build_fused_mux_args` fallback without `.mks`.
+        let fused_cfg_fb = FusedMuxConfig {
+            master_subs_mks: None,
+            ..fused_cfg.clone()
+        };
+        let fused_fb = to_strings(build_fused_mux_args(
+            &fused_cfg_fb,
+            48_000,
+            2,
+            5,
+            Path::new("/tmp/.out.part.mkv"),
+            tq,
+        ));
+        assert!(!fused_fb.iter().any(|a| a == "-sn"));
+        assert!(fused_fb.windows(2).any(|w| w == ["-map", "0:s"]));
+        assert!(fused_fb.windows(2).any(|w| w == ["-map", "2:0"]));
+        assert!(fused_fb.windows(2).any(|w| w == ["-map", "3:0"]));
+
+        // 3. `build_fused_preencoded_remux_args` with decoupled master_subs.mks + 2 donor subs.
+        let pre_args = to_strings(build_fused_preencoded_remux_args(
+            &fused_cfg,
+            Path::new("/tmp/dubsync-ws/dub_stitched_0.opus"),
+            Some(300.0),
+            5,
+            Path::new("/tmp/.out.part.mkv"),
+            tq,
+        ));
+        let p_master_pos = pre_args
+            .iter()
+            .position(|a| a == master.to_str().unwrap())
+            .expect("preencoded master pos");
+        assert_eq!(
+            &pre_args[p_master_pos - 2..=p_master_pos],
+            ["-sn", "-i", master.to_str().unwrap()]
+        );
+        assert_mks_input_unrestricted(&pre_args, "build_fused_preencoded_remux_args");
+        assert!(pre_args.windows(2).any(|w| w == ["-map", "2:s"]));
+        assert!(!pre_args.windows(2).any(|w| w == ["-map", "0:s"]));
+        assert!(pre_args.windows(2).any(|w| w == ["-map", "3:0"]));
+        assert!(pre_args.windows(2).any(|w| w == ["-map", "4:0"]));
+        assert!(pre_args.windows(2).any(|w| w == ["-disposition:s:5", "forced"]));
+        assert!(pre_args.windows(2).any(|w| w == ["-disposition:s:6", "default"]));
+        assert!(pre_args.windows(2).any(|w| w == ["-avoid_negative_ts", "auto"]));
+        assert!(pre_args.windows(2).any(|w| w == ["-reserve_index_space", "1000k"]));
+
+        // 3b. `build_fused_preencoded_remux_args` fallback without `.mks`.
+        let pre_fb = to_strings(build_fused_preencoded_remux_args(
+            &fused_cfg_fb,
+            Path::new("/tmp/dubsync-ws/dub_stitched_0.opus"),
+            Some(300.0),
+            5,
+            Path::new("/tmp/.out.part.mkv"),
+            tq,
+        ));
+        assert!(!pre_fb.iter().any(|a| a == "-sn"));
+        assert!(pre_fb.windows(2).any(|w| w == ["-map", "0:s"]));
+        assert!(pre_fb.windows(2).any(|w| w == ["-map", "2:0"]));
+        assert!(pre_fb.windows(2).any(|w| w == ["-map", "3:0"]));
+    }
+
+    /// Minimal EBML VINT readers used by the Matroska interleaving E2E regression test.
+    fn ebml_read_id(buf: &[u8], pos: &mut usize) -> Option<u32> {
+        let first = *buf.get(*pos)?;
+        let mut mask = 0x80u8;
+        let mut len = 1usize;
+        while len <= 4 && (first & mask) == 0 {
+            mask >>= 1;
+            len += 1;
+        }
+        if len > 4 || *pos + len > buf.len() {
+            return None;
+        }
+        let mut val = 0u32;
+        for i in 0..len {
+            val = (val << 8) | u32::from(buf[*pos + i]);
+        }
+        *pos += len;
+        Some(val)
+    }
+
+    fn ebml_read_vint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+        let first = *buf.get(*pos)?;
+        let mut mask = 0x80u8;
+        let mut len = 1usize;
+        while len <= 8 && (first & mask) == 0 {
+            mask >>= 1;
+            len += 1;
+        }
+        if len > 8 || *pos + len > buf.len() {
+            return None;
+        }
+        let mut val = u64::from(first & (mask - 1));
+        for i in 1..len {
+            val = (val << 8) | u64::from(buf[*pos + i]);
+        }
+        *pos += len;
+        Some(val)
+    }
+
+    fn ebml_parse_uint(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b))
+    }
+
+    /// End-to-end regression test reproducing the sparse forced-subtitle gap bug
+    /// (> 20 s without any subtitle packet) and proving that extracting
+    /// `master_subs.mks` in `[2/7]` and decoupling it at `[6-7/7]` remux keeps
+    /// Clusters strictly monotonic (`neg_jumps == 0`), `only_opus_clusters == 0`,
+    /// `max_skew < 0.5 s`, `Cues` at front, `start_time == 0.000`, and subtitles intact.
+    #[test]
+    fn sparse_subtitle_gap_e2e_ebml_interleaving_validation() {
+        if !has_ffmpeg() {
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let srt_path = dir.path().join("sparse_forced.srt");
+        // First subtitle event only appears at t = 24.0 s (> 20 s gap!).
+        std::fs::write(
+            &srt_path,
+            "1\n00:00:24,000 --> 00:00:25,500\nLate forced line #1\n\n2\n00:00:28,000 --> 00:00:29,000\nLate forced line #2\n",
+        )
+        .expect("write sparse srt");
+
+        let master_mkv = dir.path().join("master_sparse.mkv");
+        let st_master = crate::binpath::ffmpeg_command()
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=30:size=160x90:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=30",
+                "-i",
+            ])
+            .arg(&srt_path)
+            .args([
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-bf",
+                "2",
+                "-g",
+                "48",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "ac3",
+                "-b:a",
+                "192k",
+                "-ac",
+                "2",
+                "-c:s",
+                "srt",
+                "-disposition:s:0",
+                "forced",
+                "-default_mode",
+                "passthrough",
+                "-f",
+                "matroska",
+            ])
+            .arg(&master_mkv)
+            .status()
+            .expect("generate synthetic master mkv");
+        assert!(st_master.success(), "synthetic master mkv generation failed");
+
+        let dub_opus = dir.path().join("dub_stitched.opus");
+        let st_opus = crate::binpath::ffmpeg_command()
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=660:sample_rate=48000:duration=30",
+                "-ac",
+                "2",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "96k",
+                "-frame_duration",
+                "60",
+                "-f",
+                "opus",
+            ])
+            .arg(&dub_opus)
+            .status()
+            .expect("generate synthetic dub opus");
+        assert!(st_opus.success(), "synthetic dub opus generation failed");
+
+        // [2/7] Single-pass master anchor + decoupled `master_subs.mks` extraction.
+        let src_subs = crate::ffprobe::list_subtitle_streams(&master_mkv).expect("list master subs");
+        assert_eq!(src_subs.len(), 1);
+        assert!(!src_subs[0].is_default(), "synthetic master sub must start with default=0");
+        assert!(src_subs[0].is_forced(), "synthetic master sub must start with forced=1");
+        let mks_path = dir.path().join("master_subs.mks");
+        let (anchor_samples, extracted_mks) = extract_anchor_s16le_pipe_with_master_subs(
+            &master_mkv,
+            1,
+            8_000,
+            Some(2),
+            Some(30.0),
+            Some("ac3"),
+            Some(MasterSubsMksOutput {
+                out_path: &mks_path,
+                clear_default_flag: !src_subs.iter().any(crate::ffprobe::SubtitleStream::is_default),
+            }),
+        )
+        .expect("single-pass master anchor + master_subs.mks extraction");
+        assert!(
+            anchor_samples.len() > 200_000,
+            "expected ~240k anchor samples, got {}",
+            anchor_samples.len()
+        );
+        let extracted_mks = extracted_mks.expect("master_subs.mks must be produced");
+        assert!(
+            std::fs::metadata(&extracted_mks).unwrap().len() > 0,
+            "master_subs.mks must be non-empty"
+        );
+
+        // [6-7/7] Final remux via `remux_fused_preencoded_dub` using decoupled `master_subs.mks`.
+        let out_mkv = dir.path().join("final_synced.mkv");
+        let fused_cfg = FusedMuxConfig {
+            master_file: master_mkv.clone(),
+            master_anchor_track: Some(1),
+            master_anchor_lang: Some("eng".into()),
+            donor_index: 0,
+            dub_language: Some("por".into()),
+            dub_title: Some("Dub PT".into()),
+            output_file: out_mkv.clone(),
+            dub_codec: DubCodec::Opus,
+            bitrate_kbps: Some(96),
+            opus_complexity: 0,
+            audio_filter: None,
+            keep_master_subs: true,
+            master_subs_mks: Some(extracted_mks),
+            donor_synced_subs: Vec::new(),
+        };
+        remux_fused_preencoded_dub(&fused_cfg, &dub_opus, Some(30.0), &|_| {})
+            .expect("remux_fused_preencoded_dub with decoupled master_subs.mks");
+
+        // Parse EBML structure of `out_mkv` and verify Cues, Clusters, and interleaving.
+        let data = std::fs::read(&out_mkv).expect("read out_mkv");
+        let mut pos = 0usize;
+        let mut seg_start = None;
+        let mut seg_end = data.len();
+        while pos < data.len() {
+            let eid = ebml_read_id(&data, &mut pos).expect("top id");
+            let sz = ebml_read_vint(&data, &mut pos).expect("top size") as usize;
+            if eid == 0x1853_8067 {
+                seg_start = Some(pos);
+                seg_end = (pos + sz).min(data.len());
+                break;
+            }
+            pos += sz;
+        }
+        let mut pos = seg_start.expect("Segment element must exist");
+        let mut cues_pos: Option<usize> = None;
+        let mut prev_cluster_ts: Option<u64> = None;
+        let mut neg_jumps = 0usize;
+        let mut only_opus_clusters = 0usize;
+        let mut v_and_opus_clusters = 0usize;
+        let mut v_no_opus_clusters = 0usize;
+        let mut last_v_ts: Option<i64> = None;
+        let mut last_op_ts: Option<i64> = None;
+        let mut max_skew_ms: i64 = 0;
+
+        while pos < seg_end {
+            let elem_pos = pos;
+            let Some(eid) = ebml_read_id(&data, &mut pos) else {
+                break;
+            };
+            let Some(sz) = ebml_read_vint(&data, &mut pos) else {
+                break;
+            };
+            let sz = sz as usize;
+            let dstart = pos;
+            let dend = (dstart + sz).min(seg_end);
+            if eid == 0x1C53_BB6B {
+                cues_pos = Some(elem_pos);
+            } else if eid == 0x1F43_B675 {
+                let mut cp = dstart;
+                let mut cts = 0u64;
+                let mut has_v = false;
+                let mut has_op = false;
+                let mut tv: Option<i64> = None;
+                let mut top: Option<i64> = None;
+                while cp < dend {
+                    let Some(ceid) = ebml_read_id(&data, &mut cp) else {
+                        break;
+                    };
+                    let Some(csz) = ebml_read_vint(&data, &mut cp) else {
+                        break;
+                    };
+                    let csz = csz as usize;
+                    let cend = (cp + csz).min(dend);
+                    if ceid == 0xE7 {
+                        cts = ebml_parse_uint(&data[cp..cend]);
+                    } else if ceid == 0xA3 && cp + 4 <= cend {
+                        let mut bp = cp;
+                        if let Some(track_num) = ebml_read_vint(&data, &mut bp) {
+                            if bp + 2 <= cend {
+                                let rel_t = i16::from_be_bytes([data[bp], data[bp + 1]]) as i64;
+                                let abs_t = cts as i64 + rel_t;
+                                if track_num == 1 {
+                                    has_v = true;
+                                    tv = Some(tv.map_or(abs_t, |m| m.max(abs_t)));
+                                } else if track_num == 3 {
+                                    has_op = true;
+                                    top = Some(top.map_or(abs_t, |m| m.max(abs_t)));
+                                }
+                            }
+                        }
+                    }
+                    cp = cend;
+                }
+                if let Some(prev) = prev_cluster_ts {
+                    if cts < prev {
+                        neg_jumps += 1;
+                    }
+                }
+                prev_cluster_ts = Some(cts);
+                if has_v && has_op {
+                    v_and_opus_clusters += 1;
+                } else if has_v {
+                    v_no_opus_clusters += 1;
+                } else if has_op {
+                    only_opus_clusters += 1;
+                }
+                if let Some(v) = tv {
+                    last_v_ts = Some(v);
+                }
+                if let Some(o) = top {
+                    last_op_ts = Some(o);
+                }
+                if let (Some(v), Some(o)) = (last_v_ts, last_op_ts) {
+                    max_skew_ms = max_skew_ms.max((v - o).abs());
+                }
+            }
+            pos = dend;
+        }
+
+        let max_skew_s = max_skew_ms as f64 / 1000.0;
+        assert!(
+            cues_pos.is_some_and(|p| p < 1_048_576),
+            "Cues must be written at front of MKV, got {cues_pos:?}"
+        );
+        assert_eq!(neg_jumps, 0, "Cluster timestamps must be strictly monotonic");
+        assert_eq!(
+            only_opus_clusters, 0,
+            "must NOT emit isolated Opus-only clusters"
+        );
+        assert_eq!(
+            v_no_opus_clusters, 0,
+            "every video cluster must be interleaved with Opus audio"
+        );
+        assert!(
+            v_and_opus_clusters >= 5,
+            "expected multiple interleaved clusters, got {v_and_opus_clusters}"
+        );
+        assert!(
+            max_skew_s < 0.5,
+            "max physical video-vs-Opus skew must be < 0.5 s, got {max_skew_s:.3} s"
+        );
+
+        // Verify start_time == 0.000000 and sparse subtitle track preserved intact.
+        let probe_out = crate::binpath::ffprobe_command()
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=start_time",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+            ])
+            .arg(&out_mkv)
+            .output()
+            .expect("ffprobe format start_time");
+        assert!(probe_out.status.success());
+        let start_time_s: f64 = String::from_utf8_lossy(&probe_out.stdout)
+            .trim()
+            .parse()
+            .expect("parse start_time");
+        assert!(
+            start_time_s.abs() < 0.005,
+            "Matroska output with -avoid_negative_ts auto must keep start_time ~0.000s, got {start_time_s:.6}s"
+        );
+
+        let subs = crate::ffprobe::list_subtitle_streams(&out_mkv).expect("list out subs");
+        assert_eq!(subs.len(), 1, "sparse master subtitle track must be preserved");
+        assert!(
+            !subs[0].is_default(),
+            "master subtitle with default=0 must NOT be promoted to default=1 in output MKV"
+        );
+        assert!(
+            subs[0].is_forced(),
+            "master subtitle forced=1 disposition must be preserved through decoupled .mks"
+        );
+        let sub_pkts_out = crate::binpath::ffprobe_command()
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "s:0",
+                "-show_entries",
+                "packet=pts_time",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&out_mkv)
+            .output()
+            .expect("ffprobe sub packets");
+        assert!(sub_pkts_out.status.success());
+        let sub_lines: Vec<&str> = std::str::from_utf8(&sub_pkts_out.stdout)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        assert_eq!(
+            sub_lines.len(),
+            2,
+            "both late sparse subtitle packets must survive remux: {sub_lines:?}"
         );
     }
 }

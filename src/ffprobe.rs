@@ -168,6 +168,26 @@ impl SubtitleStream {
             "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle"
         )
     }
+
+    /// True when this subtitle codec can be losslessly stream-copied
+    /// (`-c:s copy`) into a Matroska (`.mks` / `.mkv`) container.
+    /// Excludes MP4/broadcast-only codecs such as `mov_text`, `tx3g`,
+    /// `eia_608`, `eia_708`, and `ttml`.
+    pub fn is_matroska_copyable(&self) -> bool {
+        matches!(
+            self.codec_name.trim().to_ascii_lowercase().as_str(),
+            "subrip"
+                | "srt"
+                | "ass"
+                | "ssa"
+                | "webvtt"
+                | "hdmv_pgs_subtitle"
+                | "dvd_subtitle"
+                | "dvb_subtitle"
+                | "hdmv_text_subtitle"
+                | "arib_caption"
+        )
+    }
 }
 
 /// Run `ffprobe` and return all subtitle streams in `path`. Returns an empty
@@ -350,5 +370,30 @@ mod tests {
     #[test]
     fn parses_bare_number() {
         assert_eq!(parse_rational("24"), Some(24.0));
+    }
+
+    #[test]
+    fn detects_matroska_copyable_subtitle_codecs() {
+        let mk = |codec: &str| super::SubtitleStream {
+            index: 3,
+            codec_name: codec.to_string(),
+            tags: Default::default(),
+            disposition: Default::default(),
+        };
+        for ok in [
+            "subrip",
+            "srt",
+            "ass",
+            "ssa",
+            "webvtt",
+            "hdmv_pgs_subtitle",
+            "dvd_subtitle",
+            "dvb_subtitle",
+        ] {
+            assert!(mk(ok).is_matroska_copyable(), "{ok} should be copyable");
+        }
+        for bad in ["mov_text", "tx3g", "eia_608", "eia_708", "ttml", ""] {
+            assert!(!mk(bad).is_matroska_copyable(), "{bad} must NOT be copyable");
+        }
     }
 }
