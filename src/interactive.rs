@@ -131,7 +131,8 @@ pub fn run_interactive(defaults: &Cli) -> Result<RunConfig> {
         threads: defaults.threads,
         silence_db: defaults.silence_db,
         silence_min_ms: defaults.silence_min_ms,
-        anchor_rate: defaults.anchor_rate,
+        anchor_rate: defaults.effective_anchor_rate(),
+        anchor_rate_explicit: defaults.anchor_rate_explicit(),
         correlation_window_s: defaults.correlation_window_s,
         max_drift_s: defaults.max_drift_s,
         max_segment_jump_s: defaults.max_segment_jump_s,
@@ -286,7 +287,7 @@ fn print_repeat_command(cfg: &RunConfig) {
     if cfg.silence_min_ms != defaults.silence_min_ms {
         parts.push(format!("--silence-min-ms {}", cfg.silence_min_ms));
     }
-    if cfg.anchor_rate != defaults.anchor_rate {
+    if cfg.anchor_rate != defaults.effective_anchor_rate() || cfg.anchor_rate_explicit {
         parts.push(format!("--anchor-rate {}", cfg.anchor_rate));
     }
     if (cfg.correlation_window_s - defaults.correlation_window_s).abs() > f32::EPSILON {
@@ -571,7 +572,11 @@ fn prompt_tuning_group(cfg: &mut RunConfig) -> Result<()> {
     cfg.correlation_window_s = prompt_f32("Correlation window (s):", cfg.correlation_window_s)?;
     cfg.max_drift_s = prompt_f32("Max drift (s):", cfg.max_drift_s)?;
     cfg.max_segment_jump_s = prompt_f32("Max segment jump (s):", cfg.max_segment_jump_s)?;
-    cfg.anchor_rate = prompt_u32("Anchor sample rate (Hz):", cfg.anchor_rate)?;
+    let new_anchor_rate = prompt_u32("Anchor sample rate (Hz):", cfg.anchor_rate)?;
+    if new_anchor_rate != cfg.anchor_rate {
+        cfg.anchor_rate = new_anchor_rate;
+        cfg.anchor_rate_explicit = true;
+    }
     Ok(())
 }
 

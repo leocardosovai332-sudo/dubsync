@@ -28,6 +28,11 @@ pub enum DubCodec {
 /// Default Opus encoder complexity (`0` = maximum encoding speed on ARM64).
 pub const DEFAULT_OPUS_COMPLEXITY: u8 = 0;
 
+/// Default mono anchor extraction sample rate (Hz). When `--anchor-rate` is not
+/// explicitly passed on the CLI, low-bandwidth / brickwall tracks are
+/// automatically decimated 2× in memory (`16 kHz -> 8 kHz`) before `[5/7]`.
+pub const DEFAULT_ANCHOR_RATE: u32 = 16_000;
+
 impl DubCodec {
     /// ffmpeg encoder name (used as the `-c:a` argument value).
     pub fn ffmpeg_name(self) -> &'static str {
@@ -319,8 +324,11 @@ pub struct Cli {
     #[arg(long, default_value_t = 200, value_name = "MS")]
     pub silence_min_ms: u32,
 
-    #[arg(long, default_value_t = 16_000, value_name = "HZ")]
-    pub anchor_rate: u32,
+    /// Mono anchor sample rate in Hz (default: 16000; when omitted, automatically
+    /// decimates 16 kHz → 8 kHz in memory if low-bandwidth/cutoff audio is detected;
+    /// passing `--anchor-rate` explicitly disables auto band-limiting).
+    #[arg(long, value_name = "HZ")]
+    pub anchor_rate: Option<u32>,
 
     #[arg(long, default_value_t = 30.0, value_name = "S")]
     pub correlation_window_s: f32,
@@ -541,6 +549,17 @@ impl Cli {
     pub fn effective_fill_recap(&self) -> bool {
         self.fill_recap_from_master && !self.no_fill_recap
     }
+
+    /// Effective initial anchor extraction rate (Hz), defaulting to [`DEFAULT_ANCHOR_RATE`].
+    pub fn effective_anchor_rate(&self) -> u32 {
+        self.anchor_rate.unwrap_or(DEFAULT_ANCHOR_RATE)
+    }
+
+    /// True when the user explicitly supplied `--anchor-rate` on the CLI
+    /// (disables automatic low-bandwidth decimation).
+    pub fn anchor_rate_explicit(&self) -> bool {
+        self.anchor_rate.is_some()
+    }
 }
 
 /// Resolved configuration produced after either CLI parsing or the interactive flow.
@@ -562,6 +581,9 @@ pub struct RunConfig {
     pub silence_db: f32,
     pub silence_min_ms: u32,
     pub anchor_rate: u32,
+    /// True when the user explicitly set `--anchor-rate`, disabling automatic
+    /// low-bandwidth 16 kHz → 8 kHz anchor decimation.
+    pub anchor_rate_explicit: bool,
     pub correlation_window_s: f32,
     pub max_drift_s: f32,
     pub max_segment_jump_s: f32,
@@ -885,5 +907,23 @@ mod tests {
 
         let disabled_cli = Cli::parse_from(["dubsync", "--no-fused-mux"]);
         assert!(disabled_cli.no_fused_mux);
+    }
+
+    #[test]
+    fn anchor_rate_explicit_override_distinguishes_default_from_manual() {
+        let default_cli = Cli::parse_from(["dubsync"]);
+        assert_eq!(default_cli.anchor_rate, None);
+        assert_eq!(default_cli.effective_anchor_rate(), DEFAULT_ANCHOR_RATE);
+        assert!(!default_cli.anchor_rate_explicit());
+
+        let manual_16k = Cli::parse_from(["dubsync", "--anchor-rate", "16000"]);
+        assert_eq!(manual_16k.anchor_rate, Some(16_000));
+        assert_eq!(manual_16k.effective_anchor_rate(), 16_000);
+        assert!(manual_16k.anchor_rate_explicit());
+
+        let manual_8k = Cli::parse_from(["dubsync", "--anchor-rate", "8000"]);
+        assert_eq!(manual_8k.anchor_rate, Some(8_000));
+        assert_eq!(manual_8k.effective_anchor_rate(), 8_000);
+        assert!(manual_8k.anchor_rate_explicit());
     }
 }

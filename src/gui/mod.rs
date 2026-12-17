@@ -549,6 +549,7 @@ impl App {
             silence_db: opts.silence_db,
             silence_min_ms: opts.silence_min_ms,
             anchor_rate: opts.anchor_rate,
+            anchor_rate_explicit: opts.anchor_rate != crate::cli::DEFAULT_ANCHOR_RATE,
             correlation_window_s: opts.correlation_window_s,
             max_drift_s: opts.max_drift_s,
             max_segment_jump_s: opts.max_segment_jump_s,

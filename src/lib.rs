@@ -418,10 +418,52 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
     let allow_post_drift_detect =
         matches!(cfg.fps_mode, cli::FpsMode::Auto) && fps_info.stretch_ratio.is_none();
     let AnchorPcm {
-        master_samples,
-        donor_samples,
-        sample_rate: anchor_sr,
+        mut master_samples,
+        mut donor_samples,
+        sample_rate: mut anchor_sr,
     } = anchors;
+    let t_bw = std::time::Instant::now();
+    let bw_report = audio::bandwidth::evaluate_and_apply_auto_band_limit(
+        &mut master_samples,
+        &mut donor_samples,
+        &mut anchor_sr,
+        cfg.anchor_rate_explicit,
+    );
+    let bw_elapsed_ms = t_bw.elapsed().as_secs_f64() * 1000.0;
+    tracing::info!(
+        master_bw_hz = ?bw_report.master_bw_hz,
+        donor_bw_hz = ?bw_report.donor_bw_hz,
+        effective_bw_hz = ?bw_report.effective_bw_hz,
+        auto_band_limit_applied = bw_report.auto_band_limit_applied,
+        original_anchor_rate = bw_report.original_anchor_rate,
+        effective_anchor_rate = bw_report.effective_anchor_rate,
+        anchor_rate_explicit = cfg.anchor_rate_explicit,
+        master_top_db = bw_report
+            .master_detail
+            .map(|d| format!("{:+.1}", d.top_subband_db)),
+        donor_top_db = bw_report
+            .donor_detail
+            .map(|d| format!("{:+.1}", d.top_subband_db)),
+        elapsed_ms = format!("{bw_elapsed_ms:.1}"),
+        "anchor bandwidth inspection complete"
+    );
+    if bw_report.auto_band_limit_applied {
+        let m_str = bw_report
+            .master_bw_hz
+            .map(|v| format!("{v:.0} Hz"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let d_str = bw_report
+            .donor_bw_hz
+            .map(|v| format!("{v:.0} Hz"))
+            .unwrap_or_else(|| "n/a".to_string());
+        reporter.emit(PipelineEvent::PhaseNote {
+            id: PhaseId::Correlate,
+            line: format!(
+                "Auto band-limit: low-bandwidth audio detected (master {m_str}, donor {d_str}) — decimated anchors {} → {} Hz",
+                bw_report.original_anchor_rate, bw_report.effective_anchor_rate
+            ),
+        });
+    }
     let mut corr_timings = (0.0_f64, 0.0_f64);
     let (mut offset_map, mut master_silences, mut detected_drift, mut master_anchor_windows) =
         match build_offset_map_from_buffers(
@@ -477,14 +519,14 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             anchor_in_sr,
             ratio,
             ffmpeg::FpsAdjustMethod::KeepPitch,
-            Some(cfg.anchor_rate),
+            Some(anchor_sr),
         );
         let est_stretched_dur_s =
             estimate_stretched_duration_s(pre_probe_media.donor_est_dur_s, ratio);
         match ffmpeg::extract_anchor_s16le_pipe_with_filter(
             &cfg.donor_file,
             cfg.donor_anchor_track,
-            cfg.anchor_rate,
+            anchor_sr,
             Some(4),
             &kp_filter,
             est_stretched_dur_s,
@@ -1011,6 +1053,10 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
     summary.dub_to_anchor_drift_ppm = primary_dub_offset
         .map(|o| o.drift_ppm())
         .filter(|p| p.abs() >= 0.5);
+    summary.master_bw_hz = bw_report.master_bw_hz;
+    summary.donor_bw_hz = bw_report.donor_bw_hz;
+    summary.auto_band_limit_applied = bw_report.auto_band_limit_applied;
+    summary.effective_anchor_rate = Some(bw_report.effective_anchor_rate);
     tracing::info!(
         preflight_s = format!("{:.2}", phase_timings.preflight_s),
         extract_anchors_s = format!("{:.2}", phase_timings.extract_anchors_s),
@@ -1227,6 +1273,10 @@ fn build_run_summary(
         donor_dub_tracks: Some(cfg.donor_dub_tracks.clone()),
         dub_to_anchor_offset_ms: None,
         dub_to_anchor_drift_ppm: None,
+        master_bw_hz: None,
+        donor_bw_hz: None,
+        auto_band_limit_applied: false,
+        effective_anchor_rate: Some(cfg.anchor_rate),
         output_file: cfg.output_file.clone(),
         elapsed_s: started.elapsed().as_secs_f64(),
         phase_timings_s: None,
@@ -4092,6 +4142,7 @@ mod tests {
             silence_db: -45.0,
             silence_min_ms: 250,
             anchor_rate: 8000,
+            anchor_rate_explicit: false,
             correlation_window_s: 30.0,
             max_drift_s: 120.0,
             max_segment_jump_s: 0.25,
@@ -4383,6 +4434,7 @@ mod tests {
                 silence_db: -35.0,
                 silence_min_ms: 120,
                 anchor_rate: 8_000,
+                anchor_rate_explicit: false,
                 correlation_window_s: 10.0,
                 max_drift_s: 5.0,
                 max_segment_jump_s: 5.0,
@@ -4536,6 +4588,7 @@ mod tests {
             silence_db: -35.0,
             silence_min_ms: 120,
             anchor_rate: sr,
+            anchor_rate_explicit: false,
             correlation_window_s: 16.0,
             max_drift_s: 20.0,
             max_segment_jump_s: 15.0,
@@ -4900,6 +4953,7 @@ mod tests {
             silence_db: -45.0,
             silence_min_ms: 200,
             anchor_rate: sr,
+            anchor_rate_explicit: false,
             correlation_window_s: 30.0,
             max_drift_s: 60.0,
             max_segment_jump_s: 10.0,
@@ -5518,6 +5572,7 @@ mod tests {
                 max_drift_s: 30.0,
                 max_segment_jump_s: 10.0,
                 anchor_rate: 16_000,
+                anchor_rate_explicit: false,
                 smooth_gaps: false,
                 fill_recap_from_master: false,
                 fill_extended_scenes: false,
@@ -5644,6 +5699,7 @@ mod tests {
             max_drift_s: 30.0,
             max_segment_jump_s: 10.0,
             anchor_rate: 16_000,
+            anchor_rate_explicit: false,
             smooth_gaps: false,
             fill_recap_from_master: false,
             fill_extended_scenes: false,
@@ -5707,6 +5763,7 @@ mod tests {
             max_drift_s: 60.0,
             max_segment_jump_s: 10.0,
             anchor_rate: 8_000,
+            anchor_rate_explicit: false,
             smooth_gaps: true,
             fill_recap_from_master: false,
             fill_extended_scenes: false,

@@ -427,6 +427,22 @@ pub struct RunSummary {
     /// when a statistically significant slope (`>= 10 ms` span) was compensated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dub_to_anchor_drift_ppm: Option<f64>,
+    /// Estimated useful upper frequency (Hz) of the master anchor PCM (when
+    /// inspected at `>= 12 kHz`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_bw_hz: Option<f32>,
+    /// Estimated useful upper frequency (Hz) of the donor anchor PCM (when
+    /// inspected at `>= 12 kHz`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donor_bw_hz: Option<f32>,
+    /// True when low-bandwidth / brickwall audio triggered automatic 2× anchor
+    /// decimation (`16 kHz -> 8 kHz`) before correlation.
+    #[serde(default)]
+    pub auto_band_limit_applied: bool,
+    /// Effective anchor sample rate (Hz) used during correlation (e.g. `8000`
+    /// when auto band-limit triggered, or `16000` for full-band tracks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_anchor_rate: Option<u32>,
     pub output_file: PathBuf,
     pub elapsed_s: f64,
     /// Per-phase wall-clock breakdown (seconds) for performance diagnostics.
@@ -530,6 +546,20 @@ impl RunSummary {
                     self.master_fps
                 )),
             }
+        }
+        if self.auto_band_limit_applied {
+            let rate = self.effective_anchor_rate.unwrap_or(8_000);
+            let m_bw = self
+                .master_bw_hz
+                .map(|v| format!("{v:.0} Hz"))
+                .unwrap_or_else(|| "n/a".to_string());
+            let d_bw = self
+                .donor_bw_hz
+                .map(|v| format!("{v:.0} Hz"))
+                .unwrap_or_else(|| "n/a".to_string());
+            out.push(format!(
+                "Anchor rate: {rate} Hz (auto band-limit: master {m_bw}, donor {d_bw})"
+            ));
         }
         let kept_pct = if self.total_anchors > 0 {
             100.0 * self.kept_anchors as f32 / self.total_anchors as f32
@@ -1045,6 +1075,10 @@ mod tests {
             donor_dub_tracks: Some(vec![1]),
             dub_to_anchor_offset_ms: None,
             dub_to_anchor_drift_ppm: None,
+            master_bw_hz: None,
+            donor_bw_hz: None,
+            auto_band_limit_applied: false,
+            effective_anchor_rate: None,
             output_file: output,
             elapsed_s: 312.7,
             phase_timings_s: None,
@@ -1740,5 +1774,39 @@ mod tests {
         );
         let parsed: RunSummary = serde_json::from_str(&json_some).unwrap();
         assert_eq!(parsed.phase_timings_s, Some(pt));
+    }
+
+    #[test]
+    fn anchor_bandwidth_fields_round_trip_and_format_only_when_applied() {
+        let mut s = fake_summary(PathBuf::from("/tmp/out.mkv"));
+        s.master_bw_hz = Some(7_400.0);
+        s.donor_bw_hz = Some(7_400.0);
+        s.auto_band_limit_applied = false;
+        s.effective_anchor_rate = Some(16_000);
+        assert!(
+            !s.human_lines().iter().any(|l| l.starts_with("Anchor rate:")),
+            "full-band runs must not add Anchor rate clutter to human_lines"
+        );
+        let j_full: serde_json::Value = serde_json::to_value(&s).unwrap();
+        assert_eq!(j_full["master_bw_hz"], serde_json::json!(7400.0));
+        assert_eq!(j_full["donor_bw_hz"], serde_json::json!(7400.0));
+        assert_eq!(j_full["auto_band_limit_applied"], serde_json::json!(false));
+        assert_eq!(j_full["effective_anchor_rate"], serde_json::json!(16000));
+
+        s.donor_bw_hz = Some(6_400.0);
+        s.auto_band_limit_applied = true;
+        s.effective_anchor_rate = Some(8_000);
+        let lines = s.human_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Anchor rate: 8000 Hz") && l.contains("6400 Hz")),
+            "auto band-limit line missing from human_lines: {lines:?}"
+        );
+        let round: RunSummary =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(round.auto_band_limit_applied);
+        assert_eq!(round.effective_anchor_rate, Some(8_000));
+        assert_eq!(round.donor_bw_hz, Some(6_400.0));
     }
 }

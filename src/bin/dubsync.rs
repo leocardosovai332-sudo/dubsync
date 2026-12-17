@@ -26,6 +26,8 @@ fn main() -> Result<()> {
 
 fn resolve_from_cli(args: Cli) -> Result<RunConfig> {
     let fill_recap_from_master = args.effective_fill_recap();
+    let anchor_rate = args.effective_anchor_rate();
+    let anchor_rate_explicit = args.anchor_rate_explicit();
     let master_file = args
         .master_file
         .ok_or_else(|| anyhow!("--master-file is required"))?;
@@ -89,7 +91,8 @@ fn resolve_from_cli(args: Cli) -> Result<RunConfig> {
         threads: args.threads,
         silence_db: args.silence_db,
         silence_min_ms: args.silence_min_ms,
-        anchor_rate: args.anchor_rate,
+        anchor_rate,
+        anchor_rate_explicit,
         correlation_window_s: args.correlation_window_s,
         max_drift_s: args.max_drift_s,
         max_segment_jump_s: args.max_segment_jump_s,
