@@ -17,6 +17,17 @@ const MIN_CONF_FOR_SEED: f32 = 6.0;
 /// whereas genuine matches exceed `1.4` (typically `3..50+`).
 const SEED_MIN_PEAK_TO_SECOND: f32 = 1.40;
 
+/// Minimum peak-to-second ratio required on BOTH windows of an overlapping
+/// fallback pair before advancing `seed_offset_samps` without a `reliable_seed`
+/// hit. Prevents 50%-overlapping pure-noise windows (`p2s ≈ 1.00..1.18`, sharing
+/// the same half-window of audio and producing `Δoff = 0.000 s`) from
+/// self-confirming and driving a runaway seed random walk.
+const FALLBACK_PAIR_MIN_P2S: f32 = 1.25;
+
+/// Minimum confidence on at least one window of an overlapping `p2s >= 1.25`
+/// fallback pair before advancing `seed_offset_samps`.
+const FALLBACK_PAIR_OVERLAP_MIN_CONF: f32 = 9.0;
+
 /// Opening / lead-in expanded drift discovery thresholds. When the normal
 /// `±max_drift_s` search finds only noise during the opening minutes (e.g. an
 /// exclusive Blu-ray/WEB-DL recap exceeding `--max-drift-s 60`), Tier 3 probes
@@ -416,6 +427,78 @@ fn predict_fast_probe_offset_samps(anchors: &[AnchorPoint], sr: f32) -> Option<i
     } else {
         None
     }
+}
+
+/// Select a fallback seed offset (seconds) from a chunk that had no single
+/// `reliable_seed` (`p2s >= 1.40`) anchor, while defending against 50%-overlapping
+/// pure-noise windows self-confirming on a shared half-window (`Δoff = 0.000 s`,
+/// `p2s ≈ 1.00..1.18`).
+///
+/// Accepts ONLY when:
+/// 1. Three or more consecutive non-silent windows agree within `PREDICT_AGREE_TOL_S`
+///    with `confidence >= MIN_CONF_FOR_SEED` and span at least one full window
+///    (`last.master_time_s - first.master_time_s >= first.window_s - 0.5`, so the
+///    endpoints share zero audio — handles genuinely periodic audio with low `p2s`), OR
+/// 2. Two consecutive non-silent windows agree within `PREDICT_AGREE_TOL_S`, both
+///    clear `confidence >= MIN_CONF_FOR_SEED` AND `p2s >= FALLBACK_PAIR_MIN_P2S`,
+///    AND either do not overlap or at least one clears `FALLBACK_PAIR_OVERLAP_MIN_CONF`.
+fn select_fallback_seed_offset_s(chunk: &[(AnchorPoint, bool, bool, f32)]) -> Option<(f32, f32)> {
+    // Path 1: Independent non-overlapping run (>= 3 agreeing windows spanning >= 1 full window).
+    if chunk.len() >= 3 {
+        let mut run_end = chunk.len();
+        while run_end >= 3 {
+            let last_idx = run_end - 1;
+            let (last_a, _, last_silent, _) = chunk[last_idx];
+            if last_silent || last_a.confidence < MIN_CONF_FOR_SEED {
+                run_end -= 1;
+                continue;
+            }
+            let mut run_start = last_idx;
+            while run_start > 0 {
+                let (cand, _, cand_silent, _) = chunk[run_start - 1];
+                if cand_silent
+                    || cand.confidence < MIN_CONF_FOR_SEED
+                    || (cand.offset_s - last_a.offset_s).abs() > PREDICT_AGREE_TOL_S
+                {
+                    break;
+                }
+                run_start -= 1;
+            }
+            let run_len = last_idx - run_start + 1;
+            let first_a = chunk[run_start].0;
+            let min_span = (first_a.window_s - 0.5).max(0.0);
+            if run_len >= 3 && (last_a.master_time_s - first_a.master_time_s) >= min_span {
+                return Some((last_a.offset_s, last_a.master_time_s));
+            }
+            run_end = run_start;
+        }
+    }
+
+    // Path 2: p2s-gated agreeing pair (non-overlapping OR at least one strong peak).
+    chunk.windows(2).rev().find_map(|w| {
+        let (a, _, a_silent, a_p2s) = w[0];
+        let (b, _, b_silent, b_p2s) = w[1];
+        if a_silent || b_silent {
+            return None;
+        }
+        if a.confidence < MIN_CONF_FOR_SEED
+            || b.confidence < MIN_CONF_FOR_SEED
+            || (a.offset_s - b.offset_s).abs() > PREDICT_AGREE_TOL_S
+        {
+            return None;
+        }
+        if a_p2s < FALLBACK_PAIR_MIN_P2S || b_p2s < FALLBACK_PAIR_MIN_P2S {
+            return None;
+        }
+        let non_overlapping = (b.master_time_s - a.master_time_s) >= (a.window_s - 0.5).max(0.0);
+        let strong_overlap = a.confidence >= FALLBACK_PAIR_OVERLAP_MIN_CONF
+            || b.confidence >= FALLBACK_PAIR_OVERLAP_MIN_CONF;
+        if non_overlapping || strong_overlap {
+            Some((b.offset_s, b.master_time_s))
+        } else {
+            None
+        }
+    })
 }
 
 /// Predict the next donor offset (in samples) when the last two consecutive
@@ -1199,7 +1282,7 @@ fn correlate_sliding_full<S: AnchorSample>(
             let slice = &group[idx..chunk_end];
             let active_global_hint = global_hint_samps;
 
-            let chunk: Vec<(AnchorPoint, bool, bool)> = slice
+            let chunk: Vec<(AnchorPoint, bool, bool, f32)> = slice
                 .par_iter()
                 .map_init(
                     || pool.checkout(),
@@ -1222,6 +1305,7 @@ fn correlate_sliding_full<S: AnchorSample>(
                                 },
                                 false,
                                 true,
+                                0.0,
                             );
                         }
 
@@ -1286,6 +1370,7 @@ fn correlate_sliding_full<S: AnchorSample>(
                                                 },
                                                 true,
                                                 false,
+                                                SPOT_MIN_PEAK_TO_SECOND,
                                             );
                                         }
                                     }
@@ -1358,6 +1443,7 @@ fn correlate_sliding_full<S: AnchorSample>(
                                                 },
                                                 true,
                                                 false,
+                                                res.peak_to_second_ratio,
                                             );
                                         }
                                         fast_probe_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -1405,7 +1491,7 @@ fn correlate_sliding_full<S: AnchorSample>(
                                 {
                                     narrow_hits.fetch_add(1, Ordering::Relaxed);
                                     report(&done);
-                                    return (candidate, true, false);
+                                    return (candidate, true, false, res.peak_to_second_ratio);
                                 }
                             }
                         }
@@ -1447,6 +1533,7 @@ fn correlate_sliding_full<S: AnchorSample>(
                                 },
                                 false,
                                 false,
+                                0.0,
                             );
                         };
                         let reliable_seed = res.confidence >= MIN_CONF_FOR_SEED
@@ -1459,13 +1546,13 @@ fn correlate_sliding_full<S: AnchorSample>(
                             spec.window_s,
                         );
                         report(&done);
-                        (anchor, reliable_seed, false)
+                        (anchor, reliable_seed, false, res.peak_to_second_ratio)
                     },
                 )
                 .collect();
 
-            let chunk_had_reliable = chunk.iter().any(|(_, r, _)| *r);
-            if let Some((last_good, _, _)) = chunk.iter().rev().find(|(_, reliable, _)| *reliable) {
+            let chunk_had_reliable = chunk.iter().any(|(_, r, _, _)| *r);
+            if let Some((last_good, _, _, _)) = chunk.iter().rev().find(|(_, reliable, _, _)| *reliable) {
                 let new_seed = (f64::from(last_good.offset_s) * f64::from(sr)).round() as i64;
                 // If a global dominant plateau hint was discovered and we are still in
                 // the pre-entry recap zone (`master_t + hint < 0`), do not let a stray
@@ -1477,16 +1564,20 @@ fn correlate_sliding_full<S: AnchorSample>(
                 if !keep_global_hint {
                     seed_offset_samps = new_seed;
                 }
-            } else if let Some(pair) = chunk.windows(2).rev().find(|w| {
-                w[0].0.confidence >= MIN_CONF_FOR_SEED
-                    && w[1].0.confidence >= MIN_CONF_FOR_SEED
-                    && (w[0].0.offset_s - w[1].0.offset_s).abs() <= PREDICT_AGREE_TOL_S
-            }) {
-                seed_offset_samps =
-                    (f64::from(pair[1].0.offset_s) * f64::from(sr)).round() as i64;
+            } else if let Some((fallback_off_s, fallback_m_t_s)) =
+                select_fallback_seed_offset_s(&chunk)
+            {
+                let new_seed = (f64::from(fallback_off_s) * f64::from(sr)).round() as i64;
+                let keep_global_hint = global_hint_samps.is_some_and(|hint| {
+                    let last_m_samps = (f64::from(fallback_m_t_s) * f64::from(sr)).round() as i64;
+                    last_m_samps + hint < 0 && (new_seed - hint).abs() > drift_samps as i64
+                });
+                if !keep_global_hint {
+                    seed_offset_samps = new_seed;
+                }
             }
 
-            for (a, _, is_silent) in chunk {
+            for (a, _, is_silent, _) in chunk {
                 anchors.push(a);
                 silent_flags.push(is_silent);
             }
@@ -2312,5 +2403,64 @@ mod tests {
                 expected.0.peak_to_second_ratio
             );
         }
+    }
+
+    #[test]
+    fn fallback_seed_rejects_overlapping_noise_pairs_and_accepts_independent_or_strong_confirmation() {
+        let mk = |t: f32, off: f32, conf: f32, win: f32, p2s: f32| {
+            (
+                AnchorPoint {
+                    master_time_s: t,
+                    offset_s: off,
+                    confidence: conf,
+                    window_s: win,
+                },
+                false,
+                false,
+                p2s,
+            )
+        };
+
+        // 1. Overlapping 45s windows (hop 22.5s) with pure-noise p2s (1.03..1.14) and
+        //    identical offset (Δoff = 0.000s) MUST NOT hijack seed_offset_samps.
+        let noise_overlap = vec![
+            mk(135.0, 226.796, 8.2, 45.0, 1.04),
+            mk(157.5, 226.796, 7.9, 45.0, 1.08),
+            mk(180.0, 191.200, 7.4, 45.0, 1.02),
+            mk(202.5, 170.573, 8.8, 45.0, 1.14),
+            mk(225.0, 170.573, 8.1, 45.0, 1.09),
+        ];
+        assert_eq!(
+            select_fallback_seed_offset_s(&noise_overlap),
+            None,
+            "50%-overlapping low-p2s noise pairs must never advance seed_offset_samps"
+        );
+
+        // 2. Overlapping pair with genuine p2s >= 1.25 AND strong conf >= 9.0 IS accepted.
+        let strong_pair = vec![
+            mk(135.0, -10.04, 11.4, 45.0, 1.28),
+            mk(157.5, -10.05, 8.6, 45.0, 1.26),
+        ];
+        let (off, _) = select_fallback_seed_offset_s(&strong_pair)
+            .expect("p2s-gated agreeing pair with strong peak should advance seed");
+        assert!((off - (-10.05)).abs() < 1e-4);
+
+        // 3. Independent non-overlapping confirmation (>= 3 agreeing windows spanning >= 45s,
+        //    so first & last share zero audio) IS accepted even on periodic low-p2s audio.
+        let independent_run = vec![
+            mk(135.0, -16.92, 7.5, 45.0, 1.08),
+            mk(157.5, -16.91, 7.8, 45.0, 1.12),
+            mk(180.0, -16.93, 7.6, 45.0, 1.09),
+        ];
+        let (off_run, _) = select_fallback_seed_offset_s(&independent_run)
+            .expect("3 agreeing windows spanning >= window_s should advance seed");
+        assert!((off_run - (-16.93)).abs() < 1e-4);
+
+        // 4. Two overlapping windows with p2s >= 1.25 but weak conf (< 9.0) are still rejected.
+        let marginal_overlap = vec![
+            mk(135.0, 92.0, 7.2, 45.0, 1.26),
+            mk(157.5, 92.0, 7.1, 45.0, 1.25),
+        ];
+        assert_eq!(select_fallback_seed_offset_s(&marginal_overlap), None);
     }
 }

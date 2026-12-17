@@ -152,7 +152,11 @@ pub fn run_interactive(defaults: &Cli) -> Result<RunConfig> {
         dub_codec: defaults.dub_codec,
         dub_bitrate_kbps: defaults.dub_bitrate,
         opus_complexity: defaults.opus_complexity,
-        fps_mode: resolve_fps_mode(defaults.disable_fps_normalize, defaults.force_fps_ratio),
+        fps_mode: resolve_fps_mode(
+            defaults.disable_fps_normalize,
+            defaults.force_fps_ratio,
+            defaults.donor_fps,
+        ),
         keep_master_subs: !defaults.no_master_subs,
         include_donor_forced_subs: defaults.include_donor_forced_subs,
         donor_subs_explicit: defaults.include_donor_subs.clone().unwrap_or_default(),
@@ -477,8 +481,9 @@ fn prompt_fps_group(cfg: &mut RunConfig) -> Result<()> {
         FpsMode::Auto => "Auto",
         FpsMode::Disabled => "Disabled",
         FpsMode::Forced(_) => "Manual ratio",
+        FpsMode::DonorFps(_) => "Donor FPS",
     };
-    let labels = vec!["Auto", "Disabled", "Manual ratio"];
+    let labels = vec!["Auto", "Disabled", "Manual ratio", "Donor FPS"];
     let cursor = labels.iter().position(|l| *l == mode_label).unwrap_or(0);
     let chosen = Select::new("FPS mode:", labels)
         .with_starting_cursor(cursor)
@@ -490,6 +495,11 @@ fn prompt_fps_group(cfg: &mut RunConfig) -> Result<()> {
             let default = cfg.fps_mode.forced_ratio().unwrap_or(1.0);
             let r = prompt_f64("Manual donor/master ratio:", default)?;
             FpsMode::Forced(r)
+        }
+        "Donor FPS" => {
+            let default = cfg.fps_mode.forced_donor_fps().unwrap_or(23.976);
+            let fps = prompt_f64("Donor FPS (e.g. 23.976, 24, 25):", default)?;
+            FpsMode::DonorFps(fps)
         }
         _ => FpsMode::Auto,
     };

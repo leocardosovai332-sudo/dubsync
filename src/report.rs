@@ -333,6 +333,10 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSummary {
     pub master_duration_s: f32,
@@ -352,6 +356,13 @@ pub struct RunSummary {
     /// recorded here for traceability.
     #[serde(default)]
     pub forced_fps_ratio: Option<f64>,
+    /// User-supplied donor frame rate override via `--donor-fps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced_donor_fps: Option<f64>,
+    /// True when the FPS stretch ratio was inferred purely from audio (envelope
+    /// auto-detection for video-less inputs, or post-correlation linear drift).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub audio_fps_detected: bool,
     pub anchor_only_validation: bool,
     pub total_anchors: usize,
     pub kept_anchors: usize,
@@ -432,6 +443,43 @@ impl RunSummary {
                 out.push(format!(
                     "FPS: forced ratio {r:.6} (no stretch — within 0.005% of identity)",
                 ));
+            }
+        } else if let Some(d) = self.forced_donor_fps {
+            if let Some(r) = self.fps_stretch_ratio {
+                let pitch_note = if self.pal_pitch_applied {
+                    " + PAL pitch correction"
+                } else {
+                    ""
+                };
+                out.push(format!(
+                    "FPS: master {:.3} vs donor {:.3} (forced --donor-fps) → stretched ratio {:.6}{pitch_note}",
+                    self.master_fps, d, r,
+                ));
+            } else {
+                out.push(format!(
+                    "FPS: master {:.3} = donor {:.3} (forced --donor-fps, no stretch)",
+                    self.master_fps, d,
+                ));
+            }
+        } else if self.audio_fps_detected {
+            let pitch_note = if self.pal_pitch_applied {
+                " + PAL pitch correction"
+            } else {
+                ""
+            };
+            match (self.donor_fps, self.fps_stretch_ratio) {
+                (Some(d), Some(r)) => out.push(format!(
+                    "FPS: master {:.3} vs donor {:.3} (audio-detected) → stretched ratio {:.6}{pitch_note}",
+                    self.master_fps, d, r
+                )),
+                (None, Some(r)) => out.push(format!(
+                    "FPS: audio-detected ratio {:.6} (master/donor without video stream){pitch_note}",
+                    r
+                )),
+                _ => out.push(format!(
+                    "FPS: master {:.3} (audio-detected, no stretch)",
+                    self.master_fps
+                )),
             }
         } else {
             match (self.donor_fps, self.fps_stretch_ratio) {
@@ -943,6 +991,8 @@ mod tests {
             pal_pitch_applied: true,
             auto_fps_disabled: false,
             forced_fps_ratio: None,
+            forced_donor_fps: None,
+            audio_fps_detected: false,
             anchor_only_validation: false,
             total_anchors: 122,
             kept_anchors: 119,
@@ -1597,5 +1647,44 @@ mod tests {
         let text = std::fs::read_to_string(&path_some).unwrap();
         let parsed: OffsetMapReport = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.dub_to_anchor_probe, Some(probe));
+    }
+
+    #[test]
+    fn human_lines_and_json_highlight_audio_detected_and_forced_donor_fps() {
+        let mut s = fake_summary(PathBuf::from("/tmp/out.mkv"));
+        s.master_fps = 24.0;
+        s.donor_fps = Some(24_000.0 / 1001.0);
+        s.fps_stretch_ratio = Some(1000.0 / 1001.0);
+        s.audio_fps_detected = true;
+        let lines = s.human_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("audio-detected") && l.contains("23.976") && l.contains("0.999001")),
+            "expected audio-detected FPS summary line, got {lines:?}"
+        );
+        let json: serde_json::Value = serde_json::to_value(&s).unwrap();
+        assert_eq!(json.get("audio_fps_detected"), Some(&serde_json::json!(true)));
+
+        // Master without video stream: donor_fps is None, stretch_ratio is Some.
+        s.donor_fps = None;
+        let lines_no_vid = s.human_lines();
+        assert!(
+            lines_no_vid
+                .iter()
+                .any(|l| l.contains("audio-detected ratio 0.999001") && l.contains("without video stream")),
+            "expected videoless audio-detected FPS line, got {lines_no_vid:?}"
+        );
+
+        // Forced --donor-fps
+        s.audio_fps_detected = false;
+        s.forced_donor_fps = Some(24_000.0 / 1001.0);
+        let lines_forced = s.human_lines();
+        assert!(
+            lines_forced
+                .iter()
+                .any(|l| l.contains("forced --donor-fps") && l.contains("23.976")),
+            "expected forced --donor-fps line, got {lines_forced:?}"
+        );
     }
 }

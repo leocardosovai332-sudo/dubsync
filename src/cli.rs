@@ -134,23 +134,82 @@ impl DubCodec {
     }
 }
 
+/// Parse a CLI frame-rate value supporting both rational fractions (`24000/1001`,
+/// `30000/1001`, `60000/1001`) and decimal numbers (`23.976`, `29.97`, `24`,
+/// `25`, `59.94`). Common NTSC decimal shorthands are automatically normalized
+/// to exact rationals (`24000/1001`, `30000/1001`, `60000/1001`) so multi-hour
+/// movies avoid ~1 ppm residual drift.
+pub fn parse_fps_arg(raw: &str) -> std::result::Result<f64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("FPS value cannot be empty".to_string());
+    }
+    if let Some((num_s, den_s)) = s.split_once('/') {
+        if den_s.contains('/') {
+            return Err(format!("invalid FPS fraction '{raw}': too many '/'"));
+        }
+        let num: f64 = num_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid FPS numerator in '{raw}'"))?;
+        let den: f64 = den_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid FPS denominator in '{raw}'"))?;
+        if !num.is_finite() || !den.is_finite() || num <= 0.0 || den <= 0.0 {
+            return Err(format!("FPS fraction '{raw}' must have positive finite values"));
+        }
+        let val = num / den;
+        if !val.is_finite() || val <= 0.0 {
+            return Err(format!("FPS fraction '{raw}' evaluated to invalid value"));
+        }
+        return Ok(val);
+    }
+
+    let val: f64 = s
+        .parse()
+        .map_err(|_| format!("invalid FPS value '{raw}' (expected decimal like 23.976 or fraction like 24000/1001)"))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!("FPS value '{raw}' must be positive and finite"));
+    }
+
+    // Normalize common NTSC decimal shorthands to exact rational frame rates.
+    const NTSC_23976: f64 = 24_000.0 / 1001.0;
+    const NTSC_2997: f64 = 30_000.0 / 1001.0;
+    const NTSC_5994: f64 = 60_000.0 / 1001.0;
+    if (val - NTSC_23976).abs() <= 0.005 {
+        Ok(NTSC_23976)
+    } else if (val - NTSC_2997).abs() <= 0.005 {
+        Ok(NTSC_2997)
+    } else if (val - NTSC_5994).abs() <= 0.01 {
+        Ok(NTSC_5994)
+    } else {
+        Ok(val)
+    }
+}
+
 /// User-resolved policy for the FPS-normalize phase. Constructed from the
-/// mutually-exclusive `--disable-fps-normalize` / `--force-fps-ratio` CLI flags
-/// (or the equivalent GUI combobox) and consumed by
+/// mutually-exclusive `--disable-fps-normalize` / `--force-fps-ratio` /
+/// `--donor-fps` CLI flags (or the equivalent GUI combobox) and consumed by
 /// [`crate::run_pipeline`]'s fps phase.
 ///
 /// - `Auto`: probe both files, stretch when `|donor/master − 1| > 0.00005` (0.005%)
-///   and the video ratio is consistent with the actual audio durations. Today's default.
+///   and the video ratio is consistent with the actual audio durations; if the
+///   donor (or master) lacks a video stream, fall back to audio-only FPS detection.
 /// - `Disabled`: skip the donor probe entirely; never stretch. Use when the
 ///   container's reported r_frame_rate is wrong but the audio is already at
 ///   master speed (VFR mess, broken WEBRips, mis-muxed files).
 /// - `Forced(ratio)`: bypass the probe and pretend `donor_fps/master_fps == ratio`.
 ///   `1.0` is functionally equivalent to `Disabled` but more explicit.
+/// - `DonorFps(fps)`: bypass the donor video probe and compute `donor_fps / master_fps`
+///   directly from the user-supplied donor frame rate (useful for raw `.AC3`/`.MKA`
+///   donors without a video stream).
 #[derive(Debug, Clone, Copy)]
 pub enum FpsMode {
     Auto,
     Disabled,
     Forced(f64),
+    DonorFps(f64),
 }
 
 impl FpsMode {
@@ -165,16 +224,30 @@ impl FpsMode {
             _ => None,
         }
     }
+
+    /// Returns the user-supplied donor FPS when in `DonorFps` mode, else `None`.
+    pub fn forced_donor_fps(self) -> Option<f64> {
+        match self {
+            FpsMode::DonorFps(fps) => Some(fps),
+            _ => None,
+        }
+    }
 }
 
 /// Resolve the mutually-exclusive `--disable-fps-normalize` / `--force-fps-ratio`
-/// flags into a single [`FpsMode`]. Extracted so unit tests can exercise the
-/// resolution rules without going through `clap`.
-pub fn resolve_fps_mode(disable: bool, force_ratio: Option<f64>) -> FpsMode {
+/// / `--donor-fps` flags into a single [`FpsMode`]. Extracted so unit tests can
+/// exercise the resolution rules without going through `clap`.
+pub fn resolve_fps_mode(
+    disable: bool,
+    force_ratio: Option<f64>,
+    donor_fps: Option<f64>,
+) -> FpsMode {
     if disable {
         FpsMode::Disabled
     } else if let Some(r) = force_ratio {
         FpsMode::Forced(r)
+    } else if let Some(fps) = donor_fps {
+        FpsMode::DonorFps(fps)
     } else {
         FpsMode::Auto
     }
@@ -354,16 +427,34 @@ pub struct Cli {
     /// Skip the auto fps-stretch entirely. Use when the donor's r_frame_rate
     /// metadata lies (VFR sources, mis-encoded WEBRips, broken muxers) and the
     /// audio is already at master speed despite an apparent fps mismatch.
-    /// Mutually exclusive with `--force-fps-ratio`.
-    #[arg(long, conflicts_with = "force_fps_ratio")]
+    /// Mutually exclusive with `--force-fps-ratio` and `--donor-fps`.
+    #[arg(long, conflicts_with_all = ["force_fps_ratio", "donor_fps"])]
     pub disable_fps_normalize: bool,
 
     /// Force a specific donor/master fps ratio for the stretch, bypassing the
     /// probe. 1.0 is functionally identical to `--disable-fps-normalize` but
     /// more explicit. 25/24 ≈ 1.0417 corrects PAL→film when ffprobe lies.
-    /// Mutually exclusive with `--disable-fps-normalize`.
-    #[arg(long, value_name = "RATIO", conflicts_with = "disable_fps_normalize")]
+    /// Mutually exclusive with `--disable-fps-normalize` and `--donor-fps`.
+    #[arg(
+        long,
+        value_name = "RATIO",
+        conflicts_with_all = ["disable_fps_normalize", "donor_fps"]
+    )]
     pub force_fps_ratio: Option<f64>,
+
+    /// Explicitly specify the donor frame rate (e.g. `23.976`, `24000/1001`,
+    /// `25`, `24`, `29.97`, `30000/1001`, `59.94`), bypassing the donor video
+    /// probe. Useful for audio-only donor files (`.AC3`/`.DTS`/`.MKA`) or wrong
+    /// container metadata. Common NTSC decimals (`23.976`, `29.97`, `59.94`)
+    /// are normalized to exact rationals (`24000/1001`, etc.).
+    /// Mutually exclusive with `--force-fps-ratio` and `--disable-fps-normalize`.
+    #[arg(
+        long,
+        value_name = "FPS",
+        value_parser = parse_fps_arg,
+        conflicts_with_all = ["disable_fps_normalize", "force_fps_ratio"]
+    )]
+    pub donor_fps: Option<f64>,
 
     /// Drop the master's subtitle tracks from the output. By default every
     /// master subtitle stream is copied through unchanged (lossless, fast).
@@ -582,22 +673,30 @@ mod tests {
 
     #[test]
     fn fps_mode_resolution() {
-        // Defaults: neither flag set → Auto.
-        assert!(matches!(resolve_fps_mode(false, None), FpsMode::Auto));
+        // Defaults: no flags set → Auto.
+        assert!(matches!(resolve_fps_mode(false, None, None), FpsMode::Auto));
 
-        // Disabled trumps everything (CLI's `conflicts_with` rejects the combo
+        // Disabled trumps everything (CLI's `conflicts_with_all` rejects the combo
         // before it reaches us, but the resolver is still defensive).
-        assert!(matches!(resolve_fps_mode(true, None), FpsMode::Disabled));
+        assert!(matches!(
+            resolve_fps_mode(true, None, None),
+            FpsMode::Disabled
+        ));
 
         // Forced ratio passes through verbatim.
-        let m = resolve_fps_mode(false, Some(1.0417));
+        let m = resolve_fps_mode(false, Some(1.0417), None);
         assert!(matches!(m, FpsMode::Forced(_)));
         assert!((m.forced_ratio().unwrap() - 1.0417).abs() < 1e-9);
+
+        // DonorFps passes through verbatim.
+        let d = resolve_fps_mode(false, None, Some(24_000.0 / 1001.0));
+        assert!(matches!(d, FpsMode::DonorFps(_)));
+        assert!((d.forced_donor_fps().unwrap() - 24_000.0 / 1001.0).abs() < 1e-12);
 
         // 1.0 is forced-but-no-op (equivalence checked downstream by
         // `fps_normalize_donor`'s threshold guard, not here).
         assert!(matches!(
-            resolve_fps_mode(false, Some(1.0)),
+            resolve_fps_mode(false, Some(1.0), None),
             FpsMode::Forced(_)
         ));
     }
@@ -607,10 +706,63 @@ mod tests {
         assert!(FpsMode::Disabled.is_disabled());
         assert!(!FpsMode::Auto.is_disabled());
         assert!(!FpsMode::Forced(1.5).is_disabled());
+        assert!(!FpsMode::DonorFps(25.0).is_disabled());
 
         assert_eq!(FpsMode::Auto.forced_ratio(), None);
         assert_eq!(FpsMode::Disabled.forced_ratio(), None);
         assert_eq!(FpsMode::Forced(1.25).forced_ratio(), Some(1.25));
+        assert_eq!(FpsMode::DonorFps(25.0).forced_ratio(), None);
+
+        assert_eq!(FpsMode::Auto.forced_donor_fps(), None);
+        assert_eq!(FpsMode::Forced(1.25).forced_donor_fps(), None);
+        assert_eq!(FpsMode::DonorFps(25.0).forced_donor_fps(), Some(25.0));
+    }
+
+    #[test]
+    fn donor_fps_parsing_normalization_and_conflicts() {
+        let exact_23976 = 24_000.0 / 1001.0;
+        let exact_2997 = 30_000.0 / 1001.0;
+        let exact_5994 = 60_000.0 / 1001.0;
+
+        // Fractions
+        assert!((parse_fps_arg("24000/1001").unwrap() - exact_23976).abs() < 1e-12);
+        assert!((parse_fps_arg("30000/1001").unwrap() - exact_2997).abs() < 1e-12);
+        assert!((parse_fps_arg("60000/1001").unwrap() - exact_5994).abs() < 1e-12);
+
+        // NTSC decimal normalization (avoids ~1 ppm residual drift)
+        assert!((parse_fps_arg("23.976").unwrap() - exact_23976).abs() < 1e-12);
+        assert!((parse_fps_arg("29.97").unwrap() - exact_2997).abs() < 1e-12);
+        assert!((parse_fps_arg("59.94").unwrap() - exact_5994).abs() < 1e-12);
+
+        // Exact integer / PAL values untouched
+        assert!((parse_fps_arg("24").unwrap() - 24.0).abs() < 1e-12);
+        assert!((parse_fps_arg("25").unwrap() - 25.0).abs() < 1e-12);
+
+        // Reject invalid inputs
+        for bad in ["", "0", "-24", "24/0", "0/1001", "24/1/2", "abc", "NaN"] {
+            assert!(
+                parse_fps_arg(bad).is_err(),
+                "expected parse_fps_arg({bad:?}) to fail"
+            );
+        }
+
+        // CLI parses --donor-fps and enforces mutual exclusion
+        let cli_dec = Cli::parse_from(["dubsync", "--donor-fps", "23.976"]);
+        assert!((cli_dec.donor_fps.unwrap() - exact_23976).abs() < 1e-12);
+
+        let cli_frac = Cli::parse_from(["dubsync", "--donor-fps", "24000/1001"]);
+        assert!((cli_frac.donor_fps.unwrap() - exact_23976).abs() < 1e-12);
+
+        assert!(
+            Cli::try_parse_from(["dubsync", "--donor-fps", "23.976", "--force-fps-ratio", "1.0"])
+                .is_err(),
+            "--donor-fps must conflict with --force-fps-ratio"
+        );
+        assert!(
+            Cli::try_parse_from(["dubsync", "--donor-fps", "23.976", "--disable-fps-normalize"])
+                .is_err(),
+            "--donor-fps must conflict with --disable-fps-normalize"
+        );
     }
 
     #[test]

@@ -1,7 +1,10 @@
+pub mod audio_fps;
 pub mod gcc_phat;
 pub mod global_map;
 pub mod offset_map;
 pub mod sliding;
+
+pub use audio_fps::{detect_audio_fps_ratio, AudioFpsEstimate};
 
 pub use global_map::{
     build_hybrid_non_linear_map, detect_reordered_scenes, heal_same_offset_bridges,

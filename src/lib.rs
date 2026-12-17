@@ -507,6 +507,10 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
 
     if let Some(est) = detected_drift {
         fps_info.stretch_ratio = Some(est.ratio);
+        fps_info.audio_fps_detected = true;
+        if fps_info.donor_fps.is_none() {
+            fps_info.donor_fps = pre_probe_media.master_video_fps.map(|mf| mf * est.ratio);
+        }
         if let PreparedDubs::ExtractedWav(ref mut wavs) = dubs {
             if let Err(e) =
                 run_dubs_fps_adjust(&cfg, wavs, &workspace, reporter, est.ratio, fps_info.keep_pitch)
@@ -1091,6 +1095,8 @@ fn build_run_summary(
         pal_pitch_applied: fps.pal_pitch_applied,
         auto_fps_disabled: cfg.fps_mode.is_disabled(),
         forced_fps_ratio: cfg.fps_mode.forced_ratio(),
+        forced_donor_fps: cfg.fps_mode.forced_donor_fps(),
+        audio_fps_detected: fps.audio_fps_detected,
         anchor_only_validation: cfg.anchor_only_validation,
         total_anchors,
         kept_anchors: map.anchor_count,
@@ -2208,7 +2214,12 @@ fn resolve_cached_mka_track_meta(
 /// `[4/7]` can reuse the probed FPS values without re-running `ffprobe`.
 #[derive(Debug, Clone, Copy)]
 struct PreProbeMediaInfo {
+    /// Effective master frame rate for offset-map frame-threshold calculations
+    /// (`master_video_fps.unwrap_or(25.0)`).
     master_fps: f64,
+    /// Actual probed master video stream FPS (`None` if the master file has no
+    /// video stream, e.g. audio-only reference).
+    master_video_fps: Option<f64>,
     donor_fps: Option<f64>,
     master_est_dur_s: Option<f64>,
     donor_est_dur_s: Option<f64>,
@@ -2272,8 +2283,10 @@ fn probe_media_info_before_extract(cfg: &RunConfig) -> PreProbeMediaInfo {
                 dd.join().unwrap_or(None),
             )
         });
+    let master_video_fps = master_fps_opt.filter(|&f| f > 0.0);
     PreProbeMediaInfo {
-        master_fps: master_fps_opt.filter(|&f| f > 0.0).unwrap_or(25.0),
+        master_fps: master_video_fps.unwrap_or(25.0),
+        master_video_fps,
         donor_fps: donor_fps_opt.filter(|&f| f > 0.0),
         master_est_dur_s,
         donor_est_dur_s,
@@ -2312,9 +2325,35 @@ fn plan_donor_anchor_pre_stretch(
                 needs_post_decode_pulldown_check: false,
             })
         }
+        cli::FpsMode::DonorFps(donor_fps) => {
+            // Only pre-stretch directly when the master has a real probed video FPS;
+            // if master has no video stream, defer to [4/7] (audio-only FPS detection).
+            let master_fps = media.master_video_fps?;
+            let ratio = donor_fps / master_fps;
+            if !ratio.is_finite()
+                || ratio <= 0.0
+                || (ratio - 1.0).abs() <= FPS_IDENTITY_THRESHOLD
+            {
+                return None;
+            }
+            let method = ffmpeg::select_fps_adjust_method(ratio, keep_pitch);
+            let audio_filter = ffmpeg::build_fps_audio_filter(
+                donor_anchor_in_sr,
+                ratio,
+                method,
+                Some(anchor_rate),
+            );
+            Some(DonorAnchorPreStretch {
+                ratio,
+                method,
+                audio_filter,
+                needs_post_decode_pulldown_check: false,
+            })
+        }
         cli::FpsMode::Auto => {
+            let master_fps = media.master_video_fps?;
             let donor_fps = media.donor_fps?;
-            let ratio = donor_fps / media.master_fps;
+            let ratio = donor_fps / master_fps;
             if !ratio.is_finite()
                 || ratio <= 0.0
                 || (ratio - 1.0).abs() <= FPS_IDENTITY_THRESHOLD
@@ -2755,6 +2794,7 @@ struct FpsInfo {
     stretch_ratio: Option<f64>,
     pal_pitch_applied: bool,
     keep_pitch: bool,
+    audio_fps_detected: bool,
 }
 
 /// Active (non-silent) anchor count used as the fair denominator for `KeepPitch`
@@ -2982,6 +3022,7 @@ fn fps_normalize_donor(
                 stretch_ratio: None,
                 pal_pitch_applied: false,
                 keep_pitch: cfg.keep_pitch,
+                audio_fps_detected: false,
             })
         }
         cli::FpsMode::Forced(ratio) => {
@@ -2995,10 +3036,11 @@ fn fps_normalize_donor(
                 );
                 return Ok(FpsInfo {
                     master_fps,
-                    donor_fps: Some(master_fps * ratio),
+                    donor_fps: media.master_video_fps.map(|mf| mf * ratio),
                     stretch_ratio: None,
                     pal_pitch_applied: false,
                     keep_pitch: cfg.keep_pitch,
+                    audio_fps_detected: false,
                 });
             }
             let title = format!("Adjusting donor audio FPS (forced ratio {ratio:.6})");
@@ -3046,33 +3088,244 @@ fn fps_normalize_donor(
             };
             Ok(FpsInfo {
                 master_fps,
-                donor_fps: Some(master_fps * ratio),
+                donor_fps: media.master_video_fps.map(|mf| mf * ratio),
                 stretch_ratio: Some(ratio),
                 pal_pitch_applied: cfg.pal_pitch_correction
                     && method == ffmpeg::FpsAdjustMethod::PureResample,
                 keep_pitch: method == ffmpeg::FpsAdjustMethod::KeepPitch,
+                audio_fps_detected: false,
             })
         }
-        cli::FpsMode::Auto => {
-            // Auto-adjust iff donor has a video stream, |ratio - 1| > 0.005%,
-            // and video_ratio does not diverge sharply from actual audio durations.
-            let donor_fps = match media.donor_fps {
-                Some(f) if f > 0.0 => f,
-                _ => {
+        cli::FpsMode::DonorFps(donor_fps) => {
+            if let Some(mf) = media.master_video_fps {
+                let ratio = donor_fps / mf;
+                if !ratio.is_finite()
+                    || ratio <= 0.0
+                    || (ratio - 1.0).abs() <= FPS_IDENTITY_THRESHOLD
+                {
                     emit_fps_skip(
                         reporter,
-                        "Checking fps",
-                        "donor has no video stream — skipping",
+                        &format!("Checking fps ({mf:.3} vs {donor_fps:.3}, --donor-fps)"),
+                        "no fps mismatch",
                     );
                     return Ok(FpsInfo {
-                        master_fps,
-                        donor_fps: None,
+                        master_fps: mf,
+                        donor_fps: Some(donor_fps),
                         stretch_ratio: None,
                         pal_pitch_applied: false,
                         keep_pitch: cfg.keep_pitch,
+                        audio_fps_detected: false,
                     });
                 }
+                let title = format!(
+                    "Adjusting donor audio FPS ({donor_fps:.3} → {mf:.3} fps, --donor-fps ratio {ratio:.6})"
+                );
+                let method = if let Some(plan) = pre_stretch {
+                    let method_label = fps_adjust_method_label(plan.method);
+                    if has_unstretched_dub_wavs {
+                        run_donor_stretch(
+                            cfg,
+                            anchors,
+                            dubs,
+                            workspace,
+                            donor_streams,
+                            reporter,
+                            plan.ratio,
+                            title,
+                            true,
+                        )?
+                    } else {
+                        tracing::info!(
+                            master_fps = mf,
+                            donor_fps,
+                            ratio = format!("{:.6}", plan.ratio),
+                            method = ?plan.method,
+                            "donor anchor FPS stretch (--donor-fps) already fused in [2/7] — skipping anchor re-extraction in [4/7]"
+                        );
+                        emit_fps_skip(
+                            reporter,
+                            &title,
+                            &format!(
+                                "anchor stretch already fused in [2/7] ({method_label}; dubs stretched in [6/7])"
+                            ),
+                        );
+                        plan.method
+                    }
+                } else {
+                    run_donor_stretch(
+                        cfg,
+                        anchors,
+                        dubs,
+                        workspace,
+                        donor_streams,
+                        reporter,
+                        ratio,
+                        title,
+                        false,
+                    )?
+                };
+                Ok(FpsInfo {
+                    master_fps: mf,
+                    donor_fps: Some(donor_fps),
+                    stretch_ratio: Some(ratio),
+                    pal_pitch_applied: cfg.pal_pitch_correction
+                        && method == ffmpeg::FpsAdjustMethod::PureResample,
+                    keep_pitch: method == ffmpeg::FpsAdjustMethod::KeepPitch,
+                    audio_fps_detected: false,
+                })
+            } else {
+                tracing::warn!(
+                    donor_fps,
+                    "master has no video stream — cannot form donor_fps/master_fps from --donor-fps alone; trying audio-only FPS detection"
+                );
+                if let Some(est) = correlation::detect_audio_fps_ratio(
+                    &anchors.master_samples,
+                    &anchors.donor_samples,
+                    anchors.sample_rate,
+                ) {
+                    let title = format!(
+                        "Adjusting donor audio FPS (audio-detected ratio {:.6}, {})",
+                        est.ratio, est.standard_label
+                    );
+                    let method = run_donor_stretch(
+                        cfg,
+                        anchors,
+                        dubs,
+                        workspace,
+                        donor_streams,
+                        reporter,
+                        est.ratio,
+                        title,
+                        false,
+                    )?;
+                    Ok(FpsInfo {
+                        master_fps,
+                        donor_fps: Some(donor_fps),
+                        stretch_ratio: Some(est.ratio),
+                        pal_pitch_applied: cfg.pal_pitch_correction
+                            && method == ffmpeg::FpsAdjustMethod::PureResample,
+                        keep_pitch: method == ffmpeg::FpsAdjustMethod::KeepPitch,
+                        audio_fps_detected: true,
+                    })
+                } else {
+                    emit_fps_skip(
+                        reporter,
+                        "Checking fps (--donor-fps)",
+                        "master has no video stream — audio FPS check found no mismatch",
+                    );
+                    Ok(FpsInfo {
+                        master_fps,
+                        donor_fps: Some(donor_fps),
+                        stretch_ratio: None,
+                        pal_pitch_applied: false,
+                        keep_pitch: cfg.keep_pitch,
+                        audio_fps_detected: false,
+                    })
+                }
+            }
+        }
+        cli::FpsMode::Auto => {
+            // If either donor or master lacks a video stream, attempt low-RAM
+            // 50 Hz log-RMS audio-only FPS detection on the already-decoded
+            // `AnchorPcm` buffers before giving up.
+            let (Some(master_video_fps), Some(donor_fps)) =
+                (media.master_video_fps, media.donor_fps)
+            else {
+                let missing_label = match (media.master_video_fps, media.donor_fps) {
+                    (Some(_), None) => "donor has no video stream",
+                    (None, Some(_)) => "master has no video stream",
+                    (None, None) => "master and donor have no video stream",
+                    (Some(_), Some(_)) => unreachable!(),
+                };
+                if let Some(est) = correlation::detect_audio_fps_ratio(
+                    &anchors.master_samples,
+                    &anchors.donor_samples,
+                    anchors.sample_rate,
+                ) {
+                    let inferred_donor_fps = media.master_video_fps.map(|mf| mf * est.ratio);
+                    tracing::info!(
+                        missing = missing_label,
+                        ratio = format!("{:.6}", est.ratio),
+                        raw_ratio = format!("{:.6}", est.raw_ratio),
+                        standard_label = est.standard_label,
+                        inferred_donor_fps = ?inferred_donor_fps,
+                        inliers = est.inliers_used,
+                        runs = est.runs_used,
+                        span_s = format!("{:.1}", est.span_s),
+                        mad_const_ms = format!("{:.1}", est.mad_const_s * 1000.0),
+                        mad_linear_ms = format!("{:.1}", est.mad_linear_s * 1000.0),
+                        "audio-only FPS auto-detection found speed mismatch"
+                    );
+                    let title = match inferred_donor_fps {
+                        Some(d_fps) => format!(
+                            "Adjusting donor audio FPS (audio-detected {d_fps:.3} fps, ratio {:.6}, {})",
+                            est.ratio, est.standard_label
+                        ),
+                        None => format!(
+                            "Adjusting donor audio FPS (audio-detected ratio {:.6}, {})",
+                            est.ratio, est.standard_label
+                        ),
+                    };
+                    let method = run_donor_stretch(
+                        cfg,
+                        anchors,
+                        dubs,
+                        workspace,
+                        donor_streams,
+                        reporter,
+                        est.ratio,
+                        title,
+                        false,
+                    )?;
+                    let note = match inferred_donor_fps {
+                        Some(d_fps) => format!(
+                            "Audio-detected donor FPS: {d_fps:.3} fps (ratio {:.6}, {}, {} inliers across {} run(s), MAD {:.0}ms → {:.0}ms)",
+                            est.ratio,
+                            est.standard_label,
+                            est.inliers_used,
+                            est.runs_used,
+                            est.mad_const_s * 1000.0,
+                            est.mad_linear_s * 1000.0,
+                        ),
+                        None => format!(
+                            "Audio-detected FPS ratio: {:.6} ({}, {} inliers across {} run(s), MAD {:.0}ms → {:.0}ms)",
+                            est.ratio,
+                            est.standard_label,
+                            est.inliers_used,
+                            est.runs_used,
+                            est.mad_const_s * 1000.0,
+                            est.mad_linear_s * 1000.0,
+                        ),
+                    };
+                    reporter.emit(PipelineEvent::PhaseNote {
+                        id: PhaseId::FpsNormalize,
+                        line: note,
+                    });
+                    return Ok(FpsInfo {
+                        master_fps,
+                        donor_fps: inferred_donor_fps,
+                        stretch_ratio: Some(est.ratio),
+                        pal_pitch_applied: cfg.pal_pitch_correction
+                            && method == ffmpeg::FpsAdjustMethod::PureResample,
+                        keep_pitch: method == ffmpeg::FpsAdjustMethod::KeepPitch,
+                        audio_fps_detected: true,
+                    });
+                }
+                emit_fps_skip(
+                    reporter,
+                    "Checking fps",
+                    &format!("{missing_label} — audio FPS check found no mismatch"),
+                );
+                return Ok(FpsInfo {
+                    master_fps,
+                    donor_fps: media.donor_fps,
+                    stretch_ratio: None,
+                    pal_pitch_applied: false,
+                    keep_pitch: cfg.keep_pitch,
+                    audio_fps_detected: false,
+                });
             };
+            let master_fps = master_video_fps;
             let ratio = donor_fps / master_fps;
             if (ratio - 1.0).abs() <= FPS_IDENTITY_THRESHOLD {
                 emit_fps_skip(
@@ -3086,6 +3339,7 @@ fn fps_normalize_donor(
                     stretch_ratio: None,
                     pal_pitch_applied: false,
                     keep_pitch: cfg.keep_pitch,
+                    audio_fps_detected: false,
                 });
             }
 
@@ -3142,6 +3396,7 @@ fn fps_normalize_donor(
                             pal_pitch_applied: cfg.pal_pitch_correction
                                 && method == ffmpeg::FpsAdjustMethod::PureResample,
                             keep_pitch: method == ffmpeg::FpsAdjustMethod::KeepPitch,
+                            audio_fps_detected: false,
                         });
                     }
                     PreStretchValidation::RejectedPulldown {
@@ -3192,6 +3447,7 @@ fn fps_normalize_donor(
                             stretch_ratio: None,
                             pal_pitch_applied: false,
                             keep_pitch: cfg.keep_pitch,
+                            audio_fps_detected: false,
                         });
                     }
                 }
@@ -3229,6 +3485,7 @@ fn fps_normalize_donor(
                         stretch_ratio: None,
                         pal_pitch_applied: false,
                         keep_pitch: cfg.keep_pitch,
+                        audio_fps_detected: false,
                     });
                 }
             }
@@ -3255,6 +3512,7 @@ fn fps_normalize_donor(
                 pal_pitch_applied: cfg.pal_pitch_correction
                     && method == ffmpeg::FpsAdjustMethod::PureResample,
                 keep_pitch: method == ffmpeg::FpsAdjustMethod::KeepPitch,
+                audio_fps_detected: false,
             })
         }
     }
@@ -3727,6 +3985,7 @@ mod tests {
             stretch_ratio: None,
             pal_pitch_applied: false,
             keep_pitch: false,
+            audio_fps_detected: false,
         };
         let recap_s = 70.188_f64;
         let map = crate::correlation::OffsetMap {
@@ -4270,6 +4529,7 @@ mod tests {
         // 1. Disabled mode never pre-stretches.
         let pal_media = super::PreProbeMediaInfo {
             master_fps: 24_000.0 / 1001.0,
+            master_video_fps: Some(24_000.0 / 1001.0),
             donor_fps: Some(25.0),
             master_est_dur_s: Some(2700.0),
             donor_est_dur_s: Some(2700.0 / pal_to_ntsc),
@@ -4312,6 +4572,7 @@ mod tests {
         // 3. Auto mode rejects 29.97 pulldown in pre-check when container durations match (~1.0).
         let pulldown_media = super::PreProbeMediaInfo {
             master_fps: 24_000.0 / 1001.0,
+            master_video_fps: Some(24_000.0 / 1001.0),
             donor_fps: Some(30_000.0 / 1001.0),
             master_est_dur_s: Some(2700.0),
             donor_est_dur_s: Some(2700.0),
@@ -4370,6 +4631,45 @@ mod tests {
         )
         .expect("Forced non-identity ratio should pre-stretch");
         assert!(!plan_forced.needs_post_decode_pulldown_check);
+
+        // 6b. DonorFps mode pre-stretches when master has video FPS (even when donor has no video),
+        //     and defers to [4/7] when master has no video stream.
+        let videoless_donor_media = super::PreProbeMediaInfo {
+            master_fps: 24.0,
+            master_video_fps: Some(24.0),
+            donor_fps: None,
+            master_est_dur_s: Some(10_288.0),
+            donor_est_dur_s: Some(10_263.0),
+        };
+        let plan_donor_fps = super::plan_donor_anchor_pre_stretch(
+            crate::cli::FpsMode::DonorFps(24_000.0 / 1001.0),
+            false,
+            16_000,
+            48_000,
+            &videoless_donor_media,
+        )
+        .expect("DonorFps(23.976) against 24.000 master should pre-stretch in [2/7]");
+        assert!((plan_donor_fps.ratio - (1000.0 / 1001.0)).abs() < 1e-12);
+        assert!(!plan_donor_fps.needs_post_decode_pulldown_check);
+
+        let videoless_master_media = super::PreProbeMediaInfo {
+            master_fps: 25.0,
+            master_video_fps: None,
+            donor_fps: None,
+            master_est_dur_s: Some(10_288.0),
+            donor_est_dur_s: Some(10_263.0),
+        };
+        assert!(
+            super::plan_donor_anchor_pre_stretch(
+                crate::cli::FpsMode::DonorFps(24_000.0 / 1001.0),
+                false,
+                16_000,
+                48_000,
+                &videoless_master_media,
+            )
+            .is_none(),
+            "DonorFps must NOT divide by fallback master_fps=25.0 when master has no video stream"
+        );
 
         // 7. Stretched duration capacity estimate matches `dur * ratio`.
         assert!(
@@ -4490,6 +4790,7 @@ mod tests {
 
         let media_pal = super::PreProbeMediaInfo {
             master_fps: 24_000.0 / 1001.0,
+            master_video_fps: Some(24_000.0 / 1001.0),
             donor_fps: Some(25.0),
             master_est_dur_s: Some(10.0),
             donor_est_dur_s: Some(10.0 / pal_to_ntsc),
@@ -4603,6 +4904,7 @@ mod tests {
         cfg.donor_file = donor_mkv;
         let lied_media = super::PreProbeMediaInfo {
             master_fps: 24_000.0 / 1001.0,
+            master_video_fps: Some(24_000.0 / 1001.0),
             donor_fps: Some(30_000.0 / 1001.0),
             master_est_dur_s: Some(1.5),
             // Simulated lied container duration (1.2s) that tricked pre-check into pre-stretching:
@@ -4674,6 +4976,7 @@ mod tests {
                 stretch_ratio,
                 pal_pitch_applied: pal_pitch,
                 keep_pitch,
+                audio_fps_detected: false,
             }
         };
         let make_map = |kept: usize, rejected: usize, silent: usize| {
@@ -4831,6 +5134,7 @@ mod tests {
             stretch_ratio: Some(ratio),
             pal_pitch_applied: true,
             keep_pitch: false,
+            audio_fps_detected: false,
         };
         super::apply_keep_pitch_promotion(&mut fps_info);
         assert!(fps_info.keep_pitch);

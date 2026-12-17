@@ -110,7 +110,11 @@ fn resolve_from_cli(args: Cli) -> Result<RunConfig> {
         dub_codec: args.dub_codec,
         dub_bitrate_kbps: args.dub_bitrate,
         opus_complexity: args.opus_complexity,
-        fps_mode: resolve_fps_mode(args.disable_fps_normalize, args.force_fps_ratio),
+        fps_mode: resolve_fps_mode(
+            args.disable_fps_normalize,
+            args.force_fps_ratio,
+            args.donor_fps,
+        ),
         keep_master_subs: !args.no_master_subs,
         include_donor_forced_subs: args.include_donor_forced_subs,
         donor_subs_explicit: args.include_donor_subs.unwrap_or_default(),
