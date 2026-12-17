@@ -18,6 +18,7 @@
 //!   `PSR` and `p2s` geometry calibrated across `sliding.rs` and `offset_map.rs`.
 
 use crate::audio::AnchorSample;
+use rayon::prelude::*;
 use realfft::num_complex::Complex;
 use realfft::RealFftPlanner;
 use std::f32::consts::PI;
@@ -290,22 +291,23 @@ pub fn estimate_track_bandwidth<S: AnchorSample>(
     })
 }
 
+/// Modified Bessel function of the first kind, order 0 (`I_0(x)`), for Kaiser windows.
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0_f64;
+    let mut term = 1.0_f64;
+    let half_x_sq = (x * 0.5) * (x * 0.5);
+    for k in 1..=20 {
+        term *= half_x_sq / (k * k) as f64;
+        sum += term;
+    }
+    sum
+}
+
 /// Build the symmetric half (`h[0..=15]`) of a 31-tap Kaiser-windowed (`beta = 6.5`)
 /// linear-phase low-pass FIR filter with normalized cutoff `fc = 0.215 * fs`
 /// (`3440 Hz` at 16 kHz, reaching `> 55 dB` stopband attenuation by `4000 Hz` so
 /// energy in `4.0..4.5 kHz` never aliases back into `3.5..4.0 kHz` on 2× decimation).
 fn make_aa_lpf_31_half_taps() -> [f32; 16] {
-    fn bessel_i0(x: f64) -> f64 {
-        let mut sum = 1.0_f64;
-        let mut term = 1.0_f64;
-        let half_x_sq = (x * 0.5) * (x * 0.5);
-        for k in 1..=20 {
-            term *= half_x_sq / (k * k) as f64;
-            sum += term;
-        }
-        sum
-    }
-
     const M: usize = 15;
     let fc = 0.215_f64;
     let beta = 6.5_f64;
@@ -419,6 +421,221 @@ pub fn decimate_2x_inplace(buf: &mut Vec<i16>) {
 
     buf.truncate(out_len);
     buf.shrink_to_fit();
+}
+
+const PURE_RESAMPLE_HALF_TAPS: usize = 16;
+const PURE_RESAMPLE_TAPS: usize = PURE_RESAMPLE_HALF_TAPS * 2;
+const PURE_RESAMPLE_PHASES: usize = 256;
+/// Default stripe length (1M samples = 2 MiB scratch buffer) for multi-threaded
+/// in-place Kaiser-windowed sinc resampling with bounded RAM.
+const PURE_RESAMPLE_STRIPE_LEN: usize = 1_048_576;
+
+/// Precompute a `(PURE_RESAMPLE_PHASES + 1) × 32` Kaiser-windowed sinc polyphase
+/// filter table (`beta = 6.5`, unity DC gain per phase) for linear-interpolated
+/// fractional-delay resampling.
+fn build_pure_resample_lut(eff_ratio: f64) -> Vec<[f32; PURE_RESAMPLE_TAPS]> {
+    let beta = 6.5_f64;
+    let denom = bessel_i0(beta);
+    // Gently scale cutoff when speeding up (`eff_ratio < 1.0`) so upper frequencies
+    // never alias above Nyquist; keep full passband (`0.48 * fs`) when slowing down.
+    let fc = 0.48_f64 * eff_ratio.min(1.0);
+    let half_f = PURE_RESAMPLE_HALF_TAPS as f64;
+    let mut lut = vec![[0.0_f32; PURE_RESAMPLE_TAPS]; PURE_RESAMPLE_PHASES + 1];
+
+    for (p, row) in lut.iter_mut().enumerate() {
+        let frac = p as f64 / PURE_RESAMPLE_PHASES as f64;
+        let mut raw = [0.0_f64; PURE_RESAMPLE_TAPS];
+        let mut sum = 0.0_f64;
+        for (m, dst) in raw.iter_mut().enumerate() {
+            let k = m as isize - (PURE_RESAMPLE_HALF_TAPS as isize - 1); // -15..=16
+            let dist = k as f64 - frac;
+            let r = dist / half_f;
+            if r.abs() >= 1.0 {
+                continue;
+            }
+            let sinc = if dist.abs() < 1e-12 {
+                2.0 * fc
+            } else {
+                (2.0 * std::f64::consts::PI * fc * dist).sin() / (std::f64::consts::PI * dist)
+            };
+            let win = bessel_i0(beta * (1.0 - r * r).max(0.0).sqrt()) / denom;
+            let w = sinc * win;
+            *dst = w;
+            sum += w;
+        }
+        let inv_sum = if sum.abs() > 1e-12 { 1.0 / sum } else { 1.0 };
+        for (dst, &w) in row.iter_mut().zip(raw.iter()) {
+            *dst = (w * inv_sum) as f32;
+        }
+    }
+    lut
+}
+
+/// Evaluate one resampled output sample at `out_idx` from immutable `src` using the
+/// linearly interpolated polyphase Kaiser-sinc table.
+#[inline(always)]
+fn eval_pure_resample_sample(
+    src: &[i16],
+    out_idx: usize,
+    inv_ratio: f64,
+    lut: &[[f32; PURE_RESAMPLE_TAPS]],
+) -> i16 {
+    let pos = out_idx as f64 * inv_ratio;
+    let idx = pos.floor() as isize;
+    let frac = pos - idx as f64;
+    let pf = frac * PURE_RESAMPLE_PHASES as f64;
+    let p0 = (pf as usize).min(PURE_RESAMPLE_PHASES - 1);
+    let alpha = (pf - p0 as f64) as f32;
+    let one_minus_alpha = 1.0_f32 - alpha;
+    let w0 = &lut[p0];
+    let w1 = &lut[p0 + 1];
+
+    let start = idx - (PURE_RESAMPLE_HALF_TAPS as isize - 1);
+    let n = src.len();
+    let mut acc = 0.0_f32;
+    if start >= 0 && (start as usize) + PURE_RESAMPLE_TAPS <= n {
+        let win = &src[start as usize..start as usize + PURE_RESAMPLE_TAPS];
+        for m in 0..PURE_RESAMPLE_TAPS {
+            let w = w0[m] * one_minus_alpha + w1[m] * alpha;
+            acc += win[m] as f32 * w;
+        }
+    } else {
+        let max_idx = (n - 1) as isize;
+        for m in 0..PURE_RESAMPLE_TAPS {
+            let s_idx = (start + m as isize).clamp(0, max_idx) as usize;
+            let w = w0[m] * one_minus_alpha + w1[m] * alpha;
+            acc += src[s_idx] as f32 * w;
+        }
+    }
+    acc.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+}
+
+/// In-place, multi-threaded 32-tap Kaiser-windowed sinc speed-ratio resampling
+/// (`PureResample` equivalent to FFmpeg `asetrate=<sr>/eff_ratio,aresample=<sr>`)
+/// on a mono `i16` anchor buffer.
+///
+/// Convention: `eff_ratio = target_duration / input_duration` (matching
+/// `ffmpeg::effective_fps_stretch_ratio(..., FpsAdjustMethod::PureResample)`).
+///
+/// Uses a bounded 2 MiB stripe buffer + `<= 16`-sample pending carry so peak RAM
+/// never duplicates the full anchor buffer:
+/// - `eff_ratio < 1.0`: forward striped pass, then `truncate` + `shrink_to_fit`.
+/// - `eff_ratio > 1.0`: grows `buf` by `eff_ratio - 1` (`<= 5%`), then backward
+///   striped pass.
+pub fn resample_pure_inplace(buf: &mut Vec<i16>, eff_ratio: f64) {
+    resample_pure_inplace_with_stripe(buf, eff_ratio, PURE_RESAMPLE_STRIPE_LEN);
+}
+
+fn resample_pure_inplace_with_stripe(buf: &mut Vec<i16>, eff_ratio: f64, stripe_cap: usize) {
+    if buf.is_empty()
+        || !eff_ratio.is_finite()
+        || eff_ratio <= 0.0
+        || (eff_ratio - 1.0).abs() <= 1e-12
+    {
+        return;
+    }
+
+    let in_len = buf.len();
+    let out_len = ((in_len as f64) * eff_ratio).round().max(1.0) as usize;
+    let inv_ratio = 1.0 / eff_ratio;
+    let lut = build_pure_resample_lut(eff_ratio);
+    // Guarantee `stripe_cap >= PURE_RESAMPLE_TAPS` so non-final stripes always
+    // flush `pending` strictly before `dst_lo` (forward) or `dst_hi` (backward).
+    let stripe_cap = stripe_cap.max(PURE_RESAMPLE_TAPS * 2);
+    let mut stripe = vec![0i16; stripe_cap.min(out_len)];
+    let mut pending: Vec<i16> = Vec::with_capacity(PURE_RESAMPLE_HALF_TAPS + 2);
+
+    if eff_ratio < 1.0 {
+        debug_assert!(out_len <= in_len);
+        let mut written = 0usize;
+        let mut dst_lo = 0usize;
+        while dst_lo < out_len {
+            let dst_hi = (dst_lo + stripe.len()).min(out_len);
+            let cur_len = dst_hi - dst_lo;
+            {
+                let src: &[i16] = &buf[..in_len];
+                stripe[..cur_len]
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(j, slot)| {
+                        *slot = eval_pure_resample_sample(src, dst_lo + j, inv_ratio, &lut);
+                    });
+            }
+
+            let next_src_lo = if dst_hi >= out_len {
+                out_len
+            } else {
+                let first_needed = (dst_hi as f64 * inv_ratio).floor() as isize
+                    - (PURE_RESAMPLE_HALF_TAPS as isize - 1);
+                first_needed.max(0) as usize
+            };
+            let safe_write_end = dst_hi.min(next_src_lo);
+            debug_assert!(safe_write_end >= dst_lo);
+
+            if !pending.is_empty() {
+                buf[written..dst_lo].copy_from_slice(&pending);
+                pending.clear();
+            }
+            let ready = safe_write_end - dst_lo;
+            if ready > 0 {
+                buf[dst_lo..safe_write_end].copy_from_slice(&stripe[..ready]);
+            }
+            if ready < cur_len {
+                pending.extend_from_slice(&stripe[ready..cur_len]);
+            }
+            written = safe_write_end;
+            dst_lo = dst_hi;
+        }
+        debug_assert!(pending.is_empty());
+        debug_assert_eq!(written, out_len);
+        buf.truncate(out_len);
+        buf.shrink_to_fit();
+    } else {
+        debug_assert!(out_len >= in_len);
+        buf.resize(out_len, 0);
+        let mut written_from = out_len;
+        let mut dst_hi = out_len;
+        while dst_hi > 0 {
+            let dst_lo = dst_hi.saturating_sub(stripe.len());
+            let cur_len = dst_hi - dst_lo;
+            {
+                let src: &[i16] = &buf[..in_len];
+                stripe[..cur_len]
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(j, slot)| {
+                        *slot = eval_pure_resample_sample(src, dst_lo + j, inv_ratio, &lut);
+                    });
+            }
+
+            let safe_write_start = if dst_lo == 0 {
+                0
+            } else {
+                let prev_hi_src = (((dst_lo - 1) as f64 * inv_ratio).floor() as usize
+                    + PURE_RESAMPLE_HALF_TAPS
+                    + 1)
+                .min(in_len);
+                dst_lo.max(prev_hi_src)
+            };
+            debug_assert!(safe_write_start <= dst_hi);
+
+            if !pending.is_empty() {
+                buf[dst_hi..written_from].copy_from_slice(&pending);
+                pending.clear();
+            }
+            let hold = safe_write_start - dst_lo;
+            if safe_write_start < dst_hi {
+                buf[safe_write_start..dst_hi].copy_from_slice(&stripe[hold..cur_len]);
+            }
+            if hold > 0 {
+                pending.extend_from_slice(&stripe[..hold]);
+            }
+            written_from = safe_write_start;
+            dst_hi = dst_lo;
+        }
+        debug_assert!(pending.is_empty());
+        debug_assert_eq!(written_from, 0);
+    }
 }
 
 /// Inspect both `master` and `donor` anchor PCM buffers for low-bandwidth / brickwall
@@ -806,5 +1023,87 @@ mod tests {
             res8.peak_to_second_ratio,
             res16.peak_to_second_ratio
         );
+    }
+
+    #[test]
+    fn resample_pure_inplace_matches_out_of_place_reference_across_ratios_and_stripes() {
+        let src: Vec<i16> = (0..4_321)
+            .map(|i| {
+                let t = i as f64 / 8_000.0;
+                let v = 9_000.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()
+                    + 5_000.0 * (2.0 * std::f64::consts::PI * 1_730.0 * t).cos()
+                    + 3_000.0 * (2.0 * std::f64::consts::PI * 2_900.0 * t).sin();
+                v.round().clamp(-32_768.0, 32_767.0) as i16
+            })
+            .collect();
+
+        let ratios = [
+            0.99995,
+            1000.0 / 1001.0,
+            24.0 / 25.0,
+            (24_000.0 / 1001.0) / 25.0,
+            1.00005,
+            1001.0 / 1000.0,
+            25.0 / 24.0,
+            25.0 / (24_000.0 / 1001.0),
+        ];
+
+        for &ratio in &ratios {
+            let out_len = ((src.len() as f64) * ratio).round().max(1.0) as usize;
+            let inv_ratio = 1.0 / ratio;
+            let lut = build_pure_resample_lut(ratio);
+            let expected: Vec<i16> = (0..out_len)
+                .map(|i| eval_pure_resample_sample(&src, i, inv_ratio, &lut))
+                .collect();
+
+            // Tight stripe (64 samples) stresses multi-stripe pending overlap flushes.
+            let mut tight = src.clone();
+            resample_pure_inplace_with_stripe(&mut tight, ratio, 64);
+            assert_eq!(
+                tight, expected,
+                "tight-stripe in-place resample diverged for ratio {ratio:.6}"
+            );
+
+            // Default production stripe size.
+            let mut full = src.clone();
+            resample_pure_inplace(&mut full, ratio);
+            assert_eq!(
+                full, expected,
+                "default-stripe in-place resample diverged for ratio {ratio:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn resample_pure_inplace_preserves_scaled_tone_with_high_snr() {
+        let sr = 8_000.0_f64;
+        let f_in = 1_000.0_f64;
+        let n = 16_000usize;
+        let src: Vec<i16> = (0..n)
+            .map(|i| {
+                let t = i as f64 / sr;
+                (16_000.0 * (2.0 * std::f64::consts::PI * f_in * t).sin()).round() as i16
+            })
+            .collect();
+
+        for &ratio in &[1000.0 / 1001.0, 25.0 / 24.0] {
+            let mut got = src.clone();
+            resample_pure_inplace(&mut got, ratio);
+            let margin = 64usize;
+            let mut sig_sq = 0.0_f64;
+            let mut err_sq = 0.0_f64;
+            for i in margin..(got.len() - margin) {
+                let t_orig = (i as f64 / ratio) / sr;
+                let ideal = 16_000.0 * (2.0 * std::f64::consts::PI * f_in * t_orig).sin();
+                let diff = f64::from(got[i]) - ideal;
+                sig_sq += ideal * ideal;
+                err_sq += diff * diff;
+            }
+            let snr_db = 10.0 * (sig_sq / err_sq.max(1e-12)).log10();
+            assert!(
+                snr_db > 55.0,
+                "expected >55 dB SNR for ratio {ratio:.6}, got {snr_db:.2} dB"
+            );
+        }
     }
 }

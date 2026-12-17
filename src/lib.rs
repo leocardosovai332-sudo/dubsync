@@ -260,7 +260,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             clear_default_flag: master_subs_clear_default,
         }
     });
-    let (anchors, pre_extracted_dubs, extracted_master_subs_mks) =
+    let (mut anchors, pre_extracted_dubs, extracted_master_subs_mks) =
         match extract_anchors_and_maybe_dubs(
             &cfg,
             &workspace,
@@ -290,6 +290,55 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         donor_fps_fused_ratio = donor_pre_stretch.as_ref().map(|p| format!("{:.6}", p.ratio)),
         "anchors extracted via parallel s16le pipes"
     );
+    // Inspect anchor spectral bandwidth and, when `--anchor-rate` was not
+    // passed explicitly and low-bandwidth / brickwall audio is detected,
+    // decimate both anchor buffers 2× in-place (16 kHz -> 8 kHz) BEFORE [4/7]
+    // audio-only FPS probing so:
+    // - audio-only FPS detection sees clean 8 kHz audio without high-band
+    //   channel-coupling / codec noise on 96k/DVD/VHS sources;
+    // - AnchorPcm RAM is cut in half immediately after [2/7].
+    let t_bw = std::time::Instant::now();
+    let bw_report = audio::bandwidth::evaluate_and_apply_auto_band_limit(
+        &mut anchors.master_samples,
+        &mut anchors.donor_samples,
+        &mut anchors.sample_rate,
+        cfg.anchor_rate_explicit,
+    );
+    let bw_elapsed_ms = t_bw.elapsed().as_secs_f64() * 1000.0;
+    tracing::info!(
+        master_bw_hz = ?bw_report.master_bw_hz,
+        donor_bw_hz = ?bw_report.donor_bw_hz,
+        effective_bw_hz = ?bw_report.effective_bw_hz,
+        auto_band_limit_applied = bw_report.auto_band_limit_applied,
+        original_anchor_rate = bw_report.original_anchor_rate,
+        effective_anchor_rate = bw_report.effective_anchor_rate,
+        anchor_rate_explicit = cfg.anchor_rate_explicit,
+        master_top_db = bw_report
+            .master_detail
+            .map(|d| format!("{:+.1}", d.top_subband_db)),
+        donor_top_db = bw_report
+            .donor_detail
+            .map(|d| format!("{:+.1}", d.top_subband_db)),
+        elapsed_ms = format!("{bw_elapsed_ms:.1}"),
+        "anchor bandwidth inspection complete (pre-FPS)"
+    );
+    if bw_report.auto_band_limit_applied {
+        let m_str = bw_report
+            .master_bw_hz
+            .map(|v| format!("{v:.0} Hz"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let d_str = bw_report
+            .donor_bw_hz
+            .map(|v| format!("{v:.0} Hz"))
+            .unwrap_or_else(|| "n/a".to_string());
+        reporter.emit(PipelineEvent::PhaseNote {
+            id: PhaseId::ExtractAnchors,
+            line: format!(
+                "Auto band-limit: low-bandwidth audio detected (master {m_str}, donor {d_str}) — decimated anchors {} → {} Hz",
+                bw_report.original_anchor_rate, bw_report.effective_anchor_rate
+            ),
+        });
+    }
     let anchor_summary = match (&pre_extracted_dubs, &donor_pre_stretch) {
         (Some(PreparedDubs::CachedMka(v)), Some(plan)) => Some(format!(
             "single-pass donor demux (+{} .mka cache(s), donor anchor FPS {:.6} fused)",
@@ -381,7 +430,6 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
     phase_timings.extract_dubs_s = t_extract_dubs.elapsed().as_secs_f64();
 
     let t_fps_normalize = std::time::Instant::now();
-    let mut anchors = anchors;
     let mut fps_info = match fps_normalize_donor(
         &cfg,
         &mut anchors,
@@ -418,52 +466,10 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
     let allow_post_drift_detect =
         matches!(cfg.fps_mode, cli::FpsMode::Auto) && fps_info.stretch_ratio.is_none();
     let AnchorPcm {
-        mut master_samples,
-        mut donor_samples,
-        sample_rate: mut anchor_sr,
+        master_samples,
+        donor_samples,
+        sample_rate: anchor_sr,
     } = anchors;
-    let t_bw = std::time::Instant::now();
-    let bw_report = audio::bandwidth::evaluate_and_apply_auto_band_limit(
-        &mut master_samples,
-        &mut donor_samples,
-        &mut anchor_sr,
-        cfg.anchor_rate_explicit,
-    );
-    let bw_elapsed_ms = t_bw.elapsed().as_secs_f64() * 1000.0;
-    tracing::info!(
-        master_bw_hz = ?bw_report.master_bw_hz,
-        donor_bw_hz = ?bw_report.donor_bw_hz,
-        effective_bw_hz = ?bw_report.effective_bw_hz,
-        auto_band_limit_applied = bw_report.auto_band_limit_applied,
-        original_anchor_rate = bw_report.original_anchor_rate,
-        effective_anchor_rate = bw_report.effective_anchor_rate,
-        anchor_rate_explicit = cfg.anchor_rate_explicit,
-        master_top_db = bw_report
-            .master_detail
-            .map(|d| format!("{:+.1}", d.top_subband_db)),
-        donor_top_db = bw_report
-            .donor_detail
-            .map(|d| format!("{:+.1}", d.top_subband_db)),
-        elapsed_ms = format!("{bw_elapsed_ms:.1}"),
-        "anchor bandwidth inspection complete"
-    );
-    if bw_report.auto_band_limit_applied {
-        let m_str = bw_report
-            .master_bw_hz
-            .map(|v| format!("{v:.0} Hz"))
-            .unwrap_or_else(|| "n/a".to_string());
-        let d_str = bw_report
-            .donor_bw_hz
-            .map(|v| format!("{v:.0} Hz"))
-            .unwrap_or_else(|| "n/a".to_string());
-        reporter.emit(PipelineEvent::PhaseNote {
-            id: PhaseId::Correlate,
-            line: format!(
-                "Auto band-limit: low-bandwidth audio detected (master {m_str}, donor {d_str}) — decimated anchors {} → {} Hz",
-                bw_report.original_anchor_rate, bw_report.effective_anchor_rate
-            ),
-        });
-    }
     let mut corr_timings = (0.0_f64, 0.0_f64);
     let (mut offset_map, mut master_silences, mut detected_drift, mut master_anchor_windows) =
         match build_offset_map_from_buffers(
@@ -515,24 +521,32 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         );
         let (donor_anchor_codec, anchor_in_sr) =
             donor_anchor_stream_meta(&donor_audio_streams, cfg.donor_anchor_track);
+        let kp_extract_sr = if bw_report.auto_band_limit_applied {
+            bw_report.original_anchor_rate
+        } else {
+            anchor_sr
+        };
         let kp_filter = ffmpeg::build_fps_audio_filter(
             anchor_in_sr,
             ratio,
             ffmpeg::FpsAdjustMethod::KeepPitch,
-            Some(anchor_sr),
+            Some(kp_extract_sr),
         );
         let est_stretched_dur_s =
             estimate_stretched_duration_s(pre_probe_media.donor_est_dur_s, ratio);
         match ffmpeg::extract_anchor_s16le_pipe_with_filter(
             &cfg.donor_file,
             cfg.donor_anchor_track,
-            anchor_sr,
+            kp_extract_sr,
             Some(4),
             &kp_filter,
             est_stretched_dur_s,
             donor_anchor_codec,
         ) {
-            Ok(kp_donor_samples) => {
+            Ok(mut kp_donor_samples) => {
+                if bw_report.auto_band_limit_applied {
+                    audio::bandwidth::decimate_2x_inplace(&mut kp_donor_samples);
+                }
                 let mut kp_corr_timings = (0.0_f64, 0.0_f64);
                 match build_offset_map_from_buffers(
                     &cfg,
@@ -3613,16 +3627,26 @@ fn fps_normalize_donor(
                         // Free the pre-stretched buffer BEFORE spawning FFmpeg so peak RSS never increases.
                         let (donor_anchor_codec, _) =
                             donor_anchor_stream_meta(donor_streams, cfg.donor_anchor_track);
+                        let was_auto_decimated = anchors.sample_rate < cfg.anchor_rate
+                            && cfg.anchor_rate == anchors.sample_rate.saturating_mul(2);
+                        let extract_sr = if was_auto_decimated {
+                            cfg.anchor_rate
+                        } else {
+                            anchors.sample_rate
+                        };
                         anchors.donor_samples = Vec::new();
                         anchors.donor_samples = ffmpeg::extract_anchor_s16le_pipe_with_threads(
                             &cfg.donor_file,
                             cfg.donor_anchor_track,
-                            cfg.anchor_rate,
+                            extract_sr,
                             Some(4),
                             (unstretched_donor_dur_s > 0.0).then_some(unstretched_donor_dur_s),
                             donor_anchor_codec,
                         )
                         .context("fallback re-extract unfiltered donor anchor after pulldown rejection")?;
+                        if was_auto_decimated {
+                            audio::bandwidth::decimate_2x_inplace(&mut anchors.donor_samples);
+                        }
                         reporter.emit(PipelineEvent::PhaseFinished {
                             id: PhaseId::FpsNormalize,
                             summary: Some(format!(
@@ -3785,26 +3809,72 @@ fn run_donor_stretch(
     let total_dur_denom = total_in_duration_s.max(1e-6);
     let mut completed_dur_s = 0.0;
 
-    // 1. Re-stream the donor anchor with FPS filter directly over s16le pipe
-    // unless it was already fused into [2/7]. Free the previous donor_samples
-    // buffer FIRST so peak RSS stays identical.
+    // 1. Stretch the donor anchor unless it was already fused into [2/7].
+    //
+    // For `PureResample` (`!keep_pitch && |ratio - 1| <= 0.05`), resample the
+    // already-decoded (and, when low-bandwidth, already 2× Kaiser-decimated)
+    // in-memory `anchors.donor_samples` in-place using our 32-tap Kaiser-sinc
+    // resampler at the exact `effective_fps_stretch_ratio` matching `[2/7]` and
+    // `[6-7/7]`:
+    // - Eliminates re-reading/re-decoding the donor file over FUSE (~40 s saved);
+    // - Preserves exact `[2/7]` stereo->mono downmix parity (avoids `-downmix:0 mono`
+    //   mismatch against fused `--donor-fps` extraction) and 31-tap Kaiser AA parity;
+    // - Uses only a 2 MiB stripe buffer (zero duplicate track allocation).
+    //
+    // For `KeepPitch` (`atempo`), re-stream via FFmpeg after freeing the old buffer
+    // first so peak RSS never increases, matching `anchors.sample_rate` (and the
+    // 2× Kaiser AA filter when auto band-limit was applied).
     if !anchor_already_stretched {
         let (donor_anchor_codec, anchor_in_sr) =
             donor_anchor_stream_meta(donor_streams, cfg.donor_anchor_track);
-        let anchor_filter =
-            ffmpeg::build_fps_audio_filter(anchor_in_sr, ratio, method, Some(cfg.anchor_rate));
-        let est_stretched_dur_s = estimate_stretched_duration_s(Some(anchor_in_dur_s), ratio);
-        anchors.donor_samples = Vec::new();
-        anchors.donor_samples = ffmpeg::extract_anchor_s16le_pipe_with_filter(
-            &cfg.donor_file,
-            cfg.donor_anchor_track,
-            cfg.anchor_rate,
-            Some(4),
-            &anchor_filter,
-            est_stretched_dur_s,
-            donor_anchor_codec,
-        )
-        .context("ffmpeg FPS adjust donor anchor via s16le pipe")?;
+        match method {
+            ffmpeg::FpsAdjustMethod::PureResample => {
+                let t_resample = std::time::Instant::now();
+                let in_samples = anchors.donor_samples.len();
+                let eff_ratio = ffmpeg::effective_fps_stretch_ratio(
+                    anchor_in_sr.max(48_000),
+                    ratio,
+                    method,
+                );
+                audio::bandwidth::resample_pure_inplace(&mut anchors.donor_samples, eff_ratio);
+                tracing::info!(
+                    ratio = format!("{ratio:.6}"),
+                    eff_ratio = format!("{eff_ratio:.9}"),
+                    sample_rate = anchors.sample_rate,
+                    in_samples,
+                    out_samples = anchors.donor_samples.len(),
+                    elapsed_ms = format!("{:.1}", t_resample.elapsed().as_secs_f64() * 1000.0),
+                    "FPS-stretched donor anchor in-place via Kaiser-sinc PureResample"
+                );
+            }
+            ffmpeg::FpsAdjustMethod::KeepPitch => {
+                let was_auto_decimated = anchors.sample_rate < cfg.anchor_rate
+                    && cfg.anchor_rate == anchors.sample_rate.saturating_mul(2);
+                let extract_sr = if was_auto_decimated {
+                    cfg.anchor_rate
+                } else {
+                    anchors.sample_rate
+                };
+                let anchor_filter =
+                    ffmpeg::build_fps_audio_filter(anchor_in_sr, ratio, method, Some(extract_sr));
+                let est_stretched_dur_s =
+                    estimate_stretched_duration_s(Some(anchor_in_dur_s), ratio);
+                anchors.donor_samples = Vec::new();
+                anchors.donor_samples = ffmpeg::extract_anchor_s16le_pipe_with_filter(
+                    &cfg.donor_file,
+                    cfg.donor_anchor_track,
+                    extract_sr,
+                    Some(4),
+                    &anchor_filter,
+                    est_stretched_dur_s,
+                    donor_anchor_codec,
+                )
+                .context("ffmpeg FPS adjust donor anchor via s16le pipe")?;
+                if was_auto_decimated {
+                    audio::bandwidth::decimate_2x_inplace(&mut anchors.donor_samples);
+                }
+            }
+        }
 
         completed_dur_s = anchor_in_dur_s;
         reporter.emit(PipelineEvent::PhaseProgress {
@@ -5808,5 +5878,386 @@ mod tests {
         let mut mp4_cfg = base_cfg;
         mp4_cfg.output_file = std::path::PathBuf::from("/tmp/out.mp4");
         assert!(!super::should_decouple_master_subs(&mp4_cfg, &copyable));
+    }
+
+    /// Deterministic modulated broadband track at `sr` Hz with distinct 0.35 s
+    /// amplitude phrases so both 50 Hz log-RMS FPS detection and GCC-PHAT
+    /// correlation lock sharply across the entire duration.
+    fn synth_modulated_broadband_i16(sr: u32, dur_s: f64, seed: u64) -> Vec<i16> {
+        let mut st = seed;
+        let mut next_u = || -> f64 {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            (st as f64) / (u64::MAX as f64) * 2.0 - 1.0
+        };
+        let n = (dur_s * f64::from(sr)).round() as usize;
+        let block = (0.35 * f64::from(sr)).round().max(1.0) as usize;
+        let mut out = Vec::with_capacity(n);
+        let mut amp = 0.25_f64;
+        for i in 0..n {
+            if i % block == 0 {
+                let u = 0.5 * (next_u() + 1.0);
+                amp = if u < 0.18 {
+                    0.01
+                } else if u < 0.70 {
+                    0.08 + 0.20 * u
+                } else {
+                    0.35 + 0.45 * u
+                };
+            }
+            let sample = (next_u() * amp * 26_000.0).clamp(-32_767.0, 32_767.0);
+            out.push(sample as i16);
+        }
+        out
+    }
+
+    /// Apply a linear-phase 41-tap Kaiser brickwall low-pass filter at `cutoff_hz`
+    /// (`beta = 6.5`) to simulate AC-3 96 kbps / DVD bandwidth cutoffs without
+    /// introducing any phase shift.
+    fn apply_brickwall_lowpass_i16(samples: &[i16], sr: u32, cutoff_hz: f64) -> Vec<i16> {
+        const M: usize = 20;
+        fn bessel_i0(x: f64) -> f64 {
+            let mut sum = 1.0_f64;
+            let mut term = 1.0_f64;
+            let half_x_sq = (x * 0.5) * (x * 0.5);
+            for k in 1..=20 {
+                term *= half_x_sq / (k * k) as f64;
+                sum += term;
+            }
+            sum
+        }
+        let fc = cutoff_hz / f64::from(sr);
+        let beta = 6.5_f64;
+        let denom = bessel_i0(beta);
+        let mut half = [0.0_f64; M + 1];
+        half[0] = 2.0 * fc;
+        let mut sum = half[0];
+        for k in 1..=M {
+            let kf = k as f64;
+            let sinc = (2.0 * std::f64::consts::PI * fc * kf).sin() / (std::f64::consts::PI * kf);
+            let r = kf / M as f64;
+            let win = bessel_i0(beta * (1.0 - r * r).max(0.0).sqrt()) / denom;
+            half[k] = sinc * win;
+            sum += 2.0 * half[k];
+        }
+        let inv_sum = 1.0 / sum;
+        let h: Vec<f32> = half.iter().map(|&v| (v * inv_sum) as f32).collect();
+        let n = samples.len();
+        let mut out = vec![0i16; n];
+        for (i, dst) in out.iter_mut().enumerate() {
+            let mut acc = h[0] * samples[i] as f32;
+            for k in 1..=M {
+                let lo = samples[i.saturating_sub(k)] as f32;
+                let hi = samples[(i + k).min(n - 1)] as f32;
+                acc += h[k] * (lo + hi);
+            }
+            *dst = acc.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        }
+        out
+    }
+
+    /// Build a synthetic donor track from `master` with an opening cut (`lead_in_cut_s`),
+    /// optional mid-track cut (`mid_cut_at_s`), and true playback FPS speed ratio
+    /// (`true_ratio = donor_fps / master_fps`, so unstretched donor has length
+    /// `timeline.len() / true_ratio`).
+    fn build_synthetic_donor_with_fps_and_cut(
+        master: &[i16],
+        sr: u32,
+        true_ratio: f64,
+        lead_in_cut_s: f64,
+        mid_cut: Option<(f64, f64)>,
+    ) -> Vec<i16> {
+        let lead_samps = (lead_in_cut_s.max(0.0) * f64::from(sr)).round() as usize;
+        let mut timeline = Vec::with_capacity(master.len());
+        for (idx, &s) in master.iter().enumerate() {
+            if idx < lead_samps {
+                continue;
+            }
+            if let Some((cut_t, cut_dur)) = mid_cut {
+                let c0 = (cut_t * f64::from(sr)).round() as usize;
+                let c1 = ((cut_t + cut_dur) * f64::from(sr)).round() as usize;
+                if idx >= c0 && idx < c1 {
+                    continue;
+                }
+            }
+            timeline.push(s);
+        }
+        if (true_ratio - 1.0).abs() > 1e-12 {
+            // Unstretched donor plays at `donor_fps`, so its duration is `master_dur / true_ratio`.
+            crate::audio::bandwidth::resample_pure_inplace(&mut timeline, 1.0 / true_ratio);
+        }
+        timeline
+    }
+
+    #[test]
+    fn pre_fps_auto_band_limit_detects_23976_on_brickwall_audio_with_explicit_donor_fps_parity() {
+        let sr = 16_000u32;
+        // 1600 s (~26.7 min) ensures each half across the mid-clip cut spans >600 s,
+        // giving ~150 ms MAD_const reduction for the 1000 ppm (23.976/24) drift gate.
+        let dur_s = 1600.0;
+        let ratio_23976_24 = 1000.0 / 1001.0; // 23.976 / 24.000
+        let master_16k = synth_modulated_broadband_i16(sr, dur_s, 0x51a2_9f13_c0de_7701);
+        let donor_raw_16k = build_synthetic_donor_with_fps_and_cut(
+            &master_16k,
+            sr,
+            ratio_23976_24,
+            3.0,
+            Some((800.0, 6.5)),
+        );
+        // Simulate AC-3 96 kbps brickwall around ~6.0 kHz on the donor track.
+        let donor_brickwall_16k = apply_brickwall_lowpass_i16(&donor_raw_16k, sr, 5_800.0);
+
+        // --- Path A: explicit `--donor-fps 23.976` (pre-stretched at 16 kHz, then auto band-limit) ---
+        let mut m_exp = master_16k.clone();
+        let mut d_exp = donor_brickwall_16k.clone();
+        crate::audio::bandwidth::resample_pure_inplace(&mut d_exp, ratio_23976_24);
+        let mut sr_exp = sr;
+        let bw_exp = crate::audio::bandwidth::evaluate_and_apply_auto_band_limit(
+            &mut m_exp,
+            &mut d_exp,
+            &mut sr_exp,
+            false,
+        );
+        assert!(
+            bw_exp.auto_band_limit_applied,
+            "explicit path should auto-decimate low-bandwidth donor: {bw_exp:?}"
+        );
+        assert_eq!(sr_exp, 8_000);
+
+        // --- Path B: audio-detected FPS (auto band-limit BEFORE FPS probe, then in-place PureResample) ---
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = crate::tempdir::Workspace::new(Some(dir.path()), false).expect("ws");
+        let mut anchors_auto = super::AnchorPcm {
+            master_samples: master_16k,
+            donor_samples: donor_brickwall_16k,
+            sample_rate: sr,
+        };
+        let bw_auto = crate::audio::bandwidth::evaluate_and_apply_auto_band_limit(
+            &mut anchors_auto.master_samples,
+            &mut anchors_auto.donor_samples,
+            &mut anchors_auto.sample_rate,
+            false,
+        );
+        assert!(
+            bw_auto.auto_band_limit_applied,
+            "auto-FPS path must auto-decimate BEFORE FPS probe: {bw_auto:?}"
+        );
+        assert_eq!(anchors_auto.sample_rate, 8_000);
+
+        let cfg = crate::cli::RunConfig {
+            master_file: dir.path().join("nonexistent_master.mkv"),
+            donor_file: dir.path().join("nonexistent_donor.ac3"),
+            output_file: dir.path().join("out.mkv"),
+            master_anchor_track: 2,
+            donor_anchor_track: 0,
+            donor_dub_tracks: vec![0],
+            include_donor_anchor: false,
+            solo_dub: false,
+            temp_dir: None,
+            keep_temp: false,
+            threads: Some(2),
+            silence_db: -35.0,
+            silence_min_ms: 30,
+            snap_radius_s: 10.0,
+            crossfade_ms: 10,
+            correlation_window_s: 20.0,
+            max_drift_s: 20.0,
+            max_segment_jump_s: 10.0,
+            anchor_rate: sr,
+            anchor_rate_explicit: false,
+            smooth_gaps: true,
+            fill_recap_from_master: true,
+            fill_extended_scenes: true,
+            reordered_scenes: false,
+            gap_fill_margin_s: 1.0,
+            speech_db: -25.0,
+            gap_fill_max_ratio: 1.2,
+            gap_fill_silence_fade_ms: 100,
+            pal_pitch_correction: true,
+            keep_pitch: false,
+            anchor_only_validation: true,
+            report_path: None,
+            dub_codec: crate::cli::DubCodec::Eac3,
+            dub_bitrate_kbps: None,
+            opus_complexity: 5,
+            fps_mode: crate::cli::FpsMode::Auto,
+            keep_master_subs: true,
+            include_donor_forced_subs: false,
+            donor_subs_explicit: Vec::new(),
+            no_fused_mux: false,
+            keep_tail: false,
+        };
+        let media_audio_only_donor = super::PreProbeMediaInfo {
+            master_fps: 24.0,
+            master_video_fps: Some(24.0),
+            donor_fps: None, // video-less AC-3 donor
+            master_est_dur_s: Some(dur_s),
+            donor_est_dur_s: Some(dur_s / ratio_23976_24),
+        };
+        let donor_streams = vec![crate::ffprobe::AudioStream {
+            index: 0,
+            codec_name: "ac3".into(),
+            channels: 2,
+            sample_rate: "48000".into(),
+            channel_layout: Some("stereo".into()),
+            tags: Default::default(),
+            disposition: Default::default(),
+        }];
+        let mut dubs = super::PreparedDubs::CachedMka(vec![super::CachedMkaDub {
+            donor_index: 0,
+            mka_path: dir.path().join("donor_dub_0.mka"),
+            sample_rate: 48_000,
+            channels: 2,
+        }]);
+
+        // NOTE: `donor_file` does not exist on disk — succeeding here proves
+        // `PureResample` stretched the already-decimated 8 kHz buffer in-place
+        // with zero FFmpeg re-extraction!
+        let fps_auto = super::fps_normalize_donor(
+            &cfg,
+            &mut anchors_auto,
+            &mut dubs,
+            &ws,
+            &donor_streams,
+            &media_audio_only_donor,
+            None,
+            &crate::progress::NullReporter,
+        )
+        .expect("audio-detected FPS normalization must succeed in-place");
+
+        assert!(fps_auto.audio_fps_detected);
+        assert!(!fps_auto.keep_pitch);
+        assert_eq!(anchors_auto.sample_rate, 8_000);
+        let detected_ratio = fps_auto.stretch_ratio.expect("stretch_ratio");
+        assert!(
+            (detected_ratio - ratio_23976_24).abs() < 1e-9,
+            "expected exact 23.976/24 ratio {ratio_23976_24:.9}, got {detected_ratio:.9}"
+        );
+
+        // Correlate BOTH paths with identical parameters and verify segment/offset/cut parity.
+        let noop = |_: f32| {};
+        let (raw_exp, sil_exp) = crate::correlation::correlate_sliding_with_options(
+            &m_exp,
+            &d_exp,
+            sr_exp,
+            30.0,
+            15.0,
+            20.0,
+            true,
+            &noop,
+        );
+        let (raw_auto, sil_auto) = crate::correlation::correlate_sliding_with_options(
+            &anchors_auto.master_samples,
+            &anchors_auto.donor_samples,
+            anchors_auto.sample_rate,
+            30.0,
+            15.0,
+            20.0,
+            true,
+            &noop,
+        );
+
+        let map_exp = crate::correlation::OffsetMap::build_with_options(
+            &raw_exp,
+            &sil_exp,
+            24.0,
+            dur_s as f32,
+            30.0,
+            6.0,
+            10.0,
+            true,
+        )
+        .expect("explicit offset map");
+        let map_auto = crate::correlation::OffsetMap::build_with_options(
+            &raw_auto,
+            &sil_auto,
+            24.0,
+            dur_s as f32,
+            30.0,
+            6.0,
+            10.0,
+            true,
+        )
+        .expect("auto offset map");
+
+        assert_eq!(map_exp.segments.len(), 2, "explicit path should find 2 segments");
+        assert_eq!(
+            map_auto.segments.len(),
+            map_exp.segments.len(),
+            "auto-FPS path must match explicit segment count"
+        );
+        for (sa, se) in map_auto.segments.iter().zip(map_exp.segments.iter()) {
+            assert!(
+                (sa.donor_offset_s - se.donor_offset_s).abs() < 0.015,
+                "segment offset parity mismatch: auto={:.4}s vs explicit={:.4}s",
+                sa.donor_offset_s,
+                se.donor_offset_s
+            );
+        }
+        let jump_exp = map_exp.segments[1].donor_offset_s - map_exp.segments[0].donor_offset_s;
+        let jump_auto = map_auto.segments[1].donor_offset_s - map_auto.segments[0].donor_offset_s;
+        assert!(
+            (jump_auto - (-6.5)).abs() < 0.05 && (jump_auto - jump_exp).abs() < 0.015,
+            "mid-cut jump parity mismatch: auto={jump_auto:.4}s vs explicit={jump_exp:.4}s"
+        );
+        assert!(
+            (map_auto.segments[0].master_end_s - map_exp.segments[0].master_end_s).abs() <= 0.1,
+            "cut boundary mismatch: auto={:.3}s vs explicit={:.3}s",
+            map_auto.segments[0].master_end_s,
+            map_exp.segments[0].master_end_s
+        );
+    }
+
+    #[test]
+    fn full_band_audio_keeps_16khz_and_cleanly_distinguishes_23976_24_and_25_fps() {
+        let sr = 16_000u32;
+        // 1000 s continuous span gives ~195 ms MAD_const reduction (>120 ms fine gate)
+        // for 23.976/24 while keeping full-band 16 kHz intact.
+        let dur_s = 1000.0;
+        let master = synth_modulated_broadband_i16(sr, dur_s, 0x9988_7766_5544_3322);
+
+        let ratio_23976_24 = 1000.0 / 1001.0;
+        let ratio_25_24 = 25.0 / 24.0;
+
+        let cases: [(&str, f64, Option<(&str, f64)>); 3] = [
+            ("23.976 vs 24", ratio_23976_24, Some(("23.976/24", ratio_23976_24))),
+            ("24 vs 24 (same)", 1.0, None),
+            ("25 vs 24 (PAL)", ratio_25_24, Some(("25/24", ratio_25_24))),
+        ];
+
+        for (label, true_ratio, expected) in cases {
+            let mut m = master.clone();
+            let mut d = build_synthetic_donor_with_fps_and_cut(&master, sr, true_ratio, 2.0, None);
+            let mut eff_sr = sr;
+            let bw = crate::audio::bandwidth::evaluate_and_apply_auto_band_limit(
+                &mut m,
+                &mut d,
+                &mut eff_sr,
+                false,
+            );
+            assert!(
+                !bw.auto_band_limit_applied,
+                "{label}: full-band audio must never trigger auto band-limit: {bw:?}"
+            );
+            assert_eq!(eff_sr, 16_000, "{label}: 16 kHz must be preserved");
+
+            let est = crate::correlation::detect_audio_fps_ratio(&m, &d, eff_sr);
+            match expected {
+                Some((exp_label, exp_ratio)) => {
+                    let got = est.unwrap_or_else(|| {
+                        panic!("{label}: expected audio FPS detection {exp_label}, got None")
+                    });
+                    assert_eq!(got.standard_label, exp_label, "{label}");
+                    assert!((got.ratio - exp_ratio).abs() < 1e-9, "{label}");
+                }
+                None => {
+                    assert!(
+                        est.is_none(),
+                        "{label}: matching 24/24 speed must return None, got {est:?}"
+                    );
+                }
+            }
+        }
     }
 }
