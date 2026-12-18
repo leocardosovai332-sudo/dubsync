@@ -383,6 +383,22 @@ pub struct RunSummary {
     /// auto-detection for video-less inputs, or post-correlation linear drift).
     #[serde(default, skip_serializing_if = "is_false")]
     pub audio_fps_detected: bool,
+    /// Initial FPS ratio (from container metadata or `[4/7]`) before `[5/7]`
+    /// automatic residual drift / wrong-FPS-header refinement updated it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_fps_ratio: Option<f64>,
+    /// Measured residual linear drift slope `d(offset)/d(master_time)` (s/s)
+    /// when `[5/7]` automatic drift refinement applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_residual_slope: Option<f64>,
+    /// Matched rational FPS snap label (e.g. `"25000/24024 (24.975/24)"` or `"1:1"`)
+    /// when `[5/7]` refinement snapped to a standard cinema/broadcast ratio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_snap_label: Option<String>,
+    /// Source of `[5/7]` automatic FPS refinement (`"residual_linear_drift"` or
+    /// `"audio_fps_fallback"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_correction_source: Option<String>,
     pub anchor_only_validation: bool,
     pub total_anchors: usize,
     pub kept_anchors: usize,
@@ -506,17 +522,34 @@ impl RunSummary {
             } else {
                 ""
             };
+            let refine_note = match (
+                self.initial_fps_ratio,
+                self.drift_snap_label.as_deref(),
+                self.drift_correction_source.as_deref(),
+            ) {
+                (Some(init), Some(snap), _) => {
+                    format!(" [refined from {init:.6}, snap {snap}]")
+                }
+                (Some(init), None, Some(_)) => {
+                    format!(" [refined from {init:.6}, continuous]")
+                }
+                _ => String::new(),
+            };
             match (self.donor_fps, self.fps_stretch_ratio) {
                 (Some(d), Some(r)) => out.push(format!(
-                    "FPS: master {:.3} vs donor {:.3} (audio-detected) → stretched ratio {:.6}{pitch_note}",
+                    "FPS: master {:.3} vs donor {:.3} (audio-detected) → stretched ratio {:.6}{pitch_note}{refine_note}",
                     self.master_fps, d, r
                 )),
                 (None, Some(r)) => out.push(format!(
-                    "FPS: audio-detected ratio {:.6} (master/donor without video stream){pitch_note}",
+                    "FPS: audio-detected ratio {:.6} (master/donor without video stream){pitch_note}{refine_note}",
                     r
                 )),
-                _ => out.push(format!(
-                    "FPS: master {:.3} (audio-detected, no stretch)",
+                (Some(d), None) => out.push(format!(
+                    "FPS: master {:.3} = donor {:.3} (audio-detected, no stretch){refine_note}",
+                    self.master_fps, d
+                )),
+                (None, None) => out.push(format!(
+                    "FPS: master {:.3} (audio-detected, no stretch){refine_note}",
                     self.master_fps
                 )),
             }
@@ -1046,6 +1079,10 @@ mod tests {
             forced_fps_ratio: None,
             forced_donor_fps: None,
             audio_fps_detected: false,
+            initial_fps_ratio: None,
+            drift_residual_slope: None,
+            drift_snap_label: None,
+            drift_correction_source: None,
             anchor_only_validation: false,
             total_anchors: 122,
             kept_anchors: 119,

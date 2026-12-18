@@ -67,11 +67,13 @@ const FINE_STANDARD_RATIOS: [(&str, f64); 2] = [
 ];
 
 /// Standard PAL/NTSC ratios (`donor_fps / master_fps`).
-const PAL_STANDARD_RATIOS: [(&str, f64); 4] = [
+const PAL_STANDARD_RATIOS: [(&str, f64); 6] = [
     ("25/24", 25.0 / 24.0),
     ("24/25", 24.0 / 25.0),
     ("25/23.976", 25.0 / (24_000.0 / 1001.0)),
     ("23.976/25", (24_000.0 / 1001.0) / 25.0),
+    ("24.975/24", 25_000.0 / 24_024.0),
+    ("24/24.975", 24_024.0 / 25_000.0),
 ];
 
 /// Result of audio-only FPS ratio detection.
