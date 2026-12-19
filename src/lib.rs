@@ -472,30 +472,19 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         sample_rate: anchor_sr,
     } = anchors;
     let mut corr_timings = (0.0_f64, 0.0_f64);
-    let (mut offset_map, mut master_silences, mut master_anchor_windows) =
-        match build_offset_map_from_buffers(
-            &cfg,
-            &master_samples,
-            donor_samples,
-            anchor_sr,
-            donor_anchor_in_sr,
-            &workspace,
-            &mut fps_info,
-            allow_auto_fps_refinement,
-            &mut corr_timings,
-            reporter,
-        )
-        .context("correlation phase failed")
-        {
-            Ok(triple) => triple,
-            Err(e) => {
-                reporter.emit(PipelineEvent::PhaseFailed {
-                    id: PhaseId::Correlate,
-                    error: format!("{e:#}"),
-                });
-                return Err(e);
-            }
-        };
+    let initial_corr_result = build_offset_map_from_buffers(
+        &cfg,
+        &master_samples,
+        donor_samples,
+        anchor_sr,
+        donor_anchor_in_sr,
+        &workspace,
+        &mut fps_info,
+        allow_auto_fps_refinement,
+        &mut corr_timings,
+        reporter,
+    )
+    .context("correlation phase failed");
     phase_timings.correlate_sliding_s = corr_timings.0;
     phase_timings.correlate_refine_s = corr_timings.1;
 
@@ -503,84 +492,229 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
     // sources (e.g. 25 fps native series converted to 23.976 fps with pitch
     // preservation): runs ONLY AFTER Level A/B residual drift & wrong-FPS-header
     // correction has already had a chance to fix any speed error in memory.
+    // Handles BOTH:
+    //   1. Active `PureResample` stretch whose anchor lock degraded (< 80% active
+    //      or < 4 kept anchors), AND
+    //   2. A `>= 1%` ratio detected by Level A/B whose in-memory `PureResample`
+    //      trial failed the fail-safe gate (`pending_keep_pitch_candidate`),
+    //      including rescuing a baseline `1.0x` pass that yielded 0 usable anchors.
     // `donor_samples` has already been dropped inside `build_offset_map_from_buffers`,
     // so re-extracting the donor anchor with `atempo` never increases peak RSS.
-    if should_retry_fps_with_keep_pitch(&fps_info, cfg.keep_pitch, &offset_map) {
-        let t_kp_retry = std::time::Instant::now();
-        let ratio = fps_info
-            .stretch_ratio
-            .expect("retry guard requires stretch_ratio");
-        let pure_kept = offset_map.anchor_count;
-        let pure_total = offset_map.anchor_count + offset_map.rejected_count;
-        let pure_active = active_anchors(&offset_map);
-        let pure_ratio_pct = active_kept_ratio(&offset_map) * 100.0;
-        tracing::warn!(
-            pure_kept,
-            pure_active,
-            pure_total,
-            pure_ratio_pct = format!("{pure_ratio_pct:.1}%"),
-            ratio = format!("{ratio:.6}"),
-            "PureResample (asetrate) anchor lock degraded ({pure_kept}/{pure_active} active = {pure_ratio_pct:.1}%) — retrying donor anchor with KeepPitch (atempo) for pitch-preserved PAL/NTSC source"
-        );
-        let (donor_anchor_codec, anchor_in_sr) =
-            donor_anchor_stream_meta(&donor_audio_streams, cfg.donor_anchor_track);
-        let kp_extract_sr = if bw_report.auto_band_limit_applied {
-            bw_report.original_anchor_rate
-        } else {
-            anchor_sr
+    let pending_kp = if !cfg.keep_pitch && !fps_info.keep_pitch {
+        fps_info.pending_keep_pitch_candidate.take()
+    } else {
+        fps_info.pending_keep_pitch_candidate = None;
+        None
+    };
+
+    let run_keep_pitch_attempt =
+        |ratio: f64,
+         base_fps: FpsInfo,
+         reporter: &dyn ProgressReporter|
+         -> Result<(
+            OffsetMap,
+            Vec<SilenceInterval>,
+            Vec<Option<sync::MasterAnchorWindow>>,
+        )> {
+            let (donor_anchor_codec, anchor_in_sr) =
+                donor_anchor_stream_meta(&donor_audio_streams, cfg.donor_anchor_track);
+            let kp_extract_sr = if bw_report.auto_band_limit_applied {
+                bw_report.original_anchor_rate
+            } else {
+                anchor_sr
+            };
+            let kp_filter = ffmpeg::build_fps_audio_filter(
+                anchor_in_sr,
+                ratio,
+                ffmpeg::FpsAdjustMethod::KeepPitch,
+                Some(kp_extract_sr),
+            );
+            let est_stretched_dur_s =
+                estimate_stretched_duration_s(pre_probe_media.donor_est_dur_s, ratio);
+            let mut kp_donor_samples = ffmpeg::extract_anchor_s16le_pipe_with_filter(
+                &cfg.donor_file,
+                cfg.donor_anchor_track,
+                kp_extract_sr,
+                Some(4),
+                &kp_filter,
+                est_stretched_dur_s,
+                donor_anchor_codec,
+            )
+            .context("KeepPitch (atempo) donor anchor re-extraction failed")?;
+            if bw_report.auto_band_limit_applied {
+                audio::bandwidth::decimate_2x_inplace(&mut kp_donor_samples);
+            }
+            let mut kp_corr_timings = (0.0_f64, 0.0_f64);
+            let mut kp_fps_info = base_fps;
+            kp_fps_info.stretch_ratio = Some(ratio);
+            kp_fps_info.keep_pitch = true;
+            kp_fps_info.pal_pitch_applied = false;
+            kp_fps_info.pending_keep_pitch_candidate = None;
+            build_offset_map_from_buffers(
+                &cfg,
+                &master_samples,
+                kp_donor_samples,
+                anchor_sr,
+                donor_anchor_in_sr,
+                &workspace,
+                &mut kp_fps_info,
+                false,
+                &mut kp_corr_timings,
+                reporter,
+            )
+            .context("KeepPitch (atempo) retry correlation failed")
         };
-        let kp_filter = ffmpeg::build_fps_audio_filter(
-            anchor_in_sr,
-            ratio,
-            ffmpeg::FpsAdjustMethod::KeepPitch,
-            Some(kp_extract_sr),
-        );
-        let est_stretched_dur_s =
-            estimate_stretched_duration_s(pre_probe_media.donor_est_dur_s, ratio);
-        match ffmpeg::extract_anchor_s16le_pipe_with_filter(
-            &cfg.donor_file,
-            cfg.donor_anchor_track,
-            kp_extract_sr,
-            Some(4),
-            &kp_filter,
-            est_stretched_dur_s,
-            donor_anchor_codec,
-        ) {
-            Ok(mut kp_donor_samples) => {
-                if bw_report.auto_band_limit_applied {
-                    audio::bandwidth::decimate_2x_inplace(&mut kp_donor_samples);
+
+    let (offset_map, master_silences, master_anchor_windows) =
+        match initial_corr_result {
+            Ok((mut offset_map, mut master_silences, mut master_anchor_windows)) => {
+                let kp_plan: Option<(f64, Option<PendingKeepPitchCandidate>)> =
+                    if let Some(cand) = pending_kp {
+                        Some((cand.final_ratio, Some(cand)))
+                    } else if should_retry_fps_with_keep_pitch(
+                        &fps_info,
+                        cfg.keep_pitch,
+                        &offset_map,
+                    ) {
+                        fps_info.stretch_ratio.map(|r| (r, None))
+                    } else {
+                        None
+                    };
+
+                if let Some((ratio, pending_cand)) = kp_plan {
+                    let t_kp_retry = std::time::Instant::now();
+                    let pure_kept = offset_map.anchor_count;
+                    let pure_total = offset_map.anchor_count + offset_map.rejected_count;
+                    let pure_active = active_anchors(&offset_map);
+                    let pure_ratio_pct = active_kept_ratio(&offset_map) * 100.0;
+                    if let Some(cand) = pending_cand {
+                        tracing::warn!(
+                            source = cand.source.as_str(),
+                            snap_label = cand.snap_label.unwrap_or("continuous"),
+                            baseline_kept = pure_kept,
+                            baseline_active = pure_active,
+                            baseline_ratio_pct = format!("{pure_ratio_pct:.1}%"),
+                            ratio = format!("{ratio:.6}"),
+                            "Level A/B PureResample trial failed gate on detected ratio {ratio:.6} — retrying donor anchor with KeepPitch (atempo) for pitch-preserved PAL/NTSC source"
+                        );
+                    } else {
+                        tracing::warn!(
+                            pure_kept,
+                            pure_active,
+                            pure_total,
+                            pure_ratio_pct = format!("{pure_ratio_pct:.1}%"),
+                            ratio = format!("{ratio:.6}"),
+                            "PureResample (asetrate) anchor lock degraded ({pure_kept}/{pure_active} active = {pure_ratio_pct:.1}%) — retrying donor anchor with KeepPitch (atempo) for pitch-preserved PAL/NTSC source"
+                        );
+                    }
+                    match run_keep_pitch_attempt(ratio, fps_info, reporter) {
+                        Ok((kp_map, kp_silences, kp_windows)) => {
+                            let kp_kept = kp_map.anchor_count;
+                            let kp_total = kp_map.anchor_count + kp_map.rejected_count;
+                            let kp_active = active_anchors(&kp_map);
+                            let kp_ratio_pct = active_kept_ratio(&kp_map) * 100.0;
+                            let promote = if pending_cand.is_some() {
+                                should_accept_pending_keep_pitch_candidate(
+                                    Some(&offset_map),
+                                    &kp_map,
+                                )
+                            } else {
+                                should_accept_keep_pitch_retry(&offset_map, &kp_map)
+                            };
+                            if promote {
+                                let note = if let Some(cand) = pending_cand {
+                                    let snap_desc = cand.snap_label.unwrap_or("continuous");
+                                    format!(
+                                        "Auto FPS correction promoted to KeepPitch (atempo) via {}: ratio {ratio:.6} ({snap_desc}), {pure_kept}/{pure_active} ({pure_ratio_pct:.1}%) -> {kp_kept}/{kp_active} ({kp_ratio_pct:.1}%) active anchors kept (pitch-preserved PAL/NTSC source)",
+                                        cand.source.as_str()
+                                    )
+                                } else {
+                                    format!(
+                                        "Auto-switched FPS stretch PureResample (asetrate) -> KeepPitch (atempo): {pure_kept}/{pure_active} ({pure_ratio_pct:.1}%) -> {kp_kept}/{kp_active} ({kp_ratio_pct:.1}%) active anchors kept (pitch-preserved PAL/NTSC source)"
+                                    )
+                                };
+                                tracing::info!(
+                                    pure_kept,
+                                    pure_active,
+                                    pure_total,
+                                    pure_ratio_pct = format!("{pure_ratio_pct:.1}%"),
+                                    kp_kept,
+                                    kp_active,
+                                    kp_total,
+                                    kp_ratio_pct = format!("{kp_ratio_pct:.1}%"),
+                                    ratio = format!("{ratio:.6}"),
+                                    "{note}"
+                                );
+                                reporter.emit(PipelineEvent::PhaseNote {
+                                    id: PhaseId::Correlate,
+                                    line: note,
+                                });
+                                offset_map = kp_map;
+                                master_silences = kp_silences;
+                                master_anchor_windows = kp_windows;
+                                if let Some(cand) = pending_cand {
+                                    apply_pending_keep_pitch_candidate_promotion(
+                                        &mut fps_info,
+                                        cand,
+                                        &offset_map,
+                                    );
+                                } else {
+                                    apply_keep_pitch_promotion(&mut fps_info);
+                                }
+                            } else {
+                                tracing::info!(
+                                    pure_kept,
+                                    pure_active,
+                                    pure_total,
+                                    pure_ratio_pct = format!("{pure_ratio_pct:.1}%"),
+                                    kp_kept,
+                                    kp_active,
+                                    kp_total,
+                                    kp_ratio_pct = format!("{kp_ratio_pct:.1}%"),
+                                    "KeepPitch (atempo) retry did not pass promotion gate — keeping original result"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "KeepPitch (atempo) retry failed — keeping original result"
+                            );
+                        }
+                    }
+                    phase_timings.correlate_keep_pitch_retry_s =
+                        t_kp_retry.elapsed().as_secs_f64();
                 }
-                let mut kp_corr_timings = (0.0_f64, 0.0_f64);
-                let mut kp_fps_info = fps_info;
-                match build_offset_map_from_buffers(
-                    &cfg,
-                    &master_samples,
-                    kp_donor_samples,
-                    anchor_sr,
-                    donor_anchor_in_sr,
-                    &workspace,
-                    &mut kp_fps_info,
-                    false,
-                    &mut kp_corr_timings,
-                    reporter,
-                ) {
-                    Ok((kp_map, kp_silences, kp_windows)) => {
-                        let kp_kept = kp_map.anchor_count;
-                        let kp_total = kp_map.anchor_count + kp_map.rejected_count;
-                        let kp_active = active_anchors(&kp_map);
-                        let kp_ratio_pct = active_kept_ratio(&kp_map) * 100.0;
-                        if should_accept_keep_pitch_retry(&offset_map, &kp_map) {
+                (offset_map, master_silences, master_anchor_windows)
+            }
+            Err(initial_err) => {
+                if let Some(cand) = pending_kp {
+                    let t_kp_retry = std::time::Instant::now();
+                    let ratio = cand.final_ratio;
+                    tracing::warn!(
+                        source = cand.source.as_str(),
+                        snap_label = cand.snap_label.unwrap_or("continuous"),
+                        ratio = format!("{ratio:.6}"),
+                        "Baseline 1.0x correlation yielded no usable anchors, but Level A/B detected ratio {ratio:.6} — attempting KeepPitch (atempo) rescue"
+                    );
+                    let rescue = run_keep_pitch_attempt(ratio, fps_info, reporter);
+                    phase_timings.correlate_keep_pitch_retry_s =
+                        t_kp_retry.elapsed().as_secs_f64();
+                    match rescue {
+                        Ok((kp_map, kp_silences, kp_windows))
+                            if should_accept_pending_keep_pitch_candidate(None, &kp_map) =>
+                        {
+                            let kp_kept = kp_map.anchor_count;
+                            let kp_active = active_anchors(&kp_map);
+                            let kp_ratio_pct = active_kept_ratio(&kp_map) * 100.0;
+                            let snap_desc = cand.snap_label.unwrap_or("continuous");
                             let note = format!(
-                                "Auto-switched FPS stretch PureResample (asetrate) -> KeepPitch (atempo): {pure_kept}/{pure_active} ({pure_ratio_pct:.1}%) -> {kp_kept}/{kp_active} ({kp_ratio_pct:.1}%) active anchors kept (pitch-preserved PAL/NTSC source)"
+                                "Auto FPS correction rescued with KeepPitch (atempo) via {}: ratio {ratio:.6} ({snap_desc}), 0 -> {kp_kept}/{kp_active} ({kp_ratio_pct:.1}%) active anchors kept (pitch-preserved PAL/NTSC source)",
+                                cand.source.as_str()
                             );
                             tracing::info!(
-                                pure_kept,
-                                pure_active,
-                                pure_total,
-                                pure_ratio_pct = format!("{pure_ratio_pct:.1}%"),
                                 kp_kept,
                                 kp_active,
-                                kp_total,
                                 kp_ratio_pct = format!("{kp_ratio_pct:.1}%"),
                                 ratio = format!("{ratio:.6}"),
                                 "{note}"
@@ -589,41 +723,47 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
                                 id: PhaseId::Correlate,
                                 line: note,
                             });
-                            offset_map = kp_map;
-                            master_silences = kp_silences;
-                            master_anchor_windows = kp_windows;
-                            apply_keep_pitch_promotion(&mut fps_info);
-                        } else {
-                            tracing::info!(
-                                pure_kept,
-                                pure_active,
-                                pure_total,
-                                pure_ratio_pct = format!("{pure_ratio_pct:.1}%"),
-                                kp_kept,
-                                kp_active,
-                                kp_total,
-                                kp_ratio_pct = format!("{kp_ratio_pct:.1}%"),
-                                "KeepPitch (atempo) retry did not pass promotion gate — keeping original PureResample result"
+                            apply_pending_keep_pitch_candidate_promotion(
+                                &mut fps_info,
+                                cand,
+                                &kp_map,
                             );
+                            (kp_map, kp_silences, kp_windows)
+                        }
+                        Ok((kp_map, _, _)) => {
+                            tracing::warn!(
+                                kp_kept = kp_map.anchor_count,
+                                kp_active = active_anchors(&kp_map),
+                                ratio = format!("{ratio:.6}"),
+                                "KeepPitch (atempo) rescue did not pass promotion gate — aborting correlation"
+                            );
+                            reporter.emit(PipelineEvent::PhaseFailed {
+                                id: PhaseId::Correlate,
+                                error: format!("{initial_err:#}"),
+                            });
+                            return Err(initial_err);
+                        }
+                        Err(kp_err) => {
+                            tracing::warn!(
+                                error = %kp_err,
+                                "KeepPitch (atempo) rescue failed — aborting correlation"
+                            );
+                            reporter.emit(PipelineEvent::PhaseFailed {
+                                id: PhaseId::Correlate,
+                                error: format!("{initial_err:#}"),
+                            });
+                            return Err(initial_err);
                         }
                     }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "KeepPitch (atempo) retry correlation failed — keeping original PureResample result"
-                        );
-                    }
+                } else {
+                    reporter.emit(PipelineEvent::PhaseFailed {
+                        id: PhaseId::Correlate,
+                        error: format!("{initial_err:#}"),
+                    });
+                    return Err(initial_err);
                 }
             }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "KeepPitch (atempo) donor anchor re-extraction failed — keeping original PureResample result"
-                );
-            }
-        }
-        phase_timings.correlate_keep_pitch_retry_s = t_kp_retry.elapsed().as_secs_f64();
-    }
+        };
     // Master anchor PCM is no longer needed once [5/7] (and any KeepPitch retry) finishes.
     drop(master_samples);
 
@@ -2045,9 +2185,9 @@ fn remux_final(
 
 /// Maximum active kept-anchor fraction after the first `correlate_sliding` pass
 /// that allows Level B (`detect_audio_fps_ratio` fallback) when FPS came from
-/// container video metadata (a ~4% video header lie destroys 30–45 s GCC-PHAT
-/// correlation windows).
-const LEVEL_B_TRIGGER_MAX_KEPT_RATIO: f64 = 0.15;
+/// container video metadata (a ~4% video header lie destroys or fragments 30–45 s
+/// GCC-PHAT correlation windows; healthy aligned tracks routinely sit at 80–100%).
+const LEVEL_B_TRIGGER_MAX_KEPT_RATIO: f64 = 0.45;
 
 /// Pure fail-safe gate deciding whether an in-memory Level A (residual linear
 /// drift) or Level B (wrong container FPS header) refinement genuinely improved
@@ -2139,14 +2279,33 @@ fn maybe_refine_fps_in_memory_after_sliding(
     }
 
     const MIN_CONF: f32 = 6.0;
-    let kept_before = raw
+    let raw_kept_before = raw
         .iter()
         .filter(|&&a| correlation::offset_map::anchor_passes_quality(a, MIN_CONF))
         .count();
     let silent_before = silent_flags.iter().filter(|&&s| s).count();
-    let active_before = raw.len().saturating_sub(silent_before).max(kept_before);
-    let active_frac_before = if active_before > 0 {
-        kept_before as f64 / active_before as f64
+    let active_before = raw.len().saturating_sub(silent_before).max(raw_kept_before);
+    let raw_active_frac_before = if active_before > 0 {
+        raw_kept_before as f64 / active_before as f64
+    } else {
+        0.0
+    };
+    let master_duration_s = master_samples.len() as f32 / anchor_sr as f32;
+    let map_before = OffsetMap::build_with_options(
+        raw,
+        silent_flags,
+        fps_info.master_fps as f32,
+        master_duration_s,
+        cfg.correlation_window_s,
+        MIN_CONF,
+        cfg.max_segment_jump_s,
+        cfg.fill_extended_scenes,
+    )
+    .ok();
+    let segs_before = map_before.as_ref().map(|m| m.segments.len()).unwrap_or(0);
+    let map_kept_before = map_before.as_ref().map(|m| m.anchor_count).unwrap_or(0);
+    let map_active_frac_before = if active_before > 0 {
+        map_kept_before as f64 / active_before as f64
     } else {
         0.0
     };
@@ -2161,7 +2320,7 @@ fn maybe_refine_fps_in_memory_after_sliding(
         mad_const_before_hint: Option<f64>,
     }
 
-    // Level A: Residual linear drift (~0.025%..5%) estimated directly on sliding anchors.
+    // Level A: Residual linear drift (~0.025%..5%) estimated directly on raw sliding anchors.
     let mut candidate: Option<DriftCandidate> =
         correlation::offset_map::detect_linear_drift_with_snap(raw, MIN_CONF, initial_ratio).map(
             |snapped| DriftCandidate {
@@ -2176,19 +2335,33 @@ fn maybe_refine_fps_in_memory_after_sliding(
 
     // Level B: Container video FPS header lying by ~4% (25 <-> 23.976/24) when
     // `[4/7]` used container video metadata (i.e. `detect_audio_fps_ratio` did NOT
-    // run in `[4/7]`) AND sliding retention collapsed (< 15% or too few anchors).
-    if candidate.is_none()
-        && fps_info.video_fps_metadata_used
-        && (active_frac_before < LEVEL_B_TRIGGER_MAX_KEPT_RATIO
-            || kept_before < correlation::offset_map::MIN_VALID_ANCHORS_FOR_DRIFT)
+    // run in `[4/7]`). Triggered when:
+    //   - Level A found nothing AND either raw OR post-OffsetMap retention collapsed
+    //     (< 15% — catches ramps where 80+ raw outliers hid 2.8% real map retention!), OR
+    //   - Level A emitted an unsnapped coarse slope (>= 1.5%, `snap_label == None`),
+    //     cross-checking against 50 Hz pitch-invariant envelopes to recover the exact
+    //     PAL/NTSC rational instead of a noisy continuous slope.
+    let low_retention_for_level_b = raw_active_frac_before < LEVEL_B_TRIGGER_MAX_KEPT_RATIO
+        || map_active_frac_before < LEVEL_B_TRIGGER_MAX_KEPT_RATIO
+        || (segs_before >= 4 && map_active_frac_before < 0.70)
+        || raw_kept_before < correlation::offset_map::MIN_VALID_ANCHORS_FOR_DRIFT;
+    let unsnapped_coarse_level_a = candidate.as_ref().is_some_and(|c| {
+        c.snap_label.is_none()
+            && c.measured_slope.abs() >= correlation::offset_map::COARSE_DRIFT_MIN_SLOPE
+    });
+    if fps_info.video_fps_metadata_used
+        && ((candidate.is_none() && low_retention_for_level_b) || unsnapped_coarse_level_a)
     {
         let t_lvl_b = std::time::Instant::now();
         tracing::info!(
             initial_ratio = format!("{initial_ratio:.6}"),
-            kept_before,
+            raw_kept_before,
+            map_kept_before,
             active_before,
-            active_kept_pct = format!("{:.1}%", active_frac_before * 100.0),
-            "Level B check: low sliding retention with container-metadata FPS — probing 50 Hz audio envelopes"
+            raw_kept_pct = format!("{:.1}%", raw_active_frac_before * 100.0),
+            map_kept_pct = format!("{:.1}%", map_active_frac_before * 100.0),
+            unsnapped_coarse_level_a,
+            "Level B check: low sliding/map retention or unsnapped coarse slope with container-metadata FPS — probing 50 Hz audio envelopes"
         );
         if let Some(est) =
             correlation::detect_audio_fps_ratio(master_samples, donor_samples, anchor_sr)
@@ -2272,20 +2445,6 @@ fn maybe_refine_fps_in_memory_after_sliding(
         return None;
     }
 
-    let master_duration_s = master_samples.len() as f32 / anchor_sr as f32;
-    let segs_before = OffsetMap::build_with_options(
-        raw,
-        silent_flags,
-        fps_info.master_fps as f32,
-        master_duration_s,
-        cfg.correlation_window_s,
-        MIN_CONF,
-        cfg.max_segment_jump_s,
-        cfg.fill_extended_scenes,
-    )
-    .ok()
-    .map(|m| m.segments.len())
-    .unwrap_or(0);
     let mad_const_before = cand
         .mad_const_before_hint
         .or_else(|| correlation::offset_map::measure_anchor_piecewise_const_mad(raw, MIN_CONF));
@@ -2308,7 +2467,7 @@ fn maybe_refine_fps_in_memory_after_sliding(
     );
     let retry_sliding_s = t_retry_sliding.elapsed().as_secs_f64();
 
-    let kept_after = refined_raw
+    let raw_kept_after = refined_raw
         .iter()
         .filter(|&&a| correlation::offset_map::anchor_passes_quality(a, MIN_CONF))
         .count();
@@ -2316,7 +2475,7 @@ fn maybe_refine_fps_in_memory_after_sliding(
     let active_after = refined_raw
         .len()
         .saturating_sub(silent_after)
-        .max(kept_after);
+        .max(raw_kept_after);
     let map_after = OffsetMap::build_with_options(
         &refined_raw,
         &refined_silent,
@@ -2329,21 +2488,31 @@ fn maybe_refine_fps_in_memory_after_sliding(
     )
     .ok();
     let segs_after = map_after.as_ref().map(|m| m.segments.len()).unwrap_or(0);
+    let map_kept_after = map_after.as_ref().map(|m| m.anchor_count).unwrap_or(0);
     let mad_const_after =
         correlation::offset_map::measure_anchor_piecewise_const_mad(&refined_raw, MIN_CONF);
 
-    let accepted = accept_drift_refinement(
-        cand.source,
-        kept_before,
-        active_before,
-        segs_before,
-        mad_const_before,
-        kept_after,
-        active_after,
-        segs_after,
-        mad_const_after,
-        map_after.is_some(),
-    );
+    // Prevent an unsnapped continuous slope from exploding the offset map into a
+    // drifting staircase (e.g. 13 -> 69 segments with residual MAD > 150 ms).
+    let staircase_explosion = cand.snap_label.is_none()
+        && segs_before > 0
+        && segs_after > segs_before.saturating_mul(2)
+        && segs_after >= 15
+        && mad_const_after.is_some_and(|m| m > 0.150);
+
+    let accepted = !staircase_explosion
+        && accept_drift_refinement(
+            cand.source,
+            map_kept_before,
+            active_before,
+            segs_before,
+            mad_const_before,
+            map_kept_after,
+            active_after,
+            segs_after,
+            mad_const_after,
+            map_after.is_some(),
+        );
 
     if !accepted {
         tracing::warn!(
@@ -2352,16 +2521,49 @@ fn maybe_refine_fps_in_memory_after_sliding(
             candidate_final_ratio = format!("{final_ratio_clean:.8}"),
             residual_factor = format!("{:.8}", cand.residual_factor),
             snap_label = cand.snap_label.unwrap_or("continuous"),
-            kept_before,
+            map_kept_before,
+            raw_kept_before,
             active_before,
-            kept_after,
+            map_kept_after,
+            raw_kept_after,
             active_after,
             segs_before,
             segs_after,
+            staircase_explosion,
             mad_const_before_ms = mad_const_before.map(|v| format!("{:.1}", v * 1000.0)),
             mad_const_after_ms = mad_const_after.map(|v| format!("{:.1}", v * 1000.0)),
             "in-memory FPS/drift refinement rejected by fail-safe gate — restoring original anchor buffer"
         );
+        // When Level A or Level B detected a >= 1% speed mismatch and in-memory
+        // PureResample failed the gate (likely because shifting pitch by ±4.2%
+        // destroyed GCC-PHAT on a pitch-preserved PAL/NTSC source), do NOT throw
+        // away the candidate: queue a KeepPitch (`atempo`) retry before falling back.
+        if !cfg.keep_pitch
+            && !fps_info.keep_pitch
+            && final_stretch_ratio
+                .is_some_and(|r| (r - 1.0).abs() >= AUTO_KEEP_PITCH_MIN_RATIO_DELTA)
+            && ffmpeg::select_fps_adjust_method(final_ratio_clean, false)
+                == ffmpeg::FpsAdjustMethod::PureResample
+        {
+            fps_info.pending_keep_pitch_candidate = Some(PendingKeepPitchCandidate {
+                source: cand.source,
+                initial_ratio,
+                residual_factor: cand.residual_factor,
+                final_ratio: final_ratio_clean,
+                measured_slope: cand.measured_slope,
+                snap_label: cand.snap_label,
+                anchors_before: map_kept_before,
+                active_before,
+                segments_before: segs_before,
+                mad_const_before_s: mad_const_before,
+            });
+            tracing::info!(
+                source = cand.source.as_str(),
+                candidate_final_ratio = format!("{final_ratio_clean:.8}"),
+                snap_label = cand.snap_label.unwrap_or("continuous"),
+                "PureResample trial failed gate on >=1% detected ratio — queuing KeepPitch (atempo) retry"
+            );
+        }
         audio::bandwidth::resample_pure_inplace(donor_samples, 1.0 / in_mem_factor);
         return None;
     }
@@ -2386,6 +2588,8 @@ fn maybe_refine_fps_in_memory_after_sliding(
         fps_info.pal_pitch_applied = false;
     }
 
+    let kept_before = map_kept_before;
+    let kept_after = map_kept_after;
     let info = DriftRefinementInfo {
         source: cand.source,
         initial_ratio,
@@ -2403,6 +2607,7 @@ fn maybe_refine_fps_in_memory_after_sliding(
         mad_const_after_s: mad_const_after,
     };
     fps_info.drift_refinement = Some(info);
+    fps_info.pending_keep_pitch_candidate = None;
 
     let snap_desc = match cand.snap_label {
         Some(lbl) => format!("snap {lbl}"),
@@ -2480,6 +2685,7 @@ fn build_offset_map(
         audio_fps_detected: false,
         video_fps_metadata_used: allow_auto_fps_refinement,
         drift_refinement: None,
+            pending_keep_pitch_candidate: None,
     };
     let (map, silences, windows) = build_offset_map_from_buffers(
         cfg,
@@ -3474,6 +3680,25 @@ struct DriftRefinementInfo {
     mad_const_after_s: Option<f64>,
 }
 
+/// Candidate `>= 1%` FPS ratio detected by Level A or Level B whose in-memory
+/// `PureResample` trial failed the fail-safe gate (typically because shifting
+/// pitch by ±4.2% destroyed GCC-PHAT on a pitch-preserved PAL/NTSC source).
+/// Queued so `run_pipeline` evaluates `KeepPitch` (`atempo`) at this exact
+/// `final_ratio` once `donor_samples` has been dropped (zero extra peak RSS).
+#[derive(Debug, Clone, Copy)]
+struct PendingKeepPitchCandidate {
+    source: DriftRefinementSource,
+    initial_ratio: f64,
+    residual_factor: f64,
+    final_ratio: f64,
+    measured_slope: f64,
+    snap_label: Option<&'static str>,
+    anchors_before: usize,
+    active_before: usize,
+    segments_before: usize,
+    mad_const_before_s: Option<f64>,
+}
+
 /// FPS information captured by [`fps_normalize_donor`] (and potentially refined
 /// in `[5/7]` by Level A/B drift/FPS correction or promoted to `keep_pitch = true`
 /// if automatic `PureResample -> KeepPitch` fallback wins) — fed into `[6-7/7]`
@@ -3494,6 +3719,10 @@ struct FpsInfo {
     video_fps_metadata_used: bool,
     /// Recorded when `[5/7]` Level A or Level B refined the FPS ratio in-memory.
     drift_refinement: Option<DriftRefinementInfo>,
+    /// Queued when Level A or Level B detected a `>= 1%` ratio whose in-memory
+    /// `PureResample` trial failed the fail-safe gate, so `run_pipeline` tries
+    /// `KeepPitch` (`atempo`) before giving up and falling back to `1.0`.
+    pending_keep_pitch_candidate: Option<PendingKeepPitchCandidate>,
 }
 
 /// Active (non-silent) anchor count used as the fair denominator for `KeepPitch`
@@ -3549,8 +3778,11 @@ fn should_retry_fps_with_keep_pitch(
 
 /// Promotion gate: accept a `KeepPitch` retry ONLY when it clears all three
 /// non-silent quality criteria (`kp_ratio >= 35%`, `+12 pp` over `PureResample`,
-/// and at least `+5` kept anchors), so mismatched/wrong-episode inputs or
-/// marginal noise never falsely switch methods.
+/// and at least `+5` kept anchors — comparing against `pure_kept` normalized to
+/// `kp_active` so a clean `KeepPitch` lock with fewer dense opening fallback
+/// windows, e.g. `24/40 (60%) -> 25/25 (100%)`, is never penalized for locking
+/// immediately), so mismatched/wrong-episode inputs or marginal noise never
+/// falsely switch methods.
 fn should_accept_keep_pitch_retry(pure_map: &OffsetMap, kp_map: &OffsetMap) -> bool {
     let kp_active = active_anchors(kp_map);
     if kp_active == 0 {
@@ -3560,9 +3792,13 @@ fn should_accept_keep_pitch_retry(pure_map: &OffsetMap, kp_map: &OffsetMap) -> b
     let kp_kept = kp_map.anchor_count;
     let pure_ratio = active_kept_ratio(pure_map);
     let kp_ratio = active_kept_ratio(kp_map);
+    let pure_equiv_kept = (pure_ratio * kp_active as f64).round() as usize;
+    let abs_gain_ok = kp_kept >= pure_kept.saturating_add(AUTO_KEEP_PITCH_ACCEPT_MIN_GAIN_ABS)
+        || (kp_active >= AUTO_KEEP_PITCH_MIN_ACTIVE_ANCHORS
+            && kp_kept >= pure_equiv_kept.saturating_add(AUTO_KEEP_PITCH_ACCEPT_MIN_GAIN_ABS));
     kp_ratio >= AUTO_KEEP_PITCH_ACCEPT_MIN_KEPT_RATIO
         && kp_ratio >= pure_ratio + AUTO_KEEP_PITCH_ACCEPT_MIN_RATIO_GAIN
-        && kp_kept >= pure_kept.saturating_add(AUTO_KEEP_PITCH_ACCEPT_MIN_GAIN_ABS)
+        && abs_gain_ok
 }
 
 /// Promote `FpsInfo` in-place after an accepted `PureResample -> KeepPitch`
@@ -3571,6 +3807,54 @@ fn should_accept_keep_pitch_retry(pure_map: &OffsetMap, kp_map: &OffsetMap) -> b
 fn apply_keep_pitch_promotion(fps_info: &mut FpsInfo) {
     fps_info.keep_pitch = true;
     fps_info.pal_pitch_applied = false;
+}
+
+/// Gate deciding whether a `KeepPitch` (`atempo`) retry on a queued Level A/B
+/// candidate (`>= 1%` ratio whose `PureResample` trial failed) should be promoted.
+fn should_accept_pending_keep_pitch_candidate(
+    baseline_map: Option<&OffsetMap>,
+    kp_map: &OffsetMap,
+) -> bool {
+    match baseline_map {
+        Some(base) => should_accept_keep_pitch_retry(base, kp_map),
+        None => {
+            let kp_active = active_anchors(kp_map);
+            kp_active > 0
+                && kp_map.anchor_count >= correlation::offset_map::MIN_VALID_ANCHORS_FOR_DRIFT
+                && active_kept_ratio(kp_map) >= AUTO_KEEP_PITCH_ACCEPT_MIN_KEPT_RATIO
+        }
+    }
+}
+
+/// Promote `FpsInfo` in-place when a queued Level A/B `KeepPitch` (`atempo`)
+/// candidate passes the promotion gate, propagating `(Some(final_ratio), keep_pitch = true)`
+/// cleanly in a single pass to `[6-7/7]` and `--report`.
+fn apply_pending_keep_pitch_candidate_promotion(
+    fps_info: &mut FpsInfo,
+    cand: PendingKeepPitchCandidate,
+    kp_map: &OffsetMap,
+) {
+    fps_info.stretch_ratio = Some(cand.final_ratio);
+    fps_info.audio_fps_detected = true;
+    fps_info.donor_fps = Some(fps_info.master_fps * cand.final_ratio);
+    apply_keep_pitch_promotion(fps_info);
+    fps_info.pending_keep_pitch_candidate = None;
+    fps_info.drift_refinement = Some(DriftRefinementInfo {
+        source: cand.source,
+        initial_ratio: cand.initial_ratio,
+        residual_factor: cand.residual_factor,
+        final_ratio: cand.final_ratio,
+        measured_slope: cand.measured_slope,
+        snap_label: cand.snap_label,
+        anchors_before: cand.anchors_before,
+        anchors_after: kp_map.anchor_count,
+        active_before: cand.active_before,
+        active_after: active_anchors(kp_map),
+        segments_before: cand.segments_before,
+        segments_after: kp_map.segments.len(),
+        mad_const_before_s: cand.mad_const_before_s,
+        mad_const_after_s: None,
+    });
 }
 
 /// Rare fallback helper: when dub tracks were already extracted & stretched as
@@ -3742,6 +4026,7 @@ fn fps_normalize_donor(
                 audio_fps_detected: false,
                 video_fps_metadata_used: false,
                 drift_refinement: None,
+            pending_keep_pitch_candidate: None,
             })
         }
         cli::FpsMode::Forced(ratio) => {
@@ -3762,6 +4047,7 @@ fn fps_normalize_donor(
                     audio_fps_detected: false,
                     video_fps_metadata_used: false,
                     drift_refinement: None,
+            pending_keep_pitch_candidate: None,
                 });
             }
             let title = format!("Adjusting donor audio FPS (forced ratio {ratio:.6})");
@@ -3817,6 +4103,7 @@ fn fps_normalize_donor(
                 audio_fps_detected: false,
                 video_fps_metadata_used: false,
                 drift_refinement: None,
+            pending_keep_pitch_candidate: None,
             })
         }
         cli::FpsMode::DonorFps(donor_fps) => {
@@ -3840,6 +4127,7 @@ fn fps_normalize_donor(
                         audio_fps_detected: false,
                         video_fps_metadata_used: false,
                         drift_refinement: None,
+            pending_keep_pitch_candidate: None,
                     });
                 }
                 let title = format!(
@@ -3899,6 +4187,7 @@ fn fps_normalize_donor(
                     audio_fps_detected: false,
                     video_fps_metadata_used: false,
                     drift_refinement: None,
+            pending_keep_pitch_candidate: None,
                 })
             } else {
                 tracing::warn!(
@@ -3935,6 +4224,7 @@ fn fps_normalize_donor(
                         audio_fps_detected: true,
                         video_fps_metadata_used: false,
                         drift_refinement: None,
+            pending_keep_pitch_candidate: None,
                     })
                 } else {
                     emit_fps_skip(
@@ -3951,6 +4241,7 @@ fn fps_normalize_donor(
                         audio_fps_detected: false,
                         video_fps_metadata_used: false,
                         drift_refinement: None,
+            pending_keep_pitch_candidate: None,
                     })
                 }
             }
@@ -4042,6 +4333,7 @@ fn fps_normalize_donor(
                         audio_fps_detected: true,
                         video_fps_metadata_used: false,
                         drift_refinement: None,
+            pending_keep_pitch_candidate: None,
                     });
                 }
                 emit_fps_skip(
@@ -4058,6 +4350,7 @@ fn fps_normalize_donor(
                     audio_fps_detected: false,
                     video_fps_metadata_used: false,
                     drift_refinement: None,
+            pending_keep_pitch_candidate: None,
                 });
             };
             let master_fps = master_video_fps;
@@ -4077,6 +4370,7 @@ fn fps_normalize_donor(
                     audio_fps_detected: false,
                     video_fps_metadata_used: true,
                     drift_refinement: None,
+            pending_keep_pitch_candidate: None,
                 });
             }
 
@@ -4136,6 +4430,7 @@ fn fps_normalize_donor(
                             audio_fps_detected: false,
                             video_fps_metadata_used: true,
                             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
                         });
                     }
                     PreStretchValidation::RejectedPulldown {
@@ -4199,6 +4494,7 @@ fn fps_normalize_donor(
                             audio_fps_detected: false,
                             video_fps_metadata_used: true,
                             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
                         });
                     }
                 }
@@ -4239,6 +4535,7 @@ fn fps_normalize_donor(
                         audio_fps_detected: false,
                         video_fps_metadata_used: true,
                         drift_refinement: None,
+            pending_keep_pitch_candidate: None,
                     });
                 }
             }
@@ -4268,6 +4565,7 @@ fn fps_normalize_donor(
                 audio_fps_detected: false,
                 video_fps_metadata_used: true,
                 drift_refinement: None,
+            pending_keep_pitch_candidate: None,
             })
         }
     }
@@ -4790,6 +5088,7 @@ mod tests {
             audio_fps_detected: false,
             video_fps_metadata_used: false,
             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
         };
         let recap_s = 70.188_f64;
         let map = crate::correlation::OffsetMap {
@@ -5786,6 +6085,7 @@ mod tests {
                 audio_fps_detected: false,
                 video_fps_metadata_used: false,
                 drift_refinement: None,
+            pending_keep_pitch_candidate: None,
             }
         };
         let make_map = |kept: usize, rejected: usize, silent: usize| {
@@ -5970,6 +6270,7 @@ mod tests {
             audio_fps_detected: false,
             video_fps_metadata_used: false,
             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
         };
         super::apply_keep_pitch_promotion(&mut fps_info);
         assert!(fps_info.keep_pitch);
@@ -6888,6 +7189,7 @@ mod tests {
             audio_fps_detected: false,
             video_fps_metadata_used: true,
             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
         };
         let mut timings = (0.0, 0.0);
         let (map_down, _, _) = super::build_offset_map_from_buffers(
@@ -6928,6 +7230,7 @@ mod tests {
             audio_fps_detected: false,
             video_fps_metadata_used: true,
             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
         };
         let (map_up, _, _) = super::build_offset_map_from_buffers(
             &cfg,
@@ -6974,6 +7277,7 @@ mod tests {
             audio_fps_detected: false,
             video_fps_metadata_used: true,
             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
         };
         let (map_1, _, _) = super::build_offset_map_from_buffers(
             &cfg,
@@ -7008,6 +7312,7 @@ mod tests {
             audio_fps_detected: false,
             video_fps_metadata_used: true,
             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
         };
         let (map_2, _, _) = super::build_offset_map_from_buffers(
             &cfg,
@@ -7043,6 +7348,7 @@ mod tests {
             audio_fps_detected: false,
             video_fps_metadata_used: true,
             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
         };
         let (map_3, _, _) = super::build_offset_map_from_buffers(
             &cfg,
@@ -7093,6 +7399,7 @@ mod tests {
                 audio_fps_detected: false,
                 video_fps_metadata_used: true,
                 drift_refinement: None,
+            pending_keep_pitch_candidate: None,
             };
             let (map, _, _) = super::build_offset_map_from_buffers(
                 &cfg,
@@ -7158,6 +7465,7 @@ mod tests {
             audio_fps_detected: false,
             video_fps_metadata_used: true,
             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
         };
         let mut timings = (0.0, 0.0);
         let (map, _, _) = super::build_offset_map_from_buffers(
@@ -7232,6 +7540,7 @@ mod tests {
             audio_fps_detected: false,
             video_fps_metadata_used: true,
             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
         };
         let mut timings = (0.0, 0.0);
         let (map, _, _) = super::build_offset_map_from_buffers(
@@ -7303,6 +7612,7 @@ mod tests {
             audio_fps_detected: false,
             video_fps_metadata_used: true,
             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
         };
         let mut timings = (0.0, 0.0);
         let (map_before, _, _) = super::build_offset_map_from_buffers(
@@ -7336,6 +7646,7 @@ mod tests {
             audio_fps_detected: false,
             video_fps_metadata_used: true,
             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
         };
         let (map_after, _, _) = super::build_offset_map_from_buffers(
             &cfg,
@@ -7396,6 +7707,7 @@ mod tests {
             audio_fps_detected: false,
             video_fps_metadata_used: false,
             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
         };
         let _ = super::build_offset_map_from_buffers(
             &cfg_a,
@@ -7432,6 +7744,7 @@ mod tests {
             audio_fps_detected: false,
             video_fps_metadata_used: true, // even with flag true, FpsMode::Forced MUST block Level B
             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
         };
         let _ = super::build_offset_map_from_buffers(
             &cfg_b,
@@ -7447,5 +7760,371 @@ mod tests {
         );
         assert!(fps_b.drift_refinement.is_none());
         assert_eq!(fps_b.stretch_ratio, None);
+    }
+
+    #[test]
+    fn auto_fps_recovers_white_queen_24000_25025_and_inverse_pal_matrix_with_lying_header() {
+        let sr = 8_000u32;
+        let dur_s = 600.0;
+        let master = synth_modulated_broadband_i16(sr, dur_s, 0x8899_aabb_ccdd_eeff);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = crate::tempdir::Workspace::new(Some(dir.path()), false).expect("ws");
+        let cfg = make_drift_test_cfg(dir.path(), sr, crate::cli::FpsMode::Auto, 30.0, 30.0);
+        let mut timings = (0.0, 0.0);
+
+        let cases: &[(&str, f64, f64)] = &[
+            (
+                "24000/25025 (White Queen 23.976/25)",
+                24_000.0 / 1001.0,
+                24_000.0 / 25_025.0,
+            ),
+            (
+                "25025/24000 (25/23.976)",
+                24_000.0 / 1001.0,
+                25_025.0 / 24_000.0,
+            ),
+            ("24/25", 24.0, 24.0 / 25.0),
+            ("25/24", 24.0, 25.0 / 24.0),
+        ];
+
+        for &(label, header_fps, true_ratio) in cases {
+            let donor =
+                build_synthetic_donor_with_fps_and_cut(&master, sr, true_ratio, 1.0, None);
+            let mut fps = super::FpsInfo {
+                master_fps: header_fps,
+                donor_fps: Some(header_fps), // container lies 1:1
+                stretch_ratio: None,
+                pal_pitch_applied: false,
+                keep_pitch: false,
+                audio_fps_detected: false,
+                video_fps_metadata_used: true,
+                drift_refinement: None,
+                pending_keep_pitch_candidate: None,
+            };
+            let (map, _, _) = super::build_offset_map_from_buffers(
+                &cfg,
+                &master,
+                donor,
+                sr,
+                48_000,
+                &ws,
+                &mut fps,
+                true,
+                &mut timings,
+                &crate::progress::NullReporter,
+            )
+            .unwrap_or_else(|e| panic!("{label}: correlation failed: {e:#}"));
+
+            assert!(
+                fps.drift_refinement.is_some(),
+                "{label}: expected automatic FPS correction on lying 1:1 header"
+            );
+            assert!(
+                (fps.stretch_ratio.unwrap_or(0.0) - true_ratio).abs() < 1e-12,
+                "{label}: expected exact ratio {true_ratio:.10}, got {:?}",
+                fps.stretch_ratio
+            );
+            assert!(
+                !fps.keep_pitch,
+                "{label}: PureResample source must stay PureResample"
+            );
+            assert_eq!(
+                map.segments.len(),
+                1,
+                "{label}: corrected map must collapse to 1 segment"
+            );
+            assert!(
+                super::active_kept_ratio(&map) >= 0.85,
+                "{label}: expected >= 85% kept anchors, got {:.1}%",
+                super::active_kept_ratio(&map) * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn auto_fps_queues_and_promotes_keep_pitch_on_pitch_preserved_24000_25025() {
+        // Synthesize a 360 s speech/music-like modulated harmonic signal so that:
+        // - 50 Hz log-RMS amplitude envelope is rich and pitch-invariant (Level B detects 24000/25025),
+        // - Pitch-preserving `atempo` slows donor to 23.976 fps while keeping harmonic pitch identical,
+        // - In-memory `PureResample` shifts pitch by +4.27% and destroys GCC-PHAT -> queues
+        //   `pending_keep_pitch_candidate` instead of discarding the detected ratio,
+        // - Subsequent `KeepPitch` (`atempo`) retry passes promotion gate -> ratio 24000/25025 + keep_pitch=true!
+        let sr = 8_000u32;
+        let dur_s = 360.0_f64;
+        let n = (dur_s * f64::from(sr)).round() as usize;
+        let mut master = Vec::with_capacity(n);
+        let mut st = 0x1357_9bdf_2468_ace0_u64;
+        let mut next_unit = || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            (st as f64) / (u64::MAX as f64)
+        };
+        let block = (0.35 * f64::from(sr)).round() as usize;
+        let mut amp = 0.25_f64;
+        let mut f0 = 180.0_f64;
+        let mut phase1 = 0.0_f64;
+        let mut phase2 = 0.0_f64;
+        let mut phase3 = 0.0_f64;
+        let dt = 1.0 / f64::from(sr);
+        for i in 0..n {
+            if i % block == 0 {
+                let u = next_unit();
+                amp = if u < 0.20 {
+                    0.004
+                } else if u < 0.70 {
+                    0.08 + 0.22 * u
+                } else {
+                    0.35 + 0.45 * u
+                };
+                f0 = 130.0 + next_unit() * 240.0;
+            }
+            phase1 += std::f64::consts::TAU * f0 * dt;
+            phase2 += std::f64::consts::TAU * (2.0 * f0) * dt;
+            phase3 += std::f64::consts::TAU * (3.0 * f0) * dt;
+            let harmonic =
+                0.55 * phase1.sin() + 0.30 * phase2.sin() + 0.15 * phase3.sin();
+            let noise = (next_unit() * 2.0 - 1.0) * 0.06;
+            let sample = ((harmonic + noise) * amp * 26_000.0)
+                .round()
+                .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            master.push(sample);
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let master_wav = dir.path().join("master_kp.wav");
+        let donor_wav = dir.path().join("donor_kp.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: sr,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        {
+            let mut w = hound::WavWriter::create(&master_wav, spec).expect("create master wav");
+            for &s in &master {
+                w.write_sample(s).expect("write master sample");
+            }
+            w.finalize().expect("finalize master wav");
+        }
+
+        // True ratio is 24000/25025 (master is 25 fps, donor was slowed to 23.976 fps WITH pitch preserved).
+        // `atempo=0.9590409590` stretches master (360 s) -> donor (~375.375 s) while preserving pitch!
+        let true_ratio = 24_000.0_f64 / 25_025.0;
+        let status = std::process::Command::new(crate::binpath::ffmpeg())
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+            ])
+            .arg(&master_wav)
+            .args(["-af", "atempo=0.9590409590409591", "-ar", "8000", "-ac", "1"])
+            .arg(&donor_wav)
+            .status()
+            .expect("spawn ffmpeg atempo for pitch-preserved donor");
+        assert!(status.success(), "ffmpeg atempo synthesis failed");
+
+        let donor_samples: Vec<i16> = hound::WavReader::open(&donor_wav)
+            .expect("open donor wav")
+            .into_samples::<i16>()
+            .map(|r| r.expect("read donor sample"))
+            .collect();
+
+        let ws = crate::tempdir::Workspace::new(Some(dir.path()), false).expect("ws");
+        let cfg = make_drift_test_cfg(dir.path(), sr, crate::cli::FpsMode::Auto, 30.0, 30.0);
+        let mut fps = super::FpsInfo {
+            master_fps: 24_000.0 / 1001.0,
+            donor_fps: Some(24_000.0 / 1001.0), // lying 23.976 == 23.976 header
+            stretch_ratio: None,
+            pal_pitch_applied: false,
+            keep_pitch: false,
+            audio_fps_detected: false,
+            video_fps_metadata_used: true,
+            drift_refinement: None,
+            pending_keep_pitch_candidate: None,
+        };
+        let mut timings = (0.0, 0.0);
+        let baseline_res = super::build_offset_map_from_buffers(
+            &cfg,
+            &master,
+            donor_samples,
+            sr,
+            sr,
+            &ws,
+            &mut fps,
+            true,
+            &mut timings,
+            &crate::progress::NullReporter,
+        );
+
+        // Either PureResample failed the fail-safe gate and queued `pending_keep_pitch_candidate`,
+        // OR PureResample only partially locked (< 80% active) and triggers the automatic
+        // `should_retry_fps_with_keep_pitch` fallback on the detected 24000/25025 ratio.
+        let detected_ratio = if let Some(pending) = fps.pending_keep_pitch_candidate {
+            assert!(
+                (pending.final_ratio - true_ratio).abs() < 1e-12,
+                "queued KeepPitch candidate must snap to 24000/25025 ({true_ratio:.10}), got {:.10}",
+                pending.final_ratio
+            );
+            assert!(fps.stretch_ratio.is_none());
+            pending.final_ratio
+        } else {
+            let (ref pure_map, _, _) = baseline_res
+                .as_ref()
+                .expect("when not queued, PureResample baseline map must exist");
+            let r = fps
+                .stretch_ratio
+                .expect("Level B must detect 24000/25025 on pitch-preserved source");
+            assert!(
+                (r - true_ratio).abs() < 1e-12,
+                "detected ratio must snap to 24000/25025 ({true_ratio:.10}), got {r:.10}"
+            );
+            assert!(
+                super::should_retry_fps_with_keep_pitch(&fps, false, pure_map),
+                "degraded PureResample lock ({}/{}) on pitch-preserved source must trigger KeepPitch retry",
+                pure_map.anchor_count,
+                super::active_anchors(pure_map)
+            );
+            r
+        };
+
+        // Run the exact KeepPitch (`atempo`) re-extraction + correlation path at `detected_ratio`.
+        let kp_filter = crate::ffmpeg::build_fps_audio_filter(
+            sr,
+            detected_ratio,
+            crate::ffmpeg::FpsAdjustMethod::KeepPitch,
+            Some(sr),
+        );
+        let kp_donor_samples = crate::ffmpeg::extract_anchor_s16le_pipe_with_filter(
+            &donor_wav,
+            0,
+            sr,
+            Some(2),
+            &kp_filter,
+            Some(dur_s),
+            Some("pcm_s16le"),
+        )
+        .expect("KeepPitch atempo extraction");
+
+        let mut kp_fps = fps;
+        kp_fps.stretch_ratio = Some(detected_ratio);
+        kp_fps.keep_pitch = true;
+        kp_fps.pal_pitch_applied = false;
+        kp_fps.pending_keep_pitch_candidate = None;
+        let (kp_map, _, _) = super::build_offset_map_from_buffers(
+            &cfg,
+            &master,
+            kp_donor_samples,
+            sr,
+            sr,
+            &ws,
+            &mut kp_fps,
+            false,
+            &mut timings,
+            &crate::progress::NullReporter,
+        )
+        .expect("KeepPitch correlation must succeed");
+
+        if let Some(pending) = fps.pending_keep_pitch_candidate {
+            let baseline_map_ref = baseline_res.as_ref().ok().map(|(m, _, _)| m);
+            assert!(
+                super::should_accept_pending_keep_pitch_candidate(baseline_map_ref, &kp_map),
+                "KeepPitch retry on queued candidate must pass promotion gate (kp_kept={}/{})",
+                kp_map.anchor_count,
+                super::active_anchors(&kp_map)
+            );
+            super::apply_pending_keep_pitch_candidate_promotion(&mut fps, pending, &kp_map);
+        } else {
+            let (ref pure_map, _, _) = baseline_res.as_ref().unwrap();
+            assert!(
+                super::should_accept_keep_pitch_retry(pure_map, &kp_map),
+                "KeepPitch retry must pass promotion gate over degraded PureResample ({}/{} -> {}/{})",
+                pure_map.anchor_count,
+                super::active_anchors(pure_map),
+                kp_map.anchor_count,
+                super::active_anchors(&kp_map)
+            );
+            super::apply_keep_pitch_promotion(&mut fps);
+        }
+        assert!((fps.stretch_ratio.unwrap() - true_ratio).abs() < 1e-12);
+        assert!(fps.keep_pitch);
+        assert!(!fps.pal_pitch_applied);
+        assert!(fps.drift_refinement.is_some());
+        assert_eq!(kp_map.segments.len(), 1);
+
+        // Also explicitly verify the queued-candidate promotion path when baseline yielded 0 usable anchors.
+        let mut rescue_fps = super::FpsInfo {
+            master_fps: 24_000.0 / 1001.0,
+            donor_fps: Some(24_000.0 / 1001.0),
+            stretch_ratio: None,
+            pal_pitch_applied: false,
+            keep_pitch: false,
+            audio_fps_detected: false,
+            video_fps_metadata_used: true,
+            drift_refinement: None,
+            pending_keep_pitch_candidate: None,
+        };
+        let queued = super::PendingKeepPitchCandidate {
+            source: super::DriftRefinementSource::AudioFpsFallback,
+            initial_ratio: 1.0,
+            residual_factor: true_ratio,
+            final_ratio: true_ratio,
+            measured_slope: (1.0 / true_ratio) - 1.0,
+            snap_label: Some("24000/25025 (23.976/25)"),
+            anchors_before: 0,
+            active_before: 40,
+            segments_before: 0,
+            mad_const_before_s: None,
+        };
+        assert!(super::should_accept_pending_keep_pitch_candidate(
+            None, &kp_map
+        ));
+        super::apply_pending_keep_pitch_candidate_promotion(&mut rescue_fps, queued, &kp_map);
+        assert!((rescue_fps.stretch_ratio.unwrap() - true_ratio).abs() < 1e-12);
+        assert!(rescue_fps.keep_pitch);
+        assert!(!rescue_fps.pal_pitch_applied);
+        assert!(rescue_fps.audio_fps_detected);
+        assert!(rescue_fps.drift_refinement.is_some());
+    }
+
+    #[test]
+    fn auto_fps_uncorrelated_noise_never_triggers_false_positive_or_keep_pitch_queue() {
+        let sr = 8_000u32;
+        let dur_s = 300.0;
+        let master = synth_modulated_broadband_i16(sr, dur_s, 0xaaaa_bbbb_cccc_dddd);
+        let donor = synth_modulated_broadband_i16(sr, dur_s, 0x1111_2222_3333_4444);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = crate::tempdir::Workspace::new(Some(dir.path()), false).expect("ws");
+        let cfg = make_drift_test_cfg(dir.path(), sr, crate::cli::FpsMode::Auto, 30.0, 30.0);
+        let mut fps = super::FpsInfo {
+            master_fps: 24.0,
+            donor_fps: Some(24.0),
+            stretch_ratio: None,
+            pal_pitch_applied: false,
+            keep_pitch: false,
+            audio_fps_detected: false,
+            video_fps_metadata_used: true,
+            drift_refinement: None,
+            pending_keep_pitch_candidate: None,
+        };
+        let mut timings = (0.0, 0.0);
+        let _ = super::build_offset_map_from_buffers(
+            &cfg,
+            &master,
+            donor,
+            sr,
+            48_000,
+            &ws,
+            &mut fps,
+            true,
+            &mut timings,
+            &crate::progress::NullReporter,
+        );
+        assert!(fps.drift_refinement.is_none());
+        assert!(fps.pending_keep_pitch_candidate.is_none());
+        assert!(fps.stretch_ratio.is_none());
     }
 }

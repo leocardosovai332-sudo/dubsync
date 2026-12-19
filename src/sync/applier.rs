@@ -20661,6 +20661,7 @@ mod tests {
             audio_fps_detected: false,
             video_fps_metadata_used: false,
             drift_refinement: None,
+            pending_keep_pitch_candidate: None,
         };
         let summary_def = crate::build_run_summary(
             &run_cfg,

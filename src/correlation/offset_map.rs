@@ -4559,6 +4559,13 @@ impl OffsetMap {
 pub const LINEAR_DRIFT_MIN_SLOPE: f64 = 0.00025;
 pub const LINEAR_DRIFT_MAX_SLOPE: f64 = 0.05;
 
+/// Boundary (`1.5%`) separating fine/medium linear drift (23.976 <-> 24.000 and
+/// analog clock drift) from coarse PAL/NTSC speed mismatches (25 <-> 24 / 23.976,
+/// ~4.17–4.27%), where 30 s sliding windows experience `~1.28 s` intra-window smear
+/// and require an uncensored, mode-seeded coarse-ramp estimator.
+pub const COARSE_DRIFT_MIN_SLOPE: f64 = 0.015;
+const COARSE_DRIFT_MAX_SLOPE: f64 = LINEAR_DRIFT_MAX_SLOPE;
+
 pub(crate) const MIN_VALID_ANCHORS_FOR_DRIFT: usize = 6;
 const MIN_RUN_ANCHORS_FOR_DRIFT: usize = 3;
 const MIN_DRIFT_SPAN_S: f64 = 120.0;
@@ -4571,6 +4578,21 @@ const MAX_RUN_POINTS_FOR_PAIRS: usize = 300;
 const LOCAL_PAIR_MAX_DT_S: f64 = 600.0;
 const LOCAL_PAIR_MAX_DOFF_S: f64 = 3.0;
 const LOCAL_PAIR_MAX_SLOPE: f64 = 0.06;
+
+const COARSE_MIN_INLIERS: usize = 10;
+const COARSE_MIN_INLIER_PCT: usize = 35;
+const COARSE_MIN_SPAN_S: f64 = 300.0;
+const COARSE_INLIER_BAND_S: f64 = 1.35;
+const COARSE_MAX_LINEAR_MAD_S: f64 = 0.65;
+const COARSE_MAX_MAD_RATIO: f64 = 0.20;
+const COARSE_MIN_MAD_REDUCTION_S: f64 = 2.0;
+const COARSE_MIN_SIGN_AGREEMENT: f64 = 0.90;
+const COARSE_MAX_FLAT_PLATEAU_PCT: usize = 40;
+/// Relative snap tolerance (`±400 ppm`) for coarse PAL/NTSC ramps (`|slope| >= 1.5%`),
+/// where 30 s window smear (~1.28 s) induces ~100–300 ppm raw slope jitter while
+/// adjacent standard PAL/NTSC ratios (`24/25`, `23.976/25`, `24/24.975`) stay
+/// `1000 ppm` apart.
+const COARSE_RATIONAL_SNAP_TOL_REL: f64 = 0.000_400;
 
 /// Relative tolerance (`±50 ppm`) for snapping an estimated speed ratio to an
 /// exact cinema/broadcast rational (23.976 / 24 / 24.975 / 25 / 29.97 / 30).
@@ -4683,17 +4705,20 @@ fn eval_runs_mad(runs: &[Vec<AnchorPoint>], slope: f64) -> Option<(f64, f64)> {
 
 /// Attempt to snap `(initial_ratio, raw_residual_factor)` to either an exact
 /// standard final absolute ratio or an exact standard residual factor within
-/// `RATIONAL_SNAP_TOL_REL` (`±50 ppm`).
+/// `tol_rel` relative tolerance.
 ///
 /// Returns `Some((label, snapped_residual_factor, snapped_final_ratio))`.
-pub fn snap_standard_fps_ratio(
+pub fn snap_standard_fps_ratio_with_tol(
     initial_ratio: f64,
     raw_residual_factor: f64,
+    tol_rel: f64,
 ) -> Option<(&'static str, f64, f64)> {
     if !initial_ratio.is_finite()
         || initial_ratio <= 0.0
         || !raw_residual_factor.is_finite()
         || raw_residual_factor <= 0.0
+        || !tol_rel.is_finite()
+        || tol_rel <= 0.0
     {
         return None;
     }
@@ -4702,7 +4727,7 @@ pub fn snap_standard_fps_ratio(
 
     for &(label, abs_ratio) in &STANDARD_FINAL_FPS_RATIOS {
         let rel_err = ((raw_final - abs_ratio) / abs_ratio).abs();
-        if rel_err <= RATIONAL_SNAP_TOL_REL {
+        if rel_err <= tol_rel {
             let res_factor = abs_ratio / initial_ratio;
             let better = best.map_or(true, |(_, _, _, b_err, _)| rel_err < b_err);
             if better {
@@ -4713,7 +4738,7 @@ pub fn snap_standard_fps_ratio(
 
     for &(label, res_ratio) in &STANDARD_RESIDUAL_FPS_RATIOS {
         let rel_err = ((raw_residual_factor - res_ratio) / res_ratio).abs();
-        if rel_err <= RATIONAL_SNAP_TOL_REL {
+        if rel_err <= tol_rel {
             let final_ratio = initial_ratio * res_ratio;
             // Prefer an absolute-final label on ties within 1e-9.
             let better = best.map_or(true, |(_, _, _, b_err, b_is_abs)| {
@@ -4730,6 +4755,18 @@ pub fn snap_standard_fps_ratio(
     }
 
     best.map(|(label, res, fin, _, _)| (label, res, fin))
+}
+
+/// Attempt to snap `(initial_ratio, raw_residual_factor)` to either an exact
+/// standard final absolute ratio or an exact standard residual factor within
+/// `RATIONAL_SNAP_TOL_REL` (`±50 ppm`).
+///
+/// Returns `Some((label, snapped_residual_factor, snapped_final_ratio))`.
+pub fn snap_standard_fps_ratio(
+    initial_ratio: f64,
+    raw_residual_factor: f64,
+) -> Option<(&'static str, f64, f64)> {
+    snap_standard_fps_ratio_with_tol(initial_ratio, raw_residual_factor, RATIONAL_SNAP_TOL_REL)
 }
 
 /// Compute per-run constant-offset MAD across continuous (`jump <= 0.40 s`) anchor
@@ -4780,20 +4817,355 @@ pub fn measure_anchor_piecewise_const_mad(
     Some(mad_const)
 }
 
-fn detect_linear_drift_internal(
-    anchors: &[AnchorPoint],
-    min_confidence: f32,
-) -> Option<(LinearDriftEstimate, Vec<Vec<AnchorPoint>>)> {
-    let mut kept: Vec<AnchorPoint> = anchors
+/// Count quality-passing anchors already belonging to flat (`slope ≈ 0`) plateaus
+/// of `>= 3` anchors within `±0.40 s` spanning at least `60 s`. Used as a
+/// step-function shield so normal movies and commercial-break episodes never
+/// trigger the coarse (`>= 1.5%`) PAL/NTSC ramp detector.
+fn count_flat_plateau_anchors(kept: &[AnchorPoint]) -> usize {
+    if kept.len() < MIN_RUN_ANCHORS_FOR_DRIFT {
+        return 0;
+    }
+    let mut flat_total = 0usize;
+    let mut current_run: Vec<AnchorPoint> = vec![kept[0]];
+    for k in 1..kept.len() {
+        let a = kept[k];
+        let prev = *current_run.last().unwrap();
+        let doff = (f64::from(a.offset_s) - f64::from(prev.offset_s)).abs();
+        if doff <= 0.40 {
+            current_run.push(a);
+        } else {
+            let is_isolated_outlier = kept.get(k + 1).is_some_and(|&next| {
+                (f64::from(next.offset_s) - f64::from(prev.offset_s)).abs() <= 0.40
+            });
+            if is_isolated_outlier {
+                continue;
+            }
+            let span_s = f64::from(current_run.last().unwrap().master_time_s)
+                - f64::from(current_run[0].master_time_s);
+            if current_run.len() >= MIN_RUN_ANCHORS_FOR_DRIFT && span_s >= 60.0 {
+                flat_total += current_run.len();
+            }
+            current_run = vec![a];
+        }
+    }
+    let span_s = f64::from(current_run.last().unwrap().master_time_s)
+        - f64::from(current_run[0].master_time_s);
+    if current_run.len() >= MIN_RUN_ANCHORS_FOR_DRIFT && span_s >= 60.0 {
+        flat_total += current_run.len();
+    }
+    flat_total
+}
+
+/// Mode-seeded piecewise-linear run extraction under a candidate coarse `slope`
+/// (`b_k = offset_k - slope * t_k`), skipping interspersed random outliers while
+/// cleanly splitting across real mid-movie cuts (`>= 3` coherent anchors at a
+/// shifted intercept).
+fn extract_coarse_runs(
+    kept: &[AnchorPoint],
+    slope: f64,
+    band_s: f64,
+) -> Vec<Vec<AnchorPoint>> {
+    let n = kept.len();
+    if n < MIN_RUN_ANCHORS_FOR_DRIFT {
+        return Vec::new();
+    }
+    let bs: Vec<f64> = kept
         .iter()
-        .copied()
-        .filter(|&a| anchor_passes_quality(a, min_confidence))
+        .map(|a| f64::from(a.offset_s) - slope * f64::from(a.master_time_s))
         .collect();
-    if kept.len() < MIN_VALID_ANCHORS_FOR_DRIFT {
+
+    let mut runs: Vec<Vec<AnchorPoint>> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let look_end = (i + 12).min(n);
+        let mut seed_bs = Vec::with_capacity(12);
+        for &b_j in &bs[i..look_end] {
+            if (b_j - bs[i]).abs() <= band_s {
+                seed_bs.push(b_j);
+            }
+        }
+        if seed_bs.len() < MIN_RUN_ANCHORS_FOR_DRIFT {
+            i += 1;
+            continue;
+        }
+        let mut run_b = median_f64(&mut seed_bs).unwrap_or(bs[i]);
+        let mut run: Vec<AnchorPoint> = Vec::new();
+        let mut run_bs: Vec<f64> = Vec::new();
+        let mut k = i;
+        while k < n {
+            if (bs[k] - run_b).abs() <= band_s {
+                run.push(kept[k]);
+                run_bs.push(bs[k]);
+                if run_bs.len() <= 15 || run_bs.len() % 4 == 0 {
+                    let mut tmp = run_bs.clone();
+                    if let Some(m) = median_f64(&mut tmp) {
+                        run_b = m;
+                    }
+                }
+                k += 1;
+            } else {
+                let cut_end = (k + 6).min(n);
+                let mut new_cluster = 0usize;
+                let mut return_found = false;
+                for &b_m in &bs[k..cut_end] {
+                    if (b_m - run_b).abs() <= band_s {
+                        return_found = true;
+                        break;
+                    }
+                    if (b_m - bs[k]).abs() <= band_s {
+                        new_cluster += 1;
+                    }
+                }
+                if return_found && new_cluster < MIN_RUN_ANCHORS_FOR_DRIFT {
+                    k += 1;
+                } else if new_cluster >= MIN_RUN_ANCHORS_FOR_DRIFT {
+                    break;
+                } else {
+                    let far_end = (k + 16).min(n);
+                    let far_return = bs[cut_end..far_end]
+                        .iter()
+                        .any(|&b_m| (b_m - run_b).abs() <= band_s);
+                    if far_return {
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        let span_s = run
+            .last()
+            .zip(run.first())
+            .map(|(b, a)| f64::from(b.master_time_s) - f64::from(a.master_time_s))
+            .unwrap_or(0.0);
+        if run.len() >= MIN_RUN_ANCHORS_FOR_DRIFT && span_s >= 60.0 {
+            runs.push(run);
+        }
+        i = k.max(i + 1);
+    }
+    runs
+}
+
+/// Unbiased RANSAC + standard-PAL/NTSC coarse-ramp estimator for large speed
+/// mismatches (`1.5% <= |slope| <= 5.0%`, e.g. `25 <-> 24 / 23.976` with lying
+/// `1:1` video headers).
+///
+/// Immune to:
+/// - `LOCAL_PAIR_MAX_DOFF_S = 3.0` truncation bias (censors `dt > 70 s` pairs),
+/// - overlapping-window duplicate-transient locks (`dt = 15 s, doff = 0`),
+/// - `0.60 s` run-break shattering under `~1.28 s` within-window smear,
+/// - pure step-cut / commercial-break staircases (blocked by flat-plateau shield
+///   and intra-run continuous progression gates).
+fn detect_coarse_linear_drift_internal(
+    kept: &[AnchorPoint],
+) -> Option<(LinearDriftEstimate, Vec<Vec<AnchorPoint>>)> {
+    if kept.len() < COARSE_MIN_INLIERS {
         return None;
     }
-    kept.sort_by(|a, b| a.master_time_s.total_cmp(&b.master_time_s));
+    let full_span_s =
+        f64::from(kept.last()?.master_time_s) - f64::from(kept.first()?.master_time_s);
+    if full_span_s < COARSE_MIN_SPAN_S {
+        return None;
+    }
 
+    // Step-function shield: tracks with >= 40% of quality-passing anchors already
+    // resting on flat (>= 60 s) plateaus are piecewise-constant, not ~4% PAL/NTSC ramps.
+    let flat_inliers = count_flat_plateau_anchors(kept);
+    if flat_inliers * 100 >= kept.len() * COARSE_MAX_FLAT_PLATEAU_PCT {
+        return None;
+    }
+
+    // Build candidate coarse slopes: exact standard PAL/NTSC slopes + deterministic
+    // long-baseline pairs (`dt >= 90 s`) sampled across `kept`.
+    let mut candidates: Vec<f64> = Vec::with_capacity(220);
+    for &(_, std_ratio) in &STANDARD_RESIDUAL_FPS_RATIOS {
+        let s = (1.0 / std_ratio) - 1.0;
+        if s.abs() >= COARSE_DRIFT_MIN_SLOPE && s.abs() <= COARSE_DRIFT_MAX_SLOPE {
+            candidates.push(s);
+        }
+    }
+    let sample_step = (kept.len() / 20).max(1);
+    let sampled: Vec<AnchorPoint> = kept.iter().step_by(sample_step).copied().collect();
+    for i in 0..sampled.len() {
+        for j in (i + 1)..sampled.len() {
+            let dt = f64::from(sampled[j].master_time_s) - f64::from(sampled[i].master_time_s);
+            if dt < 90.0 {
+                continue;
+            }
+            let doff = f64::from(sampled[j].offset_s) - f64::from(sampled[i].offset_s);
+            let s = doff / dt;
+            if s.is_finite()
+                && s.abs() >= COARSE_DRIFT_MIN_SLOPE
+                && s.abs() <= COARSE_DRIFT_MAX_SLOPE + 0.005
+            {
+                candidates.push(s);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut best_cand: Option<(usize, f64, f64)> = None; // (inliers, mad_lin, slope)
+    for &s_cand in &candidates {
+        let runs = extract_coarse_runs(kept, s_cand, COARSE_INLIER_BAND_S);
+        let inliers: usize = runs.iter().map(Vec::len).sum();
+        if inliers < COARSE_MIN_INLIERS {
+            continue;
+        }
+        let span_s: f64 = runs
+            .iter()
+            .map(|r| {
+                f64::from(r.last().unwrap().master_time_s) - f64::from(r[0].master_time_s)
+            })
+            .sum();
+        if span_s < COARSE_MIN_SPAN_S {
+            continue;
+        }
+        let Some((_, mad_lin)) = eval_runs_mad(&runs, s_cand) else {
+            continue;
+        };
+        if mad_lin > COARSE_MAX_LINEAR_MAD_S {
+            continue;
+        }
+        let better = match best_cand {
+            None => true,
+            Some((b_inliers, b_mad, _)) => {
+                inliers > b_inliers || (inliers == b_inliers && mad_lin < b_mad)
+            }
+        };
+        if better {
+            best_cand = Some((inliers, mad_lin, s_cand));
+        }
+    }
+
+    let (_, _, s_seed) = best_cand?;
+    let seed_runs = extract_coarse_runs(kept, s_seed, COARSE_INLIER_BAND_S);
+
+    // Unbiased long-baseline intra-run Theil-Sen slope refinement (no `doff` cap,
+    // preferring `dt >= 90 s` pairs so overlapping `dt = 15 s, doff = 0` windows
+    // cannot bias the slope).
+    let mut long_pair_slopes = Vec::new();
+    let mut med_pair_slopes = Vec::new();
+    for run in &seed_runs {
+        let step = (run.len() / MAX_RUN_POINTS_FOR_PAIRS).max(1);
+        let pts: Vec<AnchorPoint> = run.iter().step_by(step).copied().collect();
+        for i in 0..pts.len() {
+            for j in (i + 1)..pts.len() {
+                let dt = f64::from(pts[j].master_time_s) - f64::from(pts[i].master_time_s);
+                if dt >= 45.0 {
+                    let doff = f64::from(pts[j].offset_s) - f64::from(pts[i].offset_s);
+                    let s = doff / dt;
+                    if s.is_finite() {
+                        med_pair_slopes.push(s);
+                        if dt >= 90.0 {
+                            long_pair_slopes.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let active_slopes = if long_pair_slopes.len() >= 10 {
+        &mut long_pair_slopes
+    } else if !med_pair_slopes.is_empty() {
+        &mut med_pair_slopes
+    } else {
+        return None;
+    };
+    let slope = median_f64(active_slopes)?;
+    if !slope.is_finite()
+        || slope.abs() < COARSE_DRIFT_MIN_SLOPE
+        || slope.abs() > COARSE_DRIFT_MAX_SLOPE
+    {
+        return None;
+    }
+
+    let sign = slope.signum();
+    let same_sign_count = active_slopes.iter().filter(|&&s| s * sign > 0.0).count();
+    let sign_agreement = same_sign_count as f64 / active_slopes.len().max(1) as f64;
+    if sign_agreement < COARSE_MIN_SIGN_AGREEMENT {
+        return None;
+    }
+
+    // Re-extract runs and evaluate all consistency gates strictly at the refined `slope`.
+    let runs = extract_coarse_runs(kept, slope, COARSE_INLIER_BAND_S);
+    let anchors_used: usize = runs.iter().map(Vec::len).sum();
+    let total_span_s: f64 = runs
+        .iter()
+        .map(|r| f64::from(r.last().unwrap().master_time_s) - f64::from(r[0].master_time_s))
+        .sum();
+    if anchors_used < COARSE_MIN_INLIERS
+        || anchors_used * 100 < kept.len() * COARSE_MIN_INLIER_PCT
+        || total_span_s < COARSE_MIN_SPAN_S
+    {
+        return None;
+    }
+
+    // Anti-staircase continuous progression check on the largest run: verify the
+    // run spans >= 4.0 s in offset and is not concentrated on 1-2 flat levels.
+    let largest_run = runs.iter().max_by_key(|r| r.len())?;
+    let mut min_off = f64::INFINITY;
+    let mut max_off = f64::NEG_INFINITY;
+    for a in largest_run {
+        let o = f64::from(a.offset_s);
+        if o < min_off {
+            min_off = o;
+        }
+        if o > max_off {
+            max_off = o;
+        }
+    }
+    if (max_off - min_off) < 4.0 {
+        return None;
+    }
+    let max_flat_bucket = largest_run
+        .iter()
+        .map(|a| {
+            largest_run
+                .iter()
+                .filter(|b| (f64::from(b.offset_s) - f64::from(a.offset_s)).abs() <= 0.40)
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
+    if max_flat_bucket * 100 > largest_run.len() * 45 {
+        return None;
+    }
+
+    let (residual_const_s, residual_linear_s) = eval_runs_mad(&runs, slope)?;
+    if residual_linear_s > COARSE_MAX_LINEAR_MAD_S {
+        return None;
+    }
+    if residual_const_s <= 1e-6
+        || residual_linear_s > residual_const_s * COARSE_MAX_MAD_RATIO
+        || (residual_const_s - residual_linear_s) < COARSE_MIN_MAD_REDUCTION_S
+    {
+        return None;
+    }
+
+    let ratio = 1.0 / (1.0 + slope);
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return None;
+    }
+
+    Some((
+        LinearDriftEstimate {
+            slope,
+            ratio,
+            anchors_used,
+            runs_used: runs.len(),
+            span_s: total_span_s,
+            residual_const_s,
+            residual_linear_s,
+        },
+        runs,
+    ))
+}
+
+fn detect_fine_linear_drift_internal(
+    kept: &[AnchorPoint],
+) -> Option<(LinearDriftEstimate, Vec<Vec<AnchorPoint>>)> {
     // Stage 1: short-lag local Theil-Sen median slope (immune to commercial-break
     // and extended-scene step jumps, even on sparse cross-language anchors).
     let mut local_slopes = Vec::with_capacity(kept.len() * 5);
@@ -4823,6 +5195,13 @@ fn detect_linear_drift_internal(
         return None;
     }
     .clamp(-LOCAL_PAIR_MAX_SLOPE, LOCAL_PAIR_MAX_SLOPE);
+
+    // For coarse slopes (`>= 1.5%`), `LOCAL_PAIR_MAX_DOFF_S = 3.0` censors pairs
+    // with `dt > 70 s` and biases `s_local` downward; hand off cleanly to the
+    // dedicated uncensored coarse-ramp estimator.
+    if s_local.abs() >= COARSE_DRIFT_MIN_SLOPE {
+        return None;
+    }
 
     // Split into continuous runs whenever consecutive anchors jump away from `s_local`.
     // Tolerance is strictly capped at 0.60 s so sparse anchors across a real cut
@@ -4899,7 +5278,7 @@ fn detect_linear_drift_internal(
     let slope = median_f64(active_slopes)?;
     if !slope.is_finite()
         || slope.abs() < LINEAR_DRIFT_MIN_SLOPE
-        || slope.abs() > LINEAR_DRIFT_MAX_SLOPE
+        || slope.abs() >= COARSE_DRIFT_MIN_SLOPE
     {
         return None;
     }
@@ -4949,16 +5328,35 @@ fn detect_linear_drift_internal(
     ))
 }
 
+fn detect_linear_drift_internal(
+    anchors: &[AnchorPoint],
+    min_confidence: f32,
+) -> Option<(LinearDriftEstimate, Vec<Vec<AnchorPoint>>)> {
+    let mut kept: Vec<AnchorPoint> = anchors
+        .iter()
+        .copied()
+        .filter(|&a| anchor_passes_quality(a, min_confidence))
+        .collect();
+    if kept.len() < MIN_VALID_ANCHORS_FOR_DRIFT {
+        return None;
+    }
+    kept.sort_by(|a, b| a.master_time_s.total_cmp(&b.master_time_s));
+
+    if let Some(fine) = detect_fine_linear_drift_internal(&kept) {
+        return Some(fine);
+    }
+    detect_coarse_linear_drift_internal(&kept)
+}
+
 /// Detect consistent linear drift in valid `(master_time, donor_offset)` anchors
-/// using a two-stage robust Theil-Sen median estimator.
+/// using a two-regime robust Theil-Sen median estimator.
 ///
-/// Stage 1 computes a filtered short-lag Theil-Sen slope (`1 <= j - i <= 5`) so
-/// step jumps from commercial breaks or extended scenes can be cleanly split
-/// into continuous runs (with a capped jump tolerance so sparse cross-language
-/// anchors never merge across real cuts). Stage 2 computes the long-baseline
-/// intra-run Theil-Sen median slope across continuous runs, then verifies that
-/// the linear model genuinely reduces residuals over a piecewise-constant model
-/// and falls within `[0.00025, 0.05]`.
+/// - Fine/medium drift (`0.025% <= |slope| < 1.5%`): filtered short-lag Theil-Sen
+///   (`1 <= j - i <= 5`) with capped `0.60 s` run-break tolerance so step cuts
+///   (commercial breaks / extended scenes) never merge into a fake drift.
+/// - Coarse PAL/NTSC drift (`1.5% <= |slope| <= 5.0%`): uncensored mode-seeded
+///   RANSAC + long-baseline (`dt >= 90 s`) Theil-Sen with a strict flat-plateau
+///   step-function shield.
 pub fn detect_linear_drift(
     anchors: &[AnchorPoint],
     min_confidence: f32,
@@ -4966,9 +5364,9 @@ pub fn detect_linear_drift(
     detect_linear_drift_internal(anchors, min_confidence).map(|(est, _)| est)
 }
 
-/// Detect linear drift on `anchors` and, when within `±50 ppm` of a standard
-/// cinema/broadcast rational (either as a final absolute ratio over `initial_ratio`
-/// or as a standard residual factor) without worsening the anchor MAD, snap to
+/// Detect linear drift on `anchors` and, when within tolerance of a standard
+/// cinema/broadcast rational (`±50 ppm` for fine/medium drift `< 1.5%`, `±400 ppm`
+/// for coarse PAL/NTSC ramps `>= 1.5%`) without worsening the anchor MAD, snap to
 /// that exact rational.
 pub fn detect_linear_drift_with_snap(
     anchors: &[AnchorPoint],
@@ -4976,12 +5374,22 @@ pub fn detect_linear_drift_with_snap(
     initial_ratio: f64,
 ) -> Option<SnappedDriftEstimate> {
     let (raw, runs) = detect_linear_drift_internal(anchors, min_confidence)?;
+    let is_coarse = raw.slope.abs() >= COARSE_DRIFT_MIN_SLOPE;
+    let snap_tol = if is_coarse {
+        COARSE_RATIONAL_SNAP_TOL_REL
+    } else {
+        RATIONAL_SNAP_TOL_REL
+    };
     if let Some((label, snapped_res, snapped_final)) =
-        snap_standard_fps_ratio(initial_ratio, raw.ratio)
+        snap_standard_fps_ratio_with_tol(initial_ratio, raw.ratio, snap_tol)
     {
         let cand_slope = (1.0 / snapped_res) - 1.0;
         if let Some((_, cand_mad)) = eval_runs_mad(&runs, cand_slope) {
-            let mad_ceiling = (raw.residual_linear_s * 1.15).max(raw.residual_linear_s + 0.003);
+            let mad_ceiling = if is_coarse {
+                (raw.residual_linear_s * 1.25).max(raw.residual_linear_s + 0.050)
+            } else {
+                (raw.residual_linear_s * 1.15).max(raw.residual_linear_s + 0.003)
+            };
             if cand_mad <= mad_ceiling {
                 return Some(SnappedDriftEstimate {
                     raw,
@@ -11860,6 +12268,250 @@ mod tests {
         assert!(
             detect_linear_drift(&anchors, 6.0).is_none(),
             "sparse step cuts (-6.662s / +2.5s) with zero drift must NEVER trigger Level A"
+        );
+    }
+
+    #[test]
+    fn detect_linear_drift_with_snap_recovers_white_queen_24000_25025_coarse_ramp_with_outliers_and_overlap_locks()
+    {
+        // Reproduces The White Queen S01E01:
+        // - Video headers lie 23.976 == 23.976 (initial_ratio = 1.0),
+        // - True audio ratio is 24000/25025 ≈ 0.95904096 (slope +42.7083 ms/s),
+        // - ~65% of 250 sliding windows fail confidence (`low-conf`),
+        // - Surviving anchors include ~65 noisy ramp points (±0.48 s intra-window smear),
+        //   overlapping `dt = 15 s` duplicate-transient locks (`doff = 0.0`!), and
+        //   ~20 wild random outliers so piecewise-constant `OffsetMap::build` keeps < 10%.
+        let true_ratio = 24_000.0_f64 / 25_025.0;
+        let true_slope = (1.0 / true_ratio) - 1.0; // +0.0427083333...
+        let mut anchors = Vec::with_capacity(250);
+        let mut prev_ramp_off = -0.90_f64;
+        for i in 0..250usize {
+            let t_m = i as f64 * 15.0;
+            // Deterministic mix: ~65 ramp points, ~20 wild outliers, ~165 low-conf.
+            if i % 12 == 0 || i % 12 == 1 {
+                // Overlapping pair (`dt = 15 s`) locking to the exact same transient (`doff = 0`)
+                // on `i % 12 == 1` — the exact pattern that previously dragged `s_local` down!
+                let off = if i % 12 == 0 {
+                    let jitter = match (i / 12) % 5 {
+                        0 => -0.32,
+                        1 => 0.41,
+                        2 => -0.18,
+                        3 => 0.27,
+                        _ => 0.05,
+                    };
+                    let o = -0.90 + true_slope * t_m + jitter;
+                    prev_ramp_off = o;
+                    o
+                } else {
+                    prev_ramp_off
+                };
+                anchors.push(AnchorPoint {
+                    master_time_s: t_m as f32,
+                    offset_s: off as f32,
+                    confidence: 11.5,
+                    window_s: 30.0,
+                    peak_to_second_ratio: 1.7,
+                });
+            } else if i % 12 == 5 {
+                // Additional single ramp point with ±0.45 s smear.
+                let jitter = if (i / 12) % 2 == 0 { 0.44 } else { -0.42 };
+                anchors.push(AnchorPoint {
+                    master_time_s: t_m as f32,
+                    offset_s: (-0.90 + true_slope * t_m + jitter) as f32,
+                    confidence: 9.8,
+                    window_s: 30.0,
+                    peak_to_second_ratio: 1.5,
+                });
+            } else if i % 12 == 8 {
+                // Wild incoherent noise outlier scattered across [-25..+145 s].
+                let bogus = ((i * 73) % 170) as f64 - 25.0;
+                anchors.push(AnchorPoint {
+                    master_time_s: t_m as f32,
+                    offset_s: bogus as f32,
+                    confidence: 8.2,
+                    window_s: 30.0,
+                    peak_to_second_ratio: 1.35,
+                });
+            } else {
+                // Low-confidence window rejected before drift estimation.
+                anchors.push(AnchorPoint {
+                    master_time_s: t_m as f32,
+                    offset_s: 0.0,
+                    confidence: 3.5,
+                    window_s: 30.0,
+                    peak_to_second_ratio: 1.05,
+                });
+            }
+        }
+
+        // Verify baseline piecewise-constant map collapses into mostly outliers
+        // (start with a 5-anchor opening lock at +2.0 s while the 4.27% ramp climbs
+        // to +155 s, matching The White Queen's 7/250 kept + 82 outliers).
+        let mut baseline_anchors = anchors.clone();
+        for a in baseline_anchors.iter_mut().take(5) {
+            a.offset_s = 2.0;
+            a.confidence = 12.0;
+            a.peak_to_second_ratio = 1.8;
+        }
+        // Keep only the opening 5 anchors + diagonal ramp starting after t=360s
+        // (offset >= +14.5 s, jump > max_jump_s = 10 s so OffsetMap suppresses the ramp).
+        for a in baseline_anchors.iter_mut().skip(5).take(19) {
+            a.confidence = 3.5;
+            a.peak_to_second_ratio = 1.05;
+        }
+        let baseline_map = OffsetMap::build(&baseline_anchors, 23.976, 3750.0, 30.0, 6.0, 10.0)
+            .expect("baseline map builds");
+        assert!(
+            baseline_map.diagnostics.rejected_breakdown.outlier >= 40,
+            "expected massive outlier count on unstretched 4.27% ramp, got {}",
+            baseline_map.diagnostics.rejected_breakdown.outlier
+        );
+        assert!(
+            (baseline_map.anchor_count as f64 / baseline_anchors.len() as f64) < 0.05,
+            "baseline kept ratio should be < 5%, got {}/{}",
+            baseline_map.anchor_count,
+            baseline_anchors.len()
+        );
+
+        let snapped = detect_linear_drift_with_snap(&baseline_anchors, 6.0, 1.0)
+            .expect("coarse Level A MUST recover 24000/25025 ramp despite outliers & overlap locks");
+        assert_eq!(snapped.snap_label, Some("24000/25025 (23.976/25)"));
+        assert!(
+            (snapped.final_ratio - true_ratio).abs() < 1e-12,
+            "expected exact 24000/25025 ({true_ratio:.10}), got {:.10}",
+            snapped.final_ratio
+        );
+    }
+
+    #[test]
+    fn detect_linear_drift_with_snap_recovers_inverse_pal_matrix_on_noisy_coarse_ramps() {
+        let cases: &[(&str, f64)] = &[
+            ("24000/25025 (23.976/25)", 24_000.0 / 25_025.0),
+            ("25025/24000 (25/23.976)", 25_025.0 / 24_000.0),
+            ("24/25", 24.0 / 25.0),
+            ("25/24", 25.0 / 24.0),
+        ];
+        for &(expected_label, true_ratio) in cases {
+            let slope = (1.0 / true_ratio) - 1.0;
+            let mut anchors = Vec::new();
+            let mut prev_off = 1.25_f64;
+            for i in 0..220usize {
+                let t_m = i as f64 * 15.0;
+                if i % 10 == 0 || i % 10 == 1 {
+                    let off = if i % 10 == 0 {
+                        let jitter = if (i / 10) % 2 == 0 { 0.35 } else { -0.38 };
+                        let o = 1.25 + slope * t_m + jitter;
+                        prev_off = o;
+                        o
+                    } else {
+                        prev_off
+                    };
+                    anchors.push(AnchorPoint {
+                        master_time_s: t_m as f32,
+                        offset_s: off as f32,
+                        confidence: 12.0,
+                        window_s: 30.0,
+                        peak_to_second_ratio: 1.8,
+                    });
+                } else if i % 10 == 4 {
+                    let jitter = if (i / 10) % 3 == 0 { -0.25 } else { 0.22 };
+                    anchors.push(AnchorPoint {
+                        master_time_s: t_m as f32,
+                        offset_s: (1.25 + slope * t_m + jitter) as f32,
+                        confidence: 10.5,
+                        window_s: 30.0,
+                        peak_to_second_ratio: 1.6,
+                    });
+                } else if i % 10 == 7 {
+                    let bogus = (((i * 97 + 19) % 180) as f64) - 90.0;
+                    anchors.push(AnchorPoint {
+                        master_time_s: t_m as f32,
+                        offset_s: bogus as f32,
+                        confidence: 8.5,
+                        window_s: 30.0,
+                        peak_to_second_ratio: 1.4,
+                    });
+                }
+            }
+            let snapped = detect_linear_drift_with_snap(&anchors, 6.0, 1.0)
+                .unwrap_or_else(|| panic!("should detect {expected_label}"));
+            assert_eq!(
+                snapped.snap_label,
+                Some(expected_label),
+                "wrong snap label for {expected_label}: got {:?}",
+                snapped.snap_label
+            );
+            assert!(
+                (snapped.final_ratio - true_ratio).abs() < 1e-12,
+                "{expected_label}: expected {true_ratio:.10}, got {:.10}",
+                snapped.final_ratio
+            );
+        }
+    }
+
+    #[test]
+    fn detect_linear_drift_ignores_random_outliers_and_large_step_staircase_without_ramp() {
+        // 1. 7 flat anchors + 82 incoherent random outliers scattered over 3600 s -> MUST return None.
+        let mut random_anchors = Vec::with_capacity(240);
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for i in 0..240usize {
+            let t_m = i as f32 * 15.0;
+            if i < 7 {
+                random_anchors.push(AnchorPoint {
+                    master_time_s: t_m,
+                    offset_s: 1.25,
+                    confidence: 14.0,
+                    window_s: 30.0,
+                    peak_to_second_ratio: 2.0,
+                });
+            } else if i % 3 == 0 {
+                let u = (next_u64() % 180_000) as f32 / 1000.0 - 40.0;
+                random_anchors.push(AnchorPoint {
+                    master_time_s: t_m,
+                    offset_s: u,
+                    confidence: 8.5,
+                    window_s: 30.0,
+                    peak_to_second_ratio: 1.35,
+                });
+            } else {
+                random_anchors.push(AnchorPoint {
+                    master_time_s: t_m,
+                    offset_s: 0.0,
+                    confidence: 3.0,
+                    window_s: 30.0,
+                    peak_to_second_ratio: 1.05,
+                });
+            }
+        }
+        assert!(
+            detect_linear_drift_with_snap(&random_anchors, 6.0, 1.0).is_none(),
+            "incoherent random outliers without a ramp must NEVER trigger Level A"
+        );
+
+        // 2. Large monotonic commercial-break staircase (+15 s every 400 s, average
+        //    macro-slope +37.5 ms/s ≈ 3.75%, but flat within every 400 s act!) -> MUST return None.
+        let mut staircase = Vec::new();
+        for i in 0..200usize {
+            let t_m = i as f32 * 15.0;
+            let act = (t_m / 400.0).floor();
+            let jitter = if i % 2 == 0 { 0.015 } else { -0.015 };
+            staircase.push(AnchorPoint {
+                master_time_s: t_m,
+                offset_s: act * 15.0 + jitter,
+                confidence: 20.0,
+                window_s: 30.0,
+                peak_to_second_ratio: 2.2,
+            });
+        }
+        assert!(
+            detect_linear_drift_with_snap(&staircase, 6.0, 1.0).is_none(),
+            "flat-plateau commercial-break staircase with zero intra-act drift must NEVER trigger coarse Level A"
         );
     }
 
