@@ -13,8 +13,9 @@ pub use global_map::{
 };
 pub use offset_map::{
     AcceptedExtendedJumpDiag, AnchorDiagnostics, BoundaryAnchorGuard, OffsetMap,
-    RejectedAnchorDiag, RejectedBreakdown, RejectedReason, ReorderedSceneDiag, Segment,
-    SuppressedJumpDiag, SuppressedJumpSource,
+    RejectedAnchorDiag, RejectedBreakdown, RejectedReason, ReorderedGapCloseStats,
+    ReorderedSceneDiag, Segment, SuppressedJumpDiag, SuppressedJumpSource,
+    REORDERED_GAP_BRIDGE_MAX_DELTA_S, REORDERED_GAP_MERGE_MAX_DELTA_S,
 };
 pub use sliding::{
     correlate_sliding, correlate_sliding_with_options, correlate_sliding_with_silent_flags,

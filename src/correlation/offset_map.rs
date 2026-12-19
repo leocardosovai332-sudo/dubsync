@@ -21,6 +21,47 @@ const ANCHOR_MIN_P2S: f32 = 1.25;
 const ANCHOR_PERIODIC_HIGH_CONF: f32 = 12.0;
 const ANCHOR_PERIODIC_MIN_P2S: f32 = 1.12;
 
+/// Maximum `|delta_s|` (`35 ms`) to merge two adjacent segments across an unanchored
+/// (`low-conf`) gap in `--reordered-scenes` mode into a single continuous segment.
+/// Also caps the cumulative offset drift across all original sub-segments within
+/// any merged chain to `<= 35 ms`.
+pub const REORDERED_GAP_MERGE_MAX_DELTA_S: f32 = 0.035;
+
+/// Maximum `|delta_s|` (`150 ms`) to bridge an unanchored (`low-conf`) gap in
+/// `--reordered-scenes` mode end-to-end while keeping both original `donor_offset_s`
+/// values separate and placing the micro-splice inside a Master silence within or
+/// adjacent to the closed gap. Gaps with `|delta_s| > 150 ms` are left untouched
+/// to preserve real cuts, extended scenes, and reordered scenes.
+pub const REORDERED_GAP_BRIDGE_MAX_DELTA_S: f32 = 0.150;
+
+/// Minimum open gap width (seconds) considered by [`OffsetMap::close_reordered_continuous_gaps`].
+const REORDERED_GAP_MIN_OPEN_S: f32 = 1e-3;
+
+/// Tolerance (seconds) for `[0.0, donor_duration_s]` Donor boundary coverage checks.
+const REORDERED_GAP_DONOR_BOUNDS_EPS_S: f32 = 1e-4;
+
+/// Minimum Donor-time overlap (seconds) considered a collision with another kept segment.
+const REORDERED_GAP_DONOR_COLLISION_EPS_S: f32 = 0.01;
+
+/// Opening-silence exclusion threshold (seconds), matching `OPENING_SILENCE_EPS_S`
+/// in `sync::applier`.
+const REORDERED_BRIDGE_OPENING_SILENCE_EPS_S: f32 = 0.15;
+
+/// Minimum distance from outer segment bounds for interior silence snaps (seconds),
+/// matching `INTERIOR_SNAP_MIN_TIME_S` in `sync::applier`.
+const REORDERED_BRIDGE_MIN_SEG_MARGIN_S: f32 = 0.50;
+
+/// Summary of unanchored (`low-conf`) gap closures and outer-edge extensions
+/// performed by [`OffsetMap::close_reordered_continuous_gaps`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReorderedGapCloseStats {
+    pub merged_gaps: usize,
+    pub bridged_gaps: usize,
+    pub bridged_in_master_silence: usize,
+    pub extended_head: bool,
+    pub extended_tail: bool,
+}
+
 /// Shared anchor quality gate combining SNR `confidence >= min_confidence` with
 /// `peak_to_second_ratio` (`p2s`) rejection of broad-search noise peaks.
 #[inline]
@@ -3919,6 +3960,511 @@ impl OffsetMap {
             self.valid_master_end_s = last.master_end_s;
         }
         traces
+    }
+
+    /// Close unanchored (`low-conf`) gaps between adjacent segments in `--reordered-scenes`
+    /// mode using a two-regime policy that preserves lip-sync precision:
+    /// - **Regime 1 (`|delta_s| <= REORDERED_GAP_MERGE_MAX_DELTA_S`, `35 ms`):** merges
+    ///   adjacent segments into a single continuous segment (duration-weighted offset),
+    ///   capped so cumulative drift across all original sub-segments in the merged chain
+    ///   never exceeds `35 ms`. Chains that would exceed `35 ms` automatically fall back
+    ///   to Regime 2.
+    /// - **Regime 2 (`35 ms < |delta_s| <= REORDERED_GAP_BRIDGE_MAX_DELTA_S`, `150 ms`,
+    ///   or chain-drift fallback `> 35 ms`):** closes the silent gap end-to-end
+    ///   (`seg_i.master_end_s == seg_{i+1}.master_start_s == boundary_s`), keeps both
+    ///   `donor_offset_s` values intact, and chooses `boundary_s` from the best qualifying
+    ///   Master silence inside the closed gap (with `--snap-radius-s` edge fallback),
+    ///   clearing `independent_edges` so `best_master_silence_for_boundary` snaps into
+    ///   Master silence (`master_silence_used = true`) instead of forcing per-dub fallback.
+    /// - **`|delta_s| > 150 ms`:** untouched (preserves real cuts, extended scenes, and
+    ///   reordered scenes).
+    ///
+    /// Every gap closure requires all four safety guards:
+    /// 1. Offset continuity (`|delta_s| <= 150 ms`).
+    /// 2. Full Donor coverage inside `[0.0, donor_duration_s]`.
+    /// 3. Zero Donor-interval collision with any other kept segment (reordered-scene invariant).
+    /// 4. Zero conflicting accepted anchors inside the gap pointing to a different offset.
+    ///
+    /// Finally extends uncovered outer edges (`head`: `0.0 .. first.master_start_s`; `tail`:
+    /// `last.master_end_s .. master_duration_s` when `keep_tail == true`) subject to Donor
+    /// coverage, non-collision, and absence of conflicting accepted anchors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn close_reordered_continuous_gaps(
+        &mut self,
+        donor_duration_s: f32,
+        donor_scale_ratio: f64,
+        master_silences: &[crate::audio::vad::SilenceInterval],
+        snap_radius_s: f32,
+        accepted_anchors: &[AnchorPoint],
+        min_confidence: f32,
+        keep_tail: bool,
+    ) -> ReorderedGapCloseStats {
+        let mut stats = ReorderedGapCloseStats::default();
+        if self.segments.is_empty() || !donor_duration_s.is_finite() || donor_duration_s <= 0.0 {
+            return stats;
+        }
+
+        let donor_interval_covered = |d0: f32, d1: f32| -> bool {
+            let lo = d0.min(d1);
+            let hi = d0.max(d1);
+            lo >= -REORDERED_GAP_DONOR_BOUNDS_EPS_S
+                && hi <= donor_duration_s + REORDERED_GAP_DONOR_BOUNDS_EPS_S
+        };
+
+        let donor_interval_collides = |d0: f32, d1: f32, others: &[(f32, f32)]| -> bool {
+            let lo = d0.min(d1);
+            let hi = d0.max(d1);
+            if hi - lo <= REORDERED_GAP_DONOR_COLLISION_EPS_S {
+                return false;
+            }
+            others.iter().any(|&(od0, od1)| {
+                let overlap = hi.min(od1) - lo.max(od0);
+                overlap > REORDERED_GAP_DONOR_COLLISION_EPS_S
+            })
+        };
+
+        let has_conflicting_anchor =
+            |span_start_s: f32, span_end_s: f32, off_a: f32, off_b: f32| -> bool {
+                if span_end_s <= span_start_s + REORDERED_GAP_MIN_OPEN_S {
+                    return false;
+                }
+                accepted_anchors.iter().any(|&a| {
+                    if !anchor_passes_quality(a, min_confidence) {
+                        return false;
+                    }
+                    let t = if a.window_s > 0.0 {
+                        a.master_time_s + 0.5 * a.window_s
+                    } else {
+                        a.master_time_s
+                    };
+                    if t <= span_start_s + REORDERED_GAP_MIN_OPEN_S
+                        || t >= span_end_s - REORDERED_GAP_MIN_OPEN_S
+                    {
+                        return false;
+                    }
+                    (a.offset_s - off_a).abs() > REORDERED_GAP_BRIDGE_MAX_DELTA_S + 1e-6
+                        && (a.offset_s - off_b).abs() > REORDERED_GAP_BRIDGE_MAX_DELTA_S + 1e-6
+                })
+            };
+
+        let orig_segs = self.segments.clone();
+        let orig_nb = orig_segs.len().saturating_sub(1);
+        let orig_zones: Vec<BoundaryTransitionZone> =
+            if self.diagnostics.transition_zones.len() == orig_nb {
+                self.diagnostics.transition_zones.clone()
+            } else {
+                (0..orig_nb)
+                    .map(|i| {
+                        let a_end = orig_segs[i].master_end_s;
+                        let b_start = orig_segs[i + 1].master_start_s;
+                        let is_open = b_start - a_end > 0.05;
+                        BoundaryTransitionZone {
+                            last_a_s: Some(a_end),
+                            first_b_s: Some(b_start),
+                            dual_edge_seam_s: None,
+                            seam_in_master_silence: false,
+                            seam_has_active_speech: false,
+                            seam_locked: false,
+                            independent_edges: is_open,
+                        }
+                    })
+                    .collect()
+            };
+
+        struct MergeChain {
+            seg: Segment,
+            orig_min_off: f64,
+            orig_max_off: f64,
+            weighted_off_sum: f64,
+            total_weight: f64,
+        }
+        impl MergeChain {
+            fn from_segment(seg: Segment) -> Self {
+                let w = f64::from((seg.master_end_s - seg.master_start_s).max(1.0));
+                let off = f64::from(seg.donor_offset_s);
+                Self {
+                    seg,
+                    orig_min_off: off,
+                    orig_max_off: off,
+                    weighted_off_sum: off * w,
+                    total_weight: w,
+                }
+            }
+        }
+        struct PendingBoundary {
+            orig_zone: BoundaryTransitionZone,
+            bridge_gap: Option<(f32, f32)>,
+        }
+
+        // Pass 1: Execute Regime 1 merges (|delta| <= 35 ms with <= 35 ms cumulative chain
+        // cap) and flag Regime 2 bridge candidates so all final segment offsets are fixed
+        // before Pass 2 selects Master silences.
+        let mut chains: Vec<MergeChain> = Vec::with_capacity(orig_segs.len());
+        let mut boundaries: Vec<PendingBoundary> = Vec::with_capacity(orig_nb);
+        chains.push(MergeChain::from_segment(orig_segs[0]));
+
+        for orig_idx in 1..orig_segs.len() {
+            let next = orig_segs[orig_idx];
+            let orig_zone = orig_zones[orig_idx - 1];
+            let cur_seg = chains.last().unwrap().seg;
+            let gap_start = cur_seg.master_end_s;
+            let gap_end = next.master_start_s;
+            let gap_s = gap_end - gap_start;
+
+            if gap_s <= REORDERED_GAP_MIN_OPEN_S {
+                boundaries.push(PendingBoundary {
+                    orig_zone,
+                    bridge_gap: None,
+                });
+                chains.push(MergeChain::from_segment(next));
+                continue;
+            }
+
+            let delta_s = next.donor_offset_s - cur_seg.donor_offset_s;
+            let abs_delta = delta_s.abs();
+            if abs_delta > REORDERED_GAP_BRIDGE_MAX_DELTA_S + 1e-6 {
+                boundaries.push(PendingBoundary {
+                    orig_zone,
+                    bridge_gap: None,
+                });
+                chains.push(MergeChain::from_segment(next));
+                continue;
+            }
+
+            if has_conflicting_anchor(
+                gap_start,
+                gap_end,
+                cur_seg.donor_offset_s,
+                next.donor_offset_s,
+            ) {
+                boundaries.push(PendingBoundary {
+                    orig_zone,
+                    bridge_gap: None,
+                });
+                chains.push(MergeChain::from_segment(next));
+                continue;
+            }
+
+            let mut other_donor_intervals: Vec<(f32, f32)> =
+                Vec::with_capacity(chains.len().saturating_sub(1) + orig_segs.len() - orig_idx);
+            for c in &chains[..chains.len() - 1] {
+                other_donor_intervals.push((
+                    c.seg.master_start_s + c.seg.donor_offset_s,
+                    c.seg.master_end_s + c.seg.donor_offset_s,
+                ));
+            }
+            for s in &orig_segs[orig_idx + 1..] {
+                other_donor_intervals.push((
+                    s.master_start_s + s.donor_offset_s,
+                    s.master_end_s + s.donor_offset_s,
+                ));
+            }
+
+            // Check Regime 1: |delta| <= 35 ms AND cumulative drift across every original
+            // sub-segment in the chain stays <= 35 ms.
+            let cur = chains.last().unwrap();
+            let next_off = f64::from(next.donor_offset_s);
+            let next_w = f64::from((next.master_end_s - next.master_start_s).max(1.0));
+            let cand_min = cur.orig_min_off.min(next_off);
+            let cand_max = cur.orig_max_off.max(next_off);
+            let cand_w = cur.total_weight + next_w;
+            let cand_off_f64 = (cur.weighted_off_sum + next_off * next_w) / cand_w;
+            let cand_off = cand_off_f64 as f32;
+            let max_subseg_dev = (cand_off_f64 - cand_min)
+                .abs()
+                .max((cand_max - cand_off_f64).abs());
+            let chain_span = cand_max - cand_min;
+            let merge_tol = f64::from(REORDERED_GAP_MERGE_MAX_DELTA_S) + 1e-6;
+
+            if f64::from(abs_delta) <= merge_tol
+                && chain_span <= merge_tol
+                && max_subseg_dev <= merge_tol
+            {
+                let d0 = gap_start + cand_off;
+                let d1 = gap_end + cand_off;
+                if donor_interval_covered(d0, d1)
+                    && !donor_interval_collides(d0, d1, &other_donor_intervals)
+                {
+                    let cur_mut = chains.last_mut().unwrap();
+                    cur_mut.seg.master_end_s = next.master_end_s;
+                    cur_mut.seg.donor_offset_s = cand_off;
+                    cur_mut.orig_min_off = cand_min;
+                    cur_mut.orig_max_off = cand_max;
+                    cur_mut.weighted_off_sum += next_off * next_w;
+                    cur_mut.total_weight = cand_w;
+                    stats.merged_gaps += 1;
+                    continue;
+                }
+            }
+
+            // Eligible for Regime 2 (either 35 ms < |delta| <= 150 ms, or chain-drift > 35 ms
+            // fallback). Pass 2 will re-verify final offset delta, Donor bounds, and collision.
+            boundaries.push(PendingBoundary {
+                orig_zone,
+                bridge_gap: Some((gap_start, gap_end)),
+            });
+            chains.push(MergeChain::from_segment(next));
+        }
+
+        let mut segs: Vec<Segment> = chains.into_iter().map(|c| c.seg).collect();
+        let mut zones: Vec<BoundaryTransitionZone> =
+            boundaries.iter().map(|b| b.orig_zone).collect();
+
+        // Pass 2: Close Regime 2 gaps end-to-end while keeping both finalized offsets
+        // intact and placing the boundary inside the best Master silence within the
+        // closed gap (with `--snap-radius-s` edge fallback).
+        for (i, pb) in boundaries.iter().enumerate() {
+            let Some((orig_gap_start, orig_gap_end)) = pb.bridge_gap else {
+                continue;
+            };
+            let seg_a = segs[i];
+            let seg_b = segs[i + 1];
+            let off_a = seg_a.donor_offset_s;
+            let off_b = seg_b.donor_offset_s;
+            let delta_s = off_b - off_a;
+            let abs_delta = delta_s.abs();
+            if abs_delta > REORDERED_GAP_BRIDGE_MAX_DELTA_S + 1e-6 {
+                continue;
+            }
+            if has_conflicting_anchor(orig_gap_start, orig_gap_end, off_a, off_b) {
+                continue;
+            }
+
+            let other_donor_intervals: Vec<(f32, f32)> = segs
+                .iter()
+                .enumerate()
+                .filter_map(|(k, s)| {
+                    (k != i && k != i + 1)
+                        .then_some((s.master_start_s + s.donor_offset_s, s.master_end_s + s.donor_offset_s))
+                })
+                .collect();
+
+            // Check Donor coverage for both gap endpoints and valid boundary range.
+            if !donor_interval_covered(orig_gap_start + off_a, orig_gap_start + off_a)
+                || !donor_interval_covered(orig_gap_end + off_b, orig_gap_end + off_b)
+            {
+                continue;
+            }
+            let donor_lo = (-off_a).max(-off_b);
+            let donor_hi = (donor_duration_s - off_a).min(donor_duration_s - off_b);
+            if donor_lo > donor_hi + REORDERED_GAP_DONOR_BOUNDS_EPS_S {
+                continue;
+            }
+
+            let half_gap = if delta_s < 0.0 { 0.5 * abs_delta } else { 0.0 };
+            let boundary_valid = |b: f32| -> bool {
+                if b < donor_lo - REORDERED_GAP_DONOR_BOUNDS_EPS_S
+                    || b > donor_hi + REORDERED_GAP_DONOR_BOUNDS_EPS_S
+                {
+                    return false;
+                }
+                if b <= seg_a.master_start_s || b >= seg_b.master_end_s {
+                    return false;
+                }
+                // Check newly claimed Donor spans on each side of `b`.
+                if b > orig_gap_start {
+                    let ld0 = orig_gap_start + off_a;
+                    let ld1 = b + off_a;
+                    if !donor_interval_covered(ld0, ld1)
+                        || donor_interval_collides(ld0, ld1, &other_donor_intervals)
+                    {
+                        return false;
+                    }
+                }
+                if b < orig_gap_end {
+                    let rd0 = b + off_b;
+                    let rd1 = orig_gap_end + off_b;
+                    if !donor_interval_covered(rd0, rd1)
+                        || donor_interval_collides(rd0, rd1, &other_donor_intervals)
+                    {
+                        return false;
+                    }
+                }
+                true
+            };
+
+            let seg_a_floor = (seg_a.master_start_s + REORDERED_BRIDGE_MIN_SEG_MARGIN_S)
+                .max(REORDERED_BRIDGE_OPENING_SILENCE_EPS_S + half_gap + 1e-3);
+            let seg_b_ceil = (seg_b.master_end_s - REORDERED_BRIDGE_MIN_SEG_MARGIN_S)
+                .min(seg_b.master_end_s - half_gap - 1e-3);
+            let search_lo = (orig_gap_start - snap_radius_s.max(0.0))
+                .max(seg_a_floor)
+                .max(donor_lo);
+            let search_hi = (orig_gap_end + snap_radius_s.max(0.0))
+                .min(seg_b_ceil)
+                .min(donor_hi);
+            let gap_mid = 0.5 * (orig_gap_start + orig_gap_end);
+
+            // Pick the best qualifying Master silence inside `[orig_gap_start, orig_gap_end]`
+            // first, falling back to `[search_lo, search_hi]` (within `snap_radius_s` of the
+            // gap edges). All chosen silences satisfy `best_master_silence_for_boundary`'s
+            // eligibility criteria so `master_silence_used == true`.
+            let mut best_sil: Option<(bool, f32, f32)> = None; // (inside_gap, score, center)
+            if search_hi >= search_lo {
+                for s in master_silences {
+                    let s0 = s.start_s;
+                    let s1 = s.end_s;
+                    if s0 <= REORDERED_BRIDGE_OPENING_SILENCE_EPS_S {
+                        continue;
+                    }
+                    let width = s1 - s0;
+                    if width < abs_delta || width <= 0.0 {
+                        continue;
+                    }
+                    let center = 0.5 * (s0 + s1);
+                    if center < search_lo || center > search_hi {
+                        continue;
+                    }
+                    if center - half_gap <= REORDERED_BRIDGE_OPENING_SILENCE_EPS_S
+                        || center - half_gap < seg_a.master_start_s
+                        || center + half_gap > seg_b.master_end_s
+                    {
+                        continue;
+                    }
+                    if !boundary_valid(center) {
+                        continue;
+                    }
+                    let inside_gap = center >= orig_gap_start && center <= orig_gap_end;
+                    let score = if inside_gap {
+                        // Strongly prefer wider, clearer pauses (saturated at 2 s) and break
+                        // ties toward the center of the closed gap.
+                        -width.min(2.0) * 10.0 + (center - gap_mid).abs() * 0.02
+                    } else {
+                        let edge_dist = if center < orig_gap_start {
+                            orig_gap_start - center
+                        } else {
+                            center - orig_gap_end
+                        };
+                        edge_dist * 5.0 - width.min(2.0)
+                    };
+                    let better = match best_sil {
+                        None => true,
+                        Some((best_in, best_score, _)) => {
+                            (inside_gap && !best_in)
+                                || (inside_gap == best_in && score < best_score)
+                        }
+                    };
+                    if better {
+                        best_sil = Some((inside_gap, score, center));
+                    }
+                }
+            }
+
+            let (boundary_s, in_master_silence) = if let Some((_, _, c)) = best_sil {
+                (c, true)
+            } else {
+                let lo = orig_gap_start.max(donor_lo);
+                let hi = orig_gap_end.min(donor_hi);
+                if hi < lo - REORDERED_GAP_DONOR_BOUNDS_EPS_S {
+                    continue;
+                }
+                let mid = gap_mid.clamp(lo.min(hi), lo.max(hi));
+                if !boundary_valid(mid) {
+                    continue;
+                }
+                (mid, false)
+            };
+
+            segs[i].master_end_s = boundary_s;
+            segs[i + 1].master_start_s = boundary_s;
+            zones[i] = BoundaryTransitionZone {
+                last_a_s: None,
+                first_b_s: None,
+                dual_edge_seam_s: None,
+                seam_in_master_silence: false,
+                seam_has_active_speech: false,
+                seam_locked: false,
+                independent_edges: false,
+            };
+            stats.bridged_gaps += 1;
+            if in_master_silence {
+                stats.bridged_in_master_silence += 1;
+            }
+        }
+
+        self.segments = segs;
+        self.diagnostics.transition_zones = zones;
+
+        // Pass 3: Extend uncovered outer edges (`head` and `tail`) when the trim is purely
+        // due to missing anchors, covered by `[0.0, donor_duration_s]`, collision-free with
+        // all other kept segments, and free of conflicting accepted anchors.
+        if let Some(&first) = self.segments.first() {
+            let mut target_start = (-first.donor_offset_s).max(0.0);
+            if let Some(intro_end) = self.donor_intro_end_master_s {
+                target_start = target_start.max(intro_end);
+            }
+            if first.master_start_s > target_start + REORDERED_GAP_MIN_OPEN_S {
+                let d0 = target_start + first.donor_offset_s;
+                let d1 = first.master_start_s + first.donor_offset_s;
+                let others: Vec<(f32, f32)> = self.segments[1..]
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.master_start_s + s.donor_offset_s,
+                            s.master_end_s + s.donor_offset_s,
+                        )
+                    })
+                    .collect();
+                if donor_interval_covered(d0, d1)
+                    && !donor_interval_collides(d0, d1, &others)
+                    && !has_conflicting_anchor(
+                        target_start,
+                        first.master_start_s,
+                        first.donor_offset_s,
+                        first.donor_offset_s,
+                    )
+                {
+                    self.segments[0].master_start_s = target_start;
+                    stats.extended_head = true;
+                }
+            }
+        }
+
+        if keep_tail {
+            if let Some(&last) = self.segments.last() {
+                let last_idx = self.segments.len() - 1;
+                let target_end = (donor_duration_s - last.donor_offset_s).min(self.master_duration_s);
+                if target_end > last.master_end_s + REORDERED_GAP_MIN_OPEN_S {
+                    let d0 = last.master_end_s + last.donor_offset_s;
+                    let d1 = target_end + last.donor_offset_s;
+                    let others: Vec<(f32, f32)> = self.segments[..last_idx]
+                        .iter()
+                        .map(|s| {
+                            (
+                                s.master_start_s + s.donor_offset_s,
+                                s.master_end_s + s.donor_offset_s,
+                            )
+                        })
+                        .collect();
+                    if donor_interval_covered(d0, d1)
+                        && !donor_interval_collides(d0, d1, &others)
+                        && !has_conflicting_anchor(
+                            last.master_end_s,
+                            target_end,
+                            last.donor_offset_s,
+                            last.donor_offset_s,
+                        )
+                    {
+                        self.segments[last_idx].master_end_s = target_end;
+                        stats.extended_tail = true;
+                    }
+                }
+            }
+        }
+
+        if stats.merged_gaps > 0 || stats.bridged_gaps > 0 {
+            self.boundary_guards.clear();
+        }
+        if let Some(first) = self.segments.first() {
+            self.valid_master_start_s = first.master_start_s;
+        }
+        if let Some(last) = self.segments.last() {
+            self.valid_master_end_s = last.master_end_s;
+        }
+        self.diagnostics.reordered_scenes =
+            super::global_map::detect_reordered_scenes(&self.segments, donor_scale_ratio);
+
+        stats
     }
 
     /// Audit and collapse spurious opening "staircase" micro-segments before the
@@ -16140,5 +16686,489 @@ mod tests {
             res.last_a_s,
             res.first_b_s
         );
+    }
+
+    fn make_reordered_test_map(segments: Vec<Segment>, master_duration_s: f32) -> OffsetMap {
+        let nb = segments.len().saturating_sub(1);
+        let transition_zones = (0..nb)
+            .map(|i| BoundaryTransitionZone {
+                last_a_s: Some(segments[i].master_end_s),
+                first_b_s: Some(segments[i + 1].master_start_s),
+                dual_edge_seam_s: None,
+                seam_in_master_silence: false,
+                seam_has_active_speech: false,
+                seam_locked: false,
+                independent_edges: true,
+            })
+            .collect();
+        let valid_start = segments.first().map(|s| s.master_start_s).unwrap_or(0.0);
+        let valid_end = segments
+            .last()
+            .map(|s| s.master_end_s)
+            .unwrap_or(master_duration_s);
+        let mut diagnostics = AnchorDiagnostics::default();
+        diagnostics.non_linear_active_intervals = true;
+        diagnostics.transition_zones = transition_zones;
+        diagnostics.correlation_window_s = 30.0;
+        OffsetMap {
+            segments,
+            master_duration_s,
+            anchor_count: 100,
+            rejected_count: 50,
+            suppressed_jumps: 0,
+            valid_master_start_s: valid_start,
+            valid_master_end_s: valid_end,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics,
+        }
+    }
+
+    #[test]
+    fn reordered_gap_close_two_regimes_pillars_s01e05_topology() {
+        use crate::audio::vad::SilenceInterval;
+
+        // Exact Pillars of the Earth S01E05 segment layout:
+        // - Seg 0 -> Seg 1: 128.56 s gap, delta = +0.4 ms (<= 35 ms -> Regime 1 MERGE)
+        // - Seg 1 -> Seg 2:  70.02 s gap, delta = -45.6 ms (35..150 ms -> Regime 2 BRIDGE in silence)
+        // - Seg 2 -> Seg 3:  77.65 s gap, delta = -60.8 ms (35..150 ms -> Regime 2 BRIDGE in silence)
+        // - Head trim: 0.0 .. 0.86 s; Tail trim: 3355.7456 .. 3357.881 s (Donor covers 3371.54 s)
+        let mut map = make_reordered_test_map(
+            vec![
+                Segment {
+                    master_start_s: 0.86,
+                    master_end_s: 584.2399,
+                    donor_offset_s: 12.241_129,
+                },
+                Segment {
+                    master_start_s: 712.8,
+                    master_end_s: 825.6849,
+                    donor_offset_s: 12.241_533,
+                },
+                Segment {
+                    master_start_s: 895.70496,
+                    master_end_s: 2401.5454,
+                    donor_offset_s: 12.195_909,
+                },
+                Segment {
+                    master_start_s: 2479.1985,
+                    master_end_s: 3355.7456,
+                    donor_offset_s: 12.135_145,
+                },
+            ],
+            3357.881,
+        );
+
+        let master_silences = vec![
+            // Inside gap 1 [825.6849 .. 895.70496]: a tiny breath + a clean 1.4 s pause
+            SilenceInterval {
+                start_s: 859.0,
+                end_s: 859.14,
+            },
+            SilenceInterval {
+                start_s: 862.0,
+                end_s: 863.4,
+            },
+            // Inside gap 2 [2401.5454 .. 2479.1985]: a clean 1.8 s pause
+            SilenceInterval {
+                start_s: 2440.0,
+                end_s: 2441.8,
+            },
+        ];
+
+        let stats = map.close_reordered_continuous_gaps(
+            3371.54,
+            1.0,
+            &master_silences,
+            15.0,
+            &[],
+            6.0,
+            true,
+        );
+
+        assert_eq!(stats.merged_gaps, 1, "gap 0 (+0.4 ms) must merge");
+        assert_eq!(stats.bridged_gaps, 2, "gaps 1 & 2 (-45.6 ms, -60.8 ms) must bridge");
+        assert_eq!(
+            stats.bridged_in_master_silence, 2,
+            "both Regime 2 bridges must land in Master silence"
+        );
+        assert!(stats.extended_head, "head [0.0..0.86] must extend to 0.0");
+        assert!(stats.extended_tail, "tail [3355.75..3357.88] must extend with keep_tail=true");
+
+        assert_eq!(map.segments.len(), 3, "4 segments must consolidate to 3");
+        assert!((map.segments[0].master_start_s - 0.0).abs() < 1e-4);
+        assert!((map.segments[2].master_end_s - 3357.881).abs() < 1e-3);
+
+        // Zero open silent gaps between segments!
+        for i in 0..2 {
+            let w_gap = (map.segments[i + 1].master_start_s - map.segments[i].master_end_s).abs();
+            assert!(
+                w_gap < 1e-4,
+                "boundary {i} must be closed end-to-end, got gap={w_gap:.4}s"
+            );
+            assert!(
+                !map.boundary_has_independent_edges(i),
+                "bridged boundary {i} must clear independent_edges so master snap activates"
+            );
+        }
+
+        // Exact offsets preserved on Seg 2 and Seg 3; Seg 0+1 weighted merge within 0.5 ms.
+        assert!((map.segments[0].donor_offset_s - 12.2412).abs() < 0.001);
+        assert!((map.segments[1].donor_offset_s - 12.195_909).abs() < 1e-6);
+        assert!((map.segments[2].donor_offset_s - 12.135_145).abs() < 1e-6);
+
+        // Boundaries placed in the clean Master silences inside each closed gap.
+        assert!(
+            (map.segments[0].master_end_s - 862.7).abs() < 0.05,
+            "boundary 0 should land at clean 1.4 s silence center 862.7s, got {:.3}",
+            map.segments[0].master_end_s
+        );
+        assert!(
+            (map.segments[1].master_end_s - 2440.9).abs() < 0.05,
+            "boundary 1 should land at clean 1.8 s silence center 2440.9s, got {:.3}",
+            map.segments[1].master_end_s
+        );
+
+        // Confirm `best_master_silence_for_boundary` returns `Some` (`master_silence_used == true`).
+        for i in 0..2 {
+            let snap = crate::sync::applier::best_master_silence_for_boundary(
+                &map,
+                i,
+                &master_silences,
+                15.0,
+            );
+            assert!(
+                snap.is_some(),
+                "bridged boundary {i} must resolve master_silence_used == true"
+            );
+        }
+    }
+
+    #[test]
+    fn reordered_gap_close_protects_against_cumulative_chain_drift_over_35ms() {
+        use crate::audio::vad::SilenceInterval;
+
+        // 4 equal segments with 3 consecutive +20 ms gaps (+60 ms total drift > 35 ms).
+        let orig_offsets = [10.000_f32, 10.020, 10.040, 10.060];
+        let mut map = make_reordered_test_map(
+            vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 100.0,
+                    donor_offset_s: orig_offsets[0],
+                },
+                Segment {
+                    master_start_s: 130.0,
+                    master_end_s: 230.0,
+                    donor_offset_s: orig_offsets[1],
+                },
+                Segment {
+                    master_start_s: 260.0,
+                    master_end_s: 360.0,
+                    donor_offset_s: orig_offsets[2],
+                },
+                Segment {
+                    master_start_s: 390.0,
+                    master_end_s: 490.0,
+                    donor_offset_s: orig_offsets[3],
+                },
+            ],
+            490.0,
+        );
+
+        let master_silences = vec![
+            SilenceInterval {
+                start_s: 114.0,
+                end_s: 115.0,
+            },
+            SilenceInterval {
+                start_s: 244.0,
+                end_s: 245.2,
+            },
+            SilenceInterval {
+                start_s: 374.0,
+                end_s: 375.0,
+            },
+        ];
+
+        let stats = map.close_reordered_continuous_gaps(
+            520.0,
+            1.0,
+            &master_silences,
+            15.0,
+            &[],
+            6.0,
+            true,
+        );
+
+        // Must NOT merge all 4 segments into 1 segment (total drift +60 ms > 35 ms)!
+        assert!(
+            map.segments.len() >= 2,
+            "cumulative +60 ms chain must fall back to Regime 2 instead of merging into 1 segment, got {:?}",
+            map.segments
+        );
+        assert_eq!(stats.bridged_gaps, 1, "expected 1 Regime 2 fallback bridge");
+        assert_eq!(stats.bridged_in_master_silence, 1);
+
+        // Every gap must be closed end-to-end (0 long silence).
+        for w in map.segments.windows(2) {
+            assert!(
+                (w[1].master_start_s - w[0].master_end_s).abs() < 1e-4,
+                "all gaps must be closed end-to-end"
+            );
+        }
+
+        // Every original sub-segment's offset must stay within <= 35 ms of the final segment covering it.
+        let sample_points = [(50.0, 10.000), (180.0, 10.020), (310.0, 10.040), (440.0, 10.060)];
+        for (t, orig_off) in sample_points {
+            let seg = map
+                .segments
+                .iter()
+                .find(|s| t >= s.master_start_s && t <= s.master_end_s)
+                .expect("point covered");
+            let err = (seg.donor_offset_s - orig_off).abs();
+            assert!(
+                err <= REORDERED_GAP_MERGE_MAX_DELTA_S + 1e-5,
+                "sub-segment at {t}s drifted by {:.1} ms (> 35 ms)",
+                err * 1000.0
+            );
+        }
+
+        // The Regime 2 fallback boundary must snap into Master silence [244.0..245.2].
+        assert!(
+            crate::sync::applier::best_master_silence_for_boundary(
+                &map,
+                0,
+                &master_silences,
+                15.0,
+            )
+            .is_some(),
+            "Regime 2 chain-drift fallback boundary must use Master silence"
+        );
+    }
+
+    #[test]
+    fn reordered_gap_close_blocks_donor_collision_and_conflicting_anchors() {
+        use crate::audio::vad::SilenceInterval;
+
+        // Case A: Reordered scene at Master [320..370] claims Donor [120..170] (off = -200).
+        // Gap between Seg 0 [0..100] (off = 0) and Seg 1 [200..300] (off = 0) would claim
+        // Donor [100..200], colliding with Donor [120..170] -> MUST NOT close!
+        let mut map_coll = make_reordered_test_map(
+            vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 100.0,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 200.0,
+                    master_end_s: 300.0,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 320.0,
+                    master_end_s: 370.0,
+                    donor_offset_s: -200.0, // Donor [120..170]
+                },
+            ],
+            370.0,
+        );
+        let silences = vec![SilenceInterval {
+            start_s: 149.0,
+            end_s: 151.0,
+        }];
+        let stats_coll = map_coll.close_reordered_continuous_gaps(
+            350.0,
+            1.0,
+            &silences,
+            15.0,
+            &[],
+            6.0,
+            false,
+        );
+        assert_eq!(stats_coll.merged_gaps, 0);
+        assert_eq!(stats_coll.bridged_gaps, 0);
+        assert_eq!(map_coll.segments.len(), 3);
+        assert!((map_coll.segments[0].master_end_s - 100.0).abs() < 1e-4);
+        assert!((map_coll.segments[1].master_start_s - 200.0).abs() < 1e-4);
+        assert!(map_coll.boundary_has_independent_edges(0));
+
+        // Case B: No collision, delta = 0, but an accepted anchor inside the gap points
+        // to another offset (+5.0 s) -> MUST NOT close!
+        let mut map_anchor = make_reordered_test_map(
+            vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 100.0,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: 200.0,
+                    master_end_s: 300.0,
+                    donor_offset_s: 0.0,
+                },
+            ],
+            300.0,
+        );
+        let conflicting = vec![AnchorPoint {
+            master_time_s: 150.0,
+            offset_s: 5.0,
+            confidence: 18.0,
+            window_s: 0.0,
+            peak_to_second_ratio: 2.5,
+        }];
+        let stats_anchor = map_anchor.close_reordered_continuous_gaps(
+            350.0,
+            1.0,
+            &silences,
+            15.0,
+            &conflicting,
+            6.0,
+            false,
+        );
+        assert_eq!(stats_anchor.merged_gaps, 0);
+        assert_eq!(stats_anchor.bridged_gaps, 0);
+        assert_eq!(map_anchor.segments.len(), 2);
+        assert!((map_anchor.segments[1].master_start_s - map_anchor.segments[0].master_end_s - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reordered_gap_close_preserves_real_cuts_over_150ms() {
+        use crate::audio::vad::SilenceInterval;
+
+        // Gap 0: delta = -200 ms (> 150 ms); Gap 1: delta = -20 s (extended scene).
+        // Neither may merge or bridge!
+        let mut map = make_reordered_test_map(
+            vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 100.0,
+                    donor_offset_s: 30.0,
+                },
+                Segment {
+                    master_start_s: 140.0,
+                    master_end_s: 240.0,
+                    donor_offset_s: 29.80, // -200 ms
+                },
+                Segment {
+                    master_start_s: 300.0,
+                    master_end_s: 400.0,
+                    donor_offset_s: 9.80, // -20 s
+                },
+            ],
+            400.0,
+        );
+        let silences = vec![
+            SilenceInterval {
+                start_s: 119.0,
+                end_s: 121.0,
+            },
+            SilenceInterval {
+                start_s: 269.0,
+                end_s: 271.0,
+            },
+        ];
+
+        let stats = map.close_reordered_continuous_gaps(
+            500.0,
+            1.0,
+            &silences,
+            15.0,
+            &[],
+            6.0,
+            false,
+        );
+        assert_eq!(stats.merged_gaps, 0);
+        assert_eq!(stats.bridged_gaps, 0);
+        assert_eq!(map.segments.len(), 3);
+        assert!((map.segments[0].master_end_s - 100.0).abs() < 1e-4);
+        assert!((map.segments[1].master_start_s - 140.0).abs() < 1e-4);
+        assert!((map.segments[1].master_end_s - 240.0).abs() < 1e-4);
+        assert!((map.segments[2].master_start_s - 300.0).abs() < 1e-4);
+        assert!(map.boundary_has_independent_edges(0));
+        assert!(map.boundary_has_independent_edges(1));
+    }
+
+    #[test]
+    fn reordered_gap_close_respects_donor_bounds_and_head_tail_rules() {
+        // Case 1: Donor starts at Master 5.0 (off = -5.0) and ends at Master 95.0 (donor_dur = 90.0).
+        // Head starts at 8.0 -> extends to 5.0 (Donor 0.0), NEVER < 0.0!
+        // Tail ends at 90.0 with master_dur = 105.0 -> with keep_tail=true extends to 95.0 (Donor 90.0),
+        // NEVER > donor_dur!
+        let mut map = make_reordered_test_map(
+            vec![Segment {
+                master_start_s: 8.0,
+                master_end_s: 90.0,
+                donor_offset_s: -5.0,
+            }],
+            105.0,
+        );
+        let stats = map.close_reordered_continuous_gaps(90.0, 1.0, &[], 15.0, &[], 6.0, true);
+        assert!(stats.extended_head);
+        assert!(stats.extended_tail);
+        assert!((map.segments[0].master_start_s - 5.0).abs() < 1e-4);
+        assert!((map.segments[0].master_end_s - 95.0).abs() < 1e-4);
+        assert!(map.segments[0].master_start_s + map.segments[0].donor_offset_s >= -1e-4);
+        assert!(map.segments[0].master_end_s + map.segments[0].donor_offset_s <= 90.0 + 1e-4);
+
+        // Case 2: keep_tail=false must NOT extend tail even when Donor covers it,
+        // while head covered by Donor still extends to 0.0.
+        let mut map_no_tail = make_reordered_test_map(
+            vec![Segment {
+                master_start_s: 1.5,
+                master_end_s: 97.0,
+                donor_offset_s: 10.0,
+            }],
+            100.0,
+        );
+        let stats_no_tail =
+            map_no_tail.close_reordered_continuous_gaps(120.0, 1.0, &[], 15.0, &[], 6.0, false);
+        assert!(stats_no_tail.extended_head);
+        assert!(!stats_no_tail.extended_tail);
+        assert!((map_no_tail.segments[0].master_start_s - 0.0).abs() < 1e-4);
+        assert!((map_no_tail.segments[0].master_end_s - 97.0).abs() < 1e-4);
+
+        // Case 3: Gap whose Donor range would exceed donor_duration_s MUST NOT close!
+        let mut map_oob = make_reordered_test_map(
+            vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 50.0,
+                    donor_offset_s: 10.0, // Donor [10..60]
+                },
+                Segment {
+                    master_start_s: 90.0,
+                    master_end_s: 95.0,
+                    donor_offset_s: 10.0, // Donor [100..105] -> exceeds donor_dur=80!
+                },
+            ],
+            100.0,
+        );
+        let stats_oob = map_oob.close_reordered_continuous_gaps(80.0, 1.0, &[], 15.0, &[], 6.0, false);
+        assert_eq!(stats_oob.merged_gaps, 0);
+        assert_eq!(stats_oob.bridged_gaps, 0);
+        assert_eq!(map_oob.segments.len(), 2);
+
+        // Case 4: Head extension colliding with a reordered segment MUST be blocked!
+        let mut map_head_coll = make_reordered_test_map(
+            vec![
+                Segment {
+                    master_start_s: 30.0,
+                    master_end_s: 80.0,
+                    donor_offset_s: 0.0, // Donor [30..80]; extending to 0 would claim Donor [0..30]
+                },
+                Segment {
+                    master_start_s: 90.0,
+                    master_end_s: 110.0,
+                    donor_offset_s: -85.0, // Reordered scene claiming Donor [5..25]
+                },
+            ],
+            110.0,
+        );
+        let stats_hc =
+            map_head_coll.close_reordered_continuous_gaps(120.0, 1.0, &[], 15.0, &[], 6.0, false);
+        assert!(!stats_hc.extended_head, "head extension colliding with reordered scene must be blocked");
+        assert!((map_head_coll.segments[0].master_start_s - 30.0).abs() < 1e-4);
     }
 }

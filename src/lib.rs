@@ -1344,11 +1344,21 @@ fn build_run_summary(
             let delta = f64::from(map.segments[i + 1].donor_offset_s)
                 - f64::from(map.segments[i].donor_offset_s);
             let needed = delta.abs();
-            if is_non_linear || map.boundary_has_independent_edges(i) {
+            if map.boundary_has_independent_edges(i) {
                 let w_gap = (map.segments[i + 1].master_start_s - map.segments[i].master_end_s)
                     .max(0.0);
                 if w_gap >= 0.20 {
                     interior_silence_s += w_gap;
+                }
+            } else if is_non_linear {
+                let w_gap = (map.segments[i + 1].master_start_s - map.segments[i].master_end_s)
+                    .max(0.0);
+                if w_gap >= 0.20 {
+                    interior_silence_s += w_gap;
+                } else if delta < 0.0 {
+                    // Closed continuous-offset bridge with micro negative delta (`<= 150 ms`):
+                    // applier inserts `|delta|` inside the snapped silence.
+                    interior_silence_s += needed as f32;
                 }
             } else if delta < 0.0 {
                 // Legacy linear mode: silence inserted only when donor falls behind master (Δ < 0).
@@ -2965,6 +2975,41 @@ fn build_offset_map_from_buffers(
             segments = map.segments.len(),
             "skipping post-refinement unanchored symmetric island pass (non-linear or full global scan)"
         );
+        if cfg.reordered_scenes && map.is_non_linear() {
+            let donor_dur_logical_s = (donor_samples.len() as f32 / master_sr as f32)
+                * donor_scale_ratio.max(0.5) as f32;
+            let accepted_anchors: Vec<correlation::sliding::AnchorPoint> = raw
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &a)| {
+                    (!silent_flags.get(idx).copied().unwrap_or(false)).then_some(a)
+                })
+                .collect();
+            let gap_stats = map.close_reordered_continuous_gaps(
+                donor_dur_logical_s,
+                donor_scale_ratio,
+                &master_silences,
+                cfg.snap_radius_s,
+                &accepted_anchors,
+                6.0,
+                cfg.keep_tail,
+            );
+            if gap_stats.merged_gaps > 0
+                || gap_stats.bridged_gaps > 0
+                || gap_stats.extended_head
+                || gap_stats.extended_tail
+            {
+                tracing::info!(
+                    merged_gaps = gap_stats.merged_gaps,
+                    bridged_gaps = gap_stats.bridged_gaps,
+                    bridged_in_master_silence = gap_stats.bridged_in_master_silence,
+                    extended_head = gap_stats.extended_head,
+                    extended_tail = gap_stats.extended_tail,
+                    segments_after = map.segments.len(),
+                    "closed continuous unanchored gaps in --reordered-scenes mode"
+                );
+            }
+        }
         // Refresh reordered scene coordinates after edge refinement so reported
         // timestamps match the refined segment bounds exactly.
         map.diagnostics.reordered_scenes =
