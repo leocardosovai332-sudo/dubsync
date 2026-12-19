@@ -1368,7 +1368,8 @@ pub(crate) fn push_final_mux_output_args(
 /// Filter `master_subs_mks` at runtime: returns `Some(path)` only when
 /// `keep_master_subs && master_sub_count > 0` and the `.mks` file actually
 /// exists with non-zero length; otherwise logs a warning (if a path was
-/// supplied) and returns `None` so callers fall back cleanly to `-map 0:s`.
+/// supplied) and returns `None` so callers fall back cleanly to a decoupled
+/// `-vn -an -dn -i <master_file>` subtitle input.
 fn validate_runtime_master_subs_mks<'a>(
     keep_master_subs: bool,
     master_sub_count: usize,
@@ -1384,16 +1385,101 @@ fn validate_runtime_master_subs_mks<'a>(
     } else {
         tracing::warn!(
             mks = %path.display(),
-            "master_subs.mks missing or empty at remux time — falling back to -map 0:s"
+            "master_subs.mks missing or empty at remux time — falling back to decoupled master subtitle input"
         );
         None
     }
 }
 
+/// Push the master container input(s) for final remux:
+/// - Input `0` is ALWAYS dedicated to master video (+ attachments/chapters/metadata),
+///   passing `-an -sn` so neither audio nor subtitles share its demuxer read pointer.
+/// - When `copy_master_audio` is `true`, Input `1` opens `master_file` independently
+///   with `-vn -sn -dn` so badly interleaved masters (e.g. video/audio clusters
+///   skewed by 20–136+ s on disk) are re-interleaved cleanly at O(1) RAM without
+///   needing `-max_interleave_delta 0`.
+/// - When `copy_master_audio` is `false` (video-only master / `--solo-dub` /
+///   `--include-donor-anchor`), no second `-i <master_file>` is opened.
+///
+/// Neither master input restricts `-probesize` or `-analyzeduration` so HDR10+/DV,
+/// TrueHD/Atmos/E-AC-3, PGS, and font headers are probed losslessly.
+fn push_master_video_and_audio_inputs(
+    args: &mut Vec<OsString>,
+    master_file: &Path,
+    copy_master_audio: bool,
+    video_tq: Option<&str>,
+    audio_tq: Option<&str>,
+) -> Option<usize> {
+    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+
+    // Input 0: master video (+ attachments, chapters, global metadata).
+    if let Some(q) = video_tq {
+        push(args, "-thread_queue_size");
+        push(args, q);
+    }
+    push(args, "-an");
+    push(args, "-sn");
+    push(args, "-i");
+    args.push(master_file.as_os_str().to_os_string());
+
+    if copy_master_audio {
+        // Input 1: independent demuxer pointer strictly for original master audio.
+        if let Some(q) = audio_tq {
+            push(args, "-thread_queue_size");
+            push(args, q);
+        }
+        push(args, "-vn");
+        push(args, "-sn");
+        push(args, "-dn");
+        push(args, "-i");
+        args.push(master_file.as_os_str().to_os_string());
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// Push the dedicated master subtitle input when `keep_master_subs && master_sub_count > 0`.
+/// Prefers the lightweight `.mks` cache extracted in `[2/7]`; otherwise opens a
+/// separate `-vn -an -dn -i <master_file>` input so sparse or misinterleaved
+/// master subtitles (PGS/VobSub/SRT/ASS) never share the video demuxer pointer.
+/// Deliberately omits `-probesize`/`-analyzeduration` caps for bitmap subtitle safety.
+fn push_master_subs_input(
+    args: &mut Vec<OsString>,
+    master_file: &Path,
+    keep_master_subs: bool,
+    master_sub_count: usize,
+    master_subs_mks: Option<&Path>,
+    subs_tq: Option<&str>,
+    next_input_idx: &mut usize,
+) -> Option<usize> {
+    if !keep_master_subs || master_sub_count == 0 {
+        return None;
+    }
+    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    let idx = *next_input_idx;
+    *next_input_idx += 1;
+    if let Some(q) = subs_tq {
+        push(args, "-thread_queue_size");
+        push(args, q);
+    }
+    if let Some(mks_path) = master_subs_mks {
+        push(args, "-i");
+        args.push(mks_path.as_os_str().to_os_string());
+    } else {
+        push(args, "-vn");
+        push(args, "-an");
+        push(args, "-dn");
+        push(args, "-i");
+        args.push(master_file.as_os_str().to_os_string());
+    }
+    Some(idx)
+}
+
 /// Build the full FFmpeg argument vector for the `[7/7]` final MKV remux.
 /// Extracted so unit tests can inspect exact I/O queue, probe, stream-copy,
-/// decoupled `.mks` subtitle input, metadata/chapter/attachment, and output
-/// arguments without spawning FFmpeg.
+/// decoupled master video/audio/subtitle inputs, metadata/chapter/attachment,
+/// and output arguments without spawning FFmpeg.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_remux_args(
     master_file: &Path,
@@ -1413,6 +1499,8 @@ pub(crate) fn build_remux_args(
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    let output_format = final_mux_container_format(output_target);
+    let is_matroska = output_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("matroska"));
     let decoupled_master_subs = if keep_master_subs && master_sub_count > 0 {
         master_subs_mks
     } else {
@@ -1429,20 +1517,17 @@ pub(crate) fn build_remux_args(
         push(&mut args, "pipe:1");
     }
 
-    // Master input: decouple FUSE reads when input `-thread_queue_size` is
-    // supported, without restricting `-probesize` or `-analyzeduration` so
-    // complex HDR10+/DV/PGS/font headers are probed losslessly. When master
-    // subtitles are decoupled into `master_subs.mks`, pass `-sn` before `-i`
-    // so sparse subtitle gaps never drag Input 0 ahead of audio inputs.
-    if tq.input {
-        push(&mut args, "-thread_queue_size");
-        push(&mut args, "4096");
-    }
-    if decoupled_master_subs.is_some() {
-        push(&mut args, "-sn");
-    }
-    push(&mut args, "-i");
-    args.push(master_file.as_os_str().to_os_string());
+    // Master input(s): Input 0 is dedicated to video (+ attachments/chapters/metadata);
+    // Input 1 (when copying original master audio) opens `master_file` independently
+    // so misinterleaved masters are cleanly re-interleaved at O(1) RAM.
+    let master_audio_input_idx = push_master_video_and_audio_inputs(
+        &mut args,
+        master_file,
+        master_anchor_track.is_some(),
+        tq.input.then_some("4096"),
+        tq.input.then_some("1024"),
+    );
+    let dub_first_input = 1 + usize::from(master_audio_input_idx.is_some());
 
     // Synced dub inputs (clean temporary single-stream files in `$TMPDIR`):
     // fast probe + decoupled read queue.
@@ -1459,58 +1544,56 @@ pub(crate) fn build_remux_args(
         args.push(d.synced.wav.as_os_str().to_os_string());
     }
 
-    // Dedicated decoupled master subtitles input (`.mks`), deliberately WITHOUT
-    // `-probesize` / `-analyzeduration` caps so bitmap PGS/VobSub headers and
-    // resolutions are always detected losslessly.
-    let master_subs_input_idx = if let Some(mks_path) = decoupled_master_subs {
-        if tq.input {
-            push(&mut args, "-thread_queue_size");
-            push(&mut args, "1024");
-        }
-        push(&mut args, "-i");
-        args.push(mks_path.as_os_str().to_os_string());
-        Some(1 + synced.len())
-    } else {
-        None
-    };
+    let mut next_input_idx = dub_first_input + synced.len();
+
+    // Dedicated master subtitles input (`.mks` preferred, else decoupled
+    // `-vn -an -dn -i <master_file>`), without probesize/analyzeduration caps.
+    let master_subs_input_idx = push_master_subs_input(
+        &mut args,
+        master_file,
+        keep_master_subs,
+        master_sub_count,
+        decoupled_master_subs,
+        tq.input.then_some("1024"),
+        &mut next_input_idx,
+    );
 
     // Donor synced subtitles are appended AFTER all dub inputs (and after the
-    // optional decoupled master_subs.mks input).
+    // optional master subtitles input).
+    let donor_subs_first_input = next_input_idx;
     for sub in donor_synced_subs {
         push(&mut args, "-i");
         args.push(sub.srt_path.as_os_str().to_os_string());
     }
-    let donor_subs_first_input =
-        1 + synced.len() + usize::from(master_subs_input_idx.is_some());
 
     // Output stream layout: 0 = master video, then (optionally) master anchor, then
     // synced dubs in order, then subtitles (master pass-through + donor synced),
-    // plus optional master attachments (TTF/OTF fonts), chapters, and metadata.
+    // plus optional master attachments (TTF/OTF fonts in MKV), chapters, and metadata.
     push(&mut args, "-map");
     push(&mut args, "0:v");
     let master_anchor_present = master_anchor_track.is_some();
-    if let Some(t) = master_anchor_track {
+    if let (Some(audio_in), Some(t)) = (master_audio_input_idx, master_anchor_track) {
         push(&mut args, "-map");
-        push(&mut args, &format!("0:{t}"));
+        push(&mut args, &format!("{audio_in}:{t}"));
     }
     for (i, _) in synced.iter().enumerate() {
         push(&mut args, "-map");
-        push(&mut args, &format!("{}:a", i + 1));
+        push(&mut args, &format!("{}:a", dub_first_input + i));
     }
-    if keep_master_subs && master_sub_count > 0 {
+    if let Some(subs_in) = master_subs_input_idx {
         push(&mut args, "-map");
-        match master_subs_input_idx {
-            Some(idx) => push(&mut args, &format!("{idx}:s")),
-            None => push(&mut args, "0:s"),
-        }
+        push(&mut args, &format!("{subs_in}:s"));
     }
     for i in 0..donor_synced_subs.len() {
         push(&mut args, "-map");
         push(&mut args, &format!("{}:0", donor_subs_first_input + i));
     }
-    // Preserve master attachments (embedded TTF/OTF fonts), metadata, and chapters bit-exact.
-    push(&mut args, "-map");
-    push(&mut args, "0:t?");
+    // Preserve master attachments (embedded TTF/OTF fonts in Matroska), metadata,
+    // and chapters bit-exact.
+    if is_matroska {
+        push(&mut args, "-map");
+        push(&mut args, "0:t?");
+    }
     push(&mut args, "-map_metadata");
     push(&mut args, "0");
     push(&mut args, "-map_chapters");
@@ -1561,8 +1644,10 @@ pub(crate) fn build_remux_args(
         push(&mut args, &format!("-c:s:{n}"));
         push(&mut args, "copy");
     }
-    push(&mut args, "-c:t");
-    push(&mut args, "copy");
+    if is_matroska {
+        push(&mut args, "-c:t");
+        push(&mut args, "copy");
+    }
 
     // Master anchor metadata (refresh in case the container drops it during remux).
     if master_anchor_present {
@@ -1627,17 +1712,11 @@ pub(crate) fn build_remux_args(
         push(&mut args, &disposition);
     }
 
-    // When master subtitles are decoupled into `master_subs.mks`, Input 0 only
-    // carries continuous video+audio so a bounded 2 s interleave delta keeps RAM
-    // strictly O(1) while preserving tight A/V interleaving. On fallback without
-    // `.mks`, keep `0` so sparse subtitles on Input 0 cannot cause multi-minute
-    // out-of-order audio dumps.
+    // Because master video, master audio, and master subtitles each use an
+    // independent `-i` demuxer pointer, a bounded 2 s interleave delta keeps
+    // muxer RAM strictly O(1) while cleanly re-interleaving skewed masters.
     push(&mut args, "-max_interleave_delta");
-    if master_subs_input_idx.is_some() {
-        push(&mut args, &FUSED_MUX_MAX_INTERLEAVE_DELTA_US.to_string());
-    } else {
-        push(&mut args, "0");
-    }
+    push(&mut args, &FUSED_MUX_MAX_INTERLEAVE_DELTA_US.to_string());
 
     // Decouple muxer output writes on FUSE when FFmpeg >= 7 supports output
     // `-thread_queue_size`.
@@ -1646,7 +1725,6 @@ pub(crate) fn build_remux_args(
         push(&mut args, "4096");
     }
 
-    let output_format = final_mux_container_format(output_target);
     push_final_mux_output_args(&mut args, output_target, output_format);
     args
 }
@@ -2801,8 +2879,11 @@ pub(crate) fn build_fused_mux_args(
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    let output_format = final_mux_container_format(output_target);
+    let is_matroska = output_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("matroska"));
     let sample_format = PipeSampleFormat::for_codec(cfg.dub_codec);
     let tq_str = FUSED_MUX_THREAD_QUEUE_SIZE.to_string();
+    let tq_opt = tq.input.then_some(tq_str.as_str());
     let decoupled_master_subs = if cfg.keep_master_subs && master_sub_count > 0 {
         cfg.master_subs_mks.as_deref()
     } else {
@@ -2813,23 +2894,22 @@ pub(crate) fn build_fused_mux_args(
         push(&mut args, a);
     }
 
-    // Input 0: master MKV (bounded thread_queue_size when supported so video
-    // demux never reads far ahead of the live audio encoder). Pass `-sn` when
-    // master subtitles are fed from the decoupled `.mks` input.
-    if tq.input {
-        push(&mut args, "-thread_queue_size");
-        push(&mut args, &tq_str);
-    }
-    if decoupled_master_subs.is_some() {
-        push(&mut args, "-sn");
-    }
-    push(&mut args, "-i");
-    args.push(cfg.master_file.as_os_str().to_os_string());
+    // Master input(s): Input 0 is dedicated to video (+ attachments/chapters/metadata),
+    // and Input 1 (when copying original master audio) opens `master_file`
+    // independently so misinterleaved masters are cleanly re-interleaved at O(1) RAM.
+    let master_audio_input_idx = push_master_video_and_audio_inputs(
+        &mut args,
+        &cfg.master_file,
+        cfg.master_anchor_track.is_some(),
+        tq_opt,
+        tq_opt,
+    );
+    let dub_input_idx = 1 + usize::from(master_audio_input_idx.is_some());
 
-    // Input 1: synchronized raw interleaved PCM arriving via pipe:0.
-    if tq.input {
+    // Synchronized raw interleaved PCM arriving via pipe:0.
+    if let Some(q) = tq_opt {
         push(&mut args, "-thread_queue_size");
-        push(&mut args, &tq_str);
+        push(&mut args, q);
     }
     push(&mut args, "-f");
     push(&mut args, sample_format.ffmpeg_format());
@@ -2850,52 +2930,50 @@ pub(crate) fn build_fused_mux_args(
     push(&mut args, "-i");
     push(&mut args, "pipe:0");
 
-    // Optional Input 2: decoupled master subtitles (`.mks`), deliberately
-    // without `-probesize` / `-analyzeduration` limits so PGS/VobSub bitmap
-    // subtitles keep exact extradata/resolution detection.
-    let master_subs_input_idx = if let Some(mks_path) = decoupled_master_subs {
-        if tq.input {
-            push(&mut args, "-thread_queue_size");
-            push(&mut args, &tq_str);
-        }
-        push(&mut args, "-i");
-        args.push(mks_path.as_os_str().to_os_string());
-        Some(2usize)
-    } else {
-        None
-    };
+    let mut next_input_idx = dub_input_idx + 1;
 
-    // Shifted donor subtitles (SRT), shifted past Input 2 when `.mks` is present.
+    // Dedicated master subtitles input (`.mks` preferred, else decoupled
+    // `-vn -an -dn -i <master_file>`), without probesize/analyzeduration caps.
+    let master_subs_input_idx = push_master_subs_input(
+        &mut args,
+        &cfg.master_file,
+        cfg.keep_master_subs,
+        master_sub_count,
+        decoupled_master_subs,
+        tq_opt,
+        &mut next_input_idx,
+    );
+
+    // Shifted donor subtitles (SRT).
+    let donor_subs_first_input = next_input_idx;
     for sub in &cfg.donor_synced_subs {
         push(&mut args, "-i");
         args.push(sub.srt_path.as_os_str().to_os_string());
     }
-    let donor_subs_first_input = 2usize + usize::from(master_subs_input_idx.is_some());
 
-    // Stream layout: master video, optional master anchor, synced dub (input 1),
-    // master subtitles, donor synced subtitles, attachments, metadata, chapters.
+    // Stream layout: master video, optional master anchor, synced dub,
+    // master subtitles, donor synced subtitles, attachments (MKV), metadata, chapters.
     push(&mut args, "-map");
     push(&mut args, "0:v");
     let master_anchor_present = cfg.master_anchor_track.is_some();
-    if let Some(t) = cfg.master_anchor_track {
+    if let (Some(audio_in), Some(t)) = (master_audio_input_idx, cfg.master_anchor_track) {
         push(&mut args, "-map");
-        push(&mut args, &format!("0:{t}"));
+        push(&mut args, &format!("{audio_in}:{t}"));
     }
     push(&mut args, "-map");
-    push(&mut args, "1:a");
-    if cfg.keep_master_subs && master_sub_count > 0 {
+    push(&mut args, &format!("{dub_input_idx}:a"));
+    if let Some(subs_in) = master_subs_input_idx {
         push(&mut args, "-map");
-        match master_subs_input_idx {
-            Some(idx) => push(&mut args, &format!("{idx}:s")),
-            None => push(&mut args, "0:s"),
-        }
+        push(&mut args, &format!("{subs_in}:s"));
     }
     for i in 0..cfg.donor_synced_subs.len() {
         push(&mut args, "-map");
         push(&mut args, &format!("{}:0", donor_subs_first_input + i));
     }
-    push(&mut args, "-map");
-    push(&mut args, "0:t?");
+    if is_matroska {
+        push(&mut args, "-map");
+        push(&mut args, "0:t?");
+    }
     push(&mut args, "-map_metadata");
     push(&mut args, "0");
     push(&mut args, "-map_chapters");
@@ -2949,8 +3027,10 @@ pub(crate) fn build_fused_mux_args(
         push(&mut args, &format!("-c:s:{n}"));
         push(&mut args, "copy");
     }
-    push(&mut args, "-c:t");
-    push(&mut args, "copy");
+    if is_matroska {
+        push(&mut args, "-c:t");
+        push(&mut args, "copy");
+    }
 
     // Metadata & dispositions (bit-exact parity with build_remux_args).
     if master_anchor_present {
@@ -3014,7 +3094,6 @@ pub(crate) fn build_fused_mux_args(
         push(&mut args, &tq_str);
     }
 
-    let output_format = final_mux_container_format(output_target);
     push_final_mux_output_args(&mut args, output_target, output_format);
     args
 }
@@ -3352,6 +3431,8 @@ pub(crate) fn build_fused_preencoded_remux_args(
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    let output_format = final_mux_container_format(output_target);
+    let is_matroska = output_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("matroska"));
     let decoupled_master_subs = if cfg.keep_master_subs && master_sub_count > 0 {
         cfg.master_subs_mks.as_deref()
     } else {
@@ -3366,15 +3447,17 @@ pub(crate) fn build_fused_preencoded_remux_args(
         push(&mut args, "pipe:1");
     }
 
-    if tq.input {
-        push(&mut args, "-thread_queue_size");
-        push(&mut args, "4096");
-    }
-    if decoupled_master_subs.is_some() {
-        push(&mut args, "-sn");
-    }
-    push(&mut args, "-i");
-    args.push(cfg.master_file.as_os_str().to_os_string());
+    // Master input(s): Input 0 is dedicated to video (+ attachments/chapters/metadata),
+    // and Input 1 (when copying original master audio) opens `master_file`
+    // independently so misinterleaved masters are cleanly re-interleaved at O(1) RAM.
+    let master_audio_input_idx = push_master_video_and_audio_inputs(
+        &mut args,
+        &cfg.master_file,
+        cfg.master_anchor_track.is_some(),
+        tq.input.then_some("4096"),
+        tq.input.then_some("1024"),
+    );
+    let dub_input_idx = 1 + usize::from(master_audio_input_idx.is_some());
 
     push(&mut args, "-probesize");
     push(&mut args, "256k");
@@ -3387,49 +3470,47 @@ pub(crate) fn build_fused_preencoded_remux_args(
     push(&mut args, "-i");
     args.push(stitched_dub_path.as_os_str().to_os_string());
 
-    // Dedicated decoupled master subtitles input (`.mks`), deliberately WITHOUT
-    // `-probesize` / `-analyzeduration` caps so bitmap PGS/VobSub headers are
-    // probed cleanly.
-    let master_subs_input_idx = if let Some(mks_path) = decoupled_master_subs {
-        if tq.input {
-            push(&mut args, "-thread_queue_size");
-            push(&mut args, "1024");
-        }
-        push(&mut args, "-i");
-        args.push(mks_path.as_os_str().to_os_string());
-        Some(2usize)
-    } else {
-        None
-    };
+    let mut next_input_idx = dub_input_idx + 1;
 
+    // Dedicated master subtitles input (`.mks` preferred, else decoupled
+    // `-vn -an -dn -i <master_file>`), without probesize/analyzeduration caps.
+    let master_subs_input_idx = push_master_subs_input(
+        &mut args,
+        &cfg.master_file,
+        cfg.keep_master_subs,
+        master_sub_count,
+        decoupled_master_subs,
+        tq.input.then_some("1024"),
+        &mut next_input_idx,
+    );
+
+    let donor_subs_first_input = next_input_idx;
     for sub in &cfg.donor_synced_subs {
         push(&mut args, "-i");
         args.push(sub.srt_path.as_os_str().to_os_string());
     }
-    let donor_subs_first_input = 2usize + usize::from(master_subs_input_idx.is_some());
 
     push(&mut args, "-map");
     push(&mut args, "0:v");
     let master_anchor_present = cfg.master_anchor_track.is_some();
-    if let Some(t) = cfg.master_anchor_track {
+    if let (Some(audio_in), Some(t)) = (master_audio_input_idx, cfg.master_anchor_track) {
         push(&mut args, "-map");
-        push(&mut args, &format!("0:{t}"));
+        push(&mut args, &format!("{audio_in}:{t}"));
     }
     push(&mut args, "-map");
-    push(&mut args, "1:a");
-    if cfg.keep_master_subs && master_sub_count > 0 {
+    push(&mut args, &format!("{dub_input_idx}:a"));
+    if let Some(subs_in) = master_subs_input_idx {
         push(&mut args, "-map");
-        match master_subs_input_idx {
-            Some(idx) => push(&mut args, &format!("{idx}:s")),
-            None => push(&mut args, "0:s"),
-        }
+        push(&mut args, &format!("{subs_in}:s"));
     }
     for i in 0..cfg.donor_synced_subs.len() {
         push(&mut args, "-map");
         push(&mut args, &format!("{}:0", donor_subs_first_input + i));
     }
-    push(&mut args, "-map");
-    push(&mut args, "0:t?");
+    if is_matroska {
+        push(&mut args, "-map");
+        push(&mut args, "0:t?");
+    }
     push(&mut args, "-map_metadata");
     push(&mut args, "0");
     push(&mut args, "-map_chapters");
@@ -3452,8 +3533,10 @@ pub(crate) fn build_fused_preencoded_remux_args(
         push(&mut args, &format!("-c:s:{n}"));
         push(&mut args, "copy");
     }
-    push(&mut args, "-c:t");
-    push(&mut args, "copy");
+    if is_matroska {
+        push(&mut args, "-c:t");
+        push(&mut args, "copy");
+    }
 
     if master_anchor_present {
         if let Some(lang) = cfg.master_anchor_lang.as_deref() {
@@ -3515,7 +3598,6 @@ pub(crate) fn build_fused_preencoded_remux_args(
         push(&mut args, "4096");
     }
 
-    let output_format = final_mux_container_format(output_target);
     push_final_mux_output_args(&mut args, output_target, output_format);
     args
 }
@@ -6517,13 +6599,16 @@ mod tests {
         let master_i = args_both
             .iter()
             .position(|a| a == master.to_str().unwrap())
-            .expect("master input present");
-        // Master input must have -thread_queue_size 4096 right before -i, and NO -probesize/-analyzeduration before it.
+            .expect("master video input present");
+        // Master video input (Input 0) must have -thread_queue_size 4096 -an -sn right before -i,
+        // and NO -probesize/-analyzeduration before it.
         assert_eq!(
-            &args_both[master_i - 3..=master_i],
+            &args_both[master_i - 5..=master_i],
             [
                 "-thread_queue_size",
                 "4096",
+                "-an",
+                "-sn",
                 "-i",
                 master.to_str().unwrap()
             ]
@@ -6533,6 +6618,25 @@ mod tests {
                 .iter()
                 .any(|a| a == "-probesize" || a == "-analyzeduration"),
             "must NOT restrict probesize/analyzeduration on master_file"
+        );
+
+        // Master audio input (Input 1) must be decoupled right after video input with -vn -sn -dn.
+        let master_audio_i = args_both[master_i + 1..]
+            .iter()
+            .position(|a| a == master.to_str().unwrap())
+            .map(|rel| master_i + 1 + rel)
+            .expect("decoupled master audio input present");
+        assert_eq!(
+            &args_both[master_audio_i - 6..=master_audio_i],
+            [
+                "-thread_queue_size",
+                "1024",
+                "-vn",
+                "-sn",
+                "-dn",
+                "-i",
+                master.to_str().unwrap()
+            ]
         );
 
         let dub_i = args_both
@@ -6553,11 +6657,12 @@ mod tests {
             ]
         );
 
-        // Bit-exact copy for video, master audio, pre-encoded dub, subs, attachments, chapters, metadata.
+        // Bit-exact copy for video (0:v), decoupled master audio (1:1), pre-encoded dub (2:a),
+        // decoupled fallback master subs (3:s), attachments, chapters, metadata.
         assert!(args_both.windows(2).any(|w| w == ["-map", "0:v"]));
-        assert!(args_both.windows(2).any(|w| w == ["-map", "0:1"]));
-        assert!(args_both.windows(2).any(|w| w == ["-map", "1:a"]));
-        assert!(args_both.windows(2).any(|w| w == ["-map", "0:s"]));
+        assert!(args_both.windows(2).any(|w| w == ["-map", "1:1"]));
+        assert!(args_both.windows(2).any(|w| w == ["-map", "2:a"]));
+        assert!(args_both.windows(2).any(|w| w == ["-map", "3:s"]));
         assert!(args_both.windows(2).any(|w| w == ["-map", "0:t?"]));
         assert!(args_both.windows(2).any(|w| w == ["-map_metadata", "0"]));
         assert!(args_both.windows(2).any(|w| w == ["-map_chapters", "0"]));
@@ -6567,13 +6672,14 @@ mod tests {
         assert!(args_both.windows(2).any(|w| w == ["-c:s:0", "copy"]));
         assert!(args_both.windows(2).any(|w| w == ["-c:t", "copy"]));
 
-        // Output queue + timestamp/Matroska fast-seek flags + matroska muxer directly before staging output path.
+        // Output queue + bounded 2s interleave delta + timestamp/Matroska fast-seek flags
+        // + matroska muxer directly before staging output path.
         let tail = &args_both[args_both.len() - 21..];
         assert_eq!(
             tail,
             [
                 "-max_interleave_delta",
-                "0",
+                "2000000",
                 "-thread_queue_size",
                 "4096",
                 "-avoid_negative_ts",
@@ -9062,15 +9168,19 @@ mod tests {
             .position(|a| a == master.to_str().unwrap())
             .expect("master pos");
         assert_eq!(
-            &remux_mks[master_pos - 2..=master_pos],
-            ["-sn", "-i", master.to_str().unwrap()]
+            &remux_mks[master_pos - 3..=master_pos],
+            ["-an", "-sn", "-i", master.to_str().unwrap()]
         );
         assert_mks_input_unrestricted(&remux_mks, "build_remux_args");
-        // Inputs: 0=master, 1=dub1, 2=dub2, 3=master_subs.mks, 4=donor_sub_0, 5=donor_sub_1.
-        assert!(remux_mks.windows(2).any(|w| w == ["-map", "3:s"]));
+        // Inputs: 0=master(v), 1=master(a), 2=dub1, 3=dub2, 4=master_subs.mks, 5=donor_sub_0, 6=donor_sub_1.
+        assert!(remux_mks.windows(2).any(|w| w == ["-map", "0:v"]));
+        assert!(remux_mks.windows(2).any(|w| w == ["-map", "1:2"]));
+        assert!(remux_mks.windows(2).any(|w| w == ["-map", "2:a"]));
+        assert!(remux_mks.windows(2).any(|w| w == ["-map", "3:a"]));
+        assert!(remux_mks.windows(2).any(|w| w == ["-map", "4:s"]));
         assert!(!remux_mks.windows(2).any(|w| w == ["-map", "0:s"]));
-        assert!(remux_mks.windows(2).any(|w| w == ["-map", "4:0"]));
         assert!(remux_mks.windows(2).any(|w| w == ["-map", "5:0"]));
+        assert!(remux_mks.windows(2).any(|w| w == ["-map", "6:0"]));
         assert!(remux_mks.windows(2).any(|w| w == ["-map", "0:t?"]));
         assert!(remux_mks.windows(2).any(|w| w == ["-c:s:0", "copy"]));
         assert!(remux_mks.windows(2).any(|w| w == ["-c:s:6", "copy"]));
@@ -9080,7 +9190,8 @@ mod tests {
         assert!(remux_mks.windows(2).any(|w| w == ["-avoid_negative_ts", "auto"]));
         assert!(remux_mks.windows(2).any(|w| w == ["-reserve_index_space", "1000k"]));
 
-        // 1b. `build_remux_args` fallback without `.mks`: no `-sn`, `-map 0:s`, donor subs at 3 & 4, delta=0.
+        // 1b. `build_remux_args` fallback without `.mks`: decoupled `-vn -an -dn -i master` at input 4,
+        // donor subs at 5 & 6, bounded delta=2000000 (never 0).
         let remux_fb = to_strings(build_remux_args(
             master,
             Some(2),
@@ -9097,11 +9208,12 @@ mod tests {
             &donor_subs,
             tq,
         ));
-        assert!(!remux_fb.iter().any(|a| a == "-sn"));
-        assert!(remux_fb.windows(2).any(|w| w == ["-map", "0:s"]));
-        assert!(remux_fb.windows(2).any(|w| w == ["-map", "3:0"]));
-        assert!(remux_fb.windows(2).any(|w| w == ["-map", "4:0"]));
-        assert!(remux_fb.windows(2).any(|w| w == ["-max_interleave_delta", "0"]));
+        assert!(remux_fb.windows(2).any(|w| w == ["-map", "1:2"]));
+        assert!(remux_fb.windows(2).any(|w| w == ["-map", "4:s"]));
+        assert!(!remux_fb.windows(2).any(|w| w == ["-map", "0:s"]));
+        assert!(remux_fb.windows(2).any(|w| w == ["-map", "5:0"]));
+        assert!(remux_fb.windows(2).any(|w| w == ["-map", "6:0"]));
+        assert!(remux_fb.windows(2).any(|w| w == ["-max_interleave_delta", "2000000"]));
 
         // 2. `build_fused_mux_args` with decoupled master_subs.mks + 2 donor subs.
         let fused_cfg = FusedMuxConfig {
@@ -9133,15 +9245,17 @@ mod tests {
             .position(|a| a == master.to_str().unwrap())
             .expect("fused master pos");
         assert_eq!(
-            &fused_args[f_master_pos - 2..=f_master_pos],
-            ["-sn", "-i", master.to_str().unwrap()]
+            &fused_args[f_master_pos - 3..=f_master_pos],
+            ["-an", "-sn", "-i", master.to_str().unwrap()]
         );
         assert_mks_input_unrestricted(&fused_args, "build_fused_mux_args");
-        // Inputs: 0=master, 1=pipe:0, 2=master_subs.mks, 3=donor_sub_0, 4=donor_sub_1.
-        assert!(fused_args.windows(2).any(|w| w == ["-map", "2:s"]));
+        // Inputs: 0=master(v), 1=master(a), 2=pipe:0, 3=master_subs.mks, 4=donor_sub_0, 5=donor_sub_1.
+        assert!(fused_args.windows(2).any(|w| w == ["-map", "1:2"]));
+        assert!(fused_args.windows(2).any(|w| w == ["-map", "2:a"]));
+        assert!(fused_args.windows(2).any(|w| w == ["-map", "3:s"]));
         assert!(!fused_args.windows(2).any(|w| w == ["-map", "0:s"]));
-        assert!(fused_args.windows(2).any(|w| w == ["-map", "3:0"]));
         assert!(fused_args.windows(2).any(|w| w == ["-map", "4:0"]));
+        assert!(fused_args.windows(2).any(|w| w == ["-map", "5:0"]));
         assert!(fused_args.windows(2).any(|w| w == ["-disposition:s:5", "forced"]));
         assert!(fused_args.windows(2).any(|w| w == ["-disposition:s:6", "default"]));
 
@@ -9158,10 +9272,12 @@ mod tests {
             Path::new("/tmp/.out.part.mkv"),
             tq,
         ));
-        assert!(!fused_fb.iter().any(|a| a == "-sn"));
-        assert!(fused_fb.windows(2).any(|w| w == ["-map", "0:s"]));
-        assert!(fused_fb.windows(2).any(|w| w == ["-map", "2:0"]));
-        assert!(fused_fb.windows(2).any(|w| w == ["-map", "3:0"]));
+        assert!(fused_fb.windows(2).any(|w| w == ["-map", "1:2"]));
+        assert!(fused_fb.windows(2).any(|w| w == ["-map", "2:a"]));
+        assert!(fused_fb.windows(2).any(|w| w == ["-map", "3:s"]));
+        assert!(!fused_fb.windows(2).any(|w| w == ["-map", "0:s"]));
+        assert!(fused_fb.windows(2).any(|w| w == ["-map", "4:0"]));
+        assert!(fused_fb.windows(2).any(|w| w == ["-map", "5:0"]));
 
         // 3. `build_fused_preencoded_remux_args` with decoupled master_subs.mks + 2 donor subs.
         let pre_args = to_strings(build_fused_preencoded_remux_args(
@@ -9177,14 +9293,16 @@ mod tests {
             .position(|a| a == master.to_str().unwrap())
             .expect("preencoded master pos");
         assert_eq!(
-            &pre_args[p_master_pos - 2..=p_master_pos],
-            ["-sn", "-i", master.to_str().unwrap()]
+            &pre_args[p_master_pos - 3..=p_master_pos],
+            ["-an", "-sn", "-i", master.to_str().unwrap()]
         );
         assert_mks_input_unrestricted(&pre_args, "build_fused_preencoded_remux_args");
-        assert!(pre_args.windows(2).any(|w| w == ["-map", "2:s"]));
+        assert!(pre_args.windows(2).any(|w| w == ["-map", "1:2"]));
+        assert!(pre_args.windows(2).any(|w| w == ["-map", "2:a"]));
+        assert!(pre_args.windows(2).any(|w| w == ["-map", "3:s"]));
         assert!(!pre_args.windows(2).any(|w| w == ["-map", "0:s"]));
-        assert!(pre_args.windows(2).any(|w| w == ["-map", "3:0"]));
         assert!(pre_args.windows(2).any(|w| w == ["-map", "4:0"]));
+        assert!(pre_args.windows(2).any(|w| w == ["-map", "5:0"]));
         assert!(pre_args.windows(2).any(|w| w == ["-disposition:s:5", "forced"]));
         assert!(pre_args.windows(2).any(|w| w == ["-disposition:s:6", "default"]));
         assert!(pre_args.windows(2).any(|w| w == ["-avoid_negative_ts", "auto"]));
@@ -9199,10 +9317,12 @@ mod tests {
             Path::new("/tmp/.out.part.mkv"),
             tq,
         ));
-        assert!(!pre_fb.iter().any(|a| a == "-sn"));
-        assert!(pre_fb.windows(2).any(|w| w == ["-map", "0:s"]));
-        assert!(pre_fb.windows(2).any(|w| w == ["-map", "2:0"]));
-        assert!(pre_fb.windows(2).any(|w| w == ["-map", "3:0"]));
+        assert!(pre_fb.windows(2).any(|w| w == ["-map", "1:2"]));
+        assert!(pre_fb.windows(2).any(|w| w == ["-map", "2:a"]));
+        assert!(pre_fb.windows(2).any(|w| w == ["-map", "3:s"]));
+        assert!(!pre_fb.windows(2).any(|w| w == ["-map", "0:s"]));
+        assert!(pre_fb.windows(2).any(|w| w == ["-map", "4:0"]));
+        assert!(pre_fb.windows(2).any(|w| w == ["-map", "5:0"]));
     }
 
     /// Minimal EBML VINT readers used by the Matroska interleaving E2E regression test.
@@ -9584,6 +9704,699 @@ mod tests {
             2,
             "both late sparse subtitle packets must survive remux: {sub_lines:?}"
         );
+    }
+
+    fn ebml_encode_id(id: u32, out: &mut Vec<u8>) {
+        if id <= 0xFF {
+            out.push(id as u8);
+        } else if id <= 0xFFFF {
+            out.extend_from_slice(&(id as u16).to_be_bytes());
+        } else if id <= 0xFF_FFFF {
+            out.push(((id >> 16) & 0xFF) as u8);
+            out.push(((id >> 8) & 0xFF) as u8);
+            out.push((id & 0xFF) as u8);
+        } else {
+            out.extend_from_slice(&id.to_be_bytes());
+        }
+    }
+
+    fn ebml_encode_vint_size(sz: u64, out: &mut Vec<u8>) {
+        // 8-byte VINT size handles any element cleanly without special-casing unknown size.
+        let v = (1u64 << 56) | (sz & ((1u64 << 56) - 1));
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn ebml_encode_elem(id: u32, payload: &[u8], out: &mut Vec<u8>) {
+        ebml_encode_id(id, out);
+        ebml_encode_vint_size(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+
+    /// Minimal EBML audit summary for MKV regression tests.
+    struct EbmlMkvAudit {
+        segment_unknown_size: bool,
+        cues_pos: Option<usize>,
+        first_cluster_pos: Option<usize>,
+        cluster_count: usize,
+        neg_jumps: usize,
+    }
+
+    fn audit_ebml_mkv(path: &Path) -> EbmlMkvAudit {
+        let data = std::fs::read(path).expect("read mkv for EBML audit");
+        let mut pos = 0usize;
+        let mut seg_start = None;
+        let mut seg_end = data.len();
+        let mut segment_unknown_size = false;
+        while pos < data.len() {
+            let eid = ebml_read_id(&data, &mut pos).expect("top id");
+            let size_pos = pos;
+            let first = data[size_pos];
+            let mut mask = 0x80u8;
+            let mut len = 1usize;
+            while len <= 8 && (first & mask) == 0 {
+                mask >>= 1;
+                len += 1;
+            }
+            let sz = ebml_read_vint(&data, &mut pos).expect("top size");
+            let all_ones = (1u64 << (7 * len)) - 1;
+            if eid == 0x1853_8067 {
+                segment_unknown_size = sz == all_ones;
+                seg_start = Some(pos);
+                seg_end = if segment_unknown_size {
+                    data.len()
+                } else {
+                    (pos + sz as usize).min(data.len())
+                };
+                break;
+            }
+            pos += sz as usize;
+        }
+        let mut pos = seg_start.expect("Segment element must exist");
+        let mut cues_pos = None;
+        let mut first_cluster_pos = None;
+        let mut cluster_count = 0usize;
+        let mut prev_cluster_ts: Option<u64> = None;
+        let mut neg_jumps = 0usize;
+
+        while pos < seg_end {
+            let elem_pos = pos;
+            let Some(eid) = ebml_read_id(&data, &mut pos) else {
+                break;
+            };
+            let Some(sz) = ebml_read_vint(&data, &mut pos) else {
+                break;
+            };
+            let dstart = pos;
+            let dend = (dstart + sz as usize).min(seg_end);
+            if eid == 0x1C53_BB6B {
+                cues_pos = Some(elem_pos);
+            } else if eid == 0x1F43_B675 {
+                if first_cluster_pos.is_none() {
+                    first_cluster_pos = Some(elem_pos);
+                }
+                cluster_count += 1;
+                let mut cp = dstart;
+                let mut cts = 0u64;
+                while cp < dend {
+                    let Some(ceid) = ebml_read_id(&data, &mut cp) else {
+                        break;
+                    };
+                    let Some(csz) = ebml_read_vint(&data, &mut cp) else {
+                        break;
+                    };
+                    let cend = (cp + csz as usize).min(dend);
+                    if ceid == 0xE7 {
+                        cts = ebml_parse_uint(&data[cp..cend]);
+                        break;
+                    }
+                    cp = cend;
+                }
+                if let Some(prev) = prev_cluster_ts {
+                    if cts < prev {
+                        neg_jumps += 1;
+                    }
+                }
+                prev_cluster_ts = Some(cts);
+            }
+            pos = dend;
+        }
+
+        EbmlMkvAudit {
+            segment_unknown_size,
+            cues_pos,
+            first_cluster_pos,
+            cluster_count,
+            neg_jumps,
+        }
+    }
+
+    /// Verify all three final remux builders (`build_remux_args`, `build_fused_mux_args`,
+    /// `build_fused_preencoded_remux_args`) decouple master video and master original audio
+    /// into separate `-i` inputs when original audio is kept, avoid duplicating `-i master`
+    /// when no original master audio is kept (video-only / `--solo-dub`), preserve attachments/
+    /// chapters/metadata/dispositions on MKV, and stay fully compatible with MP4.
+    #[test]
+    fn remux_builders_decouple_master_audio_and_skip_duplicate_input_for_video_only() {
+        let master = Path::new("/tmp/master_badly_interleaved.mkv");
+        let mks = Path::new("/tmp/ws/master_subs.mks");
+        let dub_path = PathBuf::from("/tmp/ws/dub_stitched_1.opus");
+        let synced_dub = SyncedDub {
+            donor_index: 1,
+            wav: dub_path.clone(),
+            pre_encoded: true,
+            effective_cuts_master_s: Vec::new(),
+            master_recap_filled_s: 0.0,
+            master_filled_intervals: Vec::new(),
+        };
+        let dubs = [DubForRemux {
+            synced: &synced_dub,
+            language: Some("por".into()),
+            title: Some("PT-BR".into()),
+        }];
+        let tq = ThreadQueueSupport {
+            input: false,
+            output: true,
+        };
+        let to_strings = |v: Vec<OsString>| -> Vec<String> {
+            v.into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+        let count_master_inputs = |args: &[String]| -> usize {
+            args.windows(2)
+                .filter(|w| w[0] == "-i" && w[1] == master.to_str().unwrap())
+                .count()
+        };
+
+        // Case 1: Master video + original audio + decoupled .mks subs + attachments (MKV).
+        let cfg_with_audio = FusedMuxConfig {
+            master_file: master.to_path_buf(),
+            master_anchor_track: Some(1),
+            master_anchor_lang: Some("eng".into()),
+            donor_index: 1,
+            dub_language: Some("por".into()),
+            dub_title: Some("PT-BR".into()),
+            output_file: PathBuf::from("/tmp/out.mkv"),
+            dub_codec: DubCodec::Opus,
+            bitrate_kbps: Some(192),
+            opus_complexity: 5,
+            audio_filter: None,
+            keep_master_subs: true,
+            master_subs_mks: Some(mks.to_path_buf()),
+            donor_synced_subs: Vec::new(),
+        };
+
+        let remux_with_audio = to_strings(build_remux_args(
+            master,
+            Some(1),
+            Some("eng"),
+            &dubs,
+            Path::new("/tmp/out.mkv"),
+            Some(120.0),
+            DubCodec::Opus,
+            &[Some(192)],
+            5,
+            true,
+            2,
+            Some(mks),
+            &[],
+            tq,
+        ));
+        let fused_with_audio = to_strings(build_fused_mux_args(
+            &cfg_with_audio,
+            48_000,
+            6,
+            2,
+            Path::new("/tmp/out.mkv"),
+            tq,
+        ));
+        let pre_with_audio = to_strings(build_fused_preencoded_remux_args(
+            &cfg_with_audio,
+            &dub_path,
+            Some(120.0),
+            2,
+            Path::new("/tmp/out.mkv"),
+            tq,
+        ));
+
+        for (label, args) in [
+            ("build_remux_args", &remux_with_audio),
+            ("build_fused_mux_args", &fused_with_audio),
+            ("build_fused_preencoded_remux_args", &pre_with_audio),
+        ] {
+            assert_eq!(
+                count_master_inputs(args),
+                2,
+                "{label}: must open master_file twice (video + audio) when original audio is kept: {args:?}"
+            );
+            assert!(args.windows(4).any(|w| {
+                w == ["-an", "-sn", "-i", master.to_str().unwrap()]
+            }), "{label}: Input 0 must be video-only (-an -sn -i master)");
+            assert!(args.windows(5).any(|w| {
+                w == ["-vn", "-sn", "-dn", "-i", master.to_str().unwrap()]
+            }), "{label}: Input 1 must be audio-only (-vn -sn -dn -i master)");
+            assert!(args.windows(2).any(|w| w == ["-map", "0:v"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-map", "1:1"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-map", "2:a"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-map", "3:s"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-map", "0:t?"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-c:t", "copy"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-map_metadata", "0"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-map_chapters", "0"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-metadata:s:a:0", "language=eng"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-disposition:a:0", "default"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-metadata:s:a:1", "language=por"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-metadata:s:a:1", "title=PT-BR"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-disposition:a:1", "0"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-max_interleave_delta", "2000000"]), "{label}");
+            assert!(!args.windows(2).any(|w| w == ["-max_interleave_delta", "0"]), "{label}");
+        }
+
+        // Case 1b: MP4 output with decoupled video + audio must omit MKV-only `-map 0:t?` / `-c:t copy`.
+        let mp4_args = to_strings(build_fused_preencoded_remux_args(
+            &FusedMuxConfig {
+                keep_master_subs: false,
+                master_subs_mks: None,
+                ..cfg_with_audio.clone()
+            },
+            &dub_path,
+            Some(120.0),
+            0,
+            Path::new("/tmp/out.mp4"),
+            tq,
+        ));
+        assert_eq!(count_master_inputs(&mp4_args), 2);
+        assert!(mp4_args.windows(2).any(|w| w == ["-map", "0:v"]));
+        assert!(mp4_args.windows(2).any(|w| w == ["-map", "1:1"]));
+        assert!(mp4_args.windows(2).any(|w| w == ["-map", "2:a"]));
+        assert!(!mp4_args.windows(2).any(|w| w == ["-map", "0:t?"]));
+        assert!(!mp4_args.windows(2).any(|w| w == ["-c:t", "copy"]));
+        assert!(mp4_args.windows(2).any(|w| w == ["-avoid_negative_ts", "make_zero"]));
+
+        // Case 2: Master video-only (no original master audio kept, e.g. `--solo-dub`).
+        // Must NOT duplicate `-i master_file`, and dub shifts cleanly to input 1 and output a:0 (default).
+        let cfg_video_only = FusedMuxConfig {
+            master_anchor_track: None,
+            master_anchor_lang: None,
+            ..cfg_with_audio.clone()
+        };
+        let remux_vonly = to_strings(build_remux_args(
+            master,
+            None,
+            None,
+            &dubs,
+            Path::new("/tmp/out.mkv"),
+            Some(120.0),
+            DubCodec::Opus,
+            &[Some(192)],
+            5,
+            true,
+            2,
+            Some(mks),
+            &[],
+            tq,
+        ));
+        let fused_vonly = to_strings(build_fused_mux_args(
+            &cfg_video_only,
+            48_000,
+            6,
+            2,
+            Path::new("/tmp/out.mkv"),
+            tq,
+        ));
+        let pre_vonly = to_strings(build_fused_preencoded_remux_args(
+            &cfg_video_only,
+            &dub_path,
+            Some(120.0),
+            2,
+            Path::new("/tmp/out.mkv"),
+            tq,
+        ));
+
+        for (label, args) in [
+            ("build_remux_args(video_only)", &remux_vonly),
+            ("build_fused_mux_args(video_only)", &fused_vonly),
+            ("build_fused_preencoded_remux_args(video_only)", &pre_vonly),
+        ] {
+            assert_eq!(
+                count_master_inputs(args),
+                1,
+                "{label}: must NOT duplicate -i master_file when no original audio is copied: {args:?}"
+            );
+            assert!(args.windows(2).any(|w| w == ["-map", "0:v"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-map", "1:a"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-map", "2:s"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-map", "0:t?"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-map_metadata", "0"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-map_chapters", "0"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-metadata:s:a:0", "language=por"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-metadata:s:a:0", "title=PT-BR"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-disposition:a:0", "default"]), "{label}");
+            assert!(!args.iter().any(|a| a == "-disposition:a:1"), "{label}");
+        }
+    }
+
+    /// Synthetic E2E regression test constructing a genuinely misinterleaved MKV
+    /// (video and audio Clusters written ~19 s out of temporal order on disk,
+    /// mirroring broken releases like NOXXUS) and proving that decoupled master
+    /// `-i` inputs re-interleave it cleanly with 0 negative Cluster jumps,
+    /// `Cues` at front, known `Segment` size, and all streams intact — using
+    /// bounded `-max_interleave_delta 2000000` (never `0`).
+    #[test]
+    fn misinterleaved_master_e2e_ebml_reinterleaving_validation() {
+        if !has_ffmpeg() {
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let srt_path = dir.path().join("sub.srt");
+        std::fs::write(
+            &srt_path,
+            "1\n00:00:03,000 --> 00:00:05,000\nLine one\n\n2\n00:00:25,000 --> 00:00:27,000\nLine two\n",
+        )
+        .expect("write srt");
+
+        // 1. Build a clean 30s MKV with 1s Clusters, H.264 video + AC-3 audio + SRT sub.
+        let clean_mkv = dir.path().join("clean_master.mkv");
+        let st_clean = crate::binpath::ffmpeg_command()
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=30:size=160x90:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=30",
+                "-i",
+            ])
+            .arg(&srt_path)
+            .args([
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "24",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "ac3",
+                "-b:a",
+                "192k",
+                "-ac",
+                "2",
+                "-c:s",
+                "srt",
+                "-metadata:s:a:0",
+                "language=eng",
+                "-disposition:a:0",
+                "default",
+                "-disposition:s:0",
+                "forced",
+                "-cluster_time_limit",
+                "1000",
+                "-write_crc32",
+                "0",
+                "-default_mode",
+                "passthrough",
+                "-f",
+                "matroska",
+            ])
+            .arg(&clean_mkv)
+            .status()
+            .expect("generate clean master mkv");
+        assert!(st_clean.success(), "clean master generation failed");
+
+        // 2. Rewrite `clean_mkv` into `misinterleaved_master.mkv` where video Clusters
+        //    and audio Clusters are separated and written ~19 s out of order on disk:
+        //    [Video 0..20s], [Audio 0..20s], [Video 20..30s], [Audio 20..30s], [Subs].
+        let raw = std::fs::read(&clean_mkv).expect("read clean_mkv");
+        let mut pos = 0usize;
+        let mut ebml_header_bytes = Vec::new();
+        let mut seg_start = 0usize;
+        let mut seg_end = raw.len();
+        while pos < raw.len() {
+            let elem_start = pos;
+            let eid = ebml_read_id(&raw, &mut pos).expect("top id");
+            let sz = ebml_read_vint(&raw, &mut pos).expect("top size") as usize;
+            if eid == 0x1A45_DFA3 {
+                ebml_header_bytes.extend_from_slice(&raw[elem_start..pos + sz]);
+            } else if eid == 0x1853_8067 {
+                seg_start = pos;
+                seg_end = (pos + sz).min(raw.len());
+                break;
+            }
+            pos += sz;
+        }
+
+        let mut header_children = Vec::new();
+        let mut video_clusters: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut audio_clusters: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut sub_clusters: Vec<(u64, Vec<u8>)> = Vec::new();
+
+        let mut sp = seg_start;
+        while sp < seg_end {
+            let elem_start = sp;
+            let Some(eid) = ebml_read_id(&raw, &mut sp) else {
+                break;
+            };
+            let Some(sz) = ebml_read_vint(&raw, &mut sp) else {
+                break;
+            };
+            let dstart = sp;
+            let dend = (dstart + sz as usize).min(seg_end);
+            if eid == 0x1549_A966 || eid == 0x1654_AE6B {
+                // Keep Info (0x1549A966) and Tracks (0x1654AE6B); omit stale SeekHead/Cues.
+                header_children.extend_from_slice(&raw[elem_start..dend]);
+            } else if eid == 0x1F43_B675 {
+                let mut cp = dstart;
+                let mut ts_elem = Vec::new();
+                let mut cts = 0u64;
+                let mut v_blocks = Vec::new();
+                let mut a_blocks = Vec::new();
+                let mut s_blocks = Vec::new();
+                while cp < dend {
+                    let bstart = cp;
+                    let Some(ceid) = ebml_read_id(&raw, &mut cp) else {
+                        break;
+                    };
+                    let Some(csz) = ebml_read_vint(&raw, &mut cp) else {
+                        break;
+                    };
+                    let cend = (cp + csz as usize).min(dend);
+                    if ceid == 0xE7 {
+                        cts = ebml_parse_uint(&raw[cp..cend]);
+                        ts_elem.extend_from_slice(&raw[bstart..cend]);
+                    } else if ceid == 0xA3 {
+                        let mut bp = cp;
+                        if let Some(tnum) = ebml_read_vint(&raw, &mut bp) {
+                            match tnum {
+                                1 => v_blocks.extend_from_slice(&raw[bstart..cend]),
+                                2 => a_blocks.extend_from_slice(&raw[bstart..cend]),
+                                _ => s_blocks.extend_from_slice(&raw[bstart..cend]),
+                            }
+                        }
+                    } else if ceid == 0xA0 {
+                        // BlockGroup (typically subtitles with BlockDuration).
+                        let mut gp = cp;
+                        let mut tnum_found = 3u64;
+                        while gp < cend {
+                            let Some(geid) = ebml_read_id(&raw, &mut gp) else {
+                                break;
+                            };
+                            let Some(gsz) = ebml_read_vint(&raw, &mut gp) else {
+                                break;
+                            };
+                            let gend = (gp + gsz as usize).min(cend);
+                            if geid == 0xA1 {
+                                let mut bp = gp;
+                                if let Some(t) = ebml_read_vint(&raw, &mut bp) {
+                                    tnum_found = t;
+                                }
+                                break;
+                            }
+                            gp = gend;
+                        }
+                        match tnum_found {
+                            1 => v_blocks.extend_from_slice(&raw[bstart..cend]),
+                            2 => a_blocks.extend_from_slice(&raw[bstart..cend]),
+                            _ => s_blocks.extend_from_slice(&raw[bstart..cend]),
+                        }
+                    }
+                    cp = cend;
+                }
+                if !v_blocks.is_empty() {
+                    let mut p = ts_elem.clone();
+                    p.extend_from_slice(&v_blocks);
+                    video_clusters.push((cts, p));
+                }
+                if !a_blocks.is_empty() {
+                    let mut p = ts_elem.clone();
+                    p.extend_from_slice(&a_blocks);
+                    audio_clusters.push((cts, p));
+                }
+                if !s_blocks.is_empty() {
+                    let mut p = ts_elem;
+                    p.extend_from_slice(&s_blocks);
+                    sub_clusters.push((cts, p));
+                }
+            }
+            sp = dend;
+        }
+
+        let mut seg_payload = header_children;
+        for (_, p) in video_clusters.iter().filter(|(t, _)| *t < 20_000) {
+            ebml_encode_elem(0x1F43_B675, p, &mut seg_payload);
+        }
+        for (_, p) in audio_clusters.iter().filter(|(t, _)| *t < 20_000) {
+            ebml_encode_elem(0x1F43_B675, p, &mut seg_payload);
+        }
+        for (_, p) in video_clusters.iter().filter(|(t, _)| *t >= 20_000) {
+            ebml_encode_elem(0x1F43_B675, p, &mut seg_payload);
+        }
+        for (_, p) in audio_clusters.iter().filter(|(t, _)| *t >= 20_000) {
+            ebml_encode_elem(0x1F43_B675, p, &mut seg_payload);
+        }
+        for (_, p) in &sub_clusters {
+            ebml_encode_elem(0x1F43_B675, p, &mut seg_payload);
+        }
+
+        let mut misinterleaved = ebml_header_bytes;
+        ebml_encode_elem(0x1853_8067, &seg_payload, &mut misinterleaved);
+        let bad_master = dir.path().join("misinterleaved_master.mkv");
+        std::fs::write(&bad_master, &misinterleaved).expect("write misinterleaved_master.mkv");
+
+        let bad_audit = audit_ebml_mkv(&bad_master);
+        assert!(
+            bad_audit.neg_jumps >= 2,
+            "synthetic misinterleaved master must contain >= 2 negative Cluster jumps, got {}",
+            bad_audit.neg_jumps
+        );
+
+        // 3. Create synthetic synced Opus dub track (30s) and extract master_subs.mks.
+        let dub_opus = dir.path().join("dub_stitched.opus");
+        let st_opus = crate::binpath::ffmpeg_command()
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=660:sample_rate=48000:duration=30",
+                "-ac",
+                "2",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "96k",
+                "-frame_duration",
+                "60",
+                "-f",
+                "opus",
+            ])
+            .arg(&dub_opus)
+            .status()
+            .expect("generate dub opus");
+        assert!(st_opus.success());
+
+        let mks_path = dir.path().join("master_subs.mks");
+        let (_, extracted_mks) = extract_anchor_s16le_pipe_with_master_subs(
+            &bad_master,
+            1,
+            8_000,
+            Some(2),
+            Some(30.0),
+            Some("ac3"),
+            Some(MasterSubsMksOutput {
+                out_path: &mks_path,
+                clear_default_flag: true,
+            }),
+        )
+        .expect("extract anchor + mks from misinterleaved master");
+        let extracted_mks = extracted_mks.expect("mks must be created");
+
+        // 4a. Remux via `remux_fused_preencoded_dub` (with `.mks`).
+        let out_fused = dir.path().join("reinterleaved_fused.mkv");
+        let fused_cfg = FusedMuxConfig {
+            master_file: bad_master.clone(),
+            master_anchor_track: Some(1),
+            master_anchor_lang: Some("eng".into()),
+            donor_index: 1,
+            dub_language: Some("por".into()),
+            dub_title: Some("PT-BR".into()),
+            output_file: out_fused.clone(),
+            dub_codec: DubCodec::Opus,
+            bitrate_kbps: Some(96),
+            opus_complexity: 0,
+            audio_filter: None,
+            keep_master_subs: true,
+            master_subs_mks: Some(extracted_mks),
+            donor_synced_subs: Vec::new(),
+        };
+        remux_fused_preencoded_dub(&fused_cfg, &dub_opus, Some(30.0), &|_| {})
+            .expect("remux_fused_preencoded_dub must re-interleave misinterleaved master");
+
+        // 4b. Remux via classic `remux` WITHOUT `.mks` (exercises decoupled fallback subtitle input).
+        let out_classic = dir.path().join("reinterleaved_classic.mkv");
+        let synced_dub = SyncedDub {
+            donor_index: 1,
+            wav: dub_opus.clone(),
+            pre_encoded: true,
+            effective_cuts_master_s: Vec::new(),
+            master_recap_filled_s: 0.0,
+            master_filled_intervals: Vec::new(),
+        };
+        let dubs = [DubForRemux {
+            synced: &synced_dub,
+            language: Some("por".into()),
+            title: Some("PT-BR".into()),
+        }];
+        remux(
+            &bad_master,
+            Some(1),
+            Some("eng"),
+            &dubs,
+            &out_classic,
+            Some(30.0),
+            &|_| {},
+            DubCodec::Opus,
+            &[Some(96)],
+            0,
+            true,
+            None,
+            &[],
+        )
+        .expect("classic remux without .mks must also re-interleave misinterleaved master");
+
+        for (label, path) in [("fused_preencoded", &out_fused), ("classic_fallback", &out_classic)] {
+            let audit = audit_ebml_mkv(path);
+            assert_eq!(
+                audit.neg_jumps, 0,
+                "{label}: output MKV must have 0 negative Cluster jumps (monotonic timestamps)"
+            );
+            assert!(
+                !audit.segment_unknown_size,
+                "{label}: output MKV Segment must have known size"
+            );
+            assert!(
+                audit.cues_pos.is_some_and(|c| audit
+                    .first_cluster_pos
+                    .is_some_and(|fc| c < fc && c < 1_048_576)),
+                "{label}: Cues must appear at front before first Cluster (cues={:?}, first_cluster={:?})",
+                audit.cues_pos,
+                audit.first_cluster_pos
+            );
+            assert!(
+                audit.cluster_count >= 5,
+                "{label}: expected multiple clusters, got {}",
+                audit.cluster_count
+            );
+
+            let audios = crate::ffprobe::list_audio_streams(path).expect("list out audio");
+            assert_eq!(audios.len(), 2, "{label}: must preserve master audio + synced dub");
+            assert_eq!(audios[0].codec_name, "ac3", "{label}");
+            assert_eq!(audios[0].language(), Some("eng"), "{label}");
+            assert_eq!(audios[1].codec_name, "opus", "{label}");
+            assert_eq!(audios[1].language(), Some("por"), "{label}");
+            let subs = crate::ffprobe::list_subtitle_streams(path).expect("list out subs");
+            assert_eq!(subs.len(), 1, "{label}: must preserve master subtitle track");
+            assert!(subs[0].is_forced(), "{label}: subtitle forced flag preserved");
+            assert!(!subs[0].is_default(), "{label}: subtitle default=0 preserved");
+        }
     }
 
     struct CaptureRawSink {
