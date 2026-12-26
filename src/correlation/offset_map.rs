@@ -4057,6 +4057,67 @@ impl OffsetMap {
         min_confidence: f32,
         keep_tail: bool,
     ) -> ReorderedGapCloseStats {
+        self.close_reordered_continuous_gaps_inner::<f32>(
+            donor_duration_s,
+            donor_scale_ratio,
+            master_silences,
+            snap_radius_s,
+            accepted_anchors,
+            min_confidence,
+            keep_tail,
+            None,
+        )
+    }
+
+    /// Same as [`Self::close_reordered_continuous_gaps`], but uses the in-RAM anchor PCM
+    /// (`master`, `donor`) to perform an evidence-backed backward walk before extending the
+    /// opening edge (`segments[0].master_start_s`) toward `donor = 0.0 s`.
+    ///
+    /// When the Master has an exclusive opening and the Donor starts with uncorrelated audio
+    /// (e.g. studio logo + silence before the first shared scene), the backward walk stops at
+    /// the real correlation onset instead of blindly pulling `#00` back to `donor = 0.0 s`,
+    /// letting the Master `recap` fill cover `00:00.000` cleanly up to the shared scene.
+    /// When Master and Donor genuinely correlate (or share a brief opening silence) all the
+    /// way to `donor = 0.0 s`, `#00` still extends fully to `donor = 0.0 s`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn close_reordered_continuous_gaps_with_audio<S: AnchorSample>(
+        &mut self,
+        donor_duration_s: f32,
+        donor_scale_ratio: f64,
+        master_silences: &[crate::audio::vad::SilenceInterval],
+        snap_radius_s: f32,
+        accepted_anchors: &[AnchorPoint],
+        min_confidence: f32,
+        keep_tail: bool,
+        master: &[S],
+        donor: &[S],
+        sample_rate: u32,
+        silence_db: f32,
+    ) -> ReorderedGapCloseStats {
+        self.close_reordered_continuous_gaps_inner(
+            donor_duration_s,
+            donor_scale_ratio,
+            master_silences,
+            snap_radius_s,
+            accepted_anchors,
+            min_confidence,
+            keep_tail,
+            Some((master, donor, sample_rate, silence_db)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn close_reordered_continuous_gaps_inner<S: AnchorSample>(
+        &mut self,
+        donor_duration_s: f32,
+        donor_scale_ratio: f64,
+        master_silences: &[crate::audio::vad::SilenceInterval],
+        snap_radius_s: f32,
+        accepted_anchors: &[AnchorPoint],
+        min_confidence: f32,
+        keep_tail: bool,
+        audio: Option<(&[S], &[S], u32, f32)>,
+    ) -> ReorderedGapCloseStats {
         let mut stats = ReorderedGapCloseStats::default();
         if self.segments.is_empty() || !donor_duration_s.is_finite() || donor_duration_s <= 0.0 {
             return stats;
@@ -4446,34 +4507,53 @@ impl OffsetMap {
         // Pass 3: Extend uncovered outer edges (`head` and `tail`) when the trim is purely
         // due to missing anchors, covered by `[0.0, donor_duration_s]`, collision-free with
         // all other kept segments, and free of conflicting accepted anchors.
+        // For `head`, when anchor PCM is available, walk backward by acoustic evidence so an
+        // uncorrelated Donor opening (studio logo + silence) never leaks over an exclusive
+        // Master opening.
         if let Some(&first) = self.segments.first() {
-            let mut target_start = (-first.donor_offset_s).max(0.0);
+            let mut min_target_start = (-first.donor_offset_s).max(0.0);
             if let Some(intro_end) = self.donor_intro_end_master_s {
-                target_start = target_start.max(intro_end);
+                min_target_start = min_target_start.max(intro_end);
             }
-            if first.master_start_s > target_start + REORDERED_GAP_MIN_OPEN_S {
-                let d0 = target_start + first.donor_offset_s;
-                let d1 = first.master_start_s + first.donor_offset_s;
-                let others: Vec<(f32, f32)> = self.segments[1..]
-                    .iter()
-                    .map(|s| {
-                        (
-                            s.master_start_s + s.donor_offset_s,
-                            s.master_end_s + s.donor_offset_s,
-                        )
-                    })
-                    .collect();
-                if donor_interval_covered(d0, d1)
-                    && !donor_interval_collides(d0, d1, &others)
-                    && !has_conflicting_anchor(
-                        target_start,
-                        first.master_start_s,
-                        first.donor_offset_s,
-                        first.donor_offset_s,
+            if first.master_start_s > min_target_start + REORDERED_GAP_MIN_OPEN_S {
+                let target_start = if let Some((master, donor, sample_rate, silence_db)) = audio {
+                    refine_reordered_head_start_with_audio(
+                        master,
+                        donor,
+                        sample_rate,
+                        first,
+                        min_target_start,
+                        donor_scale_ratio,
+                        silence_db,
+                        master_silences,
                     )
-                {
-                    self.segments[0].master_start_s = target_start;
-                    stats.extended_head = true;
+                } else {
+                    min_target_start
+                };
+                if first.master_start_s > target_start + REORDERED_GAP_MIN_OPEN_S {
+                    let d0 = target_start + first.donor_offset_s;
+                    let d1 = first.master_start_s + first.donor_offset_s;
+                    let others: Vec<(f32, f32)> = self.segments[1..]
+                        .iter()
+                        .map(|s| {
+                            (
+                                s.master_start_s + s.donor_offset_s,
+                                s.master_end_s + s.donor_offset_s,
+                            )
+                        })
+                        .collect();
+                    if donor_interval_covered(d0, d1)
+                        && !donor_interval_collides(d0, d1, &others)
+                        && !has_conflicting_anchor(
+                            target_start,
+                            first.master_start_s,
+                            first.donor_offset_s,
+                            first.donor_offset_s,
+                        )
+                    {
+                        self.segments[0].master_start_s = target_start;
+                        stats.extended_head = true;
+                    }
                 }
             }
         }
@@ -11149,6 +11229,435 @@ fn local_rms_valley_micro_snap<S: AnchorSample>(
     best_t.clamp(clamp_lo_s, clamp_hi_s)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadWindowClass {
+    Matched,
+    SharedSilence,
+    Divergent,
+    Ambiguous,
+}
+
+fn slice_rms_dbfs<S: AnchorSample>(slice: &[S]) -> f32 {
+    if slice.is_empty() {
+        return -120.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    for &s in slice {
+        let v = f64::from(s.to_f32());
+        sum_sq += v * v;
+    }
+    let msq = sum_sq / slice.len() as f64;
+    if msq <= 1e-12 {
+        -120.0
+    } else {
+        (10.0 * msq.log10()) as f32
+    }
+}
+
+fn donor_window_rms_dbfs<S: AnchorSample>(
+    donor: &[S],
+    donor_start_s: f64,
+    win_samps: usize,
+    sample_rate: u32,
+    is_scaled: bool,
+    donor_scale_ratio: f64,
+) -> Option<f32> {
+    if win_samps == 0 || sample_rate == 0 || donor.len() < 2 {
+        return None;
+    }
+    let sr = f64::from(sample_rate);
+    if !is_scaled {
+        let d0 = (donor_start_s * sr).round() as i64;
+        if d0 < 0 {
+            return None;
+        }
+        let d0 = d0 as usize;
+        if d0 + win_samps > donor.len() {
+            return None;
+        }
+        return Some(slice_rms_dbfs(&donor[d0..d0 + win_samps]));
+    }
+    let inv_ratio = 1.0 / donor_scale_ratio;
+    let d_start_logical = donor_start_s * sr;
+    if d_start_logical < 0.0 {
+        return None;
+    }
+    let mut sum_sq = 0.0_f64;
+    for i in 0..win_samps {
+        let pos = (d_start_logical + i as f64) * inv_ratio;
+        let idx = pos.floor() as usize;
+        if idx + 1 >= donor.len() {
+            return None;
+        }
+        let frac = pos - idx as f64;
+        let v = f64::from(donor[idx].to_f32()) * (1.0 - frac)
+            + f64::from(donor[idx + 1].to_f32()) * frac;
+        sum_sq += v * v;
+    }
+    let msq = sum_sq / win_samps as f64;
+    if msq <= 1e-12 {
+        Some(-120.0)
+    } else {
+        Some((10.0 * msq.log10()) as f32)
+    }
+}
+
+/// Evidence-backed backward walk from `seg0.master_start_s` toward `min_target_start_s`
+/// (`max(0.0, -off)` or `donor_intro_end_master_s`) before extending the opening edge of
+/// segment `#00` in `--reordered-scenes` mode.
+///
+/// Reuses one small `PhatEngine` and scratch buffers (zero large audio allocations) across
+/// short backward windows (`<= 1.5 s` at `0.5 s` hop):
+/// - **Matched** (`phat >= 6.5` or `edge >= 0.28`): confirms correlation and keeps backing up.
+/// - **Shared silence** (both Master and Donor quiet): never blocks reaching `donor = 0.0 s`
+///   so brief shared opening silence (`~1–2 s`) before the first line is preserved intact.
+/// - **Divergent** (uncorrelated active audio, or strong energy asymmetry such as active
+///   Master exclusive opening vs. Donor post-logo silence): stops the backward walk and
+///   refines the exact correlation onset with clean silence/RMS-valley snap.
+#[allow(clippy::too_many_arguments)]
+fn refine_reordered_head_start_with_audio<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
+    sample_rate: u32,
+    seg0: Segment,
+    min_target_start_s: f32,
+    donor_scale_ratio: f64,
+    silence_db: f32,
+    master_silences: &[crate::audio::vad::SilenceInterval],
+) -> f32 {
+    let anchor_start_s = seg0.master_start_s;
+    let gap_s = anchor_start_s - min_target_start_s;
+    if sample_rate == 0
+        || master.is_empty()
+        || donor.len() < 2
+        || gap_s <= REORDERED_GAP_MIN_OPEN_S
+    {
+        return anchor_start_s;
+    }
+
+    let sr = sample_rate as f32;
+    let off = seg0.donor_offset_s;
+    let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
+    let quiet_floor_db = (silence_db - 10.0).min(QUIET_FOLEY_FLOOR_MAX_DB);
+    let quiet_msq = 10.0_f64.powf(f64::from(quiet_floor_db) / 10.0);
+    let active_floor_db = (silence_db - 3.0).clamp(-45.0, -32.0);
+    let silent_asym_db = active_floor_db - 8.0;
+    let ambient_asym_floor_db = (quiet_floor_db + 4.0).min(active_floor_db);
+    let dead_silence_db = quiet_floor_db - 15.0;
+    const ASYM_DELTA_DB: f32 = 12.0;
+    const AMBIENT_ASYM_DELTA_DB: f32 = 20.0;
+
+    let is_energy_asymmetric = |m_db: f32, d_db: f32| -> bool {
+        (m_db >= active_floor_db && d_db < silent_asym_db && m_db - d_db >= ASYM_DELTA_DB)
+            || (d_db >= active_floor_db && m_db < silent_asym_db && d_db - m_db >= ASYM_DELTA_DB)
+            || (m_db >= ambient_asym_floor_db
+                && d_db < dead_silence_db
+                && m_db - d_db >= AMBIENT_ASYM_DELTA_DB)
+            || (d_db >= ambient_asym_floor_db
+                && m_db < dead_silence_db
+                && d_db - m_db >= AMBIENT_ASYM_DELTA_DB)
+    };
+
+    // Tiny residual head gap (< 0.50 s): check once for obvious energy asymmetry, otherwise
+    // allow reaching `min_target_start_s` so we never chop the opening attack of a scene.
+    if gap_s < 0.50 {
+        let m0 = (min_target_start_s * sr).round() as usize;
+        let win_samps = (gap_s * sr).round().max(16.0) as usize;
+        if m0 + win_samps <= master.len() {
+            let m_db = slice_rms_dbfs(&master[m0..m0 + win_samps]);
+            if let Some(d_db) = donor_window_rms_dbfs(
+                donor,
+                f64::from(min_target_start_s) + f64::from(off),
+                win_samps,
+                sample_rate,
+                is_scaled,
+                donor_scale_ratio,
+            ) {
+                if is_energy_asymmetric(m_db, d_db) {
+                    return anchor_start_s;
+                }
+            }
+        }
+        return min_target_start_s;
+    }
+
+    let eff_win_s = gap_s.min(1.5_f32);
+    let step_s = 0.5_f32;
+    let win_samps = (eff_win_s * sr).round() as usize;
+    if win_samps < 64 || master.len() < win_samps || donor.len() < win_samps {
+        return anchor_start_s;
+    }
+
+    let probe_margin_samps = (LOCAL_PHAT_PROBE_MARGIN_S * sr).round() as usize;
+    let donor_probe_len = win_samps + 2 * probe_margin_samps;
+    let lag_tol_s = 0.045_f32;
+
+    let engine = PhatEngine::new(win_samps, donor_probe_len, sample_rate);
+    let mut time_buf = vec![0.0_f32; engine.fft_len()];
+    let mut master_spec = vec![Complex::new(0.0_f32, 0.0); engine.spectrum_len()];
+    let mut donor_spec = vec![Complex::new(0.0_f32, 0.0); engine.spectrum_len()];
+    let mut scratch = vec![Complex::new(0.0_f32, 0.0); engine.scratch_len()];
+    let mut scaled_buf: Vec<f32> = Vec::new();
+
+    const HEAD_PHAT_MATCH_MIN: f32 = 6.5;
+    const HEAD_PHAT_DIV_MAX: f32 = 5.0;
+    const HEAD_EDGE_MATCH_MIN: f32 = 0.28;
+    const HEAD_EDGE_DIV_MAX: f32 = 0.18;
+
+    let mut earliest_match_s: Option<f32> = None;
+    let mut first_div_end_s: Option<f32> = None;
+    let mut last_div_start_s: Option<f32> = None;
+    let mut divergent_steps: usize = 0;
+    let mut energy_asym_steps: usize = 0;
+    let mut ambiguous_steps: usize = 0;
+    let mut stopped_on_divergence = false;
+
+    let mut w0 = (anchor_start_s - eff_win_s).max(min_target_start_s);
+    loop {
+        let m_start = (w0 * sr).round() as usize;
+        if m_start + win_samps > master.len() {
+            break;
+        }
+        let m_slice = &master[m_start..m_start + win_samps];
+        let m_db = slice_rms_dbfs(m_slice);
+        let d_db = donor_window_rms_dbfs(
+            donor,
+            f64::from(w0) + f64::from(off),
+            win_samps,
+            sample_rate,
+            is_scaled,
+            donor_scale_ratio,
+        )
+        .unwrap_or(-120.0);
+
+        let energy_asymmetric = is_energy_asymmetric(m_db, d_db);
+        let both_quiet = m_db < active_floor_db && d_db < active_floor_db;
+
+        let cls = if energy_asymmetric {
+            HeadWindowClass::Divergent
+        } else if m_db < quiet_floor_db && d_db < quiet_floor_db {
+            HeadWindowClass::SharedSilence
+        } else {
+            engine.prepare_master_spectrum(m_slice, &mut time_buf, &mut master_spec, &mut scratch);
+            let phat = score_probe_offset(
+                &engine,
+                win_samps,
+                &master_spec,
+                donor,
+                m_start,
+                off,
+                probe_margin_samps,
+                donor_probe_len,
+                lag_tol_s,
+                sr,
+                is_scaled,
+                donor_scale_ratio,
+                &mut scaled_buf,
+                &mut time_buf,
+                &mut donor_spec,
+                &mut scratch,
+            );
+            let edge = eval_edge_match_score(
+                master,
+                donor,
+                sample_rate,
+                w0,
+                eff_win_s,
+                off,
+                donor_scale_ratio,
+                quiet_msq,
+            )
+            .unwrap_or(0.0);
+
+            if phat >= HEAD_PHAT_MATCH_MIN || edge >= HEAD_EDGE_MATCH_MIN {
+                HeadWindowClass::Matched
+            } else if both_quiet {
+                HeadWindowClass::SharedSilence
+            } else if phat < HEAD_PHAT_DIV_MAX && edge < HEAD_EDGE_DIV_MAX {
+                HeadWindowClass::Divergent
+            } else {
+                HeadWindowClass::Ambiguous
+            }
+        };
+
+        match cls {
+            HeadWindowClass::Matched => {
+                earliest_match_s = Some(w0);
+                first_div_end_s = None;
+                last_div_start_s = None;
+                divergent_steps = 0;
+                energy_asym_steps = 0;
+                ambiguous_steps = 0;
+            }
+            HeadWindowClass::SharedSilence => {}
+            HeadWindowClass::Divergent => {
+                if first_div_end_s.is_none() {
+                    first_div_end_s = Some(w0 + eff_win_s);
+                }
+                last_div_start_s = Some(w0);
+                divergent_steps += 1;
+                if energy_asymmetric {
+                    energy_asym_steps += 1;
+                }
+                let div_span_s = first_div_end_s.unwrap() - w0;
+                if divergent_steps >= 4 && div_span_s >= 3.0 {
+                    stopped_on_divergence = true;
+                    break;
+                }
+            }
+            HeadWindowClass::Ambiguous => {
+                if first_div_end_s.is_none() {
+                    first_div_end_s = Some(w0 + eff_win_s);
+                }
+                last_div_start_s = Some(w0);
+                ambiguous_steps += 1;
+                let div_span_s = first_div_end_s.unwrap() - w0;
+                if divergent_steps + (ambiguous_steps / 2) >= 4 && div_span_s >= 3.0 {
+                    stopped_on_divergence = true;
+                    break;
+                }
+            }
+        }
+
+        if w0 <= min_target_start_s + 1e-4 {
+            break;
+        }
+        w0 = (w0 - step_s).max(min_target_start_s);
+    }
+
+    let div_span_s = match (first_div_end_s, last_div_start_s) {
+        (Some(hi), Some(lo)) => (hi - lo).max(0.0),
+        _ => 0.0,
+    };
+    let sustained_divergence = stopped_on_divergence
+        || (divergent_steps >= 2 && div_span_s >= 1.8)
+        || (earliest_match_s.is_none()
+            && divergent_steps >= 1
+            && div_span_s >= 1.2
+            && (gap_s < 2.0 || (energy_asym_steps >= 1 && gap_s <= 2.5)));
+
+    if !sustained_divergence {
+        return min_target_start_s;
+    }
+
+    // Stopped due to uncorrelated/divergent preceding audio: refine the exact transition
+    // onset without pulling `#00` back into the uncorrelated Donor intro.
+    let base_s = earliest_match_s.unwrap_or(anchor_start_s);
+    let div_right_s = first_div_end_s.unwrap_or(base_s);
+
+    let refined_start_s = if base_s > div_right_s + 0.15 {
+        // Quiet pause `[div_right_s .. base_s]` separates the incompatible Donor intro from
+        // the first shared scene: snap inside a Master silence close to `base_s` (preferring
+        // the end of the silence right before `base_s` so we never eat into quiet Master audio).
+        let mut sil_pick: Option<f32> = None;
+        for s in master_silences {
+            let lo = s.start_s.max(div_right_s);
+            let hi = s.end_s.min(base_s);
+            if hi > lo + 0.05 {
+                let cand = (base_s - 0.15).clamp(lo, hi);
+                sil_pick = Some(match sil_pick {
+                    Some(prev) if (base_s - prev).abs() <= (base_s - cand).abs() => prev,
+                    _ => cand,
+                });
+            }
+        }
+        sil_pick
+            .unwrap_or_else(|| {
+                let fallback_lo = (base_s - 0.25).max(div_right_s).max(min_target_start_s);
+                local_rms_valley_micro_snap(
+                    master,
+                    sample_rate,
+                    base_s,
+                    0.20,
+                    fallback_lo,
+                    base_s.min(anchor_start_s),
+                )
+            })
+            .clamp(min_target_start_s, anchor_start_s)
+    } else {
+        let bracket_lo = (div_right_s - eff_win_s)
+            .min(base_s - 2.0)
+            .max(min_target_start_s);
+        let bracket_hi = (base_s + 1.5).min(seg0.master_end_s - 1.0);
+        let raw_edge_s = if bracket_hi - bracket_lo >= 0.5 {
+            if let Some(refined) = refine_single_segment_edge(
+                master,
+                donor,
+                sample_rate,
+                off,
+                donor_scale_ratio,
+                quiet_floor_db,
+                bracket_lo,
+                bracket_hi,
+                false,
+            ) {
+                grow_segment_edge_outward(
+                    master,
+                    donor,
+                    sample_rate,
+                    off,
+                    donor_scale_ratio,
+                    quiet_floor_db,
+                    refined,
+                    bracket_lo,
+                    false,
+                )
+            } else {
+                base_s
+            }
+        } else {
+            base_s
+        };
+        let edge_s = raw_edge_s.clamp(bracket_lo, anchor_start_s);
+
+        if earliest_match_s.is_none() && edge_s >= anchor_start_s - 0.02 {
+            // Segment `#00` is already pinned right at the correlation onset; avoid
+            // pulling it backward into uncorrelated Donor silence.
+            anchor_start_s
+        } else {
+            // Snap cleanly onto a nearby transition silence right before `edge_s` (without
+            // moving forward over the first syllable), or fall back to local RMS valley snap.
+            let mut sil_snap: Option<f32> = None;
+            let sil_lo_lim = (edge_s - 0.50).max(bracket_lo);
+            let sil_hi_lim = (edge_s + 0.05).min(anchor_start_s);
+            for s in master_silences {
+                let lo = s.start_s.max(sil_lo_lim);
+                let hi = s.end_s.min(sil_hi_lim);
+                if hi > lo + 0.04 {
+                    let cand = hi.min(edge_s);
+                    sil_snap = Some(match sil_snap {
+                        Some(prev) if (edge_s - prev).abs() <= (edge_s - cand).abs() => prev,
+                        _ => cand,
+                    });
+                }
+            }
+            sil_snap.unwrap_or_else(|| {
+                local_rms_valley_micro_snap(
+                    master,
+                    sample_rate,
+                    edge_s,
+                    0.20,
+                    bracket_lo,
+                    edge_s.min(anchor_start_s),
+                )
+            })
+        }
+    }
+    .clamp(min_target_start_s, anchor_start_s);
+
+    tracing::info!(
+        orig_start_s = format!("{:.3}", anchor_start_s),
+        target_donor0_s = format!("{:.3}", min_target_start_s),
+        refined_start_s = format!("{:.3}", refined_start_s),
+        donor_entry_s = format!("{:.3}", (refined_start_s + off).max(0.0)),
+        divergent_steps,
+        div_span_s = format!("{:.2}", div_span_s),
+        "stopped reordered head extension at real correlation onset (uncorrelated Donor opening excluded)"
+    );
+
+    refined_start_s
+}
+
 #[allow(clippy::too_many_arguments)]
 fn regime_change_sweep<S: AnchorSample>(
     master: &[S],
@@ -17228,5 +17737,369 @@ mod tests {
             map_head_coll.close_reordered_continuous_gaps(120.0, 1.0, &[], 15.0, &[], 6.0, false);
         assert!(!stats_hc.extended_head, "head extension colliding with reordered scene must be blocked");
         assert!((map_head_coll.segments[0].master_start_s - 30.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reordered_head_extension_stops_at_real_correlation_onset_excluding_uncorrelated_donor_logo_and_silence()
+    {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        // Reproduces Miami Vice (2006) Director's Final Cut opening geometry:
+        // Master 0..258.0s active exclusive opening + Donor 0..5.0s studio logo +
+        // Donor 5.0..27.5s post-logo silence + shared scene starting at master 258.0s -> donor 27.5s
+        // (off = -230.5s, so donor 0.0s corresponds to master 230.5s).
+        let sr = 4_000u32;
+        let master_excl_s = 258.0_f32;
+        let shared_s = 54.0_f32;
+        let master_total_s = master_excl_s + shared_s; // 312.0 s
+        let donor_logo_s = 5.0_f32;
+        let donor_sil_s = 22.5_f32;
+        let donor_intro_s = donor_logo_s + donor_sil_s; // 27.5 s
+        let donor_total_s = donor_intro_s + shared_s; // 81.5 s
+        let off = donor_intro_s - master_excl_s; // -230.5 s -> donor 0.0s == master 230.5s
+
+        let mut rng = StdRng::seed_from_u64(0x00A1_71CE);
+        let excl_n = (master_excl_s * sr as f32) as usize;
+        let shared_n = (shared_s * sr as f32) as usize;
+        let logo_n = (donor_logo_s * sr as f32) as usize;
+        let sil_n = (donor_sil_s * sr as f32) as usize;
+
+        let shared_audio: Vec<f32> = (0..shared_n)
+            .map(|_| rng.gen_range(-0.35_f32..0.35))
+            .collect();
+
+        // Master: active exclusive opening (0..258.0s) followed by shared scene (258.0..312.0s).
+        let mut master = Vec::with_capacity(excl_n + shared_n);
+        for _ in 0..excl_n {
+            master.push(rng.gen_range(-0.32_f32..0.32));
+        }
+        master.extend_from_slice(&shared_audio);
+
+        // Donor: uncorrelated studio logo (0..5.0s) + silence (5.0..27.5s) + shared scene (27.5..81.5s).
+        let mut donor = Vec::with_capacity(logo_n + sil_n + shared_n);
+        for _ in 0..logo_n {
+            donor.push(rng.gen_range(-0.28_f32..0.28));
+        }
+        donor.resize(logo_n + sil_n, 0.0_f32);
+        for &s in &shared_audio {
+            donor.push(s + rng.gen_range(-0.02_f32..0.02));
+        }
+
+        // Case A: #00 starts slightly inside the shared scene (master 260.0s -> donor 29.5s);
+        // backward walk must pull it back to ~258.0s and STOP there (NOT 230.5s).
+        let mut map = make_reordered_test_map(
+            vec![Segment {
+                master_start_s: 260.0,
+                master_end_s: master_total_s,
+                donor_offset_s: off,
+            }],
+            master_total_s,
+        );
+
+        let _stats = map.close_reordered_continuous_gaps_with_audio(
+            donor_total_s,
+            1.0,
+            &[],
+            10.0,
+            &[],
+            6.0,
+            true,
+            &master,
+            &donor,
+            sr,
+            -35.0,
+        );
+
+        let seg0_start = map.segments[0].master_start_s;
+        let donor0_start = seg0_start + off;
+        assert!(
+            (seg0_start - master_excl_s).abs() <= 1.25,
+            "expected #00 master_start_s near {master_excl_s}s (NOT 230.5s), got {seg0_start:.3}s (donor {donor0_start:.3}s)"
+        );
+        assert!(
+            donor0_start >= donor_intro_s - 1.25,
+            "expected #00 to exclude uncorrelated donor 0..27.5s intro, got donor_start_s={donor0_start:.3}s"
+        );
+        assert!(
+            (map.valid_master_start_s - seg0_start).abs() < 1e-4,
+            "recap coverage valid_master_start_s must match refined #00 start ({seg0_start:.3}s), got {:.3}s",
+            map.valid_master_start_s
+        );
+
+        // Case B: #00 already starts right at the onset (master 258.1s -> donor 27.6s);
+        // must stay pinned near 258.1s and NEVER pull back to 230.5s.
+        let mut map_onset = make_reordered_test_map(
+            vec![Segment {
+                master_start_s: 258.1,
+                master_end_s: master_total_s,
+                donor_offset_s: off,
+            }],
+            master_total_s,
+        );
+        let stats_onset = map_onset.close_reordered_continuous_gaps_with_audio(
+            donor_total_s,
+            1.0,
+            &[],
+            10.0,
+            &[],
+            6.0,
+            true,
+            &master,
+            &donor,
+            sr,
+            -35.0,
+        );
+        assert!(
+            (map_onset.segments[0].master_start_s - 258.1).abs() <= 0.35,
+            "expected onset-aligned #00 to stay near 258.1s (NOT 230.5s), got {:.3}s (extended_head={})",
+            map_onset.segments[0].master_start_s,
+            stats_onset.extended_head
+        );
+        assert!(
+            (map_onset.valid_master_start_s - map_onset.segments[0].master_start_s).abs() < 1e-4,
+            "valid_master_start_s must track #00 start"
+        );
+    }
+
+    #[test]
+    fn reordered_head_extension_normal_film_aligned_at_zero_with_shared_opening_silence() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        // Normal film without exclusive Master opening: Master and Donor start aligned at 0.0s
+        // (off = 0.0) with 4.0s of shared black-screen silence before the first sound.
+        let sr = 4_000u32;
+        let shared_sil_s = 4.0_f32;
+        let film_s = 80.0_f32;
+        let total_s = shared_sil_s + film_s; // 84.0 s
+
+        let mut rng = StdRng::seed_from_u64(0x00F1_1A00);
+        let sil_n = (shared_sil_s * sr as f32) as usize;
+        let film_n = (film_s * sr as f32) as usize;
+
+        let film_audio: Vec<f32> = (0..film_n)
+            .map(|_| rng.gen_range(-0.35_f32..0.35))
+            .collect();
+
+        let mut master = vec![0.0_f32; sil_n];
+        master.extend_from_slice(&film_audio);
+
+        let mut donor = vec![0.0_f32; sil_n];
+        for &s in &film_audio {
+            donor.push(s + rng.gen_range(-0.02_f32..0.02));
+        }
+
+        // Subcase A: missing opening anchors left #00 starting at 12.0s.
+        let mut map = make_reordered_test_map(
+            vec![Segment {
+                master_start_s: 12.0,
+                master_end_s: total_s,
+                donor_offset_s: 0.0,
+            }],
+            total_s,
+        );
+        let stats = map.close_reordered_continuous_gaps_with_audio(
+            total_s,
+            1.0,
+            &[],
+            10.0,
+            &[],
+            6.0,
+            true,
+            &master,
+            &donor,
+            sr,
+            -35.0,
+        );
+        assert!(
+            stats.extended_head,
+            "normal aligned film must extend #00 back to 0.0s across shared opening silence"
+        );
+        assert!(
+            map.segments[0].master_start_s.abs() < 1e-4,
+            "expected #00 master_start_s == 0.0s, got {:.3}s",
+            map.segments[0].master_start_s
+        );
+        assert!(
+            map.valid_master_start_s.abs() < 1e-4,
+            "expected valid_master_start_s == 0.0s, got {:.3}s",
+            map.valid_master_start_s
+        );
+
+        // Subcase B: #00 starts right after the shared silence at 4.2s.
+        let mut map_edge = make_reordered_test_map(
+            vec![Segment {
+                master_start_s: 4.2,
+                master_end_s: total_s,
+                donor_offset_s: 0.0,
+            }],
+            total_s,
+        );
+        let stats_edge = map_edge.close_reordered_continuous_gaps_with_audio(
+            total_s,
+            1.0,
+            &[],
+            10.0,
+            &[],
+            6.0,
+            true,
+            &master,
+            &donor,
+            sr,
+            -35.0,
+        );
+        assert!(
+            stats_edge.extended_head,
+            "normal aligned film starting right after shared silence must still extend #00 to 0.0s"
+        );
+        assert!(
+            map_edge.segments[0].master_start_s.abs() < 1e-4,
+            "expected #00 master_start_s == 0.0s, got {:.3}s",
+            map_edge.segments[0].master_start_s
+        );
+    }
+
+    #[test]
+    fn reordered_head_extension_reaches_donor_zero_when_donor_starts_immediately_synced() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let sr = 4_000u32;
+        let recap_s = 100.0_f32;
+        let shared_s = 80.0_f32;
+        let master_total_s = recap_s + shared_s;
+        let off = -recap_s; // donor 0.0s == master 100.0s
+
+        let mut rng = StdRng::seed_from_u64(0x0057_7CED);
+        let recap_n = (recap_s * sr as f32) as usize;
+        let shared_n = (shared_s * sr as f32) as usize;
+
+        let shared_audio: Vec<f32> = (0..shared_n)
+            .map(|_| rng.gen_range(-0.35_f32..0.35))
+            .collect();
+
+        let mut master = Vec::with_capacity(recap_n + shared_n);
+        for _ in 0..recap_n {
+            master.push(rng.gen_range(-0.30_f32..0.30));
+        }
+        master.extend_from_slice(&shared_audio);
+
+        let donor: Vec<f32> = shared_audio
+            .iter()
+            .map(|&s| s + rng.gen_range(-0.02_f32..0.02))
+            .collect();
+
+        // Missing opening anchors left #00 starting at master 112.0s (donor 12.0s).
+        let mut map = make_reordered_test_map(
+            vec![Segment {
+                master_start_s: 112.0,
+                master_end_s: master_total_s,
+                donor_offset_s: off,
+            }],
+            master_total_s,
+        );
+
+        let stats = map.close_reordered_continuous_gaps_with_audio(
+            shared_s,
+            1.0,
+            &[],
+            10.0,
+            &[],
+            6.0,
+            true,
+            &master,
+            &donor,
+            sr,
+            -35.0,
+        );
+
+        assert!(stats.extended_head, "synced opening must extend back to donor=0.0s");
+        assert!(
+            (map.segments[0].master_start_s - recap_s).abs() < 1e-4,
+            "expected #00 master_start_s == {recap_s}s (donor 0.0s), got {:.3}s",
+            map.segments[0].master_start_s
+        );
+        assert!(
+            (map.valid_master_start_s - recap_s).abs() < 1e-4,
+            "expected valid_master_start_s == {recap_s}s, got {:.3}s",
+            map.valid_master_start_s
+        );
+    }
+
+    #[test]
+    fn reordered_head_extension_preserves_brief_shared_silence_before_first_speech_at_donor_zero() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let sr = 4_000u32;
+        let recap_s = 100.0_f32;
+        let shared_sil_s = 1.5_f32;
+        let speech_s = 78.5_f32;
+        let donor_total_s = shared_sil_s + speech_s; // 80.0 s
+        let master_total_s = recap_s + donor_total_s; // 180.0 s
+        let off = -recap_s; // donor 0.0s == master 100.0s
+
+        let mut rng = StdRng::seed_from_u64(0x0051_1E2C);
+        let recap_n = (recap_s * sr as f32) as usize;
+        let sil_n = (shared_sil_s * sr as f32) as usize;
+        let speech_n = (speech_s * sr as f32) as usize;
+
+        let speech_audio: Vec<f32> = (0..speech_n)
+            .map(|_| rng.gen_range(-0.35_f32..0.35))
+            .collect();
+
+        // Master: active recap (0..100s) + 1.5s shared silence (100..101.5s) + synced speech (101.5..180s).
+        let mut master = Vec::with_capacity(recap_n + sil_n + speech_n);
+        for _ in 0..recap_n {
+            master.push(rng.gen_range(-0.30_f32..0.30));
+        }
+        master.resize(recap_n + sil_n, 0.0_f32);
+        master.extend_from_slice(&speech_audio);
+
+        // Donor: 1.5s shared silence (0..1.5s) + synced speech (1.5..80s).
+        let mut donor = vec![0.0_f32; sil_n];
+        for &s in &speech_audio {
+            donor.push(s + rng.gen_range(-0.02_f32..0.02));
+        }
+
+        // #00 starts at master 110.0s (donor 10.0s).
+        let mut map = make_reordered_test_map(
+            vec![Segment {
+                master_start_s: 110.0,
+                master_end_s: master_total_s,
+                donor_offset_s: off,
+            }],
+            master_total_s,
+        );
+
+        let stats = map.close_reordered_continuous_gaps_with_audio(
+            donor_total_s,
+            1.0,
+            &[],
+            10.0,
+            &[],
+            6.0,
+            true,
+            &master,
+            &donor,
+            sr,
+            -35.0,
+        );
+
+        assert!(
+            stats.extended_head,
+            "brief shared opening silence must NOT block extending back to donor=0.0s"
+        );
+        assert!(
+            (map.segments[0].master_start_s - recap_s).abs() < 1e-4,
+            "expected #00 master_start_s == {recap_s}s (preserving donor 0..1.5s shared silence and first word), got {:.3}s",
+            map.segments[0].master_start_s
+        );
+        assert!(
+            (map.valid_master_start_s - recap_s).abs() < 1e-4,
+            "expected valid_master_start_s == {recap_s}s, got {:.3}s",
+            map.valid_master_start_s
+        );
     }
 }

@@ -3044,7 +3044,7 @@ fn build_offset_map_from_buffers(
                     (!silent_flags.get(idx).copied().unwrap_or(false)).then_some(a)
                 })
                 .collect();
-            let gap_stats = map.close_reordered_continuous_gaps(
+            let gap_stats = map.close_reordered_continuous_gaps_with_audio(
                 donor_dur_logical_s,
                 donor_scale_ratio,
                 &master_silences,
@@ -3052,6 +3052,10 @@ fn build_offset_map_from_buffers(
                 &accepted_anchors,
                 6.0,
                 cfg.keep_tail,
+                master_samples,
+                &donor_samples,
+                master_sr,
+                cfg.silence_db,
             );
             if gap_stats.merged_gaps > 0
                 || gap_stats.bridged_gaps > 0
