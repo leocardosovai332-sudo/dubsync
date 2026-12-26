@@ -310,8 +310,16 @@ pub fn build_hybrid_non_linear_map<S: AnchorSample>(
 
             let (filtered_spliced, _) =
                 filter_spurious_distant_reordered_segments(&spliced_segments, master, donor, cfg);
+            let (deduped_spliced, _) = deduplicate_and_prune_reordered_segments(
+                &filtered_spliced,
+                master,
+                donor,
+                cfg.sample_rate,
+                cfg.donor_scale_ratio,
+                master_dur_s,
+            );
             let (rescued_gap_segs, local_rescued) =
-                rescue_local_neighborhood_gaps(&filtered_spliced, master, donor, cfg);
+                rescue_local_neighborhood_gaps(&deduped_spliced, master, donor, cfg);
             let (healed_segments, bridges_healed) = heal_same_offset_bridges(
                 &rescued_gap_segs,
                 master,
@@ -321,16 +329,28 @@ pub fn build_hybrid_non_linear_map<S: AnchorSample>(
                 cfg.silence_db,
                 cfg.speech_db,
             );
+            let (healed_segments, _) = if local_rescued > 0 || bridges_healed > 0 {
+                deduplicate_and_prune_reordered_segments(
+                    &healed_segments,
+                    master,
+                    donor,
+                    cfg.sample_rate,
+                    cfg.donor_scale_ratio,
+                    master_dur_s,
+                )
+            } else {
+                (healed_segments, ReorderedCleanupStats::default())
+            };
             let reordered = detect_reordered_scenes(&healed_segments, cfg.donor_scale_ratio);
             map.segments = healed_segments;
             map.boundary_guards.clear();
             map.diagnostics.non_linear_active_intervals = true;
             map.diagnostics.reordered_scenes = reordered;
             if let Some(first) = map.segments.first() {
-                map.valid_master_start_s = map.valid_master_start_s.min(first.master_start_s);
+                map.valid_master_start_s = first.master_start_s;
             }
             if let Some(last) = map.segments.last() {
-                map.valid_master_end_s = map.valid_master_end_s.max(last.master_end_s);
+                map.valid_master_end_s = last.master_end_s;
             }
 
             return Ok(GlobalMapOutcome {
@@ -385,8 +405,17 @@ pub fn build_hybrid_non_linear_map<S: AnchorSample>(
     let (filtered_segments, _) =
         filter_spurious_distant_reordered_segments(&raw_segments, master, donor, cfg);
 
+    let (deduped_segments, _) = deduplicate_and_prune_reordered_segments(
+        &filtered_segments,
+        master,
+        donor,
+        cfg.sample_rate,
+        cfg.donor_scale_ratio,
+        master_dur_s,
+    );
+
     let (gap_rescued_segments, local_rescued) =
-        rescue_local_neighborhood_gaps(&filtered_segments, master, donor, cfg);
+        rescue_local_neighborhood_gaps(&deduped_segments, master, donor, cfg);
 
     let (healed_segments, bridges_healed) = heal_same_offset_bridges(
         &gap_rescued_segments,
@@ -397,6 +426,18 @@ pub fn build_hybrid_non_linear_map<S: AnchorSample>(
         cfg.silence_db,
         cfg.speech_db,
     );
+    let (healed_segments, _) = if local_rescued > 0 || bridges_healed > 0 {
+        deduplicate_and_prune_reordered_segments(
+            &healed_segments,
+            master,
+            donor,
+            cfg.sample_rate,
+            cfg.donor_scale_ratio,
+            master_dur_s,
+        )
+    } else {
+        (healed_segments, ReorderedCleanupStats::default())
+    };
 
     let reordered = detect_reordered_scenes(&healed_segments, cfg.donor_scale_ratio);
     let valid_start = healed_segments
@@ -1701,6 +1742,902 @@ pub fn filter_spurious_distant_reordered_segments<S: AnchorSample>(
     }
 
     (out, rejected)
+}
+
+/// Minimum duration (seconds) below which an isolated / jump-incoherent segment
+/// without strong correlation support is pruned in `--reordered-scenes` mode.
+pub const REORDERED_MICRO_ISLAND_MAX_DUR_S: f32 = 2.5;
+
+/// Optional per-segment correlation evidence used to break ties and score
+/// competitors during Donor-interval collision resolution and micro-island pruning.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SegmentEvidence {
+    pub med_conf: f32,
+    pub med_psr: f32,
+    pub med_env_corr: f32,
+    pub max_mod_db: f32,
+}
+
+impl SegmentEvidence {
+    /// Returns `true` when this evidence represents a decisively strong,
+    /// waveform-confirmed match (sufficient to retain a short monotonic island).
+    pub fn is_strong_micro_support(&self) -> bool {
+        self.med_conf >= 24.0 && self.med_psr >= 2.50 && self.med_env_corr >= 0.35
+    }
+
+    /// Bounded `[0.0 .. 40.0]` quality score combining GCC-PHAT SNR, peak-to-second
+    /// ratio, and 10 ms temporal envelope correlation.
+    fn quality_score(self) -> f32 {
+        let conf_pts = (self.med_conf.clamp(0.0, 40.0) / 40.0) * 18.0;
+        let psr_pts = ((self.med_psr - 1.0).clamp(0.0, 4.0) / 4.0) * 12.0;
+        let env_pts = self.med_env_corr.clamp(0.0, 1.0) * 10.0;
+        conf_pts + psr_pts + env_pts
+    }
+}
+
+/// Summary of Donor-interval collision resolution in `--reordered-scenes` mode.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DonorCollisionStats {
+    pub evicted_clones: usize,
+    pub trimmed_clones: usize,
+    pub evicted_cluster_companions: usize,
+}
+
+/// Combined summary of Donor collision resolution and spurious micro-island pruning.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReorderedCleanupStats {
+    pub collisions: DonorCollisionStats,
+    pub pruned_micro_islands: usize,
+}
+
+impl ReorderedCleanupStats {
+    pub fn total_modified(self) -> usize {
+        self.collisions.evicted_clones
+            + self.collisions.trimmed_clones
+            + self.collisions.evicted_cluster_companions
+            + self.pruned_micro_islands
+    }
+}
+
+/// Returns `true` when two Donor-time intervals `(d0_a, d1_a)` and `(d0_b, d1_b)`
+/// represent a duplicate Donor-interval collision (as opposed to tiny boundary jitter
+/// or a monotonic adjacent Master-insertion overhang prior to edge refinement).
+fn donor_intervals_collide(
+    idx_a: usize,
+    seg_a: Segment,
+    d0_a: f32,
+    d1_a: f32,
+    idx_b: usize,
+    seg_b: Segment,
+    d0_b: f32,
+    d1_b: f32,
+) -> bool {
+    let ov = (d1_a.min(d1_b) - d0_a.max(d0_b)).max(0.0);
+    if ov < 1.5 {
+        return false;
+    }
+    let dur_a = (d1_a - d0_a).max(0.0);
+    let dur_b = (d1_b - d0_b).max(0.0);
+    let min_dur = dur_a.min(dur_b);
+    if min_dur <= 1e-3 {
+        return false;
+    }
+
+    let (lo_idx, hi_idx, lo_d0, lo_d1, hi_d0, hi_d1) = if idx_a < idx_b {
+        (idx_a, idx_b, d0_a, d1_a, d0_b, d1_b)
+    } else {
+        (idx_b, idx_a, d0_b, d1_b, d0_a, d1_a)
+    };
+    let is_adjacent = hi_idx == lo_idx + 1;
+    let adjacent_monotonic = is_adjacent && hi_d0 > lo_d0 + 1.0 && hi_d1 > lo_d1 + 1.0;
+
+    if adjacent_monotonic {
+        // Adjacent monotonically-advancing segments (e.g. a negative-delta Master
+        // insertion before or right at edge trimming) are only a duplicate loop when
+        // nearly half of the shorter segment repeats the exact same Donor audio.
+        let _ = (seg_a, seg_b);
+        ov >= 3.0 && ov >= 0.45 * min_dur
+    } else {
+        ov >= 0.25 * min_dur || ov >= 6.0
+    }
+}
+
+/// Subtract a list of already-claimed Donor intervals from `[d0, d1]`, returning
+/// the remaining unclaimed contiguous sub-intervals in ascending order.
+fn subtract_donor_intervals(d0: f32, d1: f32, claimed: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut pieces = vec![(d0, d1)];
+    for &(c0, c1) in claimed {
+        if c1 <= d0 || c0 >= d1 {
+            continue;
+        }
+        let mut next = Vec::with_capacity(pieces.len() + 1);
+        for (p0, p1) in pieces {
+            if c1 <= p0 || c0 >= p1 {
+                next.push((p0, p1));
+            } else {
+                if c0 > p0 {
+                    next.push((p0, c0));
+                }
+                if c1 < p1 {
+                    next.push((c1, p1));
+                }
+            }
+        }
+        pieces = next;
+        if pieces.is_empty() {
+            break;
+        }
+    }
+    pieces
+}
+
+/// Resolve duplicate Donor-interval collisions exclusively in `--reordered-scenes` mode.
+///
+/// When two or more segments claim the same Donor-time interval (typical of repetitive
+/// credits/theme music falsely matching an exclusive Master scene, or looping blocks
+/// inside end credits):
+/// 1. Scores every competitor by combined evidence: continuous duration, optional
+///    correlation quality (`evidence`), monotonic/temporal coherence with the Master
+///    neighborhood backbone (strongly penalizing extreme jumps and chronological
+///    inversions), and fragmentation penalty for erratic multi-jump remote clusters.
+/// 2. Greedily awards each Donor interval to its highest-scoring claimant, discarding
+///    (or trimming when only a minor edge overlapped) lower-scoring clones.
+/// 3. Sweeps any surviving companion fragments belonging to an erratically fragmented
+///    remote cluster (`min_dev > 360 s`) whose siblings were evicted by external winners
+///    in the same Donor neighborhood.
+///
+/// Segments whose Donor intervals do not collide with any other segment (such as genuine
+/// reordered scenes that moved to a different position without duplicating) are never
+/// modified.
+pub fn resolve_donor_interval_collisions(
+    segments: &[Segment],
+    evidence: Option<&[SegmentEvidence]>,
+    donor_scale_ratio: f64,
+) -> (Vec<Segment>, DonorCollisionStats) {
+    let n = segments.len();
+    if n <= 1 {
+        return (segments.to_vec(), DonorCollisionStats::default());
+    }
+
+    let inv_scale = 1.0 / donor_scale_ratio.max(0.5);
+    let scale = donor_scale_ratio.max(0.5);
+    let d0: Vec<f32> = segments
+        .iter()
+        .map(|s| ((f64::from(s.master_start_s) + f64::from(s.donor_offset_s)) * inv_scale) as f32)
+        .collect();
+    let d1: Vec<f32> = segments
+        .iter()
+        .map(|s| ((f64::from(s.master_end_s) + f64::from(s.donor_offset_s)) * inv_scale) as f32)
+        .collect();
+    let dur: Vec<f32> = segments
+        .iter()
+        .map(|s| (s.master_end_s - s.master_start_s).max(0.0))
+        .collect();
+
+    // 1. Detect pairwise Donor collisions.
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut any_collision = false;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if donor_intervals_collide(
+                i,
+                segments[i],
+                d0[i],
+                d1[i],
+                j,
+                segments[j],
+                d0[j],
+                d1[j],
+            ) {
+                adj[i].push(j);
+                adj[j].push(i);
+                any_collision = true;
+            }
+        }
+    }
+    if !any_collision {
+        return (segments.to_vec(), DonorCollisionStats::default());
+    }
+
+    // 2. Connected components of the collision graph so a competitor is scored
+    //    against clean backbone neighbors outside its own conflict group.
+    let mut comp_id = vec![usize::MAX; n];
+    let mut next_comp = 0usize;
+    let mut stack = Vec::new();
+    for i in 0..n {
+        if comp_id[i] != usize::MAX {
+            continue;
+        }
+        comp_id[i] = next_comp;
+        stack.push(i);
+        while let Some(u) = stack.pop() {
+            for &v in &adj[u] {
+                if comp_id[v] == usize::MAX {
+                    comp_id[v] = next_comp;
+                    stack.push(v);
+                }
+            }
+        }
+        next_comp += 1;
+    }
+
+    // 3. Identify weighted-LIS monotonic backbone.
+    let reordered_set: std::collections::HashSet<usize> =
+        detect_reordered_scenes(segments, donor_scale_ratio)
+            .into_iter()
+            .map(|r| r.segment_index)
+            .collect();
+    let in_backbone: Vec<bool> = (0..n).map(|i| !reordered_set.contains(&i)).collect();
+
+    // Helper: nearest clean reference neighbors (preferring backbone segments outside
+    // `comp_id[i]`, falling back to any segment outside `comp_id[i]`).
+    let find_ref_neighbors = |i: usize| -> (Option<usize>, Option<usize>) {
+        let mut left_bb = None;
+        for k in (0..i).rev() {
+            if comp_id[k] != comp_id[i] && in_backbone[k] {
+                left_bb = Some(k);
+                break;
+            }
+        }
+        let mut right_bb = None;
+        for k in (i + 1)..n {
+            if comp_id[k] != comp_id[i] && in_backbone[k] {
+                right_bb = Some(k);
+                break;
+            }
+        }
+        if left_bb.is_some() || right_bb.is_some() {
+            return (left_bb, right_bb);
+        }
+        let left_any = (0..i).rev().find(|&k| comp_id[k] != comp_id[i]);
+        let right_any = ((i + 1)..n).find(|&k| comp_id[k] != comp_id[i]);
+        (left_any, right_any)
+    };
+
+    // Precompute backbone offset deviation for every segment.
+    let mut backbone_dev = vec![0.0_f32; n];
+    let mut ref_neighbors: Vec<(Option<usize>, Option<usize>)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let (l_ref, r_ref) = find_ref_neighbors(i);
+        ref_neighbors.push((l_ref, r_ref));
+        backbone_dev[i] = match (l_ref, r_ref) {
+            (Some(l), Some(r)) => (segments[i].donor_offset_s - segments[l].donor_offset_s)
+                .abs()
+                .min((segments[i].donor_offset_s - segments[r].donor_offset_s).abs()),
+            (Some(l), None) => (segments[i].donor_offset_s - segments[l].donor_offset_s).abs(),
+            (None, Some(r)) => (segments[i].donor_offset_s - segments[r].donor_offset_s).abs(),
+            (None, None) => 0.0,
+        };
+    }
+
+    // 4. Identify contiguous remote clusters (off-backbone segments with large deviation
+    //    `> 180 s` grouped closely in Master time and targeting the same remote Donor region).
+    struct RemoteCluster {
+        members: Vec<usize>,
+        internal_jumps: usize,
+        sign_reversals: usize,
+        all_extreme: bool,
+    }
+    let mut remote_cluster_of: Vec<Option<usize>> = vec![None; n];
+    let mut remote_clusters: Vec<RemoteCluster> = Vec::new();
+    {
+        let mut idx = 0usize;
+        while idx < n {
+            if in_backbone[idx] || backbone_dev[idx] <= 180.0 {
+                idx += 1;
+                continue;
+            }
+            let mut members = vec![idx];
+            let mut min_d = d0[idx];
+            let mut max_d = d1[idx];
+            let mut j = idx + 1;
+            while j < n {
+                if in_backbone[j] || backbone_dev[j] <= 180.0 {
+                    break;
+                }
+                let prev = *members.last().unwrap();
+                let m_gap = segments[j].master_start_s - segments[prev].master_end_s;
+                let cand_min_d = min_d.min(d0[j]);
+                let cand_max_d = max_d.max(d1[j]);
+                let prev_mid = 0.5 * (d0[prev] + d1[prev]);
+                let cur_mid = 0.5 * (d0[j] + d1[j]);
+                if m_gap <= 45.0
+                    && (cand_max_d - cand_min_d <= 350.0 || (cur_mid - prev_mid).abs() <= 250.0)
+                {
+                    members.push(j);
+                    min_d = cand_min_d;
+                    max_d = cand_max_d;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let mut internal_jumps = 0usize;
+            let mut sign_reversals = 0usize;
+            let mut last_jump_sign = 0.0_f32;
+            for w in members.windows(2) {
+                let delta = segments[w[1]].donor_offset_s - segments[w[0]].donor_offset_s;
+                if delta.abs() > 10.0 {
+                    internal_jumps += 1;
+                    let sign = delta.signum();
+                    if last_jump_sign != 0.0 && sign * last_jump_sign < 0.0 {
+                        sign_reversals += 1;
+                    }
+                    last_jump_sign = sign;
+                }
+            }
+            let all_extreme = members.iter().all(|&m| backbone_dev[m] > 360.0);
+            let cid = remote_clusters.len();
+            for &m in &members {
+                remote_cluster_of[m] = Some(cid);
+            }
+            remote_clusters.push(RemoteCluster {
+                members,
+                internal_jumps,
+                sign_reversals,
+                all_extreme,
+            });
+            idx = j;
+        }
+    }
+
+    // 5. Score every segment combining duration, optional correlation evidence,
+    //    neighborhood temporal/monotonic coherence, LIS membership, and anti-fragmentation.
+    let mut scores = vec![0.0_f32; n];
+    for i in 0..n {
+        let dur_score = 8.0 * (1.0 + dur[i].min(180.0)).ln();
+        let ev_score = evidence
+            .and_then(|ev| ev.get(i))
+            .map_or(0.0, |e| e.quality_score());
+
+        let min_dev = backbone_dev[i];
+        let mut coh_score = 25.0 / (1.0 + min_dev / 60.0);
+        if min_dev > 360.0 {
+            coh_score -= 15.0 * (min_dev / 360.0).ln().min(3.5);
+        }
+
+        let (l_ref, r_ref) = ref_neighbors[i];
+        let mono_left = l_ref.is_none_or(|l| d0[i] >= d1[l] - 10.0);
+        let mono_right = r_ref.is_none_or(|r| d1[i] <= d0[r] + 10.0);
+        let mono_score = match (mono_left, mono_right) {
+            (true, true) => 15.0,
+            (false, false) => -15.0,
+            _ => -10.0,
+        };
+
+        let lis_bonus = if in_backbone[i] { 8.0 } else { 0.0 };
+
+        let frag_penalty = if let Some(cid) = remote_cluster_of[i] {
+            let cl = &remote_clusters[cid];
+            if cl.members.len() >= 2 && cl.internal_jumps >= 1 {
+                ((cl.internal_jumps as f32) * 6.0 + (cl.sign_reversals as f32) * 8.0).min(40.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        scores[i] = dur_score + ev_score + coh_score + mono_score + lis_bonus - frag_penalty;
+    }
+
+    // 6. Greedy Winner-Takes-Donor pass in descending score order.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        scores[b]
+            .total_cmp(&scores[a])
+            .then_with(|| dur[b].total_cmp(&dur[a]))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut kept_seg: Vec<Option<Segment>> = vec![None; n];
+    let mut claimed: Vec<(f32, f32, usize)> = Vec::with_capacity(n);
+    let mut evicted_by_external = vec![false; n];
+    let mut stats = DonorCollisionStats::default();
+
+    for i in order {
+        let mut colliding_intervals: Vec<(f32, f32)> = Vec::new();
+        let mut hit_external = false;
+        for &(cd0, cd1, w) in &claimed {
+            if donor_intervals_collide(i, segments[i], d0[i], d1[i], w, segments[w], cd0, cd1) {
+                colliding_intervals.push((cd0, cd1));
+                if remote_cluster_of[i].is_none() || remote_cluster_of[i] != remote_cluster_of[w] {
+                    hit_external = true;
+                }
+            }
+        }
+
+        if colliding_intervals.is_empty() {
+            kept_seg[i] = Some(segments[i]);
+            claimed.push((d0[i], d1[i], i));
+            continue;
+        }
+
+        // Compute remaining unclaimed Donor sub-interval(s).
+        let pieces = subtract_donor_intervals(d0[i], d1[i], &colliding_intervals);
+        let best_piece = pieces
+            .into_iter()
+            .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)));
+        let total_unclaimed: f32 = best_piece.map_or(0.0, |(p0, p1)| (p1 - p0).max(0.0));
+        let orig_donor_dur = (d1[i] - d0[i]).max(1e-3);
+        let overlap_frac = 1.0 - (total_unclaimed / orig_donor_dur).clamp(0.0, 1.0);
+
+        let discard = best_piece.is_none()
+            || total_unclaimed < 6.0
+            || total_unclaimed < 0.50 * orig_donor_dur
+            || scores[i] < 0.0
+            || (!in_backbone[i] && overlap_frac >= 0.45);
+
+        if discard {
+            stats.evicted_clones += 1;
+            if hit_external {
+                evicted_by_external[i] = true;
+            }
+            tracing::info!(
+                seg_idx = i,
+                master_start_s = format!("{:.2}", segments[i].master_start_s),
+                master_end_s = format!("{:.2}", segments[i].master_end_s),
+                donor_start_s = format!("{:.2}", d0[i]),
+                donor_end_s = format!("{:.2}", d1[i]),
+                offset_s = format!("{:+.2}", segments[i].donor_offset_s),
+                score = format!("{:.1}", scores[i]),
+                overlap_pct = format!("{:.0}%", overlap_frac * 100.0),
+                "evicting duplicate Donor-interval clone in --reordered-scenes"
+            );
+        } else if let Some((rem_d0, rem_d1)) = best_piece {
+            let new_m_start = ((f64::from(rem_d0) * scale) - f64::from(segments[i].donor_offset_s))
+                .max(f64::from(segments[i].master_start_s)) as f32;
+            let new_m_end = ((f64::from(rem_d1) * scale) - f64::from(segments[i].donor_offset_s))
+                .min(f64::from(segments[i].master_end_s)) as f32;
+            if new_m_end - new_m_start >= 6.0 {
+                let trimmed = Segment {
+                    master_start_s: new_m_start,
+                    master_end_s: new_m_end,
+                    donor_offset_s: segments[i].donor_offset_s,
+                };
+                kept_seg[i] = Some(trimmed);
+                claimed.push((rem_d0, rem_d1, i));
+                stats.trimmed_clones += 1;
+                tracing::info!(
+                    seg_idx = i,
+                    orig_start_s = format!("{:.2}", segments[i].master_start_s),
+                    orig_end_s = format!("{:.2}", segments[i].master_end_s),
+                    trimmed_start_s = format!("{:.2}", new_m_start),
+                    trimmed_end_s = format!("{:.2}", new_m_end),
+                    offset_s = format!("{:+.2}", segments[i].donor_offset_s),
+                    score = format!("{:.1}", scores[i]),
+                    "trimmed overlapping Donor-interval edge in --reordered-scenes"
+                );
+            } else {
+                stats.evicted_clones += 1;
+                if hit_external {
+                    evicted_by_external[i] = true;
+                }
+            }
+        }
+    }
+
+    // 7. Fragmented Remote Cluster Companion Cleanup:
+    //    If an erratically fragmented remote cluster (`min_dev > 360 s`, internal jumps > 10 s)
+    //    lost >= 25% of its duration to external Donor-collision winners (e.g. opening clones
+    //    colliding with real end credits), sweep any surviving fragment in the same remote
+    //    Donor neighborhood (e.g. a fragment that happened to land inside a gap between end-credit
+    //    segments). Genuine reordered scenes have 0 externally evicted siblings and are untouched.
+    for cl in &remote_clusters {
+        if cl.members.len() < 2 || cl.internal_jumps == 0 || !cl.all_extreme {
+            continue;
+        }
+        let total_dur: f32 = cl.members.iter().map(|&m| dur[m]).sum();
+        let mut ext_evicted_dur = 0.0_f32;
+        let mut ev_d0 = f32::INFINITY;
+        let mut ev_d1 = f32::NEG_INFINITY;
+        for &m in &cl.members {
+            if evicted_by_external[m] {
+                ext_evicted_dur += dur[m];
+                ev_d0 = ev_d0.min(d0[m]);
+                ev_d1 = ev_d1.max(d1[m]);
+            }
+        }
+        if ext_evicted_dur > 0.0 && ext_evicted_dur >= 0.25 * total_dur.max(1e-3) {
+            for &m in &cl.members {
+                if kept_seg[m].is_some() && d1[m] >= ev_d0 - 45.0 && d0[m] <= ev_d1 + 45.0 {
+                    kept_seg[m] = None;
+                    stats.evicted_cluster_companions += 1;
+                    tracing::info!(
+                        seg_idx = m,
+                        master_start_s = format!("{:.2}", segments[m].master_start_s),
+                        master_end_s = format!("{:.2}", segments[m].master_end_s),
+                        donor_start_s = format!("{:.2}", d0[m]),
+                        donor_end_s = format!("{:.2}", d1[m]),
+                        offset_s = format!("{:+.2}", segments[m].donor_offset_s),
+                        "evicting companion fragment of collision-evicted remote cluster"
+                    );
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<Segment> = kept_seg.into_iter().flatten().collect();
+    if out.is_empty() {
+        // Defensive invariant: never return an empty map for non-empty input.
+        let best_idx = (0..n)
+            .max_by(|&a, &b| scores[a].total_cmp(&scores[b]).then_with(|| dur[a].total_cmp(&dur[b])))
+            .unwrap_or(0);
+        out.push(segments[best_idx]);
+    } else {
+        out.sort_by(|a, b| a.master_start_s.total_cmp(&b.master_start_s));
+    }
+
+    (out, stats)
+}
+
+/// Remove very short (`< REORDERED_MICRO_ISLAND_MAX_DUR_S`, `2.5 s`) spurious isolated
+/// micro-segments in `--reordered-scenes` mode when they lack strong correlation support
+/// and are surrounded by gaps (`>= 0.50 s`) or incoherent jumps (`|Δoff| > 1.5 s`), or
+/// jump non-monotonically off the Donor backbone.
+///
+/// Segments `>= 2.5 s` and monotonic micro-segments with strong waveform confirmation
+/// (or sitting continuously on a neighbor's offset plateau) are preserved intact.
+pub fn prune_spurious_reordered_micro_islands(
+    segments: &[Segment],
+    evidence: Option<&[SegmentEvidence]>,
+    donor_scale_ratio: f64,
+    master_dur_s: f32,
+) -> (Vec<Segment>, usize) {
+    let n = segments.len();
+    if n <= 1 {
+        return (segments.to_vec(), 0);
+    }
+
+    let reordered_set: std::collections::HashSet<usize> =
+        detect_reordered_scenes(segments, donor_scale_ratio)
+            .into_iter()
+            .map(|r| r.segment_index)
+            .collect();
+
+    let mut out = Vec::with_capacity(n);
+    let mut pruned = 0usize;
+
+    for (idx, &seg) in segments.iter().enumerate() {
+        let dur = (seg.master_end_s - seg.master_start_s).max(0.0);
+        if dur >= REORDERED_MICRO_ISLAND_MAX_DUR_S {
+            out.push(seg);
+            continue;
+        }
+
+        let prev = idx.checked_sub(1).map(|p| segments[p]);
+        let next = segments.get(idx + 1).copied();
+        let prev_gap = prev
+            .map(|p| (seg.master_start_s - p.master_end_s).max(0.0))
+            .unwrap_or(seg.master_start_s.max(0.0));
+        let next_gap = next
+            .map(|nx| (nx.master_start_s - seg.master_end_s).max(0.0))
+            .unwrap_or((master_dur_s - seg.master_end_s).max(0.0));
+        let jump_prev = prev.map(|p| (seg.donor_offset_s - p.donor_offset_s).abs());
+        let jump_next = next.map(|nx| (nx.donor_offset_s - seg.donor_offset_s).abs());
+
+        let is_off_backbone = reordered_set.contains(&idx);
+        let min_jump = match (jump_prev, jump_next) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => 0.0,
+        };
+
+        let left_incoherent = prev_gap >= 0.50 || jump_prev.is_none_or(|j| j > 1.5);
+        let right_incoherent = next_gap >= 0.50 || jump_next.is_none_or(|j| j > 1.5);
+        let surrounded_by_gaps = prev_gap >= 0.50 && next_gap >= 0.50;
+        let same_plateau_both =
+            jump_prev.is_some_and(|j| j <= 0.15) && jump_next.is_some_and(|j| j <= 0.15);
+
+        let isolated_or_incoherent = is_off_backbone
+            || (left_incoherent && right_incoherent && !same_plateau_both)
+            || (surrounded_by_gaps && !same_plateau_both);
+
+        let strong_monotonic_support = !is_off_backbone
+            && min_jump <= 25.0
+            && evidence
+                .and_then(|ev| ev.get(idx))
+                .is_some_and(SegmentEvidence::is_strong_micro_support);
+
+        if isolated_or_incoherent && !strong_monotonic_support {
+            pruned += 1;
+            tracing::info!(
+                seg_idx = idx,
+                start_s = format!("{:.2}", seg.master_start_s),
+                end_s = format!("{:.2}", seg.master_end_s),
+                dur_s = format!("{:.2}", dur),
+                offset_s = format!("{:+.2}", seg.donor_offset_s),
+                prev_gap_s = format!("{:.2}", prev_gap),
+                next_gap_s = format!("{:.2}", next_gap),
+                off_backbone = is_off_backbone,
+                "pruning spurious micro-island in --reordered-scenes"
+            );
+            continue;
+        }
+        out.push(seg);
+    }
+
+    if out.is_empty() {
+        let longest_idx = (0..n)
+            .max_by(|&a, &b| {
+                (segments[a].master_end_s - segments[a].master_start_s)
+                    .total_cmp(&(segments[b].master_end_s - segments[b].master_start_s))
+            })
+            .unwrap_or(0);
+        out.push(segments[longest_idx]);
+        pruned = n.saturating_sub(1);
+    }
+
+    (out, pruned)
+}
+
+/// Probe lightweight GCC-PHAT + 10 ms envelope correlation evidence for a single
+/// segment without allocating any extra audio buffers.
+#[allow(clippy::too_many_arguments)]
+fn probe_segment_audio_evidence<S: AnchorSample>(
+    seg: Segment,
+    master: &[S],
+    donor: &[S],
+    sample_rate: u32,
+    donor_scale_ratio: f64,
+    phat_std: &PhatEngine,
+    ws_std: &mut PhatWorkspace,
+    std_win_s: f32,
+    donor_buf: &mut Vec<f32>,
+) -> SegmentEvidence {
+    let dur = (seg.master_end_s - seg.master_start_s).max(0.0);
+    if sample_rate == 0 || master.is_empty() || donor.len() < 2 || dur < 0.75 {
+        return SegmentEvidence::default();
+    }
+    let sr = f64::from(sample_rate);
+    let search_r_s = 0.25_f32;
+
+    let (win_s, short_engine_opt) = if dur >= std_win_s {
+        (std_win_s, None)
+    } else {
+        let ws_s = (dur * 0.85).clamp(0.75, std_win_s);
+        let w_samps = (f64::from(ws_s) * sr).round() as usize;
+        let d_samps = w_samps + 2 * (f64::from(search_r_s) * sr).ceil() as usize + 64;
+        if w_samps < 512 || w_samps > master.len() {
+            return SegmentEvidence::default();
+        }
+        let eng = PhatEngine::new(w_samps, d_samps, sample_rate);
+        let ws = eng.make_workspace();
+        (ws_s, Some((eng, ws)))
+    };
+
+    let win_samps = (f64::from(win_s) * sr).round() as usize;
+    if win_samps < 512 || win_samps > master.len() {
+        return SegmentEvidence::default();
+    }
+
+    let max_probes = 6usize;
+    let span = (dur - win_s).max(0.0);
+    let n_probes = if span < 0.25 {
+        1
+    } else {
+        ((span / win_s).ceil() as usize + 1).clamp(2, max_probes)
+    };
+
+    let mut confs = Vec::with_capacity(n_probes);
+    let mut psrs = Vec::with_capacity(n_probes);
+    let mut envs = Vec::with_capacity(n_probes);
+    let mut max_mod = 0.0_f32;
+
+    let mut short_engine_opt = short_engine_opt;
+    for p in 0..n_probes {
+        let frac = if n_probes == 1 {
+            0.0
+        } else {
+            p as f32 / (n_probes - 1) as f32
+        };
+        let qt = seg.master_start_s + frac * span;
+        let m0 = (f64::from(qt) * sr).round() as usize;
+        if m0 + win_samps > master.len() {
+            continue;
+        }
+        let m_slice = &master[m0..m0 + win_samps];
+        if rms_dbfs(m_slice) < QUERY_SILENCE_FLOOR_DB {
+            continue;
+        }
+        max_mod = max_mod.max(window_20ms_dynamic_mod_db(m_slice, sample_rate));
+
+        let phat_res = match short_engine_opt.as_mut() {
+            Some((eng, ws)) => local_phat_at_offset(
+                master,
+                donor,
+                sample_rate,
+                donor_scale_ratio,
+                qt,
+                win_s,
+                seg.donor_offset_s,
+                search_r_s,
+                eng,
+                ws,
+                donor_buf,
+            ),
+            None => local_phat_at_offset(
+                master,
+                donor,
+                sample_rate,
+                donor_scale_ratio,
+                qt,
+                win_s,
+                seg.donor_offset_s,
+                search_r_s,
+                phat_std,
+                ws_std,
+                donor_buf,
+            ),
+        };
+        if let Some((off, conf, psr)) = phat_res {
+            if (off - seg.donor_offset_s).abs() <= 0.15 {
+                let env_c = window_10ms_env_corr(
+                    master,
+                    donor,
+                    sample_rate,
+                    donor_scale_ratio,
+                    qt,
+                    win_s,
+                    off,
+                );
+                confs.push(conf);
+                psrs.push(psr);
+                envs.push(env_c);
+            } else {
+                confs.push(0.0);
+                psrs.push(1.0);
+                envs.push(0.0);
+            }
+        }
+    }
+
+    if confs.is_empty() {
+        return SegmentEvidence {
+            max_mod_db: max_mod,
+            ..SegmentEvidence::default()
+        };
+    }
+
+    SegmentEvidence {
+        med_conf: median_f32(&mut confs),
+        med_psr: median_f32(&mut psrs),
+        med_env_corr: median_f32(&mut envs),
+        max_mod_db: max_mod,
+    }
+}
+
+/// High-level `--reordered-scenes` cleanup combining Donor-interval collision
+/// resolution and spurious micro-island pruning.
+///
+/// Only evaluates lightweight local GCC-PHAT probes on segments actually participating
+/// in a Donor collision or shorter than `REORDERED_MICRO_ISLAND_MAX_DUR_S` (`2.5 s`),
+/// keeping CPU overhead negligible and zero extra audio allocations.
+pub fn deduplicate_and_prune_reordered_segments<S: AnchorSample>(
+    segments: &[Segment],
+    master: &[S],
+    donor: &[S],
+    sample_rate: u32,
+    donor_scale_ratio: f64,
+    master_dur_s: f32,
+) -> (Vec<Segment>, ReorderedCleanupStats) {
+    let n = segments.len();
+    if n <= 1 {
+        return (segments.to_vec(), ReorderedCleanupStats::default());
+    }
+
+    let inv_scale = 1.0 / donor_scale_ratio.max(0.5);
+    let d0: Vec<f32> = segments
+        .iter()
+        .map(|s| ((f64::from(s.master_start_s) + f64::from(s.donor_offset_s)) * inv_scale) as f32)
+        .collect();
+    let d1: Vec<f32> = segments
+        .iter()
+        .map(|s| ((f64::from(s.master_end_s) + f64::from(s.donor_offset_s)) * inv_scale) as f32)
+        .collect();
+
+    let mut need_probe = vec![false; n];
+    let mut any_probe = false;
+    for i in 0..n {
+        if segments[i].master_end_s - segments[i].master_start_s < REORDERED_MICRO_ISLAND_MAX_DUR_S {
+            need_probe[i] = true;
+            any_probe = true;
+        }
+        for j in (i + 1)..n {
+            if donor_intervals_collide(
+                i,
+                segments[i],
+                d0[i],
+                d1[i],
+                j,
+                segments[j],
+                d0[j],
+                d1[j],
+            ) {
+                need_probe[i] = true;
+                need_probe[j] = true;
+                any_probe = true;
+            }
+        }
+    }
+
+    if !any_probe {
+        return (segments.to_vec(), ReorderedCleanupStats::default());
+    }
+
+    let evidence_vec: Option<Vec<SegmentEvidence>> = if sample_rate > 0
+        && !master.is_empty()
+        && donor.len() >= 2
+    {
+        let sr = f64::from(sample_rate);
+        let std_win_s = 2.5_f32;
+        let std_win_samps = (f64::from(std_win_s) * sr).round() as usize;
+        let std_donor_samps = std_win_samps + 2 * (0.25 * sr).ceil() as usize + 64;
+        if std_win_samps >= 512 && std_win_samps <= master.len() {
+            let phat_std = PhatEngine::new(std_win_samps, std_donor_samps, sample_rate);
+            let mut ws_std = phat_std.make_workspace();
+            let mut donor_buf = Vec::new();
+            let mut evs = vec![SegmentEvidence::default(); n];
+            for i in 0..n {
+                if need_probe[i] {
+                    evs[i] = probe_segment_audio_evidence(
+                        segments[i],
+                        master,
+                        donor,
+                        sample_rate,
+                        donor_scale_ratio,
+                        &phat_std,
+                        &mut ws_std,
+                        std_win_s,
+                        &mut donor_buf,
+                    );
+                }
+            }
+            Some(evs)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (deduped, collisions) =
+        resolve_donor_interval_collisions(segments, evidence_vec.as_deref(), donor_scale_ratio);
+
+    // Map evidence to surviving segments for the micro-island pruning pass.
+    let dedup_ev: Option<Vec<SegmentEvidence>> = evidence_vec.as_ref().map(|orig_ev| {
+        deduped
+            .iter()
+            .map(|s| {
+                segments
+                    .iter()
+                    .enumerate()
+                    .find(|(_, orig)| {
+                        (orig.donor_offset_s - s.donor_offset_s).abs() <= 1e-3
+                            && s.master_start_s >= orig.master_start_s - 0.05
+                            && s.master_end_s <= orig.master_end_s + 0.05
+                    })
+                    .map_or(SegmentEvidence::default(), |(idx, _)| orig_ev[idx])
+            })
+            .collect()
+    });
+
+    let (final_segs, pruned_micro_islands) = prune_spurious_reordered_micro_islands(
+        &deduped,
+        dedup_ev.as_deref(),
+        donor_scale_ratio,
+        master_dur_s,
+    );
+
+    (
+        final_segs,
+        ReorderedCleanupStats {
+            collisions,
+            pruned_micro_islands,
+        },
+    )
 }
 
 /// Measure 20 ms RMS dynamic modulation (`p90 - p20` in dB) of a mono window.
@@ -3678,5 +4615,359 @@ mod tests {
             "genuine reordered dialogue scene (+90s) must be preserved, got {filtered:?}"
         );
         assert_eq!(filtered.len(), 3);
+    }
+
+    /// 1. Opening exclusive scene vs end credits collision (`master 100..235 s` and
+    /// `master 7816..7899 s` both claiming `donor 7811..7933 s`, modeled directly on
+    /// Miami Vice Director's Final Cut `#00..#04` vs `#62..#63`): must keep the
+    /// coherent end-credits segments and evict every fragmented opening clone
+    /// (including companion fragments landing between `#62` and `#63`).
+    #[test]
+    fn donor_collision_opening_exclusive_vs_end_credits_keeps_coherent_credits() {
+        let segs = vec![
+            // Fragmented opening clones (#00..#04, master 98..235 s -> donor 7819..7933 s)
+            // with erratic jumps (+35.9, -105.3, -15.2, +60.1) around off ≈ +7700 s.
+            Segment {
+                master_start_s: 98.0,
+                master_end_s: 122.0,
+                donor_offset_s: 7721.0, // donor 7819..7843 (collides with #62)
+            },
+            Segment {
+                master_start_s: 122.0,
+                master_end_s: 147.0,
+                donor_offset_s: 7756.9, // donor 7878.9..7903.9 (lands in #62/#63 gap -> companion!)
+            },
+            Segment {
+                master_start_s: 147.0,
+                master_end_s: 176.0,
+                donor_offset_s: 7651.6, // donor 7798.6..7827.6 (overlaps #62)
+            },
+            Segment {
+                master_start_s: 176.0,
+                master_end_s: 205.0,
+                donor_offset_s: 7636.4, // donor 7812.4..7841.4 (collides with #62)
+            },
+            Segment {
+                master_start_s: 205.0,
+                master_end_s: 235.0,
+                donor_offset_s: 7696.5, // donor 7901.5..7931.5 (collides with #63)
+            },
+            // Main movie monotonic backbone (#05..#61)
+            Segment {
+                master_start_s: 258.0,
+                master_end_s: 7601.0,
+                donor_offset_s: -258.0, // donor 0..7343
+            },
+            Segment {
+                master_start_s: 7601.0,
+                master_end_s: 7816.0,
+                donor_offset_s: 4.6, // donor 7605.6..7820.6
+            },
+            // Legitimate coherent end credits (#62 and #63)
+            Segment {
+                master_start_s: 7816.0,
+                master_end_s: 7869.0,
+                donor_offset_s: -3.0, // donor 7813..7866
+            },
+            Segment {
+                master_start_s: 7869.0,
+                master_end_s: 7899.0,
+                donor_offset_s: 33.0, // donor 7902..7932
+            },
+        ];
+
+        // Even with equal synthetic audio evidence, temporal/monotonic coherence and
+        // anti-fragmentation must decisively favor #62/#63 and discard #00..#04.
+        let ev = vec![
+            SegmentEvidence {
+                med_conf: 18.0,
+                med_psr: 2.2,
+                med_env_corr: 0.45,
+                max_mod_db: 12.0,
+            };
+            segs.len()
+        ];
+
+        let (out, stats) = resolve_donor_interval_collisions(&segs, Some(&ev), 1.0);
+        assert!(
+            stats.evicted_clones >= 4,
+            "expected opening clones evicted, got stats={stats:?}"
+        );
+        assert_eq!(
+            stats.evicted_cluster_companions, 1,
+            "expected middle companion fragment in #00..#04 cluster evicted, got stats={stats:?}"
+        );
+        assert!(
+            out.iter().all(|s| s.master_start_s >= 257.9),
+            "all opening clones (master < 258s) must be removed, got {out:?}"
+        );
+        assert_eq!(out.len(), 4, "expected backbone + #62 + #63 kept, got {out:?}");
+        assert!(
+            out.iter()
+                .any(|s| (s.master_start_s - 7816.0).abs() < 0.1
+                    && (s.donor_offset_s - (-3.0)).abs() < 0.1),
+            "legitimate #62 end-credits segment must be preserved"
+        );
+        assert!(
+            out.iter()
+                .any(|s| (s.master_start_s - 7869.0).abs() < 0.1
+                    && (s.donor_offset_s - 33.0).abs() < 0.1),
+            "legitimate #63 end-credits segment must be preserved"
+        );
+    }
+
+    /// 2. Duplicate loop inside end credits (`#62` and `#64` both claiming `donor 7811..7866 s`,
+    /// and `#63` vs `#65` claiming `donor 7902..7933 s`): must keep only the single best match
+    /// for each Donor range.
+    #[test]
+    fn donor_collision_credits_duplicate_loop_keeps_only_best_match() {
+        let segs = vec![
+            Segment {
+                master_start_s: 7601.0,
+                master_end_s: 7816.0,
+                donor_offset_s: 4.6, // donor 7605.6..7820.6
+            },
+            // #62: coherent continuation into end credits
+            Segment {
+                master_start_s: 7816.0,
+                master_end_s: 7869.0,
+                donor_offset_s: -3.0, // donor 7813..7866
+            },
+            // #63: later credits section
+            Segment {
+                master_start_s: 7869.0,
+                master_end_s: 7899.0,
+                donor_offset_s: 33.0, // donor 7902..7932
+            },
+            // #64: duplicate loop back onto #62's Donor span (donor 7811..7863)
+            Segment {
+                master_start_s: 7899.0,
+                master_end_s: 7951.0,
+                donor_offset_s: -88.0, // donor 7811..7863
+            },
+            // #65: duplicate loop onto #63's Donor tail (donor 7924..7933)
+            Segment {
+                master_start_s: 7951.0,
+                master_end_s: 7960.0,
+                donor_offset_s: -27.0, // donor 7924..7933
+            },
+        ];
+
+        let ev = vec![
+            SegmentEvidence {
+                med_conf: 30.0,
+                med_psr: 3.5,
+                med_env_corr: 0.70,
+                max_mod_db: 18.0,
+            },
+            SegmentEvidence {
+                med_conf: 22.0,
+                med_psr: 2.6,
+                med_env_corr: 0.55,
+                max_mod_db: 13.0,
+            },
+            SegmentEvidence {
+                med_conf: 20.0,
+                med_psr: 2.4,
+                med_env_corr: 0.50,
+                max_mod_db: 12.0,
+            },
+            SegmentEvidence {
+                med_conf: 21.0,
+                med_psr: 2.5,
+                med_env_corr: 0.52,
+                max_mod_db: 12.5,
+            },
+            SegmentEvidence {
+                med_conf: 14.0,
+                med_psr: 1.8,
+                med_env_corr: 0.35,
+                max_mod_db: 10.0,
+            },
+        ];
+
+        let (out, stats) = resolve_donor_interval_collisions(&segs, Some(&ev), 1.0);
+        assert_eq!(
+            stats.evicted_clones, 2,
+            "expected #64 and #65 duplicate loops evicted, got stats={stats:?}, out={out:?}"
+        );
+        assert_eq!(out.len(), 3, "expected #61, #62, #63 preserved, got {out:?}");
+        assert!(
+            out.iter()
+                .any(|s| (s.master_start_s - 7816.0).abs() < 0.1
+                    && (s.donor_offset_s - (-3.0)).abs() < 0.1),
+            "#62 must win over duplicate loop #64"
+        );
+        assert!(
+            !out.iter().any(|s| (s.donor_offset_s - (-88.0)).abs() < 0.1),
+            "#64 duplicate loop must be evicted"
+        );
+        assert!(
+            !out.iter().any(|s| (s.donor_offset_s - (-27.0)).abs() < 0.1),
+            "#65 duplicate loop must be evicted"
+        );
+    }
+
+    /// 3. Genuine reordered scenes (shifted `-111 s` and `+158 s`, claiming unique
+    /// non-colliding Donor intervals) must be preserved 100% intact.
+    #[test]
+    fn genuine_reordered_scenes_without_donor_collision_preserved_intact() {
+        let segs = vec![
+            Segment {
+                master_start_s: 258.0,
+                master_end_s: 5150.0,
+                donor_offset_s: -258.0, // donor 0..4892
+            },
+            // Real reordered scene shifted by -111 s relative to surrounding timeline
+            // (unique Donor span 4907..4932, zero collision).
+            Segment {
+                master_start_s: 5200.0,
+                master_end_s: 5225.0,
+                donor_offset_s: -293.0, // donor 4907..4932
+            },
+            // Mid section after reordered scene (donor 5060..7350)
+            Segment {
+                master_start_s: 5242.0,
+                master_end_s: 7532.0,
+                donor_offset_s: -182.0, // donor 5060..7350 (delta from prev = +111 s)
+            },
+            // Reordered 3rd act jumping +158 s (unique Donor span 7605.6..7820.6)
+            Segment {
+                master_start_s: 7601.0,
+                master_end_s: 7816.0,
+                donor_offset_s: 4.6, // donor 7605.6..7820.6 (delta ~ +186.6 s; +158 s class)
+            },
+            // Coherent credits (#62) + a duplicate clone (#64) to exercise full solver
+            Segment {
+                master_start_s: 7816.0,
+                master_end_s: 7869.0,
+                donor_offset_s: -3.0, // donor 7813..7866
+            },
+            Segment {
+                master_start_s: 7869.0,
+                master_end_s: 7921.0,
+                donor_offset_s: -58.0, // donor 7811..7863 (duplicate of #62!)
+            },
+        ];
+
+        let (deduped, stats) = resolve_donor_interval_collisions(&segs, None, 1.0);
+        let (final_segs, pruned) =
+            prune_spurious_reordered_micro_islands(&deduped, None, 1.0, 7967.8);
+
+        assert_eq!(stats.evicted_clones, 1, "only duplicate credits clone should be evicted");
+        assert_eq!(pruned, 0, "no real segments should be pruned as micro-islands");
+        assert_eq!(final_segs.len(), 5, "all 5 non-duplicate scenes must remain, got {final_segs:?}");
+
+        let reord_neg = final_segs
+            .iter()
+            .find(|s| (s.master_start_s - 5200.0).abs() < 0.01)
+            .expect("reordered scene (-111 s shift) must be preserved");
+        assert_eq!(reord_neg.master_end_s, 5225.0);
+        assert_eq!(reord_neg.donor_offset_s, -293.0);
+
+        let reord_pos = final_segs
+            .iter()
+            .find(|s| (s.master_start_s - 7601.0).abs() < 0.01)
+            .expect("reordered 3rd act (+158 s class) must be preserved");
+        assert_eq!(reord_pos.master_end_s, 7816.0);
+        assert_eq!(reord_pos.donor_offset_s, 4.6);
+    }
+
+    /// 4. Spurious isolated micro-island (`~1.3 s`, e.g. `#47`) must be discarded
+    /// without affecting real segments or strongly-confirmed short monotonic lines.
+    #[test]
+    fn spurious_isolated_micro_island_pruned_without_affecting_real_segments() {
+        let segs = vec![
+            Segment {
+                master_start_s: 100.0,
+                master_end_s: 300.0,
+                donor_offset_s: -10.0,
+            },
+            // Spurious 1.3 s micro-island surrounded by gaps & incoherent jump (#47 pattern)
+            Segment {
+                master_start_s: 305.0,
+                master_end_s: 306.3,
+                donor_offset_s: -95.0,
+            },
+            // Spurious 1.3 s micro-island contiguous on one edge with incoherent jumps on both
+            Segment {
+                master_start_s: 310.0,
+                master_end_s: 311.3,
+                donor_offset_s: 42.0,
+            },
+            Segment {
+                master_start_s: 311.3,
+                master_end_s: 600.0,
+                donor_offset_s: -12.0,
+            },
+            // Real short 2.0 s monotonic segment WITH strong waveform confirmation -> kept
+            // (donor 589..591 sits strictly monotonically between 588 and 592)
+            Segment {
+                master_start_s: 602.0,
+                master_end_s: 604.0,
+                donor_offset_s: -13.0,
+            },
+            // Real normal segment -> kept
+            Segment {
+                master_start_s: 606.0,
+                master_end_s: 900.0,
+                donor_offset_s: -14.0,
+            },
+        ];
+
+        let ev = vec![
+            SegmentEvidence {
+                med_conf: 30.0,
+                med_psr: 3.5,
+                med_env_corr: 0.70,
+                max_mod_db: 18.0,
+            },
+            SegmentEvidence {
+                med_conf: 9.0,
+                med_psr: 1.4,
+                med_env_corr: 0.15,
+                max_mod_db: 7.0,
+            },
+            SegmentEvidence {
+                med_conf: 11.0,
+                med_psr: 1.5,
+                med_env_corr: 0.18,
+                max_mod_db: 8.0,
+            },
+            SegmentEvidence {
+                med_conf: 32.0,
+                med_psr: 3.8,
+                med_env_corr: 0.75,
+                max_mod_db: 18.0,
+            },
+            SegmentEvidence {
+                med_conf: 28.0,
+                med_psr: 3.2,
+                med_env_corr: 0.55,
+                max_mod_db: 16.0,
+            },
+            SegmentEvidence {
+                med_conf: 31.0,
+                med_psr: 3.6,
+                med_env_corr: 0.72,
+                max_mod_db: 17.0,
+            },
+        ];
+
+        let (out, pruned) = prune_spurious_reordered_micro_islands(&segs, Some(&ev), 1.0, 920.0);
+        assert_eq!(pruned, 2, "expected both 1.3s spurious micro-islands pruned, got {out:?}");
+        assert_eq!(out.len(), 4, "expected 3 long segments + 1 strongly confirmed short line kept");
+        assert!(
+            !out.iter().any(|s| (s.master_start_s - 305.0).abs() < 0.01),
+            "gap-isolated 1.3 s micro-island must be pruned"
+        );
+        assert!(
+            !out.iter().any(|s| (s.master_start_s - 310.0).abs() < 0.01),
+            "jump-incoherent 1.3 s micro-island must be pruned"
+        );
+        assert!(
+            out.iter().any(|s| (s.master_start_s - 602.0).abs() < 0.01),
+            "strongly confirmed monotonic 2.0 s line must be preserved"
+        );
     }
 }

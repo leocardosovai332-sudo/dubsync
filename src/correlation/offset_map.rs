@@ -3962,6 +3962,64 @@ impl OffsetMap {
         traces
     }
 
+    /// Resolve duplicate Donor-interval collisions and prune isolated spurious
+    /// micro-islands (`< 2.5 s`) in `--reordered-scenes` mode while keeping
+    /// `transition_zones`, `boundary_guards`, valid bounds, and reordered-scene
+    /// diagnostics synchronized.
+    pub fn deduplicate_and_prune_reordered_segments<S: AnchorSample>(
+        &mut self,
+        master: &[S],
+        donor: &[S],
+        sample_rate: u32,
+        donor_scale_ratio: f64,
+    ) -> super::global_map::ReorderedCleanupStats {
+        let (cleaned, stats) = super::global_map::deduplicate_and_prune_reordered_segments(
+            &self.segments,
+            master,
+            donor,
+            sample_rate,
+            donor_scale_ratio,
+            self.master_duration_s,
+        );
+        if stats.total_modified() > 0 {
+            let old_zones = std::mem::take(&mut self.diagnostics.transition_zones);
+            self.segments = cleaned;
+            let nb = self.segments.len().saturating_sub(1);
+            self.diagnostics.transition_zones = (0..nb)
+                .map(|idx| {
+                    let a_end = self.segments[idx].master_end_s;
+                    let b_start = self.segments[idx + 1].master_start_s;
+                    if let Some(prev) = old_zones.iter().find(|z| {
+                        z.last_a_s.is_some_and(|la| (la - a_end).abs() < 0.05)
+                            && z.first_b_s.is_some_and(|fb| (fb - b_start).abs() < 0.05)
+                    }) {
+                        *prev
+                    } else {
+                        BoundaryTransitionZone {
+                            last_a_s: Some(a_end),
+                            first_b_s: Some(b_start),
+                            dual_edge_seam_s: None,
+                            seam_in_master_silence: false,
+                            seam_has_active_speech: false,
+                            seam_locked: false,
+                            independent_edges: true,
+                        }
+                    }
+                })
+                .collect();
+            self.boundary_guards.clear();
+            if let Some(first) = self.segments.first() {
+                self.valid_master_start_s = first.master_start_s;
+            }
+            if let Some(last) = self.segments.last() {
+                self.valid_master_end_s = last.master_end_s;
+            }
+            self.diagnostics.reordered_scenes =
+                super::global_map::detect_reordered_scenes(&self.segments, donor_scale_ratio);
+        }
+        stats
+    }
+
     /// Close unanchored (`low-conf`) gaps between adjacent segments in `--reordered-scenes`
     /// mode using a two-regime policy that preserves lip-sync precision:
     /// - **Regime 1 (`|delta_s| <= REORDERED_GAP_MERGE_MAX_DELTA_S`, `35 ms`):** merges

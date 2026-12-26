@@ -3018,6 +3018,23 @@ fn build_offset_map_from_buffers(
             "skipping post-refinement unanchored symmetric island pass (non-linear or full global scan)"
         );
         if cfg.reordered_scenes && map.is_non_linear() {
+            let cleanup_stats = map.deduplicate_and_prune_reordered_segments(
+                master_samples,
+                &donor_samples,
+                master_sr,
+                donor_scale_ratio,
+            );
+            if cleanup_stats.total_modified() > 0 {
+                tracing::info!(
+                    evicted_clones = cleanup_stats.collisions.evicted_clones,
+                    trimmed_clones = cleanup_stats.collisions.trimmed_clones,
+                    evicted_cluster_companions =
+                        cleanup_stats.collisions.evicted_cluster_companions,
+                    pruned_micro_islands = cleanup_stats.pruned_micro_islands,
+                    segments_after = map.segments.len(),
+                    "resolved duplicate Donor-interval collisions and micro-islands in --reordered-scenes mode"
+                );
+            }
             let donor_dur_logical_s = (donor_samples.len() as f32 / master_sr as f32)
                 * donor_scale_ratio.max(0.5) as f32;
             let accepted_anchors: Vec<correlation::sliding::AnchorPoint> = raw

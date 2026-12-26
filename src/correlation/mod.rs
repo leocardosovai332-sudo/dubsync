@@ -7,9 +7,11 @@ pub mod sliding;
 pub use audio_fps::{detect_audio_fps_ratio, AudioFpsEstimate};
 
 pub use global_map::{
-    build_hybrid_non_linear_map, detect_reordered_scenes, heal_same_offset_bridges,
-    sliding_non_silent_match_rate, GlobalMapConfig, GlobalMapOutcome,
-    HYBRID_FAST_PATH_MATCH_RATE,
+    build_hybrid_non_linear_map, deduplicate_and_prune_reordered_segments, detect_reordered_scenes,
+    heal_same_offset_bridges, prune_spurious_reordered_micro_islands,
+    resolve_donor_interval_collisions, sliding_non_silent_match_rate, DonorCollisionStats,
+    GlobalMapConfig, GlobalMapOutcome, ReorderedCleanupStats, SegmentEvidence,
+    HYBRID_FAST_PATH_MATCH_RATE, REORDERED_MICRO_ISLAND_MAX_DUR_S,
 };
 pub use offset_map::{
     AcceptedExtendedJumpDiag, AnchorDiagnostics, BoundaryAnchorGuard, OffsetMap,
