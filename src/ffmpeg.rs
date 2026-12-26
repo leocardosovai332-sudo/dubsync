@@ -847,6 +847,55 @@ pub fn extract_donor_single_pass_pipe_copy_mka(
     Ok(samples)
 }
 
+/// Stream-copy (`-c:a copy`) a single donor dub track into a local `.mka` cache.
+///
+/// Used as a runtime self-healing path if `$TMPDIR/donor_dub_<track>.mka` was
+/// removed externally between `[2/7]` extraction and `[6-7/7]` splicing.
+pub fn copy_donor_dub_to_mka(src: &Path, stream_index: u32, out_path: &Path) -> Result<()> {
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut args: Vec<OsString> = Vec::with_capacity(20);
+    let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+    for a in ["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-vn", "-sn", "-dn", "-i"] {
+        push(&mut args, a);
+    }
+    args.push(src.as_os_str().to_os_string());
+    for a in [
+        "-map",
+        &format!("0:{stream_index}"),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-c:a",
+        "copy",
+        "-f",
+        "matroska",
+    ] {
+        push(&mut args, a);
+    }
+    args.push(out_path.as_os_str().to_os_string());
+
+    let output = crate::binpath::ffmpeg_command().args(&args).output()?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(out_path);
+        return Err(DubsyncError::FfmpegFailed {
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    let len = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        let _ = std::fs::remove_file(out_path);
+        return Err(DubsyncError::FfmpegFailed {
+            stderr: format!(
+                "ffmpeg stream copy produced missing or empty .mka cache: {}",
+                out_path.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Build the FFmpeg argument vector for extracting a mono `f32le` anchor WAV.
 /// Places `-threads <N>` strictly before `-i` when set.
 pub(crate) fn build_extract_anchor_args(
@@ -4285,6 +4334,7 @@ pub struct DonorDubPipe {
     lookahead: Vec<u8>,
     lookahead_pos: usize,
     reached_eof: bool,
+    failed_error: Option<String>,
 }
 
 impl DonorDubPipe {
@@ -4357,6 +4407,11 @@ impl DonorDubPipe {
                 stderr: "invalid audio format for donor dub pipe".into(),
             });
         }
+        if let Err(e) = std::fs::metadata(src) {
+            return Err(DubsyncError::FfmpegFailed {
+                stderr: format!("Error opening input file {}: {e}", src.display()),
+            });
+        }
         let args = build_donor_dub_pipe_args_with_hybrid_seek(
             src,
             stream_index,
@@ -4424,6 +4479,7 @@ impl DonorDubPipe {
             lookahead: Vec::new(),
             lookahead_pos: 0,
             reached_eof: false,
+            failed_error: None,
         })
     }
 
@@ -4456,25 +4512,59 @@ impl DonorDubPipe {
         &self.lookahead[self.lookahead_pos..]
     }
 
-    fn read_exact_or_eof_from_stdout(
-        stdout: &mut Option<BufReader<ChildStdout>>,
-        reached_eof: &mut bool,
-        dst: &mut [u8],
-    ) -> std::io::Result<usize> {
-        let Some(stdout) = stdout.as_mut() else {
-            *reached_eof = true;
-            return Ok(0);
+    fn reap_and_check_eof(&mut self) -> Result<()> {
+        drop(self.stdout.take());
+        if let Some(ref stderr) = self.failed_error {
+            return Err(DubsyncError::FfmpegFailed {
+                stderr: stderr.clone(),
+            });
+        }
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
         };
+        let status = child.wait()?;
+        let stderr_text = self
+            .stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
+            let msg = if stderr_text.trim().is_empty() {
+                format!("ffmpeg donor dub pipe exited with status {status}")
+            } else {
+                stderr_text
+            };
+            self.failed_error = Some(msg.clone());
+            return Err(DubsyncError::FfmpegFailed { stderr: msg });
+        }
+        Ok(())
+    }
+
+    fn read_exact_or_eof(&mut self, dst: &mut [u8]) -> Result<usize> {
+        if let Some(ref stderr) = self.failed_error {
+            return Err(DubsyncError::FfmpegFailed {
+                stderr: stderr.clone(),
+            });
+        }
+        if self.stdout.is_none() {
+            self.reached_eof = true;
+            return Ok(0);
+        }
         let mut filled = 0usize;
         while filled < dst.len() {
-            match stdout.read(&mut dst[filled..]) {
+            let read_res = match self.stdout.as_mut() {
+                Some(stdout) => stdout.read(&mut dst[filled..]),
+                None => Ok(0),
+            };
+            match read_res {
                 Ok(0) => {
-                    *reached_eof = true;
+                    self.reached_eof = true;
+                    self.reap_and_check_eof()?;
                     break;
                 }
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(filled)
@@ -4484,7 +4574,7 @@ impl DonorDubPipe {
     /// without advancing the logical read cursor. Subsequent calls to `read_frames_raw`,
     /// `read_frames_f32`, or `skip_frames` consume these bytes first and then free
     /// the small lookahead allocation.
-    pub fn peek_onset_frames(&mut self, probe_frames: usize) -> std::io::Result<usize> {
+    pub fn peek_onset_frames(&mut self, probe_frames: usize) -> Result<usize> {
         let want_bytes = probe_frames.saturating_mul(self.frame_bytes);
         if want_bytes == 0 {
             return Ok(0);
@@ -4498,21 +4588,18 @@ impl DonorDubPipe {
             self.lookahead_pos = 0;
         }
         let old_len = self.lookahead.len();
-        self.lookahead.resize(want_bytes, 0);
-        let filled = Self::read_exact_or_eof_from_stdout(
-            &mut self.stdout,
-            &mut self.reached_eof,
-            &mut self.lookahead[old_len..],
-        )?;
-        let total_bytes = old_len + filled;
-        let complete_frames = total_bytes / self.frame_bytes;
+        let need_bytes = want_bytes - old_len;
+        let mut tmp = vec![0u8; need_bytes];
+        let filled = self.read_exact_or_eof(&mut tmp)?;
+        self.lookahead.extend_from_slice(&tmp[..filled]);
+        let complete_frames = self.lookahead.len() / self.frame_bytes;
         self.lookahead.truncate(complete_frames * self.frame_bytes);
         Ok(complete_frames)
     }
 
     /// Read up to `max_frames` complete interleaved raw PCM frames into `buf`.
     /// Always returns complete frames (`bytes = frames * frame_bytes`), or `0` on EOF.
-    pub fn read_frames_raw(&mut self, buf: &mut [u8], max_frames: usize) -> std::io::Result<usize> {
+    pub fn read_frames_raw(&mut self, buf: &mut [u8], max_frames: usize) -> Result<usize> {
         let cap_frames = buf.len() / self.frame_bytes;
         let want_frames = max_frames.min(cap_frames);
         if want_frames == 0 {
@@ -4537,11 +4624,11 @@ impl DonorDubPipe {
 
         // 2. Top up the remaining bytes directly from the FFmpeg stdout pipe.
         if filled < want_bytes && !self.reached_eof {
-            filled += Self::read_exact_or_eof_from_stdout(
-                &mut self.stdout,
-                &mut self.reached_eof,
-                &mut buf[filled..want_bytes],
-            )?;
+            filled += self.read_exact_or_eof(&mut buf[filled..want_bytes])?;
+        } else if let Some(ref stderr) = self.failed_error {
+            return Err(DubsyncError::FfmpegFailed {
+                stderr: stderr.clone(),
+            });
         }
 
         Ok(filled / self.frame_bytes)
@@ -4553,7 +4640,7 @@ impl DonorDubPipe {
         &mut self,
         frames_to_skip: u64,
         scratch: &mut [u8],
-    ) -> std::io::Result<u64> {
+    ) -> Result<u64> {
         let mut skipped = 0u64;
         while skipped < frames_to_skip {
             let rem = (frames_to_skip - skipped).min(usize::MAX as u64) as usize;
@@ -4574,7 +4661,7 @@ impl DonorDubPipe {
         out: &mut Vec<f32>,
         frames: usize,
         scratch: &mut [u8],
-    ) -> std::io::Result<usize> {
+    ) -> Result<usize> {
         out.clear();
         out.reserve(frames.saturating_mul(self.channels));
         let mut total_frames = 0usize;
@@ -4613,6 +4700,9 @@ impl DonorDubPipe {
         self.lookahead = Vec::new();
         self.lookahead_pos = 0;
 
+        if let Some(stderr) = self.failed_error.take() {
+            return Err(DubsyncError::FfmpegFailed { stderr });
+        }
         if allow_early_stop {
             if let Some(mut child) = self.child.take() {
                 let _ = child.kill();
@@ -10852,5 +10942,59 @@ mod tests {
             assert!(cap >= RESEEK_DONOR_WINDOW_BYTES);
             assert!(cap <= MAX_FILTERED_DONOR_RING_BYTES);
         }
+    }
+
+    #[test]
+    fn donor_dub_pipe_fails_fast_on_missing_or_corrupt_input() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Missing `.mka` must fail immediately at spawn instead of yielding silent EOF.
+        let missing = dir.path().join("does_not_exist.mka");
+        let spawn_err = DonorDubPipe::spawn(
+            &missing,
+            0,
+            48_000,
+            2,
+            DubPcmFormat::F32Le,
+            None,
+            Some(1),
+        )
+        .err()
+        .expect("missing .mka must error at spawn");
+        assert!(
+            matches!(spawn_err, DubsyncError::FfmpegFailed { .. }),
+            "expected FfmpegFailed on missing file, got {spawn_err:?}"
+        );
+
+        // 2. Corrupt/invalid file that makes FFmpeg exit non-zero must fail immediately on
+        //    first read rather than returning 0 frames (silent EOF).
+        if !has_ffmpeg() {
+            return;
+        }
+        let corrupt = dir.path().join("corrupt.mka");
+        std::fs::write(&corrupt, b"not a valid matroska container").expect("write corrupt");
+        let mut pipe = DonorDubPipe::spawn(
+            &corrupt,
+            0,
+            48_000,
+            2,
+            DubPcmFormat::F32Le,
+            None,
+            Some(1),
+        )
+        .expect("spawn on existing corrupt file");
+        let mut buf = vec![0u8; 4096];
+        let read_err = pipe
+            .read_frames_raw(&mut buf, 128)
+            .expect_err("corrupt .mka must fail immediately on read instead of silent EOF");
+        assert!(
+            matches!(read_err, DubsyncError::FfmpegFailed { .. }),
+            "expected FfmpegFailed on corrupt .mka read, got {read_err:?}"
+        );
+        // Subsequent close must also preserve the latched error.
+        assert!(
+            pipe.close(false).is_err(),
+            "close(false) after failed EOF must remain Err"
+        );
     }
 }

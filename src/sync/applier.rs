@@ -11159,9 +11159,9 @@ fn render_multi_segment_from_windowed_pipe<S: PcmBlockSink>(
         state.main_pipe.set_min_retain_frame(next_retain);
     }
 
-    writer.finalize()?;
     let effective_cuts_master_s = state.finalize_remaining_strategies_for_report()?;
     state.scout_pipe.close_with_stats(track_id);
+    writer.finalize()?;
     Ok((
         effective_cuts_master_s,
         master_recap_filled_s,

@@ -1048,14 +1048,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
                 // running decode and encode in parallel across separate CPU cores with 0 PCM WAV on disk.
                 let pipe_tracks: Vec<sync::DirectPipeDubTrack> = cached
                     .iter()
-                    .map(|c| sync::DirectPipeDubTrack {
-                        donor_index: c.donor_index,
-                        source_path: c.mka_path.clone(),
-                        stream_index: 0,
-                        sample_rate: c.sample_rate,
-                        channels: c.channels,
-                        remove_source_after: !cfg.keep_temp,
-                    })
+                    .map(|c| resolve_live_mka_dub_track(&cfg, c))
                     .collect();
                 let decode_threads = cfg
                     .threads
@@ -1091,14 +1084,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
                 // `per-dub fallback` resolution and 0 bytes of `.wav` ever created on disk.
                 let pipe_tracks: Vec<sync::DirectPipeDubTrack> = cached
                     .iter()
-                    .map(|c| sync::DirectPipeDubTrack {
-                        donor_index: c.donor_index,
-                        source_path: c.mka_path.clone(),
-                        stream_index: 0,
-                        sample_rate: c.sample_rate,
-                        channels: c.channels,
-                        remove_source_after: !cfg.keep_temp,
-                    })
+                    .map(|c| resolve_live_mka_dub_track(&cfg, c))
                     .collect();
                 let decode_threads = cfg
                     .threads
@@ -1872,6 +1858,70 @@ fn build_fused_mux_config(
     })
 }
 
+/// Verify that a local `$TMPDIR/donor_dub_<track>.mka` cache still exists and
+/// is non-empty at `[6/7]` / `[6-7/7]` splice time.
+///
+/// If the cached `.mka` disappeared externally during long `[4-5/7]` correlation
+/// (e.g. `$TMPDIR` cleanup), attempts a fast `-c:a copy` re-extraction back into
+/// `c.mka_path`, and if that also fails falls back directly to streaming
+/// `cfg.donor_file` (`stream_index = c.donor_index`, `remove_source_after = false`).
+fn resolve_live_mka_dub_track(cfg: &RunConfig, c: &CachedMkaDub) -> sync::DirectPipeDubTrack {
+    let exists_non_empty = std::fs::metadata(&c.mka_path)
+        .map(|m| m.len() > 0)
+        .unwrap_or(false);
+    if exists_non_empty {
+        return sync::DirectPipeDubTrack {
+            donor_index: c.donor_index,
+            source_path: c.mka_path.clone(),
+            stream_index: 0,
+            sample_rate: c.sample_rate,
+            channels: c.channels,
+            remove_source_after: !cfg.keep_temp,
+        };
+    }
+
+    tracing::warn!(
+        track = c.donor_index,
+        mka_path = %c.mka_path.display(),
+        donor_file = %cfg.donor_file.display(),
+        "local .mka cache missing or empty before [6-7/7] splice — attempting -c:a copy recovery"
+    );
+    match ffmpeg::copy_donor_dub_to_mka(&cfg.donor_file, c.donor_index, &c.mka_path) {
+        Ok(()) => {
+            tracing::info!(
+                track = c.donor_index,
+                mka_path = %c.mka_path.display(),
+                "recovered missing local .mka cache via -c:a copy"
+            );
+            sync::DirectPipeDubTrack {
+                donor_index: c.donor_index,
+                source_path: c.mka_path.clone(),
+                stream_index: 0,
+                sample_rate: c.sample_rate,
+                channels: c.channels,
+                remove_source_after: !cfg.keep_temp,
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                track = c.donor_index,
+                mka_path = %c.mka_path.display(),
+                donor_file = %cfg.donor_file.display(),
+                error = %e,
+                "failed to recover local .mka cache — falling back to reading donor file directly"
+            );
+            sync::DirectPipeDubTrack {
+                donor_index: c.donor_index,
+                source_path: cfg.donor_file.clone(),
+                stream_index: c.donor_index,
+                sample_rate: c.sample_rate,
+                channels: c.channels,
+                remove_source_after: false,
+            }
+        }
+    }
+}
+
 /// Run the single-pass fused `[6-7/7]` splice + encode + MKV mux stage for a
 /// single dub track. Automatically uses parallel block-wise `libopus` encoding
 /// + RFC 7845 Ogg Opus stitching + stream-copy Matroska remux when eligible,
@@ -1899,44 +1949,43 @@ fn run_fused_splice_and_remux(
         .or(Some(2));
 
     // Resolve single dub descriptor once so both parallel Opus and single-stream
-    // fallback share the exact same metadata and cleanup behaviour.
-    let (donor_input, sample_rate, channels, donor_index, mka_to_remove) = match dubs {
-        PreparedDubs::CachedMka(cached) => {
-            let c = &cached[0];
-            let track = sync::DirectPipeDubTrack {
-                donor_index: c.donor_index,
-                source_path: c.mka_path.clone(),
-                stream_index: 0,
-                sample_rate: c.sample_rate,
-                channels: c.channels,
-                remove_source_after: !cfg.keep_temp,
-            };
-            (
-                sync::ParallelOpusDonorInput::CachedMka(track),
-                c.sample_rate,
-                c.channels,
-                c.donor_index,
-                (!cfg.keep_temp).then(|| c.mka_path.clone()),
-            )
-        }
-        PreparedDubs::ExtractedWav(wavs) => {
-            let dub = &wavs[0];
-            let info = audio::wav::probe_frames(&dub.wav)
-                .with_context(|| format!("probe dub WAV {}", dub.wav.display()))?;
-            (
-                sync::ParallelOpusDonorInput::ExtractedWav {
-                    donor_index: dub.donor_index,
-                    wav_path: dub.wav.clone(),
-                    sample_rate: info.sample_rate,
-                    channels: info.channels,
-                },
-                info.sample_rate,
-                info.channels,
-                dub.donor_index,
-                None,
-            )
-        }
-    };
+    // fallback share the exact same metadata, runtime `.mka` recovery, and cleanup behaviour.
+    let (donor_input, sample_rate, channels, donor_index, mka_to_remove, resolved_mka_track) =
+        match dubs {
+            PreparedDubs::CachedMka(cached) => {
+                let c = &cached[0];
+                let track = resolve_live_mka_dub_track(cfg, c);
+                let remove_path = track
+                    .remove_source_after
+                    .then(|| track.source_path.clone());
+                (
+                    sync::ParallelOpusDonorInput::CachedMka(track.clone()),
+                    c.sample_rate,
+                    c.channels,
+                    c.donor_index,
+                    remove_path,
+                    Some(track),
+                )
+            }
+            PreparedDubs::ExtractedWav(wavs) => {
+                let dub = &wavs[0];
+                let info = audio::wav::probe_frames(&dub.wav)
+                    .with_context(|| format!("probe dub WAV {}", dub.wav.display()))?;
+                (
+                    sync::ParallelOpusDonorInput::ExtractedWav {
+                        donor_index: dub.donor_index,
+                        wav_path: dub.wav.clone(),
+                        sample_rate: info.sample_rate,
+                        channels: info.channels,
+                    },
+                    info.sample_rate,
+                    info.channels,
+                    dub.donor_index,
+                    None,
+                    None,
+                )
+            }
+        };
 
     let fps_filter_active: Option<&str> = if fps_info.stretch_ratio.is_some() {
         Some("fps_stretch")
@@ -2055,14 +2104,7 @@ fn run_fused_splice_and_remux(
                     .context("spawn single-pass fused [6-7/7] encoder + MKV muxer")?;
             let total_frames = (total_duration_s * c.sample_rate as f64).round().max(1.0) as u64;
             let sink = FusedProgressSink::new(encoder, c.channels as usize, total_frames, reporter);
-            let track = sync::DirectPipeDubTrack {
-                donor_index: c.donor_index,
-                source_path: c.mka_path.clone(),
-                stream_index: 0,
-                sample_rate: c.sample_rate,
-                channels: c.channels,
-                remove_source_after: !cfg.keep_temp,
-            };
+            let track = resolved_mka_track.unwrap_or_else(|| resolve_live_mka_dub_track(cfg, c));
             if offset_map.segments.len() == 1 {
                 sync::apply_to_dub_direct_pipe_to_sink(
                     &track,
@@ -8171,5 +8213,73 @@ mod tests {
         assert!(fps.drift_refinement.is_none());
         assert!(fps.pending_keep_pitch_candidate.is_none());
         assert!(fps.stretch_ratio.is_none());
+    }
+
+    #[test]
+    fn resolve_live_mka_dub_track_recovers_missing_mka_or_falls_back_to_donor_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let donor_mkv = dir.path().join("donor.mkv");
+        let st = std::process::Command::new(crate::binpath::ffmpeg())
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1.0",
+                "-c:a",
+                "flac",
+                "-f",
+                "matroska",
+            ])
+            .arg(&donor_mkv)
+            .status();
+        if !matches!(st, Ok(s) if s.success()) {
+            return;
+        }
+
+        let mut cfg = make_drift_test_cfg(dir.path(), 16_000, crate::cli::FpsMode::Auto, 30.0, 30.0);
+        cfg.donor_file = donor_mkv.clone();
+        cfg.keep_temp = false;
+
+        // 1. Missing `.mka` (even with its parent temp dir deleted) recovers via `-c:a copy`.
+        let vanished_dir = dir.path().join("vanished_ws");
+        let missing_mka = vanished_dir.join("donor_dub_0.mka");
+        let cached = super::CachedMkaDub {
+            donor_index: 0,
+            mka_path: missing_mka.clone(),
+            sample_rate: 48_000,
+            channels: 1,
+        };
+        let recovered = super::resolve_live_mka_dub_track(&cfg, &cached);
+        assert_eq!(recovered.source_path, missing_mka);
+        assert_eq!(recovered.stream_index, 0);
+        assert!(recovered.remove_source_after);
+        assert!(
+            std::fs::metadata(&missing_mka).map(|m| m.len() > 0).unwrap_or(false),
+            "recovered .mka must exist and be non-empty"
+        );
+
+        // 2. When recovery cannot write `.mka` (e.g. unwritable path), falls back directly
+        //    to `cfg.donor_file` with `remove_source_after = false`.
+        let blocker = dir.path().join("file_not_dir");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+        let uncreatable_mka = blocker.join("donor_dub_0.mka");
+        let cached_uncreatable = super::CachedMkaDub {
+            donor_index: 0,
+            mka_path: uncreatable_mka,
+            sample_rate: 48_000,
+            channels: 1,
+        };
+        let fallback = super::resolve_live_mka_dub_track(&cfg, &cached_uncreatable);
+        assert_eq!(fallback.source_path, donor_mkv);
+        assert_eq!(fallback.stream_index, 0);
+        assert!(
+            !fallback.remove_source_after,
+            "fallback to donor_file must NEVER set remove_source_after = true"
+        );
     }
 }
