@@ -4668,11 +4668,19 @@ impl OffsetMap {
             .map(|(i, _)| i)
             .unwrap_or(0);
 
-        // Fast-exit guard (< 0.2 ms): if segment 0 is already substantial (>= 25 s),
-        // genuinely confirmed on the PCM, AND does NOT collide with donor audio belonging
-        // to a later dominant episode segment, return immediately with zero work.
+        // Fast-exit guard (< 0.2 ms): if segment 0 has substantial donor-overlapping
+        // duration (>= 25 s), is genuinely confirmed on the PCM, AND does NOT collide
+        // with donor audio belonging to a later dominant episode segment, return
+        // immediately with zero work.
         let seg0 = self.segments[0];
-        let seg0_dur = seg0.master_end_s - seg0.master_start_s;
+        let (seg0_ov_start, seg0_ov_end) = segment_donor_overlap_bounds(
+            seg0,
+            master.len(),
+            donor.len(),
+            sample_rate,
+            donor_scale_ratio,
+        );
+        let seg0_dur = (seg0_ov_end - seg0_ov_start).max(0.0);
         let seg0_collides_with_longest = if longest_idx > 0 {
             let seg_long = self.segments[longest_idx];
             let anchor_tol = (1.0 / frame_rate).max(0.25);
@@ -4710,18 +4718,7 @@ impl OffsetMap {
         } else {
             false
         };
-        if seg0_dur >= LEADIN_FAST_EXIT_SEG0_DUR_S && !seg0_collides_with_longest {
-            let audit0 = audit_segment_pcm(master, donor, sample_rate, seg0, donor_scale_ratio);
-            if audit0.passes_fast_pcm() {
-                return 0;
-            }
-        }
 
-        // Locate the dominant PCM-verified episode segment `S_main` (`idx >= 1`).
-        // Prefer `longest_idx` first (the global dominant episode plateau) if it is
-        // PCM-verified so a spurious intermediate pre-episode match cannot shadow the
-        // true episode body; otherwise fall back to the first verified substantial segment.
-        let mut main_choice: Option<(usize, SegmentPcmAudit)> = None;
         let check_main = |seg: Segment| -> Option<SegmentPcmAudit> {
             let audit = audit_segment_pcm(master, donor, sample_rate, seg, donor_scale_ratio);
             if audit.passes_fast_pcm()
@@ -4735,6 +4732,45 @@ impl OffsetMap {
                 None
             }
         };
+
+        if seg0_dur >= LEADIN_FAST_EXIT_SEG0_DUR_S && !seg0_collides_with_longest {
+            let audit0 = audit_segment_pcm(master, donor, sample_rate, seg0, donor_scale_ratio);
+            if audit0.passes_fast_pcm() {
+                return 0;
+            }
+            if longest_idx == 0 {
+                // Keep the fast-exit criterion for a dominant `seg0` symmetric with
+                // `check_main` when `seg0` is separated from `seg1` by a genuine edit
+                // (> 0.25 s, wider than the envelope/PHAT ambiguity tolerance), so
+                // phase-dispersed valid Act-1 audio is never demoted into a staircase
+                // candidate, while tiny residual-drift micro-steps (<= 0.25 s) still
+                // pass through the full lead-in collision check.
+                let seg1_distinct = self
+                    .segments
+                    .get(1)
+                    .map_or(true, |s1| (seg0.donor_offset_s - s1.donor_offset_s).abs() > 0.25);
+                if seg1_distinct
+                    && (audit0.passes_envelope_pcm()
+                        || local_phat_confirm_segment(
+                            master,
+                            donor,
+                            sample_rate,
+                            seg0,
+                            donor_scale_ratio,
+                        )
+                        .0
+                            >= LEADIN_PHAT_MIN_CONF)
+                {
+                    return 0;
+                }
+            }
+        }
+
+        // Locate the dominant PCM-verified episode segment `S_main` (`idx >= 1`).
+        // Prefer `longest_idx` first (the global dominant episode plateau) if it is
+        // PCM-verified so a spurious intermediate pre-episode match cannot shadow the
+        // true episode body; otherwise fall back to the first verified substantial segment.
+        let mut main_choice: Option<(usize, SegmentPcmAudit)> = None;
         if longest_idx >= 1 {
             if let Some(audit) = check_main(self.segments[longest_idx]) {
                 main_choice = Some((longest_idx, audit));
@@ -12221,6 +12257,38 @@ impl SegmentPcmAudit {
     }
 }
 
+/// Compute the master-time `[start_s, end_s]` interval where `seg` actually
+/// overlaps valid donor audio (`0 <= t_m + donor_offset_s <= donor_dur_s`),
+/// accounting for `donor_scale_ratio`.
+fn segment_donor_overlap_bounds(
+    seg: Segment,
+    master_len: usize,
+    donor_len: usize,
+    sample_rate: u32,
+    donor_scale_ratio: f64,
+) -> (f32, f32) {
+    if sample_rate == 0 || master_len == 0 || donor_len < 2 {
+        return (0.0, 0.0);
+    }
+    let sr = sample_rate as f32;
+    let master_dur_s = master_len as f32 / sr;
+    let donor_dur_s = if (donor_scale_ratio - 1.0).abs() >= 1e-9 {
+        ((donor_len.saturating_sub(1) as f64 * donor_scale_ratio) / f64::from(sr)) as f32
+    } else {
+        donor_len as f32 / sr
+    };
+    let start_s = seg
+        .master_start_s
+        .max((-seg.donor_offset_s).max(0.0))
+        .max(0.0)
+        .min(master_dur_s);
+    let end_s = seg
+        .master_end_s
+        .min(donor_dur_s - seg.donor_offset_s)
+        .min(master_dur_s);
+    (start_s, end_s)
+}
+
 /// Fast O(1)-RAM decimated 0.25 s block PCM audit of a single segment's claimed
 /// `donor_offset_s` against the in-RAM 16 kHz anchor buffers.
 fn audit_segment_pcm<S: AnchorSample>(
@@ -12231,13 +12299,18 @@ fn audit_segment_pcm<S: AnchorSample>(
     donor_scale_ratio: f64,
 ) -> SegmentPcmAudit {
     let sr = sample_rate as f32;
-    let master_dur_s = master.len() as f32 / sr;
-    let start_s = seg.master_start_s.max(0.0).min(master_dur_s);
-    let end_s = seg
-        .master_end_s
-        .min(start_s + LEADIN_AUDIT_MAX_SPAN_S)
-        .min(master_dur_s);
-    let dur_s = (end_s - start_s).max(0.0);
+    let (start_s, overlap_end_s) = segment_donor_overlap_bounds(
+        seg,
+        master.len(),
+        donor.len(),
+        sample_rate,
+        donor_scale_ratio,
+    );
+    let end_s = overlap_end_s.min(start_s + LEADIN_AUDIT_MAX_SPAN_S);
+    if end_s <= start_s {
+        return SegmentPcmAudit::default();
+    }
+    let dur_s = end_s - start_s;
     let win = (LEADIN_AUDIT_BLOCK_S * sr).round() as usize;
     if win < 32 || dur_s < LEADIN_AUDIT_BLOCK_S {
         return SegmentPcmAudit::default();
@@ -12349,10 +12422,17 @@ fn local_phat_confirm_segment<S: AnchorSample>(
     donor_scale_ratio: f64,
 ) -> (f32, f32) {
     let sr = sample_rate as f32;
-    let master_dur_s = master.len() as f32 / sr;
-    let start_s = seg.master_start_s.max(0.0).min(master_dur_s);
-    let end_s = seg.master_end_s.min(master_dur_s);
-    let dur_s = (end_s - start_s).max(0.0);
+    let (start_s, end_s) = segment_donor_overlap_bounds(
+        seg,
+        master.len(),
+        donor.len(),
+        sample_rate,
+        donor_scale_ratio,
+    );
+    if end_s <= start_s {
+        return (0.0, 0.0);
+    }
+    let dur_s = end_s - start_s;
     if dur_s < 1.5 {
         return (0.0, 0.0);
     }
@@ -12363,7 +12443,7 @@ fn local_phat_confirm_segment<S: AnchorSample>(
         return (0.0, 0.0);
     }
     let center_start_s = (start_s + (dur_s - sub_win_s) * 0.5)
-        .max(0.0)
+        .max(start_s)
         .min((master.len() - win_samps) as f32 / sr);
     let master_start = (center_start_s * sr).round() as usize;
     if master_start + win_samps > master.len() {
@@ -18100,6 +18180,447 @@ mod tests {
             (map.valid_master_start_s - recap_s).abs() < 1e-4,
             "expected valid_master_start_s == {recap_s}s, got {:.3}s",
             map.valid_master_start_s
+        );
+    }
+
+    #[test]
+    fn long_exclusive_recap_over_60s_preserves_act1_and_commercial_breaks() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        // Regression test for The Expanse S02E13 topology:
+        // Master has an 87.18 s exclusive opening recap (> LEADIN_AUDIT_MAX_SPAN_S = 60 s),
+        // followed by Act 1 (87.18..562.5 s, offset -87.18 s, longest segment in file) and
+        // 3 subsequent acts separated by +1.5015 s commercial-break jumps at 562.5 s, 912 s,
+        // and 1295 s. `collapse_spurious_lead_in_staircase` must audit the real donor overlap
+        // [87.18..147.18 s] and preserve seg 0 + the 562.5 s boundary intact.
+        let sr = 2_000u32;
+        let recap_s = 87.18_f32;
+        let b1 = 562.5_f32;
+        let b2 = 912.0_f32;
+        let b3 = 1295.0_f32;
+        let total_master_s = 1450.0_f32;
+        let jump_s = 1.5015_f32;
+
+        let act1_dur_s = b1 - recap_s;
+        let act2_dur_s = b2 - b1;
+        let act3_dur_s = b3 - b2;
+        let act4_dur_s = total_master_s - b3;
+
+        let mut rng = StdRng::seed_from_u64(0xE29A_5E13);
+        let gen = |rng: &mut StdRng, dur_s: f32| -> Vec<f32> {
+            let n = (dur_s * sr as f32).round() as usize;
+            (0..n).map(|_| rng.gen_range(-0.35_f32..0.35)).collect()
+        };
+
+        let recap = gen(&mut rng, recap_s);
+        let act1 = gen(&mut rng, act1_dur_s);
+        let act2 = gen(&mut rng, act2_dur_s);
+        let act3 = gen(&mut rng, act3_dur_s);
+        let act4 = gen(&mut rng, act4_dur_s);
+        let brk = vec![0.0_f32; (jump_s * sr as f32).round() as usize];
+
+        let mut master = Vec::with_capacity(recap.len() + act1.len() + act2.len() + act3.len() + act4.len());
+        master.extend_from_slice(&recap);
+        master.extend_from_slice(&act1);
+        master.extend_from_slice(&act2);
+        master.extend_from_slice(&act3);
+        master.extend_from_slice(&act4);
+
+        let mut donor = Vec::with_capacity(act1.len() + act2.len() + act3.len() + act4.len() + 3 * brk.len());
+        donor.extend_from_slice(&act1);
+        donor.extend_from_slice(&brk);
+        donor.extend_from_slice(&act2);
+        donor.extend_from_slice(&brk);
+        donor.extend_from_slice(&act3);
+        donor.extend_from_slice(&brk);
+        donor.extend_from_slice(&act4);
+
+        let off0 = -recap_s;
+        let off1 = off0 + jump_s;
+        let off2 = off1 + jump_s;
+        let off3 = off2 + jump_s;
+
+        // Build sliding anchors mimicking 30s windows / 15s hop (+ dense opening low-conf).
+        let mut anchors = Vec::new();
+        for k in 0..23 {
+            anchors.push(AnchorPoint {
+                master_time_s: k as f32 * 4.0,
+                offset_s: 0.0,
+                confidence: 2.0,
+                peak_to_second_ratio: 1.1,
+                window_s: 8.0,
+            });
+        }
+        let mut t = 90.0_f32;
+        while t <= 1410.0 {
+            let center = t + 15.0;
+            let off = if center < b1 {
+                off0
+            } else if center < b2 {
+                off1
+            } else if center < b3 {
+                off2
+            } else {
+                off3
+            };
+            anchors.push(AnchorPoint {
+                master_time_s: t,
+                offset_s: off,
+                confidence: 80.0,
+                peak_to_second_ratio: 12.0,
+                window_s: 30.0,
+            });
+            t += 15.0;
+        }
+
+        let mut map = OffsetMap::build_with_options(
+            &anchors,
+            &[],
+            23.976,
+            total_master_s,
+            30.0,
+            6.0,
+            10.0,
+            false,
+        )
+        .expect("build map");
+        assert_eq!(map.segments.len(), 4, "expected 4 acts before lead-in audit");
+
+        // Direct audit check on seg 0 must scan [87.18..147.18 s] and pass cleanly.
+        let audit0 = audit_segment_pcm(&master, &donor, sr, map.segments[0], 1.0);
+        assert!(
+            audit0.valid_blocks >= 40 && audit0.passes_fast_pcm(),
+            "seg 0 must pass PCM audit over real donor overlap, got {audit0:?}"
+        );
+
+        let collapsed = map.collapse_spurious_lead_in_staircase(
+            &master,
+            &donor,
+            sr,
+            &anchors,
+            23.976,
+            30.0,
+            6.0,
+            1.0,
+        );
+        assert_eq!(collapsed, 0, "valid Act 1 after 87.18s recap must NOT collapse");
+        assert_eq!(map.segments.len(), 4, "all 4 acts must survive intact");
+        assert!(
+            (map.segments[0].donor_offset_s - off0).abs() < 0.05,
+            "seg 0 offset must stay {off0:.3}s, got {:.3}s",
+            map.segments[0].donor_offset_s
+        );
+        assert!(
+            (map.segments[0].master_end_s - b1).abs() < 1.0,
+            "Act 1/2 boundary at {b1:.1}s must stay intact, got {:.2}s",
+            map.segments[0].master_end_s
+        );
+        assert!(
+            (map.segments[1].donor_offset_s - off1).abs() < 0.05,
+            "seg 1 offset must stay {off1:.3}s, got {:.3}s",
+            map.segments[1].donor_offset_s
+        );
+    }
+
+    #[test]
+    fn local_phat_confirm_segment_centers_inside_real_donor_overlap_after_long_recap() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        // Shorter seg 0 (0..120 s) with -87 s offset: real donor overlap is [87..120 s].
+        // Without overlap clamping, center_start_s = 58 s fell inside the exclusive recap
+        // (donor_t = -29 s < 0) and clamped donor_start = 0, failing confirmation.
+        let sr = 4_000u32;
+        let recap_s = 87.0_f32;
+        let shared_s = 40.0_f32;
+        let mut rng = StdRng::seed_from_u64(0x10CA_1947);
+
+        let recap_n = (recap_s * sr as f32) as usize;
+        let shared_n = (shared_s * sr as f32) as usize;
+        let shared: Vec<f32> = (0..shared_n)
+            .map(|_| rng.gen_range(-0.35_f32..0.35))
+            .collect();
+        let mut master = Vec::with_capacity(recap_n + shared_n);
+        for _ in 0..recap_n {
+            master.push(rng.gen_range(-0.35_f32..0.35));
+        }
+        master.extend_from_slice(&shared);
+        let donor: Vec<f32> = shared
+            .iter()
+            .map(|&s| s + rng.gen_range(-0.02_f32..0.02))
+            .collect();
+
+        let seg = Segment {
+            master_start_s: 0.0,
+            master_end_s: 120.0,
+            donor_offset_s: -recap_s,
+        };
+        let (conf, p2s) = local_phat_confirm_segment(&master, &donor, sr, seg, 1.0);
+        assert!(
+            conf >= LEADIN_PHAT_MIN_CONF && p2s >= LEADIN_PHAT_MIN_P2S,
+            "local_phat_confirm_segment must confirm inside [87..120s] overlap; got conf={conf:.2}, p2s={p2s:.2}"
+        );
+
+        // Uncorrelated bogus offset over the same span must still fail confirmation.
+        let bogus = Segment {
+            master_start_s: 0.0,
+            master_end_s: 120.0,
+            donor_offset_s: -75.0,
+        };
+        let (bad_conf, _) = local_phat_confirm_segment(&master, &donor, sr, bogus, 1.0);
+        assert!(
+            bad_conf < LEADIN_PHAT_MIN_CONF,
+            "bogus offset must not confirm; got conf={bad_conf:.2}"
+        );
+    }
+
+    #[test]
+    fn spurious_seg0_with_uncorrelated_donor_overlap_is_still_collapsed() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let sr = 4_000u32;
+        let recap_s = 87.0_f32;
+        let ep_s = 220.0_f32;
+        let mut rng = StdRng::seed_from_u64(0x5B06_0500);
+
+        let recap_n = (recap_s * sr as f32) as usize;
+        let ep_n = (ep_s * sr as f32) as usize;
+        let ep_audio: Vec<f32> = (0..ep_n)
+            .map(|_| rng.gen_range(-0.35_f32..0.35))
+            .collect();
+
+        let mut master = Vec::with_capacity(recap_n + ep_n);
+        for _ in 0..recap_n {
+            master.push(rng.gen_range(-0.35_f32..0.35));
+        }
+        master.extend_from_slice(&ep_audio);
+        let donor = ep_audio;
+
+        let total_master_s = recap_s + ep_s;
+        let mut map = OffsetMap {
+            segments: vec![
+                // Spurious seg 0 whose donor-overlapping region [65..120s] does NOT match donor [0..55s].
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 120.0,
+                    donor_offset_s: -65.0,
+                },
+                // Real episode body starting at 120 s (offset -87 s).
+                Segment {
+                    master_start_s: 120.0,
+                    master_end_s: total_master_s,
+                    donor_offset_s: -recap_s,
+                },
+            ],
+            master_duration_s: total_master_s,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 70.0,
+            valid_master_end_s: total_master_s,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics::default(),
+        };
+
+        let anchors: Vec<AnchorPoint> = (0..12)
+            .map(|k| AnchorPoint {
+                master_time_s: 125.0 + k as f32 * 15.0,
+                offset_s: -recap_s,
+                confidence: 60.0,
+                peak_to_second_ratio: 10.0,
+                window_s: 30.0,
+            })
+            .collect();
+
+        let collapsed = map.collapse_spurious_lead_in_staircase(
+            &master,
+            &donor,
+            sr,
+            &anchors,
+            23.976,
+            30.0,
+            6.0,
+            1.0,
+        );
+        assert_eq!(collapsed, 1, "spurious uncorrelated seg 0 must collapse");
+        assert_eq!(map.segments.len(), 1);
+        assert!(map.segments[0].master_start_s.abs() < 1e-4);
+        assert!((map.segments[0].donor_offset_s - (-recap_s)).abs() < 0.05);
+    }
+
+    #[test]
+    fn dominant_seg0_fast_exit_is_symmetric_with_local_phat_when_waveform_r_is_low() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        // Dominant seg 0 (longest_idx == 0, 0..300 s, offset -87 s) with a sub-frame 15 ms
+        // lag error (well within 1 frame / 50 ms PHAT tolerance, simulating codec/phase shift
+        // where 0.25 s sample-by-sample waveform `|r|` fails `passes_fast_pcm()`), followed by
+        // a shorter seg 1 (300..450 s, offset -85.5 s). Symmetric `check_main(seg0)` fast-exit
+        // must confirm seg 0 via `local_phat_confirm_segment` and preserve both segments.
+        let sr = 4_000u32;
+        let recap_s = 87.0_f32;
+        let b1 = 300.0_f32;
+        let total_master_s = 450.0_f32;
+        let jump_s = 1.5_f32;
+        let subframe_lag_s = 0.015_f32; // 15 ms = 60 samples at 4 kHz (outside ±2 sample fast lag)
+
+        let mut rng = StdRng::seed_from_u64(0x5733_7700);
+        let gen = |rng: &mut StdRng, dur_s: f32| -> Vec<f32> {
+            let n = (dur_s * sr as f32).round() as usize;
+            (0..n).map(|_| rng.gen_range(-0.35_f32..0.35)).collect()
+        };
+
+        let recap = gen(&mut rng, recap_s);
+        let act1 = gen(&mut rng, b1 - recap_s);
+        let act2 = gen(&mut rng, total_master_s - b1);
+        let brk = vec![0.0_f32; (jump_s * sr as f32).round() as usize];
+
+        let mut master = Vec::with_capacity(recap.len() + act1.len() + act2.len());
+        master.extend_from_slice(&recap);
+        master.extend_from_slice(&act1);
+        master.extend_from_slice(&act2);
+
+        let mut donor = Vec::with_capacity(act1.len() + brk.len() + act2.len());
+        donor.extend_from_slice(&act1);
+        donor.extend_from_slice(&brk);
+        donor.extend_from_slice(&act2);
+
+        // Claim seg 0 offset off by 15 ms (within 1 frame and within PHAT ±50 ms tolerance),
+        // so sample-wise `audit0.passes_fast_pcm()` is false while PHAT confirms strongly.
+        let claimed_off0 = -recap_s + subframe_lag_s;
+        let off1 = -recap_s + jump_s;
+
+        let seg0 = Segment {
+            master_start_s: 0.0,
+            master_end_s: b1,
+            donor_offset_s: claimed_off0,
+        };
+        let audit0 = audit_segment_pcm(&master, &donor, sr, seg0, 1.0);
+        assert!(
+            !audit0.passes_fast_pcm() && !audit0.passes_envelope_pcm(),
+            "test precondition: waveform/envelope audit must fail so fast-exit relies on PHAT; got {audit0:?}"
+        );
+        let (phat_conf, _) = local_phat_confirm_segment(&master, &donor, sr, seg0, 1.0);
+        assert!(
+            phat_conf >= LEADIN_PHAT_MIN_CONF,
+            "test precondition: local PHAT must confirm dominant seg 0; got {phat_conf:.2}"
+        );
+
+        let mut map = OffsetMap {
+            segments: vec![
+                seg0,
+                Segment {
+                    master_start_s: b1,
+                    master_end_s: total_master_s,
+                    donor_offset_s: off1,
+                },
+            ],
+            master_duration_s: total_master_s,
+            anchor_count: 20,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 90.0,
+            valid_master_end_s: total_master_s,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics::default(),
+        };
+
+        let collapsed = map.collapse_spurious_lead_in_staircase(
+            &master,
+            &donor,
+            sr,
+            &[],
+            23.976,
+            30.0,
+            6.0,
+            1.0,
+        );
+        assert_eq!(
+            collapsed, 0,
+            "dominant seg 0 confirmed by local PHAT must fast-exit without collapsing"
+        );
+        assert_eq!(map.segments.len(), 2);
+        assert!((map.segments[0].donor_offset_s - claimed_off0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn donor_eof_upper_clamping_in_audit_and_local_phat() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let sr = 4_000u32;
+        let master_dur_s = 200.0_f32;
+        let donor_dur_s = 100.0_f32;
+        let off = 10.0_f32; // master [60..90 s] <-> donor [70..100 s]
+
+        let mut rng = StdRng::seed_from_u64(0x0E0F_C1A9);
+        let shared_n = (30.0 * sr as f32) as usize;
+        let shared: Vec<f32> = (0..shared_n)
+            .map(|_| rng.gen_range(-0.35_f32..0.35))
+            .collect();
+
+        // Master: 60 s uncorrelated + 30 s shared (60..90 s) + 110 s tail past Donor EOF.
+        let mut master: Vec<f32> = (0..(60.0 * sr as f32) as usize)
+            .map(|_| rng.gen_range(-0.35_f32..0.35))
+            .collect();
+        master.extend_from_slice(&shared);
+        master.extend((0..((master_dur_s - 90.0) * sr as f32) as usize).map(|_| rng.gen_range(-0.35_f32..0.35)));
+
+        // Donor: 70 s uncorrelated + 30 s shared (70..100 s).
+        let mut donor: Vec<f32> = (0..((donor_dur_s - 30.0) * sr as f32) as usize)
+            .map(|_| rng.gen_range(-0.35_f32..0.35))
+            .collect();
+        donor.extend_from_slice(&shared);
+
+        // 1. Segment entirely past Donor EOF (donor_t in [130..210 s] > 100 s): zero blocks, zero panic.
+        let past_eof = Segment {
+            master_start_s: 120.0,
+            master_end_s: master_dur_s,
+            donor_offset_s: off,
+        };
+        let past_audit = audit_segment_pcm(&master, &donor, sr, past_eof, 1.0);
+        assert_eq!(past_audit.valid_blocks, 0);
+        assert_eq!(past_audit.active_blocks, 0);
+        assert_eq!(
+            local_phat_confirm_segment(&master, &donor, sr, past_eof, 1.0),
+            (0.0, 0.0)
+        );
+
+        // 2. Segment partially overlapping Donor end (master 60..200 s, valid overlap 60..90 s):
+        //    both `audit_segment_pcm` and `local_phat_confirm_segment` clamp to [60..90 s]
+        //    and confirm cleanly instead of centering past Donor EOF (128 s -> donor 138 s).
+        let partial_eof = Segment {
+            master_start_s: 60.0,
+            master_end_s: master_dur_s,
+            donor_offset_s: off,
+        };
+        let partial_audit = audit_segment_pcm(&master, &donor, sr, partial_eof, 1.0);
+        assert!(
+            partial_audit.valid_blocks >= 40 && partial_audit.passes_fast_pcm(),
+            "partially overlapping Donor-EOF segment must pass audit inside [60..90s], got {partial_audit:?}"
+        );
+        let (conf, p2s) = local_phat_confirm_segment(&master, &donor, sr, partial_eof, 1.0);
+        assert!(
+            conf >= LEADIN_PHAT_MIN_CONF && p2s >= LEADIN_PHAT_MIN_P2S,
+            "local_phat_confirm_segment must clamp upper bound to Donor EOF and confirm inside [60..90s]; got conf={conf:.2}, p2s={p2s:.2}"
+        );
+
+        // 3. Scaled donor EOF clamping (`donor_scale_ratio != 1.0`) also safely returns empty past EOF.
+        let scaled_past = Segment {
+            master_start_s: 120.0,
+            master_end_s: master_dur_s,
+            donor_offset_s: off,
+        };
+        let scaled_audit = audit_segment_pcm(&master, &donor, sr, scaled_past, 25.0 / 23.976024);
+        assert_eq!(scaled_audit.valid_blocks, 0);
+        assert_eq!(
+            local_phat_confirm_segment(&master, &donor, sr, scaled_past, 25.0 / 23.976024),
+            (0.0, 0.0)
         );
     }
 }
