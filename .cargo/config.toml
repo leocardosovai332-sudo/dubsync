@@ -1,4 +1,6 @@
 # Local ARM64 / Termux CPU optimization profile.
 # Scoped to aarch64-linux-android so cross-platform builds are unaffected.
+# Pin `cortex-a78` explicitly (shares ARMv8.2-A ISA with Cortex-A55 on 4+4 big.LITTLE)
+# so `target-cpu=native` never mis-detects a little core during compilation.
 [target.aarch64-linux-android]
-rustflags = ["-C", "target-cpu=native"]
+rustflags = ["-C", "target-cpu=cortex-a78"]

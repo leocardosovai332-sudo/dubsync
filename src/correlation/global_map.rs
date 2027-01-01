@@ -143,10 +143,10 @@ struct SpectralEnvelope {
     feat_sr: f32,
 }
 
-/// Precomputed overlap-save donor FFT blocks + sliding window energy prefix sum.
+/// Precomputed overlap-save donor FFT blocks + precomputed `1 / sqrt(E_d)` per valid window.
 struct DonorSearchIndex {
     block_specs: Vec<[Vec<Complex<f32>>; NUM_BANDS]>,
-    energy_prefix: Vec<f64>,
+    inv_sqrt_ed: Vec<f64>,
     n_donor_frames: usize,
     step: usize,
     q_frames: usize,
@@ -572,38 +572,75 @@ fn extract_spectral_envelope<S: AnchorSample>(
 
     let mut planner = RealFftPlanner::<f32>::new();
     let r2c = planner.plan_fft_forward(n_fft);
-    let mut time_buf = vec![0.0_f32; n_fft];
-    let mut spec_buf = r2c.make_output_vec();
-    let mut scratch = r2c.make_scratch_vec();
 
-    for f_idx in 0..n_frames {
+    // Determine the exact leading count of valid frames whose window fits inside `samples`
+    // (preserving the exact `break` boundary of the sequential loop).
+    let mut valid_frames = n_frames;
+    for f_idx in (0..n_frames).rev() {
         let start_f = (f_idx as f64 * hop_s * inv_scale * sr).round() as usize;
-        if start_f + win_len > samples.len() {
+        if start_f + win_len <= samples.len() {
+            valid_frames = f_idx + 1;
             break;
         }
-        let slice = &samples[start_f..start_f + win_len];
-        let mut sq_sum = 0.0_f64;
-        for i in 0..win_len {
-            let s = slice[i].to_f32();
-            sq_sum += f64::from(s) * f64::from(s);
-            time_buf[i] = s * hann[i];
-        }
-        time_buf[win_len..n_fft].fill(0.0);
-        let rms = (sq_sum / win_len as f64).sqrt();
-        frame_rms_db[f_idx] = if rms > 1e-6 {
-            20.0 * (rms as f32).log10()
-        } else {
-            -120.0
-        };
+        valid_frames = f_idx;
+    }
 
-        let _ = r2c.process_with_scratch(&mut time_buf, &mut spec_buf, &mut scratch);
-        for (b, &(lo, hi)) in band_bins.iter().enumerate() {
-            let mut pow_sum = 0.0_f32;
-            for c in &spec_buf[lo..hi] {
-                pow_sum += c.re * c.re + c.im * c.im;
-            }
-            let mean_pow = pow_sum / (hi - lo) as f32;
-            bands[b][f_idx] = (mean_pow + 1e-9_f32).ln();
+    const ENV_CHUNK_FRAMES: usize = 512;
+    let chunk_starts: Vec<usize> = (0..valid_frames).step_by(ENV_CHUNK_FRAMES).collect();
+    let chunk_results: Vec<(usize, [Vec<f32>; NUM_BANDS], Vec<f32>)> = chunk_starts
+        .par_iter()
+        .map_init(
+            || {
+                (
+                    vec![0.0_f32; n_fft],
+                    r2c.make_output_vec(),
+                    r2c.make_scratch_vec(),
+                )
+            },
+            |(time_buf, spec_buf, scratch), &c_start| {
+                let c_end = (c_start + ENV_CHUNK_FRAMES).min(valid_frames);
+                let c_len = c_end - c_start;
+                let mut local_bands: [Vec<f32>; NUM_BANDS] =
+                    std::array::from_fn(|_| vec![0.0_f32; c_len]);
+                let mut local_rms = vec![-120.0_f32; c_len];
+                for local_i in 0..c_len {
+                    let f_idx = c_start + local_i;
+                    let start_f = (f_idx as f64 * hop_s * inv_scale * sr).round() as usize;
+                    let slice = &samples[start_f..start_f + win_len];
+                    let mut sq_sum = 0.0_f64;
+                    for i in 0..win_len {
+                        let s = slice[i].to_f32();
+                        sq_sum += f64::from(s) * f64::from(s);
+                        time_buf[i] = s * hann[i];
+                    }
+                    time_buf[win_len..n_fft].fill(0.0);
+                    let rms = (sq_sum / win_len as f64).sqrt();
+                    local_rms[local_i] = if rms > 1e-6 {
+                        20.0 * (rms as f32).log10()
+                    } else {
+                        -120.0
+                    };
+
+                    let _ = r2c.process_with_scratch(time_buf, spec_buf, scratch);
+                    for (b, &(lo, hi)) in band_bins.iter().enumerate() {
+                        let mut pow_sum = 0.0_f32;
+                        for c in &spec_buf[lo..hi] {
+                            pow_sum += c.re * c.re + c.im * c.im;
+                        }
+                        let mean_pow = pow_sum / (hi - lo) as f32;
+                        local_bands[b][local_i] = (mean_pow + 1e-9_f32).ln();
+                    }
+                }
+                (c_start, local_bands, local_rms)
+            },
+        )
+        .collect();
+
+    for (c_start, local_bands, local_rms) in chunk_results {
+        let c_len = local_rms.len();
+        frame_rms_db[c_start..c_start + c_len].copy_from_slice(&local_rms);
+        for b in 0..NUM_BANDS {
+            bands[b][c_start..c_start + c_len].copy_from_slice(&local_bands[b]);
         }
     }
 
@@ -647,8 +684,21 @@ fn build_donor_search_index(donor_env: SpectralEnvelope, q_frames: usize) -> Don
         energy_prefix[i + 1] = energy_prefix[i] + sq;
     }
 
+    // Precompute `1 / sqrt(E_d)` once per valid donor window so Stage A inner loops
+    // avoid per-query square roots and divisions; drop temporary `energy_prefix` right away.
+    let valid_positions = n_donor.saturating_sub(q_frames.saturating_sub(1));
+    let mut inv_sqrt_ed = vec![0.0_f64; if n_donor >= q_frames { valid_positions } else { 0 }];
+    if n_donor >= q_frames {
+        for j in 0..valid_positions {
+            let e_d = energy_prefix[j + q_frames] - energy_prefix[j];
+            if e_d > 1e-4 {
+                inv_sqrt_ed[j] = 1.0 / e_d.sqrt();
+            }
+        }
+    }
+    drop(energy_prefix);
+
     let n_blocks = if n_donor >= q_frames {
-        let valid_positions = n_donor - q_frames + 1;
         valid_positions.div_ceil(step)
     } else {
         0
@@ -675,7 +725,7 @@ fn build_donor_search_index(donor_env: SpectralEnvelope, q_frames: usize) -> Don
 
     DonorSearchIndex {
         block_specs,
-        energy_prefix,
+        inv_sqrt_ed,
         n_donor_frames: n_donor,
         step,
         q_frames,
@@ -685,6 +735,7 @@ fn build_donor_search_index(donor_env: SpectralEnvelope, q_frames: usize) -> Don
 
 /// Evaluate one Master query window across the entire Donor timeline using the
 /// overlap-save FFT index, returning up to `TOP_K_CANDIDATES` distinct peaks.
+#[allow(clippy::too_many_arguments)]
 fn query_donor_index(
     master_env: &SpectralEnvelope,
     donor_idx: &DonorSearchIndex,
@@ -697,6 +748,8 @@ fn query_donor_index(
     acc_spec: &mut [Complex<f32>],
     q_specs: &mut [Vec<Complex<f32>>; NUM_BANDS],
     ncc_buf: &mut Vec<f32>,
+    bin_peaks: &mut Vec<(usize, f32)>,
+    chosen: &mut Vec<(usize, f32)>,
 ) -> Vec<StageACandidate> {
     let q_frames = donor_idx.q_frames;
     if q_start + q_frames > master_env.n_frames || donor_idx.n_donor_frames < q_frames {
@@ -739,7 +792,7 @@ fn query_donor_index(
     let valid_positions = donor_idx.n_donor_frames - q_frames + 1;
     ncc_buf.clear();
     ncc_buf.resize(valid_positions, 0.0);
-    let inv_b = 1.0_f64 / BLOCK_FFT_LEN as f64;
+    let inv_scale_q = (1.0_f64 / BLOCK_FFT_LEN as f64) / e_q.sqrt();
     let spec_len = BLOCK_FFT_LEN / 2 + 1;
 
     let mut sum_ncc = 0.0_f64;
@@ -763,14 +816,13 @@ fn query_donor_index(
 
         let j0 = blk_idx * donor_idx.step;
         let out_len = donor_idx.step.min(valid_positions.saturating_sub(j0));
+        let inv_ed_slice = &donor_idx.inv_sqrt_ed[j0..j0 + out_len];
+        let ncc_out = &mut ncc_buf[j0..j0 + out_len];
         for k in 0..out_len {
-            let j = j0 + k;
-            let e_d = donor_idx.energy_prefix[j + q_frames] - donor_idx.energy_prefix[j];
-            if e_d > 1e-4 {
-                let dot = f64::from(time_buf[k]) * inv_b;
-                let denom = (e_q * e_d).sqrt();
-                let ncc = (dot / denom).clamp(-1.0, 1.0) as f32;
-                ncc_buf[j] = ncc;
+            let inv_ed = inv_ed_slice[k];
+            if inv_ed > 0.0 {
+                let ncc = (f64::from(time_buf[k]) * inv_scale_q * inv_ed).clamp(-1.0, 1.0) as f32;
+                ncc_out[k] = ncc;
                 sum_ncc += f64::from(ncc);
                 sum_ncc_sq += f64::from(ncc) * f64::from(ncc);
                 valid_count += 1;
@@ -788,9 +840,9 @@ fn query_donor_index(
     let min_sep_frames = (PEAK_MIN_SEPARATION_S * donor_idx.feat_sr).round() as usize;
     let master_start_s = q_start as f32 / master_env.feat_sr;
 
-    // Extract top-K peaks via coarse 1-second bin scan + local refinement (O(N), zero sort).
+    // Extract top-K peaks via coarse 1-second bin scan + local refinement (reusing worker Vecs).
     let bin_w = (donor_idx.feat_sr as usize).max(1);
-    let mut bin_peaks: Vec<(usize, f32)> = Vec::with_capacity(valid_positions / bin_w + 1);
+    bin_peaks.clear();
     let mut pos = 0usize;
     while pos < valid_positions {
         let end = (pos + bin_w).min(valid_positions);
@@ -809,8 +861,8 @@ fn query_donor_index(
     }
     bin_peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    let mut chosen: Vec<(usize, f32)> = Vec::with_capacity(TOP_K_CANDIDATES);
-    for (idx, val) in bin_peaks {
+    chosen.clear();
+    for &(idx, val) in bin_peaks.iter() {
         if chosen
             .iter()
             .any(|&(c_idx, _)| c_idx.abs_diff(idx) < min_sep_frames)
@@ -834,8 +886,8 @@ fn query_donor_index(
     }
 
     chosen
-        .into_iter()
-        .map(|(j, ncc)| {
+        .iter()
+        .map(|&(j, ncc)| {
             let donor_start_s = j as f32 / donor_idx.feat_sr;
             StageACandidate {
                 offset_s: donor_start_s - master_start_s,
@@ -848,6 +900,10 @@ fn query_donor_index(
 /// Stage B: validate a Stage-A candidate at the original anchor sample rate
 /// using bounded local GCC-PHAT (`±0.6 s`) on both the full query window and
 /// overlapping `4.0 s` sub-windows (`2.0 s` hop).
+///
+/// Shares a single `ws_full` across both full-window and sub-window PHAT plans
+/// and reuses `ws_full`'s prepared master spectrum across `TOP_K_CANDIDATES`
+/// via `master_spec_valid` (invalidated only if sub-window PHAT runs).
 #[allow(clippy::too_many_arguments)]
 fn validate_candidate_stage_b<S: AnchorSample>(
     master: &[S],
@@ -859,20 +915,21 @@ fn validate_candidate_stage_b<S: AnchorSample>(
     cand: StageACandidate,
     phat_full: &PhatEngine,
     ws_full: &mut PhatWorkspace,
+    master_spec_valid: &mut bool,
     phat_sub: &PhatEngine,
-    ws_sub: &mut PhatWorkspace,
     donor_buf_full: &mut Vec<f32>,
     donor_buf_sub: &mut Vec<f32>,
 ) -> Option<StageBMatch> {
     let sr = sample_rate as f64;
     let m_len = (f64::from(win_dur_s) * sr).round() as usize;
     let m_idx = (f64::from(master_start_s) * sr).round() as usize;
-    if m_idx + m_len > master.len() {
+    if m_len < 512 || m_idx + m_len > master.len() {
         return None;
     }
 
-    // 1. Full query window local PHAT (±0.6 s around candidate offset).
-    let full_res = local_phat_at_offset(
+    // 1. Full query window local PHAT (±0.6 s around candidate offset), reusing
+    //    the prepared master R2C spectrum across all candidates for this query.
+    let full_res = local_phat_at_offset_with_cached_master(
         master,
         donor,
         sample_rate,
@@ -883,6 +940,7 @@ fn validate_candidate_stage_b<S: AnchorSample>(
         STAGE_B_SEARCH_RADIUS_S,
         phat_full,
         ws_full,
+        master_spec_valid,
         donor_buf_full,
     );
 
@@ -891,7 +949,9 @@ fn validate_candidate_stage_b<S: AnchorSample>(
         _ => return None,
     };
 
-    // 2. Sub-window verification (`4.0 s` windows at `2.0 s` hop across the query window).
+    // 2. Sub-window verification (`4.0 s` windows at `2.0 s` hop across the query window),
+    //    reusing `ws_full` directly (invalidating the full-window cached master spectrum).
+    *master_spec_valid = false;
     let mut sub_hits: Vec<(f32, f32)> = Vec::new();
     let mut sub_off = 0.0_f32;
     while sub_off + SUBWIN_DUR_S <= win_dur_s + 0.05 {
@@ -906,7 +966,7 @@ fn validate_candidate_stage_b<S: AnchorSample>(
             seed_offset_s,
             0.35,
             phat_sub,
-            ws_sub,
+            ws_full,
             donor_buf_sub,
         ) {
             if conf >= 5.5 && psr >= 1.25 {
@@ -984,6 +1044,116 @@ fn validate_candidate_stage_b<S: AnchorSample>(
         subwin_hits: best_group_offsets.len(),
         ncc: cand.ncc,
     })
+}
+
+/// Like [`local_phat_at_offset`], but caches the forward R2C master spectrum
+/// inside `ws` across multiple Stage-A candidates for the same query window.
+#[allow(clippy::too_many_arguments)]
+fn local_phat_at_offset_with_cached_master<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
+    sample_rate: u32,
+    donor_scale_ratio: f64,
+    master_start_s: f32,
+    win_dur_s: f32,
+    approx_offset_s: f32,
+    search_radius_s: f32,
+    engine: &PhatEngine,
+    ws: &mut PhatWorkspace,
+    master_spec_valid: &mut bool,
+    donor_scratch: &mut Vec<f32>,
+) -> Option<(f32, f32, f32)> {
+    let sr = sample_rate as f64;
+    let win_len = (f64::from(win_dur_s) * sr).round() as usize;
+    let m_idx = (f64::from(master_start_s) * sr).round() as usize;
+    if win_len < 512 || m_idx + win_len > master.len() {
+        return None;
+    }
+    let m_slice = &master[m_idx..m_idx + win_len];
+
+    if !*master_spec_valid {
+        let m_sq: f64 = m_slice
+            .iter()
+            .map(|&s| {
+                let v = f64::from(s.to_f32());
+                v * v
+            })
+            .sum();
+        if (m_sq / win_len as f64).sqrt() < 1e-4 {
+            return None;
+        }
+    }
+
+    let donor_logical_dur_s = (donor.len() as f64 / sr) * donor_scale_ratio.max(0.5);
+    let donor_nominal_s = f64::from(master_start_s) + f64::from(approx_offset_s);
+    let search_lo_s = (donor_nominal_s - f64::from(search_radius_s)).max(0.0);
+    let search_hi_s = (donor_nominal_s + f64::from(win_dur_s) + f64::from(search_radius_s))
+        .min(donor_logical_dur_s);
+    let search_len = ((search_hi_s - search_lo_s) * sr).floor().max(0.0) as usize;
+    if search_len < win_len {
+        return None;
+    }
+
+    let res = if (donor_scale_ratio - 1.0).abs() < 1e-5 {
+        let d_idx = (search_lo_s * sr).round().max(0.0) as usize;
+        let max_len = donor.len().saturating_sub(d_idx).min(search_len);
+        if max_len < win_len {
+            return None;
+        }
+        let d_slice = &donor[d_idx..d_idx + max_len];
+        let d_sq: f64 = d_slice
+            .iter()
+            .map(|&s| {
+                let v = f64::from(s.to_f32());
+                v * v
+            })
+            .sum();
+        if (d_sq / d_slice.len() as f64).sqrt() < 1e-4 {
+            return None;
+        }
+        if !*master_spec_valid {
+            engine.prepare_master_in_workspace(m_slice, ws);
+            *master_spec_valid = true;
+        }
+        engine.locate_with_prepared_master(win_len, d_slice, ws)
+    } else {
+        let inv_ratio = 1.0 / donor_scale_ratio;
+        let start_phys = search_lo_s * inv_ratio * sr;
+        let end_phys = (search_lo_s + search_len as f64 / sr) * inv_ratio * sr;
+        if start_phys < 0.0 || end_phys >= (donor.len() as f64 - 1.0) {
+            return None;
+        }
+        donor_scratch.clear();
+        donor_scratch.reserve(search_len);
+        for i in 0..search_len {
+            let pos = start_phys + (i as f64) * inv_ratio;
+            let idx = pos as usize;
+            let frac = (pos - idx as f64) as f32;
+            donor_scratch
+                .push(donor[idx].to_f32() * (1.0 - frac) + donor[idx + 1].to_f32() * frac);
+        }
+        let d_slice = donor_scratch.as_slice();
+        let d_sq: f64 = d_slice.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        if (d_sq / d_slice.len() as f64).sqrt() < 1e-4 {
+            return None;
+        }
+        if !*master_spec_valid {
+            engine.prepare_master_in_workspace(m_slice, ws);
+            *master_spec_valid = true;
+        }
+        engine.locate_with_prepared_master(win_len, d_slice, ws)
+    };
+    if !res.confidence.is_finite() {
+        return None;
+    }
+    let matched_donor_s = search_lo_s + f64::from(res.donor_offset_exact) / sr;
+    let refined_offset_s = (matched_donor_s - f64::from(master_start_s)) as f32;
+    if matched_donor_s < -0.5
+        || matched_donor_s + f64::from(win_dur_s) * 0.5 > donor_logical_dur_s + 0.5
+    {
+        return None;
+    }
+    Some((refined_offset_s, res.confidence, res.peak_to_second_ratio))
 }
 
 /// Evaluate local GCC-PHAT centered at `approx_offset_s` with bounded lag
@@ -1107,11 +1277,58 @@ fn window_10ms_env_corr<S: AnchorSample>(
     if nb < 10 || m_idx + win_len > master.len() || donor.len() < 2 {
         return 0.0;
     }
-    let inv_ratio = 1.0 / donor_scale_ratio.max(0.5);
     let off_samps = f64::from(offset_s) * sr;
     let mut m_env = Vec::with_capacity(nb);
     let mut d_env = Vec::with_capacity(nb);
     let step = (sample_rate / 4_000).max(1) as usize;
+
+    if (donor_scale_ratio - 1.0).abs() < 1e-9 {
+        let base_pos = m_idx as f64 + off_samps;
+        if base_pos < 0.0 {
+            return 0.0;
+        }
+        let d_base = base_pos as usize;
+        let last_off = (nb - 1) * hop + ((hop - 1) / step) * step;
+        if d_base + last_off + 1 >= donor.len() {
+            return 0.0;
+        }
+        let frac = base_pos - d_base as f64;
+        let one_m_frac = 1.0 - frac;
+        let exact_int = frac < 1e-9;
+        for b in 0..nb {
+            let m0 = m_idx + b * hop;
+            let d0 = d_base + b * hop;
+            let mut ms = 0.0_f64;
+            let mut ds = 0.0_f64;
+            let mut cnt = 0usize;
+            let mut j = 0usize;
+            if exact_int {
+                while j < hop {
+                    let a = f64::from(master[m0 + j].to_f32());
+                    let dv = f64::from(donor[d0 + j].to_f32());
+                    ms += a * a;
+                    ds += dv * dv;
+                    cnt += 1;
+                    j += step;
+                }
+            } else {
+                while j < hop {
+                    let a = f64::from(master[m0 + j].to_f32());
+                    let dv = f64::from(donor[d0 + j].to_f32()) * one_m_frac
+                        + f64::from(donor[d0 + j + 1].to_f32()) * frac;
+                    ms += a * a;
+                    ds += dv * dv;
+                    cnt += 1;
+                    j += step;
+                }
+            }
+            m_env.push((ms / cnt.max(1) as f64).sqrt() as f32);
+            d_env.push((ds / cnt.max(1) as f64).sqrt() as f32);
+        }
+        return pearson_corr(&m_env, &d_env);
+    }
+
+    let inv_ratio = 1.0 / donor_scale_ratio.max(0.5);
     for b in 0..nb {
         let s0 = m_idx + b * hop;
         let mut ms = 0.0_f64;
@@ -1148,8 +1365,10 @@ fn run_two_stage_global_search<S: AnchorSample>(
     query_spans: &[(f32, f32)],
     cfg: GlobalMapConfig,
 ) -> Vec<CandidateCluster> {
-    let master_env = extract_spectral_envelope(master, cfg.sample_rate, 1.0);
-    let donor_env = extract_spectral_envelope(donor, cfg.sample_rate, cfg.donor_scale_ratio);
+    let (master_env, donor_env) = rayon::join(
+        || extract_spectral_envelope(master, cfg.sample_rate, 1.0),
+        || extract_spectral_envelope(donor, cfg.sample_rate, cfg.donor_scale_ratio),
+    );
     let q_frames = (QUERY_WIN_S * master_env.feat_sr).round() as usize;
     let hop_frames = (QUERY_HOP_S * master_env.feat_sr).round().max(1.0) as usize;
 
@@ -1206,40 +1425,65 @@ fn run_two_stage_global_search<S: AnchorSample>(
     let phat_full_shared = PhatEngine::new(full_win_samples, full_donor_samples, cfg.sample_rate);
     let phat_sub_shared = PhatEngine::new(sub_win_samples, sub_donor_samples, cfg.sample_rate);
 
-    // Limit concurrent Stage-A/B worker scratch memory by chunking across at most
-    // 2 Rayon tasks on Termux ARM64 while keeping full speed.
-    let chunk_size = query_starts.len().div_ceil(2).max(1);
-    let matches_nested: Vec<Vec<StageBMatch>> = query_starts
-        .par_chunks(chunk_size)
-        .map(|chunk| {
-            let mut scratch_fwd = r2c.make_scratch_vec();
-            let mut scratch_inv = c2r.make_scratch_vec();
-            let mut time_buf = vec![0.0_f32; BLOCK_FFT_LEN];
-            let mut acc_spec = vec![Complex::new(0.0, 0.0); BLOCK_FFT_LEN / 2 + 1];
-            let mut q_specs: [Vec<Complex<f32>>; NUM_BANDS] =
-                std::array::from_fn(|_| r2c.make_output_vec());
-            let mut ncc_buf = Vec::new();
-            let mut ws_full = phat_full_shared.make_workspace();
-            let mut ws_sub = phat_sub_shared.make_workspace();
-            let mut donor_buf_full = Vec::new();
-            let mut donor_buf_sub = Vec::new();
+    let ws_fft_len = phat_full_shared.fft_len().max(phat_sub_shared.fft_len());
+    let ws_spec_len = phat_full_shared
+        .spectrum_len()
+        .max(phat_sub_shared.spectrum_len());
+    let ws_scratch_len = phat_full_shared
+        .scratch_len()
+        .max(phat_sub_shared.scratch_len());
 
-            let mut local_matches = Vec::new();
-            for &q_start in chunk {
+    struct StageWorkerState {
+        scratch_fwd: Vec<Complex<f32>>,
+        scratch_inv: Vec<Complex<f32>>,
+        time_buf: Vec<f32>,
+        acc_spec: Vec<Complex<f32>>,
+        q_specs: [Vec<Complex<f32>>; NUM_BANDS],
+        ncc_buf: Vec<f32>,
+        bin_peaks: Vec<(usize, f32)>,
+        chosen: Vec<(usize, f32)>,
+        ws_full: PhatWorkspace,
+        donor_buf_full: Vec<f32>,
+        donor_buf_sub: Vec<f32>,
+    }
+
+    // Parallelize across all active Rayon workers (respecting `RAYON_NUM_THREADS`),
+    // sharing a single `ws_full` workspace for both full-window and sub-window PHAT
+    // and reusing per-worker scratch vectors across queries.
+    let mut all_matches: Vec<StageBMatch> = query_starts
+        .par_iter()
+        .map_init(
+            || StageWorkerState {
+                scratch_fwd: r2c.make_scratch_vec(),
+                scratch_inv: c2r.make_scratch_vec(),
+                time_buf: vec![0.0_f32; BLOCK_FFT_LEN],
+                acc_spec: vec![Complex::new(0.0, 0.0); BLOCK_FFT_LEN / 2 + 1],
+                q_specs: std::array::from_fn(|_| r2c.make_output_vec()),
+                ncc_buf: Vec::new(),
+                bin_peaks: Vec::new(),
+                chosen: Vec::with_capacity(TOP_K_CANDIDATES),
+                ws_full: PhatWorkspace::new(ws_fft_len, ws_spec_len, ws_scratch_len),
+                donor_buf_full: Vec::new(),
+                donor_buf_sub: Vec::new(),
+            },
+            |st, &q_start| {
                 let cands = query_donor_index(
                     &master_env,
                     &donor_idx,
                     q_start,
                     &r2c,
                     &c2r,
-                    &mut scratch_fwd,
-                    &mut scratch_inv,
-                    &mut time_buf,
-                    &mut acc_spec,
-                    &mut q_specs,
-                    &mut ncc_buf,
+                    &mut st.scratch_fwd,
+                    &mut st.scratch_inv,
+                    &mut st.time_buf,
+                    &mut st.acc_spec,
+                    &mut st.q_specs,
+                    &mut st.ncc_buf,
+                    &mut st.bin_peaks,
+                    &mut st.chosen,
                 );
                 let master_start_s = q_start as f32 / master_env.feat_sr;
+                let mut master_spec_valid = false;
                 let mut best_match: Option<StageBMatch> = None;
                 for cand in cands {
                     if let Some(m) = validate_candidate_stage_b(
@@ -1251,11 +1495,11 @@ fn run_two_stage_global_search<S: AnchorSample>(
                         QUERY_WIN_S,
                         cand,
                         &phat_full_shared,
-                        &mut ws_full,
+                        &mut st.ws_full,
+                        &mut master_spec_valid,
                         &phat_sub_shared,
-                        &mut ws_sub,
-                        &mut donor_buf_full,
-                        &mut donor_buf_sub,
+                        &mut st.donor_buf_full,
+                        &mut st.donor_buf_sub,
                     ) {
                         let replace = best_match.is_none_or(|prev| {
                             m.subwin_hits > prev.subwin_hits
@@ -1271,15 +1515,12 @@ fn run_two_stage_global_search<S: AnchorSample>(
                         }
                     }
                 }
-                if let Some(m) = best_match {
-                    local_matches.push(m);
-                }
-            }
-            local_matches
-        })
+                best_match
+            },
+        )
+        .filter_map(|m| m)
         .collect();
 
-    let mut all_matches: Vec<StageBMatch> = matches_nested.into_iter().flatten().collect();
     all_matches.sort_by(|a, b| a.master_start_s.total_cmp(&b.master_start_s));
 
     if all_matches.is_empty() {
@@ -2828,10 +3069,63 @@ fn window_wave_abs_corr<S: AnchorSample>(
     if win_len < 64 || m_idx + win_len > master.len() || donor.len() < 4 {
         return 0.0;
     }
-    let inv_ratio = 1.0 / donor_scale_ratio.max(0.5);
     let off_samps = f64::from(offset_s) * sr;
     let step = (sample_rate / 8_000).max(1) as usize;
     let mut best = 0.0_f32;
+
+    if (donor_scale_ratio - 1.0).abs() < 1e-9 {
+        let last_j = ((win_len - 1) / step) * step;
+        let mut saa = 0.0_f64;
+        let mut j = 0usize;
+        while j < win_len {
+            let a = f64::from(master[m_idx + j].to_f32());
+            saa += a * a;
+            j += step;
+        }
+        if saa <= 1e-18 {
+            return 0.0;
+        }
+        for dlag in [-2_i64, -1, 0, 1, 2] {
+            let base_pos = m_idx as f64 + off_samps + dlag as f64;
+            if base_pos < 0.0 {
+                continue;
+            }
+            let d_base = base_pos as usize;
+            if d_base + last_j + 1 >= donor.len() {
+                continue;
+            }
+            let frac = base_pos - d_base as f64;
+            let one_m_frac = 1.0 - frac;
+            let mut sbb = 0.0_f64;
+            let mut sab = 0.0_f64;
+            let mut j = 0usize;
+            if frac < 1e-9 {
+                while j < win_len {
+                    let a = f64::from(master[m_idx + j].to_f32());
+                    let b = f64::from(donor[d_base + j].to_f32());
+                    sbb += b * b;
+                    sab += a * b;
+                    j += step;
+                }
+            } else {
+                while j < win_len {
+                    let a = f64::from(master[m_idx + j].to_f32());
+                    let b = f64::from(donor[d_base + j].to_f32()) * one_m_frac
+                        + f64::from(donor[d_base + j + 1].to_f32()) * frac;
+                    sbb += b * b;
+                    sab += a * b;
+                    j += step;
+                }
+            }
+            let denom = (saa * sbb).sqrt();
+            if denom > 1e-12 {
+                best = best.max((sab / denom).abs() as f32);
+            }
+        }
+        return best;
+    }
+
+    let inv_ratio = 1.0 / donor_scale_ratio.max(0.5);
     for dlag in [-2_i64, -1, 0, 1, 2] {
         let mut saa = 0.0_f64;
         let mut sbb = 0.0_f64;
@@ -3037,6 +3331,80 @@ pub fn rescue_local_neighborhood_gaps<S: AnchorSample>(
                                  full_ws: &mut PhatWorkspace,
                                  full_donor_buf: &mut Vec<f32>|
              -> Vec<LocalHit> {
+                // Pre-decimate each band's union Donor span once per gap, and precompute
+                // `R2C(donor_union)` once per band when it fits inside `band_cap_dec`.
+                struct PrecomputedBand {
+                    off_lo: f32,
+                    off_hi: f32,
+                    union_lo_s: f32,
+                    dec_samples: Vec<f32>,
+                    donor_spec: Option<Vec<Complex<f32>>>,
+                }
+                let t_first = q_times.first().copied().unwrap_or(0.0);
+                let t_last = q_times.last().copied().unwrap_or(0.0);
+                let mut pre_bands: Vec<PrecomputedBand> = Vec::with_capacity(bands.len());
+                for &(off_lo, off_hi) in bands {
+                    let union_lo_s = (t_first + off_lo).max(0.0);
+                    let union_hi_s =
+                        (t_last + LOCAL_RESCUE_WIN_S + off_hi).min(donor_logical_dur_s);
+                    if union_hi_s - union_lo_s < LOCAL_RESCUE_WIN_S + 0.05 {
+                        continue;
+                    }
+                    let mut dec_samples = Vec::new();
+                    if is_scaled {
+                        let dec_step_s = 1.0 / f64::from(dec_sr);
+                        let n_dec = ((f64::from(union_hi_s - union_lo_s)) * f64::from(dec_sr))
+                            .floor() as usize;
+                        dec_samples.reserve(n_dec);
+                        for i in 0..n_dec {
+                            let d_phys =
+                                (f64::from(union_lo_s) + i as f64 * dec_step_s) * inv_ratio * sr;
+                            if d_phys < 0.0 || (d_phys as usize) + 1 >= donor.len() {
+                                break;
+                            }
+                            let di = d_phys as usize;
+                            let frac = d_phys - di as f64;
+                            dec_samples.push(
+                                (f64::from(donor[di].to_f32()) * (1.0 - frac)
+                                    + f64::from(donor[di + 1].to_f32()) * frac)
+                                    as f32,
+                            );
+                        }
+                    } else {
+                        let d0 = (f64::from(union_lo_s) * sr).round() as usize;
+                        let d1 = ((f64::from(union_hi_s) * sr).round() as usize).min(donor.len());
+                        if d1 > d0 + win_samps_full {
+                            dec_samples.reserve((d1 - d0) / decim);
+                            for chunk in donor[d0..d1].chunks_exact(decim) {
+                                let sum: f32 = chunk.iter().map(|&s| s.to_f32()).sum();
+                                dec_samples.push(sum / decim as f32);
+                            }
+                        }
+                    }
+                    if dec_samples.len() < win_samps_dec {
+                        continue;
+                    }
+                    let donor_spec = if dec_samples.len() <= band_cap_dec {
+                        let mut spec = vec![Complex::new(0.0, 0.0); engine.spectrum_len()];
+                        engine.prepare_donor_spectrum(
+                            &dec_samples,
+                            time_buf,
+                            &mut spec,
+                            scratch_buf,
+                        );
+                        Some(spec)
+                    } else {
+                        None
+                    };
+                    pre_bands.push(PrecomputedBand {
+                        off_lo,
+                        off_hi,
+                        union_lo_s,
+                        dec_samples,
+                        donor_spec,
+                    });
+                }
+
                 let mut pass_hits: Vec<LocalHit> = Vec::new();
                 for &t in &q_times {
                     let m0 = (f64::from(t) * sr).round() as usize;
@@ -3057,67 +3425,74 @@ pub fn rescue_local_neighborhood_gaps<S: AnchorSample>(
                         continue;
                     }
                     m_dec_buf.truncate(win_samps_dec);
-                    engine.prepare_master_spectrum(m_dec_buf, time_buf, m_spec_buf, scratch_buf);
+                    let mut m_spec_prepared = false;
 
                     let mut best_hit: Option<LocalHit> = None;
-                    for &(off_lo, off_hi) in bands {
-                        let d_lo_s = (t + off_lo).max(0.0);
-                        let d_hi_s = (t + LOCAL_RESCUE_WIN_S + off_hi).min(donor_logical_dur_s);
+                    for band in &pre_bands {
+                        let d_lo_s = (t + band.off_lo).max(0.0);
+                        let d_hi_s = (t + LOCAL_RESCUE_WIN_S + band.off_hi).min(donor_logical_dur_s);
                         if d_hi_s - d_lo_s < LOCAL_RESCUE_WIN_S + 0.05 {
                             continue;
                         }
-
-                        d_dec_buf.clear();
-                        if is_scaled {
-                            let dec_step_s = 1.0 / f64::from(dec_sr);
-                            let n_dec =
-                                ((f64::from(d_hi_s - d_lo_s)) * f64::from(dec_sr)).floor() as usize;
-                            let max_n = n_dec.min(band_cap_dec);
-                            for i in 0..max_n {
-                                let d_phys =
-                                    (f64::from(d_lo_s) + i as f64 * dec_step_s) * inv_ratio * sr;
-                                if d_phys < 0.0 || (d_phys as usize) + 1 >= donor.len() {
-                                    break;
-                                }
-                                let di = d_phys as usize;
-                                let frac = d_phys - di as f64;
-                                d_dec_buf.push(
-                                    (f64::from(donor[di].to_f32()) * (1.0 - frac)
-                                        + f64::from(donor[di + 1].to_f32()) * frac)
-                                        as f32,
-                                );
-                            }
-                        } else {
-                            let d0 = (f64::from(d_lo_s) * sr).round() as usize;
-                            let d1 = ((f64::from(d_hi_s) * sr).round() as usize).min(donor.len());
-                            if d1 <= d0 + win_samps_full {
-                                continue;
-                            }
-                            let capped_end = (d0 + band_cap_dec * decim).min(d1);
-                            for chunk in donor[d0..capped_end].chunks_exact(decim) {
-                                let sum: f32 = chunk.iter().map(|&s| s.to_f32()).sum();
-                                d_dec_buf.push(sum / decim as f32);
-                            }
-                        }
-                        if d_dec_buf.len() < win_samps_dec {
+                        let rel_lo = ((f64::from(d_lo_s - band.union_lo_s)).max(0.0)
+                            * f64::from(dec_sr))
+                        .round() as usize;
+                        let max_valid_lag = band.dec_samples.len().saturating_sub(win_samps_dec);
+                        let rel_span = ((f64::from(d_hi_s - d_lo_s)) * f64::from(dec_sr))
+                            .floor() as usize;
+                        if rel_lo >= band.dec_samples.len() || rel_span < win_samps_dec {
                             continue;
                         }
-                        if d_dec_buf.len() > band_cap_dec {
-                            d_dec_buf.truncate(band_cap_dec);
-                        }
 
-                        let dec_res = engine.locate_with_master_spectrum(
-                            win_samps_dec,
-                            m_spec_buf,
-                            d_dec_buf,
-                            time_buf,
-                            d_spec_buf,
-                            scratch_buf,
-                        );
+                        let (dec_res, base_lo_s) = if let Some(ref pre_d_spec) = band.donor_spec {
+                            let lag_lo = rel_lo.min(max_valid_lag);
+                            let lag_hi = (rel_lo + rel_span.min(band_cap_dec) - win_samps_dec)
+                                .min(max_valid_lag);
+                            if lag_hi < lag_lo {
+                                continue;
+                            }
+                            let res = engine.locate_with_donor_spectrum_in_range(
+                                m_dec_buf,
+                                band.dec_samples.len(),
+                                pre_d_spec,
+                                lag_lo,
+                                lag_hi,
+                                time_buf,
+                                d_spec_buf,
+                                scratch_buf,
+                            );
+                            (res, band.union_lo_s)
+                        } else {
+                            let slice_end = (rel_lo + rel_span.min(band_cap_dec))
+                                .min(band.dec_samples.len());
+                            if slice_end < rel_lo + win_samps_dec {
+                                continue;
+                            }
+                            let d_sub = &band.dec_samples[rel_lo..slice_end];
+                            if !m_spec_prepared {
+                                engine.prepare_master_spectrum(
+                                    m_dec_buf,
+                                    time_buf,
+                                    m_spec_buf,
+                                    scratch_buf,
+                                );
+                                m_spec_prepared = true;
+                            }
+                            let res = engine.locate_with_master_spectrum(
+                                win_samps_dec,
+                                m_spec_buf,
+                                d_sub,
+                                time_buf,
+                                d_spec_buf,
+                                scratch_buf,
+                            );
+                            (res, band.union_lo_s + rel_lo as f32 / dec_sr_f)
+                        };
+                        let _ = &d_dec_buf;
                         if !dec_res.confidence.is_finite() || dec_res.confidence < 5.5 {
                             continue;
                         }
-                        let cand_off = d_lo_s + (dec_res.donor_offset_exact / dec_sr_f) - t;
+                        let cand_off = base_lo_s + (dec_res.donor_offset_exact / dec_sr_f) - t;
                         let Some((off, conf, psr)) = local_phat_at_offset(
                             master,
                             donor,
@@ -3249,11 +3624,12 @@ pub fn rescue_local_neighborhood_gaps<S: AnchorSample>(
                     .max(h_win_dec + 64);
                 let h_dec_opt = if h_win_dec >= 64 && h_band_dec <= 400_000 {
                     let eng = PhatEngine::new(h_win_dec, h_band_dec, dec_sr);
-                    let tbuf = vec![0.0_f32; eng.fft_len()];
+                    let mut tbuf = vec![0.0_f32; eng.fft_len()];
                     let ms = vec![Complex::new(0.0, 0.0); eng.spectrum_len()];
-                    let ds = vec![Complex::new(0.0, 0.0); eng.spectrum_len()];
-                    let sc = vec![Complex::new(0.0, 0.0); eng.scratch_len()];
-                    // Pre-extract restricted donor slice `[d_lo_s .. d_hi_s]` once per gap.
+                    let mut ds = vec![Complex::new(0.0, 0.0); eng.spectrum_len()];
+                    let mut sc = vec![Complex::new(0.0, 0.0); eng.scratch_len()];
+                    // Pre-extract restricted donor slice `[d_lo_s .. d_hi_s]` AND precompute
+                    // `R2C(donor)` once per gap so every query skips repeating the donor FFT.
                     let mut d_slice_dec = Vec::with_capacity(h_band_dec);
                     if is_scaled {
                         let dec_step_s = 1.0 / f64::from(dec_sr);
@@ -3281,7 +3657,9 @@ pub fn rescue_local_neighborhood_gaps<S: AnchorSample>(
                         }
                     }
                     if d_slice_dec.len() >= h_win_dec {
-                        Some((eng, tbuf, ms, ds, sc, d_slice_dec))
+                        let d_len_dec = d_slice_dec.len();
+                        eng.prepare_donor_spectrum(&d_slice_dec, &mut tbuf, &mut ds, &mut sc);
+                        Some((eng, tbuf, ms, ds, sc, d_len_dec))
                     } else {
                         None
                     }
@@ -3350,9 +3728,9 @@ pub fn rescue_local_neighborhood_gaps<S: AnchorSample>(
                                 ref eng,
                                 ref mut tbuf,
                                 ref mut mspec,
-                                ref mut dspec,
+                                ref dspec,
                                 ref mut sc,
-                                ref d_slice_dec,
+                                d_len_dec,
                             )) = h_dec_state
                             {
                                 m_dec_buf.clear();
@@ -3362,13 +3740,12 @@ pub fn rescue_local_neighborhood_gaps<S: AnchorSample>(
                                 }
                                 if m_dec_buf.len() >= h_win_dec {
                                     m_dec_buf.truncate(h_win_dec);
-                                    eng.prepare_master_spectrum(&m_dec_buf, tbuf, mspec, sc);
-                                    let dec_res = eng.locate_with_master_spectrum(
-                                        h_win_dec,
-                                        mspec,
-                                        d_slice_dec,
-                                        tbuf,
+                                    let dec_res = eng.locate_with_donor_spectrum(
+                                        &m_dec_buf,
+                                        d_len_dec,
                                         dspec,
+                                        tbuf,
+                                        mspec,
                                         sc,
                                     );
                                     if dec_res.confidence.is_finite() && dec_res.confidence >= 6.0 {

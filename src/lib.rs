@@ -429,6 +429,29 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
     });
     phase_timings.extract_dubs_s = t_extract_dubs.elapsed().as_secs_f64();
 
+    // Capture compact (~1.44 MiB) pre-decimated 8 kHz probe slices from the
+    // native donor anchor BEFORE `fps_normalize_donor` / `build_offset_map_from_buffers`
+    // stretches or drops `donor_samples`, eliminating 9 FFmpeg seeks over the
+    // multi-GB donor MKV in `probe_dub_to_anchor_offset_with_cache`.
+    let native_anchor_probe_cache = if !cfg.anchor_only_validation
+        && donor_pre_stretch.is_none()
+        && cfg
+            .donor_dub_tracks
+            .iter()
+            .any(|&d| d != cfg.donor_anchor_track)
+    {
+        let dur_s = pre_probe_media.donor_est_dur_s.unwrap_or_else(|| {
+            anchors.donor_samples.len() as f64 / f64::from(anchors.sample_rate.max(1))
+        });
+        sync::NativeAnchorProbeCache::from_native_anchor(
+            &anchors.donor_samples,
+            anchors.sample_rate,
+            dur_s,
+        )
+    } else {
+        None
+    };
+
     let t_fps_normalize = std::time::Instant::now();
     let mut fps_info = match fps_normalize_donor(
         &cfg,
@@ -860,12 +883,21 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
                     ffmpeg::effective_fps_stretch_ratio(track_sr, ratio, method)
                 })
                 .unwrap_or(1.0);
-            if let Some((est, probe_report)) = sync::probe_dub_to_anchor_offset_with_diagnostics(
+            let cached_dub_mka = match &dubs {
+                PreparedDubs::CachedMka(list) => list
+                    .iter()
+                    .find(|c| c.donor_index == dub_idx)
+                    .map(|c| c.mka_path.as_path()),
+                PreparedDubs::ExtractedWav(_) => None,
+            };
+            if let Some((est, probe_report)) = sync::probe_dub_to_anchor_offset_with_cache(
                 &cfg.donor_file,
                 cfg.donor_anchor_track,
                 dub_idx,
                 donor_native_dur_s,
                 eff_fps_ratio,
+                cached_dub_mka,
+                native_anchor_probe_cache.as_ref(),
             ) {
                 let note = if est.drift_ppm().abs() >= 0.5 {
                     format!(
@@ -895,6 +927,9 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
         }
     }
 
+    drop(native_anchor_probe_cache);
+    correlation::gcc_phat::clear_fft_planner_cache();
+    correlation::gcc_phat::purge_allocator_memory();
     let correlate_summary = match fps_info.drift_refinement {
         Some(ref info) => {
             if (info.final_ratio - 1.0).abs() < 1e-6 {
@@ -990,6 +1025,7 @@ pub fn run_pipeline(mut cfg: RunConfig, reporter: &dyn ProgressReporter) -> Resu
             &fps_info,
             &donor_selected_subs,
             master_subs_mks.as_deref(),
+            master_sub_streams.len(),
             &workspace,
             total_duration_s,
             reporter,
@@ -1815,6 +1851,7 @@ fn build_fused_mux_config(
     donor_index: u32,
     fallback_channels: u32,
     master_subs_mks: Option<&std::path::Path>,
+    master_sub_count: Option<usize>,
     donor_synced_subs: Vec<ffmpeg::DonorSyncedSub>,
 ) -> Result<ffmpeg::FusedMuxConfig> {
     let master_streams = ffprobe::list_audio_streams(&cfg.master_file)?;
@@ -1853,6 +1890,8 @@ fn build_fused_mux_config(
         opus_complexity: cfg.opus_complexity,
         audio_filter: None,
         keep_master_subs: cfg.keep_master_subs,
+        master_sub_count,
+        master_well_interleaved: None,
         master_subs_mks: master_subs_mks.map(std::path::Path::to_path_buf),
         donor_synced_subs,
     })
@@ -1936,6 +1975,7 @@ fn run_fused_splice_and_remux(
     fps_info: &FpsInfo,
     donor_selected_subs: &[ExtractedDonorSub],
     master_subs_mks: Option<&std::path::Path>,
+    master_sub_count: usize,
     workspace: &Workspace,
     total_duration_s: f64,
     reporter: &dyn ProgressReporter,
@@ -1996,9 +2036,22 @@ fn run_fused_splice_and_remux(
             .and_then(|e| e.audio_filter.as_deref())
             .filter(|s| !s.is_empty())
     };
-    let avail_par = std::thread::available_parallelism()
+    let os_par = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
+    let thread_cap = cfg.threads.or_else(|| {
+        std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    });
+    // Respect explicit `cfg.threads` / `RAYON_NUM_THREADS` cap while keeping
+    // Android 7-core cpusets eligible for `W = 4` workers (when cap >= 4).
+    let avail_par = match thread_cap {
+        Some(1) => 1,
+        Some(t) if t < 4 => (t * 2).min(5), // maps t=2..3 -> W=2 (capped below by effective_workers)
+        _ => os_par,
+    };
 
     match sync::check_parallel_opus_eligibility(
         cfg.dub_codec,
@@ -2012,11 +2065,16 @@ fn run_fused_splice_and_remux(
             target_blocks,
             total_frames,
         } => {
+            let effective_workers = match thread_cap {
+                Some(t) => target_blocks.min(t).max(2),
+                None => target_blocks,
+            };
             let fused_cfg = build_fused_mux_config(
                 cfg,
                 donor_index,
                 channels as u32,
                 master_subs_mks,
+                Some(master_sub_count),
                 donor_synced_subs.clone(),
             )?;
             let progress = sync::ParallelOpusProgress::new(total_frames, reporter);
@@ -2028,7 +2086,7 @@ fn run_fused_splice_and_remux(
                 splice_cfg,
                 fused_cfg.bitrate_kbps,
                 cfg.opus_complexity,
-                target_blocks,
+                effective_workers,
                 total_frames,
                 &progress,
             )
@@ -2097,6 +2155,7 @@ fn run_fused_splice_and_remux(
                 c.donor_index,
                 c.channels as u32,
                 master_subs_mks,
+                Some(master_sub_count),
                 donor_synced_subs,
             )?;
             let encoder =
@@ -2140,6 +2199,7 @@ fn run_fused_splice_and_remux(
                 dub.donor_index,
                 channels as u32,
                 master_subs_mks,
+                Some(master_sub_count),
                 donor_synced_subs,
             )?;
             let encoder =
@@ -2957,7 +3017,7 @@ fn build_offset_map_from_buffers(
     );
 
     let half_hop_s = cfg.correlation_window_s * 0.25;
-    let traces = map.refine_transitions_with_options(
+    let traces = map.refine_transitions_with_options_ex(
         master_samples,
         &donor_samples,
         master_sr,
@@ -2967,6 +3027,7 @@ fn build_offset_map_from_buffers(
         cfg.speech_db,
         &master_silences,
         cfg.fill_extended_scenes,
+        cfg.keep_temp,
     );
     if !used_full_global_scan && !map.is_non_linear() {
         map.update_boundary_guards(&raw, master_fps as f32, cfg.correlation_window_s, 6.0);
@@ -3097,6 +3158,8 @@ fn build_offset_map_from_buffers(
     drop(raw);
     // Donor anchor PCM is no longer needed once transitions are refined.
     drop(donor_samples);
+    correlation::gcc_phat::clear_fft_planner_cache();
+    correlation::gcc_phat::purge_allocator_memory();
     stage_timings_s.1 = t_refine.elapsed().as_secs_f64();
 
     // Capture compact local master slices around positive-delta boundaries for [6/7]
@@ -6675,6 +6738,7 @@ mod tests {
                 &fps_info,
                 &[],
                 None,
+                0,
                 &ws,
                 4.0,
                 &reporter,

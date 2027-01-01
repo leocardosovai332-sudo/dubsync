@@ -8,11 +8,41 @@ thread_local! {
     /// Per-thread `RealFftPlanner<f32>` cache so repeated `PhatEngine::new` calls
     /// (opening/main sliding groups, narrow/wide/probe/spot plans, and boundary
     /// transition refinement) reuse `Arc` R2C/C2R plans in O(1) without rebuilding
-    /// twiddle tables. Multi-MiB work/scratch buffers stay scoped in `FftBufferPool`
-    /// so they are freed before stage `[6/7]`.
+    /// twiddle tables. Cleared explicitly between sliding groups and after `[5/7]`
+    /// via [`clear_fft_planner_cache`] so multi-MiB twiddle tables never stay pinned.
     static REAL_FFT_PLANNER: RefCell<RealFftPlanner<f32>> =
         RefCell::new(RealFftPlanner::<f32>::new());
 }
+
+/// Drop all cached FFT plans and twiddle tables held by the current thread's
+/// `RealFftPlanner<f32>` (`~29–85 MiB` after wide sliding correlation).
+pub fn clear_fft_planner_cache() {
+    REAL_FFT_PLANNER.with(|cell| {
+        *cell.borrow_mut() = RealFftPlanner::<f32>::new();
+    });
+}
+
+/// Ask Android's Bionic/Scudo allocator to immediately return freed dirty pages
+/// back to the kernel (`M_PURGE_ALL` with `M_PURGE` fallback). No-op on other OSes.
+#[cfg(target_os = "android")]
+pub fn purge_allocator_memory() {
+    const M_PURGE: libc::c_int = -101;
+    const M_PURGE_ALL: libc::c_int = -104;
+    extern "C" {
+        fn mallopt(param: libc::c_int, value: libc::c_int) -> libc::c_int;
+    }
+    // SAFETY: `mallopt(M_PURGE_ALL / M_PURGE, 0)` is a standard Bionic allocator
+    // hint with no memory-safety preconditions; unsupported values return 0.
+    unsafe {
+        if mallopt(M_PURGE_ALL, 0) == 0 {
+            let _ = mallopt(M_PURGE, 0);
+        }
+    }
+}
+
+/// No-op on non-Android platforms.
+#[cfg(not(target_os = "android"))]
+pub fn purge_allocator_memory() {}
 
 /// Treat cross-spectrum bins below this magnitude as zero — avoids dividing by
 /// near-zero noise when a frequency bin is silent in both channels (which would
@@ -215,20 +245,10 @@ impl FftPlan {
         // sqrt/division on those extreme bins.
         let zero = Complex::new(0.0_f32, 0.0_f32);
         spec_a[..self.band_lo_bin].fill(zero);
-        for (a, &b) in spec_a[self.band_lo_bin..self.band_hi_bin_excl]
-            .iter_mut()
-            .zip(spec_b[self.band_lo_bin..self.band_hi_bin_excl].iter())
-        {
-            let re = a.re * b.re + a.im * b.im;
-            let im = a.im * b.re - a.re * b.im;
-            let mag = (re * re + im * im).sqrt();
-            let inv = if mag > PHAT_DENOM_EPS {
-                1.0 / mag.max(PHAT_DENOM_EPS)
-            } else {
-                0.0
-            };
-            *a = Complex::new(re * inv, im * inv);
-        }
+        phat_whiten_cross_spectrum(
+            &mut spec_a[self.band_lo_bin..self.band_hi_bin_excl],
+            &spec_b[self.band_lo_bin..self.band_hi_bin_excl],
+        );
         spec_a[self.band_hi_bin_excl..].fill(zero);
         // realfft C2R requires DC and Nyquist bins to have strictly zero imaginary part.
         spec_a[0].im = 0.0;
@@ -241,53 +261,93 @@ impl FftPlan {
         // Search range: master must fit entirely inside donor, so valid k ∈ [0, donor.len() - master_len].
         let max_k = donor.len() - master_len;
         let search = &time[..=max_k];
-
-        // Pass 1: locate the peak on contiguous f32 correlation output.
-        let mut peak_idx = 0usize;
-        let mut peak_val = search[0];
-        for (k, &sample) in search.iter().enumerate() {
-            if sample > peak_val {
-                peak_val = sample;
-                peak_idx = k;
-            }
-        }
-        let donor_offset_exact = parabolic_peak_offset(search, peak_idx);
-
-        // Pass 2: noise-floor mean-abs, excluding ±guard around the peak.
-        // Split into two contiguous branchless slices `[..lo]` and `[hi + 1..]`
-        // for clean auto-vectorization.
         let guard = (PSR_GUARD_S * self.sample_rate as f32).round() as usize;
-        let lo = peak_idx.saturating_sub(guard);
-        let hi = (peak_idx + guard).min(max_k);
-        let mut sum_abs = 0.0_f64;
-        let mut second_peak = 0.0_f32;
-        for &sample in &search[..lo] {
-            sum_abs += sample.abs() as f64;
-            second_peak = second_peak.max(sample);
-        }
-        if hi < max_k {
-            for &sample in &search[hi + 1..] {
-                sum_abs += sample.abs() as f64;
-                second_peak = second_peak.max(sample);
-            }
-        }
-        let count = lo + (max_k - hi);
-        let mean_abs = (sum_abs / count.max(1) as f64).max(PHAT_DENOM_EPS as f64) as f32;
-        let confidence = peak_val / mean_abs;
-        let peak_to_second_ratio = if second_peak > PHAT_DENOM_EPS {
-            peak_val / second_peak
-        } else if peak_val > PHAT_DENOM_EPS {
-            f32::INFINITY
-        } else {
-            0.0
-        };
+        analyze_phat_response(search, guard)
+    }
 
-        PhatResult {
-            donor_offset_in_slice: peak_idx,
-            donor_offset_exact,
-            confidence,
-            peak_to_second_ratio,
+    fn prepare_donor_spectrum<S: AnchorSample>(
+        &self,
+        donor: &[S],
+        time_buf: &mut Vec<f32>,
+        donor_spec: &mut Vec<Complex<f32>>,
+        scratch: &mut Vec<Complex<f32>>,
+    ) {
+        debug_assert!(donor.len() <= self.n);
+        let scratch_len = self.scratch_len();
+        ensure_f32_len(time_buf, self.n);
+        ensure_complex_len(donor_spec, self.spec_len);
+        ensure_complex_len(scratch, scratch_len);
+
+        let time = &mut time_buf[..self.n];
+        let spec = &mut donor_spec[..self.spec_len];
+        let scratch = &mut scratch[..scratch_len];
+
+        for (dst, &src) in time[..donor.len()].iter_mut().zip(donor.iter()) {
+            *dst = src.to_f32();
         }
+        time[donor.len()..].fill(0.0);
+
+        self.r2c
+            .process_with_scratch(time, spec, scratch)
+            .expect("realfft forward R2C length mismatch");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn locate_with_donor_spectrum_in_range<S: AnchorSample>(
+        &self,
+        master: &[S],
+        donor_len: usize,
+        donor_spec: &[Complex<f32>],
+        lag_lo: usize,
+        lag_hi_incl: usize,
+        time_buf: &mut Vec<f32>,
+        work_spec: &mut Vec<Complex<f32>>,
+        scratch: &mut Vec<Complex<f32>>,
+    ) -> PhatResult {
+        debug_assert!(donor_len >= master.len());
+        debug_assert!(master.len() + donor_len <= self.n);
+        debug_assert!(donor_spec.len() >= self.spec_len);
+        debug_assert!(lag_lo <= lag_hi_incl && lag_hi_incl <= donor_len - master.len());
+
+        let scratch_len = self.scratch_len();
+        ensure_f32_len(time_buf, self.n);
+        ensure_complex_len(work_spec, self.spec_len);
+        ensure_complex_len(scratch, scratch_len);
+
+        let time = &mut time_buf[..self.n];
+        let spec_m = &mut work_spec[..self.spec_len];
+        let spec_d = &donor_spec[..self.spec_len];
+        let scratch = &mut scratch[..scratch_len];
+
+        for (dst, &src) in time[..master.len()].iter_mut().zip(master.iter()) {
+            *dst = src.to_f32();
+        }
+        time[master.len()..].fill(0.0);
+
+        self.r2c
+            .process_with_scratch(time, spec_m, scratch)
+            .expect("realfft forward R2C length mismatch");
+
+        let zero = Complex::new(0.0_f32, 0.0_f32);
+        spec_m[..self.band_lo_bin].fill(zero);
+        phat_whiten_donor_by_master_in_place(
+            &spec_d[self.band_lo_bin..self.band_hi_bin_excl],
+            &mut spec_m[self.band_lo_bin..self.band_hi_bin_excl],
+        );
+        spec_m[self.band_hi_bin_excl..].fill(zero);
+        spec_m[0].im = 0.0;
+        spec_m[self.spec_len - 1].im = 0.0;
+
+        self.c2r
+            .process_with_scratch(spec_m, time, scratch)
+            .expect("realfft inverse C2R length mismatch");
+
+        let search = &time[lag_lo..=lag_hi_incl];
+        let guard = (PSR_GUARD_S * self.sample_rate as f32).round() as usize;
+        let mut res = analyze_phat_response(search, guard);
+        res.donor_offset_in_slice += lag_lo;
+        res.donor_offset_exact += lag_lo as f32;
+        res
     }
 
     fn locate<SM: AnchorSample, SD: AnchorSample>(
@@ -433,6 +493,71 @@ impl PhatEngine {
         )
     }
 
+    /// Precompute the forward R2C spectrum of a `donor` band into `donor_spec`.
+    ///
+    /// Call this once per gap/band and follow with [`Self::locate_with_donor_spectrum`]
+    /// or [`Self::locate_with_donor_spectrum_in_range`] whenever multiple master
+    /// queries correlate against the same donor band.
+    pub fn prepare_donor_spectrum<S: AnchorSample>(
+        &self,
+        donor: &[S],
+        time_buf: &mut Vec<f32>,
+        donor_spec: &mut Vec<Complex<f32>>,
+        scratch: &mut Vec<Complex<f32>>,
+    ) {
+        self.main
+            .prepare_donor_spectrum(donor, time_buf, donor_spec, scratch);
+    }
+
+    /// Correlate `master` against a precomputed `donor_spec` over the full valid
+    /// lag range `[0 ..= donor_len - master.len()]`.
+    pub fn locate_with_donor_spectrum<S: AnchorSample>(
+        &self,
+        master: &[S],
+        donor_len: usize,
+        donor_spec: &[Complex<f32>],
+        time_buf: &mut Vec<f32>,
+        work_spec: &mut Vec<Complex<f32>>,
+        scratch: &mut Vec<Complex<f32>>,
+    ) -> PhatResult {
+        self.main.locate_with_donor_spectrum_in_range(
+            master,
+            donor_len,
+            donor_spec,
+            0,
+            donor_len - master.len(),
+            time_buf,
+            work_spec,
+            scratch,
+        )
+    }
+
+    /// Correlate `master` against a precomputed `donor_spec`, restricting the peak
+    /// and noise-floor evaluation to lags `[lag_lo ..= lag_hi_incl]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn locate_with_donor_spectrum_in_range<S: AnchorSample>(
+        &self,
+        master: &[S],
+        donor_len: usize,
+        donor_spec: &[Complex<f32>],
+        lag_lo: usize,
+        lag_hi_incl: usize,
+        time_buf: &mut Vec<f32>,
+        work_spec: &mut Vec<Complex<f32>>,
+        scratch: &mut Vec<Complex<f32>>,
+    ) -> PhatResult {
+        self.main.locate_with_donor_spectrum_in_range(
+            master,
+            donor_len,
+            donor_spec,
+            lag_lo,
+            lag_hi_incl,
+            time_buf,
+            work_spec,
+            scratch,
+        )
+    }
+
     /// Precompute the forward R2C spectrum of `master` directly into `ws`
     /// (zero extra allocations beyond the per-thread [`PhatWorkspace`]).
     /// Follow with one or more calls to [`Self::locate_with_prepared_master`]
@@ -509,6 +634,367 @@ impl PhatEngine {
     }
 }
 
+/// Compute branchless IEEE-754 PHAT cross-spectrum whitening in-place on `spec_a`:
+/// `spec_a[i] = (spec_a[i] * conj(spec_b[i])) / |spec_a[i] * conj(spec_b[i])|`,
+/// zeroing bins whose magnitude is `<= PHAT_DENOM_EPS`.
+#[inline]
+fn phat_whiten_cross_spectrum(spec_a: &mut [Complex<f32>], spec_b: &[Complex<f32>]) {
+    debug_assert_eq!(spec_a.len(), spec_b.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: `Complex<f32>` is `#[repr(C)] { re: f32, im: f32 }` (8 bytes, 4-byte aligned),
+        // and AArch64 always provides baseline NEON instructions.
+        unsafe {
+            phat_whiten_cross_spectrum_neon(spec_a, spec_b);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        phat_whiten_cross_spectrum_scalar(spec_a, spec_b);
+    }
+}
+
+#[inline]
+fn phat_whiten_cross_spectrum_scalar(spec_a: &mut [Complex<f32>], spec_b: &[Complex<f32>]) {
+    for (a, &b) in spec_a.iter_mut().zip(spec_b.iter()) {
+        let re = a.re * b.re + a.im * b.im;
+        let im = a.im * b.re - a.re * b.im;
+        let mag = (re * re + im * im).sqrt();
+        let inv = if mag > PHAT_DENOM_EPS {
+            1.0 / mag.max(PHAT_DENOM_EPS)
+        } else {
+            0.0
+        };
+        *a = Complex::new(re * inv, im * inv);
+    }
+}
+
+/// Variant of [`phat_whiten_cross_spectrum`] where `donor_spec` is read-only and
+/// `master_in_out` holds `R2C(master)` on entry and receives the whitened
+/// `donor_spec * conj(master_in_out)` on exit.
+#[inline]
+fn phat_whiten_donor_by_master_in_place(
+    donor_spec: &[Complex<f32>],
+    master_in_out: &mut [Complex<f32>],
+) {
+    debug_assert_eq!(donor_spec.len(), master_in_out.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe {
+            phat_whiten_donor_by_master_neon(donor_spec, master_in_out);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (&d, m) in donor_spec.iter().zip(master_in_out.iter_mut()) {
+            let re = d.re * m.re + d.im * m.im;
+            let im = d.im * m.re - d.re * m.im;
+            let mag = (re * re + im * im).sqrt();
+            let inv = if mag > PHAT_DENOM_EPS {
+                1.0 / mag.max(PHAT_DENOM_EPS)
+            } else {
+                0.0
+            };
+            *m = Complex::new(re * inv, im * inv);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn phat_whiten_cross_spectrum_neon(spec_a: &mut [Complex<f32>], spec_b: &[Complex<f32>]) {
+    use core::arch::aarch64::*;
+
+    const _: () = assert!(
+        std::mem::size_of::<Complex<f32>>() == 8 && std::mem::align_of::<Complex<f32>>() == 4
+    );
+
+    let len = spec_a.len();
+    let chunks = len / 4;
+    let eps_v = vdupq_n_f32(PHAT_DENOM_EPS);
+    let one_v = vdupq_n_f32(1.0_f32);
+    let zero_v = vdupq_n_f32(0.0_f32);
+
+    let mut a_ptr = spec_a.as_mut_ptr() as *mut f32;
+    let mut b_ptr = spec_b.as_ptr() as *const f32;
+
+    for _ in 0..chunks {
+        let a = vld2q_f32(a_ptr);
+        let b = vld2q_f32(b_ptr);
+
+        // Non-FMA add/sub keeps IEEE-754 rounding bit-identical to scalar.
+        let re = vaddq_f32(vmulq_f32(a.0, b.0), vmulq_f32(a.1, b.1));
+        let im = vsubq_f32(vmulq_f32(a.1, b.0), vmulq_f32(a.0, b.1));
+        let mag_sq = vaddq_f32(vmulq_f32(re, re), vmulq_f32(im, im));
+        let mag = vsqrtq_f32(mag_sq);
+        let mask = vcgtq_f32(mag, eps_v);
+        let safe_mag = vbslq_f32(mask, mag, one_v);
+        let inv = vbslq_f32(mask, vdivq_f32(one_v, safe_mag), zero_v);
+
+        let out = float32x4x2_t(vmulq_f32(re, inv), vmulq_f32(im, inv));
+        vst2q_f32(a_ptr, out);
+
+        a_ptr = a_ptr.add(8);
+        b_ptr = b_ptr.add(8);
+    }
+
+    let rem_start = chunks * 4;
+    if rem_start < len {
+        phat_whiten_cross_spectrum_scalar(&mut spec_a[rem_start..], &spec_b[rem_start..]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn phat_whiten_donor_by_master_neon(
+    donor_spec: &[Complex<f32>],
+    master_in_out: &mut [Complex<f32>],
+) {
+    use core::arch::aarch64::*;
+
+    let len = donor_spec.len();
+    let chunks = len / 4;
+    let eps_v = vdupq_n_f32(PHAT_DENOM_EPS);
+    let one_v = vdupq_n_f32(1.0_f32);
+    let zero_v = vdupq_n_f32(0.0_f32);
+
+    let mut d_ptr = donor_spec.as_ptr() as *const f32;
+    let mut m_ptr = master_in_out.as_mut_ptr() as *mut f32;
+
+    for _ in 0..chunks {
+        let d = vld2q_f32(d_ptr);
+        let m = vld2q_f32(m_ptr);
+
+        let re = vaddq_f32(vmulq_f32(d.0, m.0), vmulq_f32(d.1, m.1));
+        let im = vsubq_f32(vmulq_f32(d.1, m.0), vmulq_f32(d.0, m.1));
+        let mag_sq = vaddq_f32(vmulq_f32(re, re), vmulq_f32(im, im));
+        let mag = vsqrtq_f32(mag_sq);
+        let mask = vcgtq_f32(mag, eps_v);
+        let safe_mag = vbslq_f32(mask, mag, one_v);
+        let inv = vbslq_f32(mask, vdivq_f32(one_v, safe_mag), zero_v);
+
+        let out = float32x4x2_t(vmulq_f32(re, inv), vmulq_f32(im, inv));
+        vst2q_f32(m_ptr, out);
+
+        d_ptr = d_ptr.add(8);
+        m_ptr = m_ptr.add(8);
+    }
+
+    let rem_start = chunks * 4;
+    for (&d, m) in donor_spec[rem_start..]
+        .iter()
+        .zip(master_in_out[rem_start..].iter_mut())
+    {
+        let re = d.re * m.re + d.im * m.im;
+        let im = d.im * m.re - d.re * m.im;
+        let mag = (re * re + im * im).sqrt();
+        let inv = if mag > PHAT_DENOM_EPS {
+            1.0 / mag.max(PHAT_DENOM_EPS)
+        } else {
+            0.0
+        };
+        *m = Complex::new(re * inv, im * inv);
+    }
+}
+
+/// Compute `(max_val, sum_abs_f64)` for a non-empty contiguous `f32` block using
+/// AArch64 NEON (`vmaxq_f32` + `float64x2_t` accumulators) or scalar fallback.
+#[inline]
+fn block_max_and_sum_abs(chunk: &[f32]) -> (f32, f64) {
+    debug_assert!(!chunk.is_empty());
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe {
+            return block_max_and_sum_abs_neon(chunk);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut max_v = chunk[0];
+        let mut sum_abs = 0.0_f64;
+        for &x in chunk {
+            if x > max_v {
+                max_v = x;
+            }
+            sum_abs += f64::from(x.abs());
+        }
+        (max_v, sum_abs)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn block_max_and_sum_abs_neon(chunk: &[f32]) -> (f32, f64) {
+    use core::arch::aarch64::*;
+
+    let len = chunk.len();
+    let ptr = chunk.as_ptr();
+    let mut i = 0usize;
+
+    let mut vmax = vdupq_n_f32(chunk[0]);
+    let mut acc0 = vdupq_n_f64(0.0);
+    let mut acc1 = vdupq_n_f64(0.0);
+
+    while i + 4 <= len {
+        let v = vld1q_f32(ptr.add(i));
+        vmax = vmaxq_f32(vmax, v);
+        let va = vabsq_f32(v);
+        let lo = vcvt_f64_f32(vget_low_f32(va));
+        let hi = vcvt_f64_f32(vget_high_f32(va));
+        acc0 = vaddq_f64(acc0, lo);
+        acc1 = vaddq_f64(acc1, hi);
+        i += 4;
+    }
+
+    let mut max_v = vmaxvq_f32(vmax);
+    let acc = vaddq_f64(acc0, acc1);
+    let mut sum_abs = vgetq_lane_f64::<0>(acc) + vgetq_lane_f64::<1>(acc);
+
+    while i < len {
+        let x = *ptr.add(i);
+        if x > max_v {
+            max_v = x;
+        }
+        sum_abs += f64::from(x.abs());
+        i += 1;
+    }
+
+    (max_v, sum_abs)
+}
+
+/// Fused 1-pass post-IFFT peak, noise-floor `mean_abs`, and `peak_to_second_ratio`
+/// evaluator. Partitions `search` into blocks of size `block_len >= guard` so
+/// `[peak_idx - guard ..= peak_idx + guard]` overlaps at most 3 adjacent blocks
+/// `{B-1, B, B+1}`: tracking the top-4 block maxima guarantees exact `second_peak`
+/// and exact `sum_abs` (subtracting only the `<= 2*guard + 1` guard slice) while
+/// reading `search` from DRAM only once.
+fn analyze_phat_response(search: &[f32], guard: usize) -> PhatResult {
+    let max_k = search.len() - 1;
+    let block_len = guard.max(64);
+
+    if search.len() <= 4 * block_len {
+        let mut peak_idx = 0usize;
+        let mut peak_val = search[0];
+        for (k, &sample) in search.iter().enumerate() {
+            if sample > peak_val {
+                peak_val = sample;
+                peak_idx = k;
+            }
+        }
+        let donor_offset_exact = parabolic_peak_offset(search, peak_idx);
+        let lo = peak_idx.saturating_sub(guard);
+        let hi = (peak_idx + guard).min(max_k);
+        let mut sum_abs = 0.0_f64;
+        let mut second_peak = 0.0_f32;
+        for &sample in &search[..lo] {
+            sum_abs += f64::from(sample.abs());
+            second_peak = second_peak.max(sample);
+        }
+        if hi < max_k {
+            for &sample in &search[hi + 1..] {
+                sum_abs += f64::from(sample.abs());
+                second_peak = second_peak.max(sample);
+            }
+        }
+        let count = lo + (max_k - hi);
+        let mean_abs = (sum_abs / count.max(1) as f64).max(PHAT_DENOM_EPS as f64) as f32;
+        let confidence = peak_val / mean_abs;
+        let peak_to_second_ratio = if second_peak > PHAT_DENOM_EPS {
+            peak_val / second_peak
+        } else if peak_val > PHAT_DENOM_EPS {
+            f32::INFINITY
+        } else {
+            0.0
+        };
+        return PhatResult {
+            donor_offset_in_slice: peak_idx,
+            donor_offset_exact,
+            confidence,
+            peak_to_second_ratio,
+        };
+    }
+
+    let mut peak_idx = 0usize;
+    let mut peak_val = search[0];
+    let mut total_sum_abs = 0.0_f64;
+    // Top-4 blocks by `(blk_idx, blk_max)` sorted descending; initialized to 0.0 to
+    // match scalar `second_peak = 0.0_f32`.
+    let mut top4: [(usize, f32); 4] = [(usize::MAX, 0.0_f32); 4];
+
+    for (blk_idx, chunk) in search.chunks(block_len).enumerate() {
+        let (blk_max, blk_sum_abs) = block_max_and_sum_abs(chunk);
+        total_sum_abs += blk_sum_abs;
+
+        if blk_max > peak_val {
+            let base = blk_idx * block_len;
+            for (i, &sample) in chunk.iter().enumerate() {
+                if sample > peak_val {
+                    peak_val = sample;
+                    peak_idx = base + i;
+                }
+            }
+        }
+
+        if blk_max > top4[3].1 {
+            top4[3] = (blk_idx, blk_max);
+            let mut j = 3usize;
+            while j > 0 && top4[j].1 > top4[j - 1].1 {
+                top4.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+    }
+
+    let donor_offset_exact = parabolic_peak_offset(search, peak_idx);
+    let lo = peak_idx.saturating_sub(guard);
+    let hi = (peak_idx + guard).min(max_k);
+
+    let mut guard_sum_abs = 0.0_f64;
+    for &sample in &search[lo..=hi] {
+        guard_sum_abs += f64::from(sample.abs());
+    }
+    let sum_abs = (total_sum_abs - guard_sum_abs).max(0.0);
+
+    let peak_blk = peak_idx / block_len;
+    let mut second_peak = 0.0_f32;
+    for &(blk_idx, blk_max) in &top4 {
+        if blk_idx != usize::MAX && blk_idx.abs_diff(peak_blk) > 1 {
+            second_peak = second_peak.max(blk_max);
+            break;
+        }
+    }
+    let win_lo = peak_blk.saturating_sub(1) * block_len;
+    for &sample in &search[win_lo..lo] {
+        second_peak = second_peak.max(sample);
+    }
+    let win_hi_excl = ((peak_blk + 2) * block_len).min(search.len());
+    if hi + 1 < win_hi_excl {
+        for &sample in &search[hi + 1..win_hi_excl] {
+            second_peak = second_peak.max(sample);
+        }
+    }
+
+    let count = lo + (max_k - hi);
+    let mean_abs = (sum_abs / count.max(1) as f64).max(PHAT_DENOM_EPS as f64) as f32;
+    let confidence = peak_val / mean_abs;
+    let peak_to_second_ratio = if second_peak > PHAT_DENOM_EPS {
+        peak_val / second_peak
+    } else if peak_val > PHAT_DENOM_EPS {
+        f32::INFINITY
+    } else {
+        0.0
+    };
+
+    PhatResult {
+        donor_offset_in_slice: peak_idx,
+        donor_offset_exact,
+        confidence,
+        peak_to_second_ratio,
+    }
+}
+
 /// Smallest even `2^a * 3^b * 5^c` (`a >= 1`, `b <= 3`, `c <= 2`) `>= need`.
 pub(crate) fn next_smooth_even_len(need: usize) -> usize {
     let target = need.max(2);
@@ -579,14 +1065,18 @@ fn parabolic_peak_offset(search: &[f32], peak_idx: usize) -> f32 {
 
 fn ensure_f32_len(v: &mut Vec<f32>, n: usize) {
     if v.len() < n {
-        v.reserve_exact(n - v.len());
+        v.clear();
+        v.shrink_to(0);
+        v.reserve_exact(n);
         v.resize(n, 0.0_f32);
     }
 }
 
 fn ensure_complex_len(v: &mut Vec<Complex<f32>>, n: usize) {
     if v.len() < n {
-        v.reserve_exact(n - v.len());
+        v.clear();
+        v.shrink_to(0);
+        v.reserve_exact(n);
         v.resize(n, Complex::new(0.0, 0.0));
     }
 }
@@ -1306,5 +1796,134 @@ mod tests {
             .locate_spot(&master_f32[s_m0..s_m0 + spot_m], &donor_f32[s_d0..s_d1], &mut ws_f32)
             .expect("spot f32");
         assert_phat_eq("locate_spot", sp_i16, sp_f32);
+    }
+
+    #[test]
+    fn neon_whitening_fused_post_ifft_and_precomputed_donor_match_scalar_reference() {
+        let mut rng = StdRng::seed_from_u64(0x9E04_51A7);
+        // 1. Cross-spectrum whitening: NEON vs scalar bit-exactness (including tail + zero/tiny bins).
+        let n_bins = 259usize;
+        let mut a_fast: Vec<Complex<f32>> = (0..n_bins)
+            .map(|i| {
+                if i % 37 == 0 {
+                    Complex::new(0.0, 0.0)
+                } else if i % 41 == 0 {
+                    Complex::new(1e-14, -1e-14)
+                } else {
+                    Complex::new(rng.gen_range(-2.0..2.0), rng.gen_range(-2.0..2.0))
+                }
+            })
+            .collect();
+        let b: Vec<Complex<f32>> = (0..n_bins)
+            .map(|_| Complex::new(rng.gen_range(-2.0..2.0), rng.gen_range(-2.0..2.0)))
+            .collect();
+        let mut a_scalar = a_fast.clone();
+        let mut m_in_place = b.clone();
+        let d_copy = a_fast.clone();
+
+        phat_whiten_cross_spectrum(&mut a_fast, &b);
+        phat_whiten_cross_spectrum_scalar(&mut a_scalar, &b);
+        phat_whiten_donor_by_master_in_place(&d_copy, &mut m_in_place);
+
+        for i in 0..n_bins {
+            assert_eq!(a_fast[i].re.to_bits(), a_scalar[i].re.to_bits(), "re bin {i}");
+            assert_eq!(a_fast[i].im.to_bits(), a_scalar[i].im.to_bits(), "im bin {i}");
+            assert_eq!(
+                m_in_place[i].re.to_bits(),
+                a_scalar[i].re.to_bits(),
+                "donor_by_master re bin {i}"
+            );
+            assert_eq!(
+                m_in_place[i].im.to_bits(),
+                a_scalar[i].im.to_bits(),
+                "donor_by_master im bin {i}"
+            );
+        }
+
+        // 2. 1-pass `analyze_phat_response` vs 2-pass scalar on > 4 * block_len slice,
+        //    covering interior peak, boundary peak, and close secondary peaks.
+        let guard = 320usize;
+        let len = 5003usize;
+        let mut curve: Vec<f32> = (0..len).map(|_| rng.gen_range(-1.0_f32..1.0)).collect();
+        curve[2100] = 18.5;
+        curve[2100 - guard - 1] = 7.25; // right outside guard inside neighboring block!
+        curve[4500] = 6.9;
+
+        let ref_2pass = |s: &[f32], g: usize| -> PhatResult {
+            let max_k = s.len() - 1;
+            let mut peak_idx = 0usize;
+            let mut peak_val = s[0];
+            for (k, &v) in s.iter().enumerate() {
+                if v > peak_val {
+                    peak_val = v;
+                    peak_idx = k;
+                }
+            }
+            let exact = parabolic_peak_offset(s, peak_idx);
+            let lo = peak_idx.saturating_sub(g);
+            let hi = (peak_idx + g).min(max_k);
+            let mut sum_abs = 0.0_f64;
+            let mut second_peak = 0.0_f32;
+            for &v in &s[..lo] {
+                sum_abs += f64::from(v.abs());
+                second_peak = second_peak.max(v);
+            }
+            if hi < max_k {
+                for &v in &s[hi + 1..] {
+                    sum_abs += f64::from(v.abs());
+                    second_peak = second_peak.max(v);
+                }
+            }
+            let count = lo + (max_k - hi);
+            let mean_abs = (sum_abs / count.max(1) as f64).max(PHAT_DENOM_EPS as f64) as f32;
+            let conf = peak_val / mean_abs;
+            let p2s = if second_peak > PHAT_DENOM_EPS {
+                peak_val / second_peak
+            } else if peak_val > PHAT_DENOM_EPS {
+                f32::INFINITY
+            } else {
+                0.0
+            };
+            PhatResult {
+                donor_offset_in_slice: peak_idx,
+                donor_offset_exact: exact,
+                confidence: conf,
+                peak_to_second_ratio: p2s,
+            }
+        };
+
+        let got = analyze_phat_response(&curve, guard);
+        let exp = ref_2pass(&curve, guard);
+        assert_eq!(got.donor_offset_in_slice, exp.donor_offset_in_slice);
+        assert_eq!(got.donor_offset_exact.to_bits(), exp.donor_offset_exact.to_bits());
+        assert!((got.confidence - exp.confidence).abs() < 1e-5);
+        assert_eq!(got.peak_to_second_ratio.to_bits(), exp.peak_to_second_ratio.to_bits());
+
+        // 3. `prepare_donor_spectrum` + `locate_with_donor_spectrum` matches `locate`.
+        let sr = 8_000u32;
+        let master: Vec<f32> = (0..4_000).map(|_| rng.gen_range(-0.5_f32..0.5)).collect();
+        let mut donor = vec![0.0_f32; 12_000];
+        let lag = 3_456usize;
+        donor[lag..lag + master.len()].copy_from_slice(&master);
+        let eng = PhatEngine::new(master.len(), donor.len(), sr);
+        let mut ws = eng.make_workspace();
+        let r_normal = eng.locate(&master, &donor, &mut ws);
+
+        let mut tbuf = vec![0.0_f32; eng.fft_len()];
+        let mut dspec = vec![Complex::new(0.0, 0.0); eng.spectrum_len()];
+        let mut wspec = vec![Complex::new(0.0, 0.0); eng.spectrum_len()];
+        let mut sc = vec![Complex::new(0.0, 0.0); eng.scratch_len()];
+        eng.prepare_donor_spectrum(&donor, &mut tbuf, &mut dspec, &mut sc);
+        let r_pre = eng.locate_with_donor_spectrum(
+            &master,
+            donor.len(),
+            &dspec,
+            &mut tbuf,
+            &mut wspec,
+            &mut sc,
+        );
+        assert_eq!(r_normal.donor_offset_in_slice, r_pre.donor_offset_in_slice);
+        assert!((r_normal.donor_offset_exact - r_pre.donor_offset_exact).abs() < 1e-5);
+        assert!((r_normal.confidence - r_pre.confidence).abs() < 1e-4);
     }
 }

@@ -32,6 +32,7 @@ use crate::ffmpeg::{
 };
 use crate::progress::{PhaseId, PipelineEvent, ProgressReporter};
 use crate::report::{DubAnchorProbeReport, DubAnchorProbeRow, MasterFilledInterval};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
@@ -631,38 +632,107 @@ pub fn probe_dub_to_anchor_offset(
     .map(|(est, _)| est)
 }
 
-/// Same as [`probe_dub_to_anchor_offset`], also returning a structured
-/// [`DubAnchorProbeReport`] with every individual probe window for `--report` JSON.
-pub fn probe_dub_to_anchor_offset_with_diagnostics(
-    donor_file: &Path,
-    donor_anchor_track: u32,
-    donor_dub_track: u32,
-    donor_native_duration_s: f64,
-    effective_fps_stretch_ratio: f64,
-) -> Option<(DubTrackOffset, DubAnchorProbeReport)> {
-    if donor_dub_track == donor_anchor_track
-        || !donor_native_duration_s.is_finite()
-        || donor_native_duration_s < 25.0
-    {
-        return None;
-    }
+/// Pre-decimated `8 kHz` mono slices of the native donor anchor captured directly
+/// from in-RAM `AnchorPcm.donor_samples` (`~1.44 MiB` total for 9 × 10 s windows),
+/// avoiding 9 FFmpeg spawns over the multi-GB donor MKV during inter-track M&E probing.
+#[derive(Debug, Clone)]
+pub struct NativeAnchorProbeCache {
+    pub donor_native_duration_s: f64,
+    /// `(t_center_s, a_start_s, pcm_8k_i16)` for the default `pts_delta_s == 0` grid.
+    windows: Vec<(f64, f64, Vec<i16>)>,
+}
 
-    let sr = DUB_ANCHOR_PROBE_SR;
+impl NativeAnchorProbeCache {
+    /// Extract up to 9 distributed 10-second `8 kHz` mono probe windows directly
+    /// from an in-RAM native-domain donor anchor buffer (`16 kHz` or `8 kHz`) using
+    /// a zero-phase symmetric 15-tap half-band anti-aliasing filter (exact 0.000 ms
+    /// group delay). Returns `None` if `sample_rate` is neither `16_000` nor `8_000`
+    /// or the duration is too short.
+    pub fn from_native_anchor(
+        donor_samples: &[i16],
+        sample_rate: u32,
+        donor_native_duration_s: f64,
+    ) -> Option<Self> {
+        if (sample_rate != DUB_ANCHOR_PROBE_SR && sample_rate != DUB_ANCHOR_PROBE_SR * 2)
+            || !donor_native_duration_s.is_finite()
+            || donor_native_duration_s < 25.0
+            || donor_samples.is_empty()
+        {
+            return None;
+        }
+        let sr = DUB_ANCHOR_PROBE_SR;
+        let win_s = DUB_ANCHOR_PROBE_WIN_S;
+        let anchor_frames = (win_s * f64::from(sr)).round() as usize;
+        let centers = compute_dub_anchor_probe_centers(donor_native_duration_s, 0.0)?;
+
+        // Zero-phase symmetric 15-tap half-band FIR (DC gain = 1.000000, >53 dB
+        // stopband attenuation, 0.000 samples group delay).
+        const C0: f32 = 0.5;
+        const C1: f32 = 0.308_235;
+        const C3: f32 = -0.076_239;
+        const C5: f32 = 0.023_252;
+        const C7: f32 = -0.005_248;
+
+        let decim = (sample_rate / sr) as usize; // 1 or 2
+        let src_len = donor_samples.len();
+        let mut windows = Vec::with_capacity(centers.len());
+
+        for &t_center in &centers {
+            let a_start = t_center - win_s * 0.5;
+            if a_start < 0.0 {
+                continue;
+            }
+            let src_start = (a_start * f64::from(sample_rate)).round() as usize;
+            let needed_src = anchor_frames.saturating_mul(decim);
+            if src_start + needed_src > src_len {
+                continue;
+            }
+            let mut out = Vec::with_capacity(anchor_frames);
+            if decim == 1 {
+                out.extend_from_slice(&donor_samples[src_start..src_start + anchor_frames]);
+            } else {
+                // `decim == 2` (`16 kHz -> 8 kHz`), centered on `idx = src_start + 2 * n`.
+                for n in 0..anchor_frames {
+                    let idx = src_start + 2 * n;
+                    let sample_at = |off: isize| -> f32 {
+                        let p = (idx as isize + off).clamp(0, (src_len - 1) as isize) as usize;
+                        donor_samples[p] as f32
+                    };
+                    let val = if idx >= 7 && idx + 7 < src_len {
+                        C0 * donor_samples[idx] as f32
+                            + C1 * (donor_samples[idx - 1] as f32 + donor_samples[idx + 1] as f32)
+                            + C3 * (donor_samples[idx - 3] as f32 + donor_samples[idx + 3] as f32)
+                            + C5 * (donor_samples[idx - 5] as f32 + donor_samples[idx + 5] as f32)
+                            + C7 * (donor_samples[idx - 7] as f32 + donor_samples[idx + 7] as f32)
+                    } else {
+                        C0 * sample_at(0)
+                            + C1 * (sample_at(-1) + sample_at(1))
+                            + C3 * (sample_at(-3) + sample_at(3))
+                            + C5 * (sample_at(-5) + sample_at(5))
+                            + C7 * (sample_at(-7) + sample_at(7))
+                    };
+                    out.push(val.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+                }
+            }
+            windows.push((t_center, a_start, out));
+        }
+        if windows.is_empty() {
+            None
+        } else {
+            Some(Self {
+                donor_native_duration_s,
+                windows,
+            })
+        }
+    }
+}
+
+fn compute_dub_anchor_probe_centers(
+    donor_native_duration_s: f64,
+    pts_delta_s: f64,
+) -> Option<Vec<f64>> {
     let win_s = DUB_ANCHOR_PROBE_WIN_S;
     let max_lag_s = DUB_ANCHOR_PROBE_MAX_LAG_S;
-    let anchor_frames = (win_s * f64::from(sr)).round() as usize;
-    let dub_dur_s = win_s + 2.0 * max_lag_s;
-    let dub_frames = (dub_dur_s * f64::from(sr)).round() as usize;
-
-    // Account for any explicit container-level PTS origin delta between the two
-    // streams (including `start_time > 250 ms`), shifting the dub seek window by
-    // `pts_delta_s = pts0_dub - pts0_anchor` so GCC-PHAT measures directly in the
-    // sequential frame-0 domain used by `extract_donor_single_pass_pipe_copy_mka`
-    // and `WindowedDonorPipe` without losing any of the `±2.0 s` search range.
-    let anchor_pts_off_s = probe_stream_pts_origin_s(donor_file, donor_anchor_track);
-    let dub_pts_off_s = probe_stream_pts_origin_s(donor_file, donor_dub_track);
-    let pts_delta_s = dub_pts_off_s - anchor_pts_off_s;
-
     let min_center = (win_s * 0.5 + max_lag_s + (-pts_delta_s).max(0.0) + 1.0).max(6.0);
     let max_center =
         donor_native_duration_s - (win_s * 0.5 + max_lag_s + pts_delta_s.max(0.0) + 2.0);
@@ -684,67 +754,238 @@ pub fn probe_dub_to_anchor_offset_with_diagnostics(
         let t = min_center + (max_center - min_center) * (0.04 + 0.92 * frac);
         centers.push(t);
     }
+    Some(centers)
+}
 
-    let engine = PhatEngine::new(anchor_frames, dub_frames, sr);
-    let mut ws = engine.make_workspace();
-    let mut points = Vec::with_capacity(centers.len());
-    let mut io_buf = vec![0u8; 32 * 1024];
+#[allow(clippy::too_many_arguments)]
+fn probe_dub_to_anchor_parallel_pipes(
+    donor_file: &Path,
+    donor_anchor_track: u32,
+    donor_dub_track: u32,
+    donor_native_duration_s: f64,
+    cached_dub_mka: Option<&Path>,
+    engine: &PhatEngine,
+    anchor_frames: usize,
+    dub_frames: usize,
+    sr: u32,
+    win_s: f64,
+    dub_dur_s: f64,
+    max_lag_s: f64,
+) -> Option<(Vec<DubAnchorProbePoint>, usize, f64)> {
+    let (dub_src, dub_stream_idx) = match cached_dub_mka {
+        Some(mka) => (mka, 0u32),
+        None => (donor_file, donor_dub_track),
+    };
+    let (anchor_pts_off_s, dub_pts_off_s) = rayon::join(
+        || probe_stream_pts_origin_s(donor_file, donor_anchor_track),
+        || probe_stream_pts_origin_s(dub_src, dub_stream_idx),
+    );
+    let pts_delta_s = dub_pts_off_s - anchor_pts_off_s;
+    let centers = compute_dub_anchor_probe_centers(donor_native_duration_s, pts_delta_s)?;
+    let total = centers.len();
 
-    for &t_center in &centers {
-        let a_start = t_center - win_s * 0.5;
-        let d_start = a_start + pts_delta_s - max_lag_s;
-        if a_start < 0.0 || d_start < 0.0 {
-            continue;
-        }
-        let Ok(mut a_pipe) = MasterRecapPipe::spawn_audio_only_probe(
-            donor_file,
-            donor_anchor_track,
-            a_start,
-            win_s,
-            sr,
-            Some(1),
-        ) else {
-            continue;
-        };
-        let mut a_pcm = Vec::with_capacity(anchor_frames);
-        let _ = a_pipe.read_frames_f32(&mut a_pcm, anchor_frames, &mut io_buf);
-        let _ = a_pipe.close();
-        if a_pcm.len() < anchor_frames {
-            continue;
-        }
+    let measured: Vec<Option<DubAnchorProbePoint>> = centers
+        .par_iter()
+        .map_init(
+            || (engine.make_workspace(), vec![0u8; 32 * 1024]),
+            |(ws, io_buf), &t_center| {
+                let a_start = t_center - win_s * 0.5;
+                let d_start = a_start + pts_delta_s - max_lag_s;
+                if a_start < 0.0 || d_start < 0.0 {
+                    return None;
+                }
+                let mut a_pipe = MasterRecapPipe::spawn_audio_only_probe(
+                    donor_file,
+                    donor_anchor_track,
+                    a_start,
+                    win_s,
+                    sr,
+                    Some(1),
+                )
+                .ok()?;
+                let mut a_pcm = Vec::with_capacity(anchor_frames);
+                let _ = a_pipe.read_frames_f32(&mut a_pcm, anchor_frames, io_buf);
+                let _ = a_pipe.close();
+                if a_pcm.len() < anchor_frames {
+                    return None;
+                }
 
-        let Ok(mut d_pipe) = MasterRecapPipe::spawn_audio_only_probe(
-            donor_file,
-            donor_dub_track,
-            d_start,
-            dub_dur_s,
-            sr,
-            Some(1),
-        ) else {
-            continue;
-        };
-        let mut d_pcm = Vec::with_capacity(dub_frames);
-        let _ = d_pipe.read_frames_f32(&mut d_pcm, dub_frames, &mut io_buf);
-        let _ = d_pipe.close();
-        if d_pcm.len() < dub_frames {
-            continue;
-        }
+                let mut d_pipe = MasterRecapPipe::spawn_audio_only_probe(
+                    dub_src,
+                    dub_stream_idx,
+                    d_start,
+                    dub_dur_s,
+                    sr,
+                    Some(1),
+                )
+                .ok()?;
+                let mut d_pcm = Vec::with_capacity(dub_frames);
+                let _ = d_pipe.read_frames_f32(&mut d_pcm, dub_frames, io_buf);
+                let _ = d_pipe.close();
+                if d_pcm.len() < dub_frames {
+                    return None;
+                }
 
-        if let Some(pt) = measure_dub_vs_anchor_window(
-            &engine,
-            &mut ws,
-            &a_pcm[..anchor_frames],
-            &d_pcm[..dub_frames],
-            sr,
-            t_center,
-            max_lag_s,
-        ) {
-            points.push(pt);
-        }
+                measure_dub_vs_anchor_window(
+                    engine,
+                    ws,
+                    &a_pcm[..anchor_frames],
+                    &d_pcm[..dub_frames],
+                    sr,
+                    t_center,
+                    max_lag_s,
+                )
+            },
+        )
+        .collect();
+    let pts: Vec<DubAnchorProbePoint> = measured.into_iter().flatten().collect();
+    Some((pts, total, pts_delta_s))
+}
+
+/// Same as [`probe_dub_to_anchor_offset`], also returning a structured
+/// [`DubAnchorProbeReport`] with every individual probe window for `--report` JSON.
+pub fn probe_dub_to_anchor_offset_with_diagnostics(
+    donor_file: &Path,
+    donor_anchor_track: u32,
+    donor_dub_track: u32,
+    donor_native_duration_s: f64,
+    effective_fps_stretch_ratio: f64,
+) -> Option<(DubTrackOffset, DubAnchorProbeReport)> {
+    probe_dub_to_anchor_offset_with_cache(
+        donor_file,
+        donor_anchor_track,
+        donor_dub_track,
+        donor_native_duration_s,
+        effective_fps_stretch_ratio,
+        None,
+        None,
+    )
+}
+
+/// Accelerated inter-track M&E offset probe:
+/// - When `cached_dub_mka` is provided (local `$TMPDIR/donor_dub_<idx>.mka`), reads
+///   the dub probe slices from the lightweight local `.mka` (stream 0) instead of
+///   seeking the multi-GB donor MKV over FUSE.
+/// - When `native_anchor_cache` is provided (pre-decimated `8 kHz` zero-phase windows
+///   from in-RAM `AnchorPcm.donor_samples`) AND the `.mka` PTS origin is near zero,
+///   eliminates all 9 anchor FFmpeg spawns on the donor MKV.
+/// - Evaluates all probe windows in parallel via Rayon (deterministic sorted order).
+pub fn probe_dub_to_anchor_offset_with_cache(
+    donor_file: &Path,
+    donor_anchor_track: u32,
+    donor_dub_track: u32,
+    donor_native_duration_s: f64,
+    effective_fps_stretch_ratio: f64,
+    cached_dub_mka: Option<&Path>,
+    native_anchor_cache: Option<&NativeAnchorProbeCache>,
+) -> Option<(DubTrackOffset, DubAnchorProbeReport)> {
+    if donor_dub_track == donor_anchor_track
+        || !donor_native_duration_s.is_finite()
+        || donor_native_duration_s < 25.0
+    {
+        return None;
     }
 
+    let sr = DUB_ANCHOR_PROBE_SR;
+    let win_s = DUB_ANCHOR_PROBE_WIN_S;
+    let max_lag_s = DUB_ANCHOR_PROBE_MAX_LAG_S;
+    let anchor_frames = (win_s * f64::from(sr)).round() as usize;
+    let dub_dur_s = win_s + 2.0 * max_lag_s;
+    let dub_frames = (dub_dur_s * f64::from(sr)).round() as usize;
+
+    let engine = PhatEngine::new(anchor_frames, dub_frames, sr);
+
+    // Fast path: local `.mka` dub cache + pre-decimated in-RAM native anchor windows
+    // (0 FFmpeg/ffprobe calls on the multi-GB donor MKV over FUSE).
+    let (points, total_centers, pts_delta_s) = if let (Some(mka_path), Some(anchor_cache)) =
+        (cached_dub_mka, native_anchor_cache)
+    {
+        let mka_pts_off_s = probe_stream_pts_origin_s(mka_path, 0);
+        if (anchor_cache.donor_native_duration_s - donor_native_duration_s).abs() < 1e-3
+            && mka_pts_off_s.abs() < 0.05
+            && !anchor_cache.windows.is_empty()
+        {
+            let total = anchor_cache.windows.len();
+            let measured: Vec<Option<DubAnchorProbePoint>> = anchor_cache
+                .windows
+                .par_iter()
+                .map_init(
+                    || (engine.make_workspace(), vec![0u8; 32 * 1024]),
+                    |(ws, io_buf), (t_center, a_start, a_i16)| {
+                        let d_start = *a_start + mka_pts_off_s - max_lag_s;
+                        if d_start < 0.0 || a_i16.len() < anchor_frames {
+                            return None;
+                        }
+                        let mut d_pipe = MasterRecapPipe::spawn_audio_only_probe(
+                            mka_path,
+                            0,
+                            d_start,
+                            dub_dur_s,
+                            sr,
+                            Some(1),
+                        )
+                        .ok()?;
+                        let mut d_pcm = Vec::with_capacity(dub_frames);
+                        let _ = d_pipe.read_frames_f32(&mut d_pcm, dub_frames, io_buf);
+                        let _ = d_pipe.close();
+                        if d_pcm.len() < dub_frames {
+                            return None;
+                        }
+                        let a_pcm: Vec<f32> = a_i16[..anchor_frames]
+                            .iter()
+                            .map(|&s| crate::audio::i16_to_f32(s))
+                            .collect();
+                        measure_dub_vs_anchor_window(
+                            &engine,
+                            ws,
+                            &a_pcm,
+                            &d_pcm[..dub_frames],
+                            sr,
+                            *t_center,
+                            max_lag_s,
+                        )
+                    },
+                )
+                .collect();
+            let pts: Vec<DubAnchorProbePoint> = measured.into_iter().flatten().collect();
+            (pts, total, mka_pts_off_s)
+        } else {
+            // Fallback when `.mka` has a significant PTS origin offset: probe in parallel
+            // with full container PTS alignment.
+            probe_dub_to_anchor_parallel_pipes(
+                donor_file,
+                donor_anchor_track,
+                donor_dub_track,
+                donor_native_duration_s,
+                cached_dub_mka,
+                &engine,
+                anchor_frames,
+                dub_frames,
+                sr,
+                win_s,
+                dub_dur_s,
+                max_lag_s,
+            )?
+        }
+    } else {
+        probe_dub_to_anchor_parallel_pipes(
+            donor_file,
+            donor_anchor_track,
+            donor_dub_track,
+            donor_native_duration_s,
+            cached_dub_mka,
+            &engine,
+            anchor_frames,
+            dub_frames,
+            sr,
+            win_s,
+            dub_dur_s,
+            max_lag_s,
+        )?
+    };
+
     let (native_est, mut probe_rows) =
-        estimate_dub_to_anchor_offset_detailed(&points, centers.len(), donor_native_duration_s)?;
+        estimate_dub_to_anchor_offset_detailed(&points, total_centers, donor_native_duration_s)?;
     let stretched_est = native_est.scale_to_stretched_domain(effective_fps_stretch_ratio);
     let scale = if effective_fps_stretch_ratio.is_finite()
         && effective_fps_stretch_ratio > 0.0
@@ -2891,6 +3132,205 @@ fn mean_sq_to_db(msq: f64, floor_db: f64) -> f64 {
 ///   for `delta > 0` (protects dub-only voiceovers & eliminates mute holes over active scenes).
 /// - A4: Local minimum-RMS splice placement within `±3.0 s` for `delta < 0`
 ///   (with `find_dub_mutual_silence` and `AtBoundary` fallbacks).
+/// Evaluate the [`SpliceStrategy`] for a single interior boundary `i`, allowing
+/// both sequential multi-pass callers and the fused parallel Opus planner to share
+/// identical decision logic. When `dub_silences_opt` is `None`, runs local streaming
+/// VAD on `dub_reader` lazily ONLY if the negative-delta mutual-silence fallback is
+/// actually reached (avoiding redundant seeks when `dual_edge_seam_lock` or
+/// `select_negative_delta_dub_cut` already resolves the boundary).
+#[allow(clippy::too_many_arguments)]
+fn classify_one_boundary_strategy<R: PcmFrameSource>(
+    map: &OffsetMap,
+    segs: &[AdjSegment],
+    i: usize,
+    master_decision: Option<&MasterSnap>,
+    master_silences: &[SilenceInterval],
+    dub_silences_opt: Option<&[SilenceInterval]>,
+    dub_reader: &mut R,
+    master_reader: Option<&mut WavStreamReader>,
+    cfg: &SpliceConfig,
+    track_id: u32,
+    radius: f64,
+    silence_sq: f64,
+    speech_sq: f64,
+    silence_lin: f64,
+    speech_lin: f64,
+) -> Result<SpliceStrategy> {
+    let boundary = segs[i].master_end_s;
+    let off_a = segs[i].donor_offset_s;
+    let off_b = segs[i + 1].donor_offset_s;
+    let delta = off_b - off_a;
+    let abs_delta = delta.abs();
+
+    // Non-linear discontinuous-donor boundary (reordered scene or substituted scene):
+    // preserve the independently refined edges `[m_end_a .. m_start_b]` and true
+    // Master gap `W_gap = m_start_b - m_end_a` instead of deriving a gap from `delta_s`.
+    if map.boundary_has_independent_edges(i) {
+        let m_end_a = segs[i].master_end_s;
+        let m_start_b = segs[i + 1].master_start_s;
+        let w_gap = (m_start_b - m_end_a).max(0.0);
+        let snap = 0.5 * (m_end_a + m_start_b);
+        let donor_discontinuous = ((m_start_b + off_b) - (m_end_a + off_a)).abs() > 0.50;
+        let gap_s = if w_gap < NON_LINEAR_INDEPENDENT_MIN_EXTRA_GAP_S
+            || (w_gap < NON_LINEAR_MIN_EXTRA_GAP_S && (delta >= -0.35 || donor_discontinuous))
+        {
+            0.0
+        } else {
+            w_gap
+        };
+        return Ok(SpliceStrategy::InDubSilence {
+            snap_master_s: snap,
+            gap_s,
+        });
+    }
+
+    if delta > 1e-6 {
+        return select_positive_delta_strategy(
+            map,
+            i,
+            boundary,
+            off_a,
+            off_b,
+            delta,
+            master_decision,
+            master_silences,
+            dub_reader,
+            master_reader,
+            cfg.master_anchor_windows.get(i).and_then(Option::as_ref),
+            radius,
+            crossfade_s(cfg),
+            f64::from(cfg.silence_db),
+            f64::from(cfg.speech_db),
+            silence_sq,
+            speech_sq,
+            track_id,
+        );
+    }
+
+    if delta < -0.15 && map.is_seam_locked(i) {
+        if let Some((t_in, t_out)) = map.dual_edge_seam(i) {
+            return select_dual_edge_guarded_strategy(
+                map,
+                i,
+                f64::from(t_in),
+                f64::from(t_out),
+                off_a,
+                off_b,
+                abs_delta,
+                master_decision,
+                master_silences,
+                dub_reader,
+                speech_sq,
+                track_id,
+            );
+        }
+    }
+
+    if let Some(m) = master_decision {
+        return Ok(SpliceStrategy::InMasterSilence {
+            snap_master_s: m.snap_master_s,
+            gap_s: m.gap_s,
+        });
+    }
+
+    if delta < -1e-6 {
+        if let Some(t_cut) = select_negative_delta_dub_cut(
+            map,
+            i,
+            boundary,
+            off_a,
+            off_b,
+            abs_delta,
+            dub_reader,
+            radius,
+            silence_lin,
+            speech_lin,
+        )? {
+            return Ok(SpliceStrategy::InDubSilence {
+                snap_master_s: t_cut,
+                gap_s: abs_delta,
+            });
+        }
+        let (search_lo, search_hi) = snap_search_bounds(map, i, radius);
+        let lazy_silences;
+        let silences_slice: &[SilenceInterval] = match dub_silences_opt {
+            Some(s) => s,
+            None => {
+                let silence_min_s = cfg.silence_min_ms as f32 / 1000.0;
+                let pad = f64::from(silence_min_s) + 0.04;
+                let local_ranges = [
+                    (search_lo + off_a - pad, search_hi + off_a + pad),
+                    (search_lo + off_b - pad, search_hi + off_b + pad),
+                ];
+                lazy_silences = vad::detect_silence_in_ranges_from_source(
+                    dub_reader,
+                    &local_ranges,
+                    cfg.silence_db,
+                    silence_min_s,
+                )?;
+                &lazy_silences
+            }
+        };
+        if let Some(t) = find_dub_mutual_silence(
+            boundary,
+            off_a,
+            off_b,
+            silences_slice,
+            search_lo,
+            search_hi,
+            dub_fallback_transition_bounds(map, i),
+        ) {
+            return Ok(SpliceStrategy::InDubSilence {
+                snap_master_s: t,
+                gap_s: abs_delta,
+            });
+        }
+    }
+
+    Ok(SpliceStrategy::AtBoundary {
+        gap_s: if delta < 0.0 { abs_delta } else { 0.0 },
+    })
+}
+
+/// Fast-path check for boundaries that require zero donor PCM reads during
+/// fused planning (`InMasterSilence` with `gap_s > 0` and neither `delta > 0`
+/// nor seam-locked).
+fn boundary_needs_donor_audit(
+    map: &OffsetMap,
+    segs: &[AdjSegment],
+    i: usize,
+    master_decision: Option<&MasterSnap>,
+) -> bool {
+    if map.boundary_has_independent_edges(i) {
+        let m_end_a = segs[i].master_end_s;
+        let m_start_b = segs[i + 1].master_start_s;
+        let w_gap = (m_start_b - m_end_a).max(0.0);
+        let delta = segs[i + 1].donor_offset_s - segs[i].donor_offset_s;
+        let donor_discontinuous =
+            ((m_start_b + segs[i + 1].donor_offset_s) - (m_end_a + segs[i].donor_offset_s)).abs()
+                > 0.50;
+        let gap_s = if w_gap < NON_LINEAR_INDEPENDENT_MIN_EXTRA_GAP_S
+            || (w_gap < NON_LINEAR_MIN_EXTRA_GAP_S && (delta >= -0.35 || donor_discontinuous))
+        {
+            0.0
+        } else {
+            w_gap
+        };
+        return gap_s == 0.0;
+    }
+    let delta = segs[i + 1].donor_offset_s - segs[i].donor_offset_s;
+    if delta > 1e-6 {
+        return true;
+    }
+    if delta < -0.15 && map.is_seam_locked(i) && map.dual_edge_seam(i).is_some() {
+        return true;
+    }
+    if let Some(m) = master_decision {
+        return m.gap_s == 0.0;
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn classify_strategies_for_dub<R: PcmFrameSource>(
     map: &OffsetMap,
@@ -2914,130 +3354,24 @@ fn classify_strategies_for_dub<R: PcmFrameSource>(
 
     let mut out = Vec::with_capacity(segs.len() - 1);
     for i in 0..segs.len() - 1 {
-        let boundary = segs[i].master_end_s;
-        let off_a = segs[i].donor_offset_s;
-        let off_b = segs[i + 1].donor_offset_s;
-        let delta = off_b - off_a;
-        let abs_delta = delta.abs();
-
-        // Non-linear discontinuous-donor boundary (reordered scene or substituted scene):
-        // preserve the independently refined edges `[m_end_a .. m_start_b]` and true
-        // Master gap `W_gap = m_start_b - m_end_a` instead of deriving a gap from `delta_s`.
-        if map.boundary_has_independent_edges(i) {
-            let m_end_a = segs[i].master_end_s;
-            let m_start_b = segs[i + 1].master_start_s;
-            let w_gap = (m_start_b - m_end_a).max(0.0);
-            let snap = 0.5 * (m_end_a + m_start_b);
-            let donor_discontinuous = ((m_start_b + off_b) - (m_end_a + off_a)).abs() > 0.50;
-            let gap_s = if w_gap < NON_LINEAR_INDEPENDENT_MIN_EXTRA_GAP_S
-                || (w_gap < NON_LINEAR_MIN_EXTRA_GAP_S
-                    && (delta >= -0.35 || donor_discontinuous))
-            {
-                0.0
-            } else {
-                w_gap
-            };
-            out.push(SpliceStrategy::InDubSilence {
-                snap_master_s: snap,
-                gap_s,
-            });
-            continue;
-        }
-
-        if delta > 1e-6 {
-            let strat = select_positive_delta_strategy(
-                map,
-                i,
-                boundary,
-                off_a,
-                off_b,
-                delta,
-                master_decisions.get(i).and_then(|x| x.as_ref()),
-                master_silences,
-                dub_reader,
-                master_reader.as_deref_mut(),
-                cfg.master_anchor_windows.get(i).and_then(Option::as_ref),
-                radius,
-                crossfade_s(cfg),
-                f64::from(cfg.silence_db),
-                f64::from(cfg.speech_db),
-                silence_sq,
-                speech_sq,
-                track_id,
-            )?;
-            out.push(strat);
-            continue;
-        }
-
-        if delta < -0.15 && map.is_seam_locked(i) {
-            if let Some((t_in, t_out)) = map.dual_edge_seam(i) {
-                let strat = select_dual_edge_guarded_strategy(
-                    map,
-                    i,
-                    f64::from(t_in),
-                    f64::from(t_out),
-                    off_a,
-                    off_b,
-                    abs_delta,
-                    master_decisions.get(i).and_then(|x| x.as_ref()),
-                    master_silences,
-                    dub_reader,
-                    speech_sq,
-                    track_id,
-                )?;
-                out.push(strat);
-                continue;
-            }
-        }
-
-        if let Some(m) = master_decisions.get(i).and_then(|x| x.as_ref()) {
-            out.push(SpliceStrategy::InMasterSilence {
-                snap_master_s: m.snap_master_s,
-                gap_s: m.gap_s,
-            });
-            continue;
-        }
-
-        if delta < -1e-6 {
-            if let Some(t_cut) = select_negative_delta_dub_cut(
-                map,
-                i,
-                boundary,
-                off_a,
-                off_b,
-                abs_delta,
-                dub_reader,
-                radius,
-                silence_lin,
-                speech_lin,
-            )? {
-                out.push(SpliceStrategy::InDubSilence {
-                    snap_master_s: t_cut,
-                    gap_s: abs_delta,
-                });
-                continue;
-            }
-            let (search_lo, search_hi) = snap_search_bounds(map, i, radius);
-            if let Some(t) = find_dub_mutual_silence(
-                boundary,
-                off_a,
-                off_b,
-                dub_silences,
-                search_lo,
-                search_hi,
-                dub_fallback_transition_bounds(map, i),
-            ) {
-                out.push(SpliceStrategy::InDubSilence {
-                    snap_master_s: t,
-                    gap_s: abs_delta,
-                });
-                continue;
-            }
-        }
-
-        out.push(SpliceStrategy::AtBoundary {
-            gap_s: if delta < 0.0 { abs_delta } else { 0.0 },
-        });
+        let strat = classify_one_boundary_strategy(
+            map,
+            segs,
+            i,
+            master_decisions.get(i).and_then(|x| x.as_ref()),
+            master_silences,
+            Some(dub_silences),
+            dub_reader,
+            master_reader.as_deref_mut(),
+            cfg,
+            track_id,
+            radius,
+            silence_sq,
+            speech_sq,
+            silence_lin,
+            speech_lin,
+        )?;
+        out.push(strat);
     }
     Ok(out)
 }
@@ -4112,6 +4446,60 @@ fn compute_boundary_fade_from_seams(
     }
 }
 
+fn compute_one_boundary_fade<R: PcmFrameSource>(
+    segs: &[AdjSegment],
+    i: usize,
+    strategy: SpliceStrategy,
+    reader: &mut R,
+    base_xfade_s: f64,
+    adaptive_s: f64,
+    probe_s: f64,
+    cfg: &SpliceConfig,
+) -> Result<BoundaryFade> {
+    let (snap, gap) = match strategy {
+        SpliceStrategy::InMasterSilence {
+            snap_master_s,
+            gap_s,
+        }
+        | SpliceStrategy::InDubSilence {
+            snap_master_s,
+            gap_s,
+        } => (snap_master_s, gap_s),
+        SpliceStrategy::AtBoundary { gap_s } => (segs[i].master_end_s, gap_s),
+    };
+    if gap > 0.0 {
+        return Ok(BoundaryFade::symmetric_sin(base_xfade_s));
+    }
+    let d0 = snap + segs[i].donor_offset_s;
+    let d1 = snap + segs[i + 1].donor_offset_s;
+    let seam0_db = measure_window_db(reader, d0, d0 + probe_s)?;
+    let seam1_db = measure_window_db(reader, d1 - probe_s, d1)?;
+    let is_reordered_direct = (d1 - d0) < -0.5 && cfg.reordered_scenes;
+    if is_reordered_direct {
+        let seam_max_db = seam0_db.max(seam1_db);
+        let eff_s = if seam_max_db > ADAPTIVE_NON_SILENT_SEAM_DB {
+            0.040_f64.clamp(0.018, 0.045)
+        } else {
+            0.020_f64.clamp(0.018, 0.045)
+        };
+        let max_safe = ((snap - segs[i].master_start_s)
+            .min(segs[i + 1].master_end_s - snap)
+            * 0.25)
+            .max(base_xfade_s);
+        return Ok(BoundaryFade::symmetric_sin(eff_s.min(max_safe)));
+    }
+    Ok(compute_boundary_fade_from_seams(
+        i,
+        snap,
+        segs[i].master_start_s,
+        segs[i + 1].master_end_s,
+        seam0_db,
+        seam1_db,
+        base_xfade_s,
+        adaptive_s,
+    ))
+}
+
 fn compute_boundary_fades<R: PcmFrameSource>(
     segs: &[AdjSegment],
     strategies: &[SpliceStrategy],
@@ -4127,55 +4515,16 @@ fn compute_boundary_fades<R: PcmFrameSource>(
     let mut out = Vec::with_capacity(segs.len() - 1);
 
     for i in 0..segs.len() - 1 {
-        let (snap, gap) = match strategies[i] {
-            SpliceStrategy::InMasterSilence {
-                snap_master_s,
-                gap_s,
-            }
-            | SpliceStrategy::InDubSilence {
-                snap_master_s,
-                gap_s,
-            } => (snap_master_s, gap_s),
-            SpliceStrategy::AtBoundary { gap_s } => (segs[i].master_end_s, gap_s),
-        };
-        if gap > 0.0 {
-            out.push(BoundaryFade::symmetric_sin(base_xfade_s));
-            continue;
-        }
-        let d0 = snap + segs[i].donor_offset_s;
-        let d1 = snap + segs[i + 1].donor_offset_s;
-        // Measure the exact audio being cut on each side:
-        // - `seam0_db`: `[d0, d0 + probe_s]` (the outgoing tail of Segment A being faded out).
-        // - `seam1_db`: `[d1 - probe_s, d1]` (the incoming pre-edge of Segment B being faded in).
-        // A clean cut inside a tight silence pocket (even 1–5 ms after a word ends or before
-        // an attack starts) reads <= -48 dBFS on both probes and keeps `crossfade_ms` intact.
-        let seam0_db = measure_window_db(reader, d0, d0 + probe_s)?;
-        let seam1_db = measure_window_db(reader, d1 - probe_s, d1)?;
-        let is_reordered_direct = (d1 - d0) < -0.5 && cfg.reordered_scenes;
-        if is_reordered_direct {
-            let seam_max_db = seam0_db.max(seam1_db);
-            let eff_s = if seam_max_db > ADAPTIVE_NON_SILENT_SEAM_DB {
-                0.040_f64.clamp(0.018, 0.045)
-            } else {
-                0.020_f64.clamp(0.018, 0.045)
-            };
-            let max_safe = ((snap - segs[i].master_start_s)
-                .min(segs[i + 1].master_end_s - snap)
-                * 0.25)
-                .max(base_xfade_s);
-            out.push(BoundaryFade::symmetric_sin(eff_s.min(max_safe)));
-            continue;
-        }
-        out.push(compute_boundary_fade_from_seams(
+        out.push(compute_one_boundary_fade(
+            segs,
             i,
-            snap,
-            segs[i].master_start_s,
-            segs[i + 1].master_end_s,
-            seam0_db,
-            seam1_db,
+            strategies[i],
+            reader,
             base_xfade_s,
             adaptive_s,
-        ));
+            probe_s,
+            cfg,
+        )?);
     }
     Ok(out)
 }
@@ -12018,11 +12367,22 @@ pub enum ParallelOpusEligibility {
     },
 }
 
-/// Choose the target number of parallel Opus blocks `K`:
-/// `K = clamp(available_parallelism / 2, 2, 4)`, capped at `3` for episodes
+/// Minimum episode duration (`12 min` = `34_560_000` frames at 48 kHz) to queue
+/// `8` chunks across `4` concurrent workers (`2` chunks/worker), eliminating
+/// gap-fill/WSOLA stragglers without waking a 5th worker on Cortex-A55 cores.
+pub const OPUS_PARALLEL_EIGHT_CHUNK_MIN_FRAMES: u64 = 12 * 60 * OPUS_PARALLEL_SAMPLE_RATE as u64;
+
+/// Choose the target number of concurrent parallel Opus workers `W`:
+/// `4` when `available_parallelism >= 6` (fixing Android cpuset `7 / 2 = 3`
+/// while saturating 4 big cores without spilling onto LITTLE cores), else
+/// `clamp(available_parallelism / 2, 2, 4)`, capped at `3` for episodes
 /// strictly shorter than `240 s` (`11_520_000` frames at 48 kHz).
 pub fn choose_parallel_opus_blocks(available_parallelism: usize, total_frames: u64) -> usize {
-    let base = (available_parallelism / 2).clamp(2, 4);
+    let base = if available_parallelism >= 6 {
+        4
+    } else {
+        (available_parallelism / 2).clamp(2, 4)
+    };
     if total_frames < OPUS_PARALLEL_THREE_BLOCK_MAX_FRAMES {
         base.min(3)
     } else {
@@ -12379,7 +12739,7 @@ fn select_parallel_opus_split_points(
     mut rms_source: Option<&mut dyn PcmFrameSource>,
 ) -> Result<Option<(usize, Vec<u64>, Vec<&'static str>)>> {
     let sr = f64::from(OPUS_PARALLEL_SAMPLE_RATE);
-    let max_k = target_blocks.clamp(2, 4);
+    let max_k = target_blocks.clamp(2, 8);
 
     for k_try in (2..=max_k).rev() {
         let mut cuts: Vec<u64> = Vec::with_capacity(k_try - 1);
@@ -12839,7 +13199,6 @@ fn build_parallel_opus_timeline_plan(
     let track_id = input.donor_index();
     let xfade_s = crossfade_s(cfg);
     let xfade_n = (xfade_s * sr).round() as usize;
-    let silence_min_s = cfg.silence_min_ms as f32 / 1000.0;
     let radius = f64::from(cfg.snap_radius_s);
     let valid_lo_frame = (f64::from(map.valid_master_start_s) * sr).round() as i64;
     let valid_hi_frame = if cfg.keep_tail {
@@ -12923,35 +13282,153 @@ fn build_parallel_opus_timeline_plan(
         let master_decisions = master_snap_per_boundary(map, master_silences, radius);
         log_master_snaps(map, &master_decisions);
 
-        let local_ranges = collect_dub_silence_ranges(
-            map,
-            &segments,
-            &master_decisions,
-            radius,
-            f64::from(silence_min_s),
-        );
-        let reader = ensure_planning_reader(&mut planning_reader, input, pts_offset_frames)?;
-        let dub_silences = if local_ranges.is_empty() {
-            Vec::new()
-        } else {
-            vad::detect_silence_in_ranges_from_source(
-                reader,
-                &local_ranges,
-                cfg.silence_db,
-                silence_min_s,
-            )?
-        };
-        let strategies = classify_strategies_for_dub(
-            map,
-            &segments,
-            &master_decisions,
-            master_silences,
-            &dub_silences,
-            reader,
-            master_reader.as_mut(),
-            cfg,
-            track_id,
-        )?;
+        let num_boundaries = segments.len() - 1;
+        let silence_sq = db_to_linear_sq(cfg.silence_db);
+        let speech_sq = db_to_linear_sq(cfg.speech_db);
+        let silence_lin = silence_sq.sqrt();
+        let speech_lin = speech_sq.sqrt();
+        let adaptive_s = (clamp_crossfade_ms(cfg).max(ADAPTIVE_MIN_CROSSFADE_MS) as f64) * 0.001;
+        let probe_s = xfade_s.max(POS_MIN_SEAM_WINDOW_S);
+
+        // Fused per-boundary evaluation (lazy local VAD + strategy + seam fade while
+        // the 1.5 MiB ring buffer is hot on boundary `i`), parallelized across
+        // independent boundaries via Rayon when reading local `.mka` without a
+        // shared `master_reader` WAV.
+        let (strategies, fades): (Vec<SpliceStrategy>, Vec<BoundaryFade>) =
+            if let (ParallelOpusDonorInput::CachedMka(track), None) = (input, master_reader.as_ref())
+            {
+                let spec = DonorPipeSpec {
+                    source_path: track.source_path.clone(),
+                    stream_index: track.stream_index,
+                    sample_rate: track.sample_rate,
+                    channels: track.channels,
+                    pcm_format: DubPcmFormat::S16Le,
+                    audio_filter: None,
+                    threads: Some(1),
+                };
+
+                struct LazyAuditPipe {
+                    pipe: Option<WindowedDonorPipe>,
+                }
+                impl Drop for LazyAuditPipe {
+                    fn drop(&mut self) {
+                        if let Some(p) = self.pipe.take() {
+                            let _ = p.close(true);
+                        }
+                    }
+                }
+
+                let results: Vec<Result<(SpliceStrategy, BoundaryFade)>> = (0..num_boundaries)
+                    .into_par_iter()
+                    .map_init(
+                        || LazyAuditPipe { pipe: None },
+                        |lazy_pipe, i| -> Result<(SpliceStrategy, BoundaryFade)> {
+                            let md = master_decisions.get(i).and_then(|x| x.as_ref());
+                            if !boundary_needs_donor_audit(map, &segments, i, md) {
+                                // Fast in-RAM resolution with zero ffmpeg spawn.
+                                let strat = if map.boundary_has_independent_edges(i) {
+                                    let m_end_a = segments[i].master_end_s;
+                                    let m_start_b = segments[i + 1].master_start_s;
+                                    SpliceStrategy::InDubSilence {
+                                        snap_master_s: 0.5 * (m_end_a + m_start_b),
+                                        gap_s: (m_start_b - m_end_a).max(0.0),
+                                    }
+                                } else {
+                                    let m = md.expect("fast-path requires master_decision");
+                                    SpliceStrategy::InMasterSilence {
+                                        snap_master_s: m.snap_master_s,
+                                        gap_s: m.gap_s,
+                                    }
+                                };
+                                return Ok((strat, BoundaryFade::symmetric_sin(xfade_s)));
+                            }
+                            if lazy_pipe.pipe.is_none() {
+                                // Spawn directly near this boundary's donor time so the
+                                // very first read does not waste a rewind from frame 0.
+                                let est_donor_s = (segments[i].master_end_s
+                                    + segments[i]
+                                        .donor_offset_s
+                                        .min(segments[i + 1].donor_offset_s)
+                                    - radius)
+                                    .max(0.0);
+                                let start_frame = (est_donor_s * sr).floor().max(0.0) as u64;
+                                lazy_pipe.pipe = Some(WindowedDonorPipe::spawn_at_frame(
+                                    &spec,
+                                    RESEEK_DONOR_WINDOW_BYTES,
+                                    start_frame,
+                                    Some(pts_offset_frames),
+                                )?);
+                            }
+                            let pipe = lazy_pipe.pipe.as_mut().unwrap();
+                            let strat = classify_one_boundary_strategy(
+                                map,
+                                &segments,
+                                i,
+                                md,
+                                master_silences,
+                                None,
+                                pipe,
+                                None,
+                                cfg,
+                                track_id,
+                                radius,
+                                silence_sq,
+                                speech_sq,
+                                silence_lin,
+                                speech_lin,
+                            )?;
+                            let fade = compute_one_boundary_fade(
+                                &segments, i, strat, pipe, xfade_s, adaptive_s, probe_s, cfg,
+                            )?;
+                            Ok((strat, fade))
+                        },
+                    )
+                    .collect();
+
+                let mut strats = Vec::with_capacity(num_boundaries);
+                let mut fds = Vec::with_capacity(num_boundaries);
+                for res in results {
+                    let (s, f) = res?;
+                    strats.push(s);
+                    fds.push(f);
+                }
+                (strats, fds)
+            } else {
+                // Sequential fused fallback (WAV input or shared `master_reader`):
+                // still fuses lazy local VAD + strategy + seam fade per boundary while
+                // the ring buffer is hot.
+                let mut strats = Vec::with_capacity(num_boundaries);
+                let mut fds = Vec::with_capacity(num_boundaries);
+                for i in 0..num_boundaries {
+                    let md = master_decisions.get(i).and_then(|x| x.as_ref());
+                    let reader =
+                        ensure_planning_reader(&mut planning_reader, input, pts_offset_frames)?;
+                    let strat = classify_one_boundary_strategy(
+                        map,
+                        &segments,
+                        i,
+                        md,
+                        master_silences,
+                        None,
+                        reader,
+                        master_reader.as_mut(),
+                        cfg,
+                        track_id,
+                        radius,
+                        silence_sq,
+                        speech_sq,
+                        silence_lin,
+                        speech_lin,
+                    )?;
+                    let fade = compute_one_boundary_fade(
+                        &segments, i, strat, reader, xfade_s, adaptive_s, probe_s, cfg,
+                    )?;
+                    strats.push(strat);
+                    fds.push(fade);
+                }
+                (strats, fds)
+            };
+
         effective_cuts_master_s.reserve(strategies.len());
         for (i, strat) in strategies.iter().enumerate() {
             let boundary_s = segments[i].master_end_s;
@@ -12973,7 +13450,7 @@ fn build_parallel_opus_timeline_plan(
                 "splice strategy (parallel Opus plan)"
             );
         }
-        boundary_fades = compute_boundary_fades(&segments, &strategies, reader, xfade_s, cfg)?;
+        boundary_fades = fades;
         apply_segment_geometry_with_fades(&mut segments, &strategies, &boundary_fades, xfade_s);
     } else {
         boundary_fades = Vec::new();
@@ -13679,12 +14156,19 @@ pub fn encode_dub_parallel_opus_stitched(
         );
     }
 
+    let max_workers = target_blocks.clamp(2, 4);
+    let plan_target_chunks = if max_workers == 4 && total_frames >= OPUS_PARALLEL_EIGHT_CHUNK_MIN_FRAMES {
+        8
+    } else {
+        max_workers
+    };
+
     let plan = match build_parallel_opus_timeline_plan(
         input,
         map,
         master_silences,
         cfg,
-        target_blocks,
+        plan_target_chunks,
         total_frames,
     )? {
         Ok(p) => p,
@@ -13723,9 +14207,11 @@ pub fn encode_dub_parallel_opus_stitched(
             )
         })
         .collect();
+    let num_workers = max_workers.min(k_blocks).max(1);
     tracing::info!(
         track = track_id,
         blocks = k_blocks,
+        workers = num_workers,
         channels,
         sample_rate,
         total_frames,
@@ -13741,55 +14227,96 @@ pub fn encode_dub_parallel_opus_stitched(
         .sum();
     progress.set_total_worker_frames(total_worker_frames);
 
-    // Spawn `K` parallel worker threads (1 decoder `-threads 1` + 1 libopus `-threads 1` per block).
-    let worker_results: Vec<Result<(f64, Vec<MasterFilledInterval>)>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..k_blocks)
-            .map(|k| {
-                let (b_start, b_end) = plan.block_ranges[k];
-                let chunk_path = &chunk_paths[k];
+    // Dynamic work queue: dispatch `k_blocks` chunks (up to 8) across at most
+    // `num_workers` (<= 4) concurrent threads so 4 big cores stay balanced without
+    // spawning extra ffmpeg pairs or spilling onto slower LITTLE cores.
+    let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+    let has_error = std::sync::atomic::AtomicBool::new(false);
+    let results_mutex: std::sync::Mutex<Vec<Option<Result<(f64, Vec<MasterFilledInterval>)>>>> =
+        std::sync::Mutex::new((0..k_blocks).map(|_| None).collect());
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..num_workers)
+            .map(|worker_id| {
                 let plan_ref = &plan;
-                scope.spawn(move || -> Result<(f64, Vec<MasterFilledInterval>)> {
-                    let encoder = PipeAudioEncoder::spawn_opus_chunk(
-                        sample_rate,
-                        channels,
-                        bitrate_kbps,
-                        opus_complexity,
-                        chunk_path,
-                    )?;
-                    let sink = ParallelChunkProgressSink {
-                        inner: encoder,
-                        channels: channels as usize,
-                        progress,
-                    };
-                    render_parallel_opus_block_range(
-                        input,
-                        plan_ref,
-                        b_start,
-                        b_end,
-                        cfg,
-                        workspace,
-                        sink,
-                    )
+                let chunk_paths_ref = &chunk_paths;
+                let next_ref = &next_chunk;
+                let err_ref = &has_error;
+                let results_ref = &results_mutex;
+                scope.spawn(move || -> Result<()> {
+                    loop {
+                        if err_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let k = next_ref.fetch_add(1, Ordering::AcqRel);
+                        if k >= k_blocks {
+                            break;
+                        }
+                        let (b_start, b_end) = plan_ref.block_ranges[k];
+                        let chunk_path = &chunk_paths_ref[k];
+                        let res = (|| -> Result<(f64, Vec<MasterFilledInterval>)> {
+                            let encoder = PipeAudioEncoder::spawn_opus_chunk(
+                                sample_rate,
+                                channels,
+                                bitrate_kbps,
+                                opus_complexity,
+                                chunk_path,
+                            )?;
+                            let sink = ParallelChunkProgressSink {
+                                inner: encoder,
+                                channels: channels as usize,
+                                progress,
+                            };
+                            render_parallel_opus_block_range(
+                                input,
+                                plan_ref,
+                                b_start,
+                                b_end,
+                                cfg,
+                                workspace,
+                                sink,
+                            )
+                        })();
+                        let failed = res.is_err();
+                        if let Ok(mut guard) = results_ref.lock() {
+                            guard[k] = Some(res);
+                        }
+                        if failed {
+                            err_ref.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    let _ = worker_id;
+                    Ok(())
                 })
             })
             .collect();
 
-        handles
-            .into_iter()
-            .enumerate()
-            .map(|(k, h)| {
-                h.join().unwrap_or_else(|_| {
-                    Err(DubsyncError::FfmpegFailed {
-                        stderr: format!("parallel Opus worker thread #{k} panicked"),
-                    })
-                })
-            })
-            .collect()
+        for (w, h) in handles.into_iter().enumerate() {
+            if h.join().is_err() {
+                has_error.store(true, Ordering::Release);
+                if let Ok(mut guard) = results_mutex.lock() {
+                    if let Some(slot) = guard.iter_mut().find(|s| s.is_none()) {
+                        *slot = Some(Err(DubsyncError::FfmpegFailed {
+                            stderr: format!("parallel Opus worker thread #{w} panicked"),
+                        }));
+                    }
+                }
+            }
+        }
     });
 
+    let worker_results = results_mutex
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
     let mut total_recap_filled_s = 0.0_f64;
     let mut all_filled_intervals: Vec<MasterFilledInterval> = Vec::new();
-    for res in worker_results {
+    for (k, slot) in worker_results.into_iter().enumerate() {
+        let res = slot.unwrap_or_else(|| {
+            Err(DubsyncError::FfmpegFailed {
+                stderr: format!("parallel Opus chunk #{k} did not complete"),
+            })
+        });
         let (filled_s, intervals) = res?;
         total_recap_filled_s += filled_s;
         all_filled_intervals.extend(intervals);
@@ -19527,7 +20054,9 @@ mod tests {
         );
         assert_eq!(choose_parallel_opus_blocks(2, 15_000_000), 2);
         assert_eq!(choose_parallel_opus_blocks(4, 15_000_000), 2);
-        assert_eq!(choose_parallel_opus_blocks(6, 15_000_000), 3);
+        assert_eq!(choose_parallel_opus_blocks(5, 15_000_000), 2);
+        assert_eq!(choose_parallel_opus_blocks(6, 15_000_000), 4);
+        assert_eq!(choose_parallel_opus_blocks(7, 15_000_000), 4);
         assert_eq!(choose_parallel_opus_blocks(8, 15_000_000), 4);
         assert_eq!(choose_parallel_opus_blocks(16, 15_000_000), 4);
 
@@ -19871,6 +20400,8 @@ mod tests {
                 opus_complexity: 0,
                 audio_filter: None,
                 keep_master_subs: false,
+                master_sub_count: None,
+                master_well_interleaved: None,
                 master_subs_mks: None,
                 donor_synced_subs: Vec::new(),
             };

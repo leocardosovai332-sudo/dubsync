@@ -1608,6 +1608,39 @@ impl OffsetMap {
         master_silences: &[crate::audio::vad::SilenceInterval],
         fill_extended_scenes: bool,
     ) -> Vec<BoundaryTrace> {
+        self.refine_transitions_with_options_ex(
+            master,
+            donor,
+            sample_rate,
+            half_hop_s,
+            donor_scale_ratio,
+            silence_db,
+            speech_db,
+            master_silences,
+            fill_extended_scenes,
+            true,
+        )
+    }
+
+    /// Same as [`Self::refine_transitions_with_options`], with `collect_full_traces`
+    /// controlling whether diagnostic-only `local_phat_coarse_to_fine` probes are
+    /// forced even when `regime_change_sweep` already succeeded (`true` for `--keep-temp`
+    /// and unit tests inspecting `BoundaryTrace.refined_local_phat_s`; `false` in
+    /// normal CLI runs where `local_phat` is strictly dead code when `regime.is_some()`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_transitions_with_options_ex<S: AnchorSample>(
+        &mut self,
+        master: &[S],
+        donor: &[S],
+        sample_rate: u32,
+        half_hop_s: f32,
+        donor_scale_ratio: f64,
+        silence_db: f32,
+        speech_db: f32,
+        master_silences: &[crate::audio::vad::SilenceInterval],
+        fill_extended_scenes: bool,
+        collect_full_traces: bool,
+    ) -> Vec<BoundaryTrace> {
         if self.is_non_linear() {
             return self.refine_non_linear_active_intervals(
                 master,
@@ -1639,8 +1672,8 @@ impl OffsetMap {
         let quiet_floor_db = (silence_db - 10.0).min(QUIET_FOLEY_FLOOR_MAX_DB);
 
         // Precompute per-boundary effective correlation windows so we can safely
-        // decide whether boundaries are mutually independent for deterministic
-        // rayon parallelization (bit-identical to sequential execution).
+        // parallelize across boundaries with deterministic speculative + repair
+        // semantics (bit-identical to sequential execution).
         let base_map_win_s = self.correlation_window_s();
         let per_boundary_win_s: Vec<f32> = (0..num_boundaries)
             .map(|i| {
@@ -1658,22 +1691,60 @@ impl OffsetMap {
             }
         }
 
+        enum BoundaryDeferredLog {
+            ExtendForward { from: f32, to: f32 },
+            ExtendBackward { from: f32, to: f32 },
+            SubframeDisagree { coarse: f32, subframe: f32 },
+            LocalPhatDiverged { local_phat_s: f32, pearson_s: f32 },
+            DualEdgeNeg { de: DualEdgeSeamResult, extra_dur_s: f32 },
+            DualEdgePos { de: DualEdgeSeamResult, donor_extra_s: f32 },
+            Refined {
+                coarse_s: f32,
+                regime_s: Option<f32>,
+                local_phat_s: Option<f32>,
+                refined_s: f32,
+                bracket_str: String,
+                last_a_center_s: Option<f32>,
+                first_b_center_s: Option<f32>,
+                subframe_refined_s: Option<f32>,
+            },
+            Inconclusive {
+                coarse_s: f32,
+                bracket_str: String,
+                last_a_center_s: Option<f32>,
+                first_b_center_s: Option<f32>,
+                reason: &'static str,
+            },
+        }
+
         struct LinearBoundaryOutcome {
             original: f32,
             delta_s: f32,
             abs_delta: f32,
             scaled_half_bracket_s: f32,
+            seg_hi_bound: f32,
+            min_unclamped_lo_s: f32,
             chosen_boundary: Option<f32>,
             zone: BoundaryTransitionZone,
             trace: BoundaryTrace,
+            logs: Vec<BoundaryDeferredLog>,
         }
 
         let eval_boundary = |i: usize,
                              seg_a: Segment,
                              seg_b: Segment,
                              guard: Option<BoundaryAnchorGuard>,
-                             corr_win_s: f32|
+                             corr_win_s: f32,
+                             phat_scratch: &mut LocalPhatScratch|
          -> Option<LinearBoundaryOutcome> {
+            let mut logs: Vec<BoundaryDeferredLog> = Vec::with_capacity(4);
+            let mut min_unclamped_lo_s = f32::INFINITY;
+            let mut track_lo = |v: f32| {
+                if v < min_unclamped_lo_s {
+                    min_unclamped_lo_s = v;
+                }
+            };
+
             let original = seg_a.master_end_s;
             let off_a = seg_a.donor_offset_s;
             let off_b = seg_b.donor_offset_s;
@@ -1688,12 +1759,28 @@ impl OffsetMap {
             // the true transition.
             let scaled_half_bracket_s =
                 MIN_SCALED_HALF_BRACKET_S.max(REGIME_ZONE_WINDOW_FRAC * corr_win_s + abs_delta);
+            track_lo(original - scaled_half_bracket_s);
             let scaled_lo = (original - scaled_half_bracket_s)
                 .max(seg_lo_bound)
                 .max(0.0);
             let scaled_hi = (original + scaled_half_bracket_s)
                 .min(seg_hi_bound)
                 .min(master_dur_s);
+
+            // Conservative lower-bound tracking for `regime_change_sweep`'s internal `zone_lo`.
+            {
+                let window_s = guard
+                    .map(|g| g.prev_anchor_window_s.max(g.next_anchor_window_s))
+                    .unwrap_or(half_hop_s * 4.0)
+                    .max(half_hop_s * 4.0);
+                let prev_ref = match guard {
+                    Some(g) => g.prev_anchor_center_s().min(original),
+                    None => original - half_hop_s,
+                };
+                let margin_s =
+                    MIN_SCALED_HALF_BRACKET_S.max(window_s * REGIME_ZONE_WINDOW_FRAC + abs_delta);
+                track_lo(prev_ref - margin_s);
+            }
 
             // Stage 0a (O(N) 0.25s regime-change sweep): wide correlation windows (e.g.
             // 25s–30s) can lag `boundary_master_s` by 4–16s when the post-cut scene starts
@@ -1719,42 +1806,60 @@ impl OffsetMap {
                 master_silences,
             );
 
-            // Stage 0b (Coarse-to-Fine Local PHAT): evaluate short sub-windows
-            // (~4s–6s) across the uncertain interval (at least `[scaled_lo, scaled_hi]`).
-            // Phase-invariant and broadband, so it locates both speech and explosion/SFX
-            // transitions to within ~1–2s and narrows the downstream fine/sub-frame bracket.
-            let local_phat = local_phat_coarse_to_fine(
-                master,
-                donor,
-                sample_rate,
-                original,
-                half_hop_s,
-                scaled_lo,
-                scaled_hi,
-                seg_lo_bound,
-                seg_hi_bound,
-                guard,
-                off_a,
-                off_b,
-                donor_scale_ratio,
-            );
+            // Stage 0b (Coarse-to-Fine Local PHAT): lazy when `regime.is_some()` and
+            // `!collect_full_traces`, because every downstream branch (`initial_lo/hi`,
+            // reconciliation, and `(zone_last_a, zone_first_b)`) ignores `local_phat`
+            // whenever `regime` succeeded.
+            let local_phat = if regime.is_none() || collect_full_traces {
+                let prev_ref = match guard {
+                    Some(g) => g.prev_anchor_center_s().min(original),
+                    None => original - half_hop_s,
+                };
+                track_lo(prev_ref - LOCAL_PHAT_WIN_MAX_S);
+                let lp = local_phat_coarse_to_fine_with_scratch(
+                    master,
+                    donor,
+                    sample_rate,
+                    original,
+                    half_hop_s,
+                    scaled_lo,
+                    scaled_hi,
+                    seg_lo_bound,
+                    seg_hi_bound,
+                    guard,
+                    off_a,
+                    off_b,
+                    donor_scale_ratio,
+                    phat_scratch,
+                );
+                if let Some(la) = lp.last_a_center {
+                    track_lo(la - LOCAL_PHAT_WIN_MIN_S * 0.5);
+                }
+                lp
+            } else {
+                LocalPhatResult::default()
+            };
 
             let (initial_lo, initial_hi) = if let Some(reg) = regime {
                 let gap = (reg.first_b_s - reg.last_a_s).max(0.0);
                 if gap <= 30.0 {
-                    let lo = (reg.last_a_s.min(reg.refined_s) - edge_buffer_s - 1.0)
-                        .max(seg_lo_bound);
+                    let raw_lo = reg.last_a_s.min(reg.refined_s) - edge_buffer_s - 1.0;
+                    track_lo(raw_lo);
+                    let lo = raw_lo.max(seg_lo_bound);
                     let hi = (reg.first_b_s.max(reg.refined_s) + edge_buffer_s + 1.0)
                         .min(seg_hi_bound);
                     (lo, hi)
                 } else {
-                    let lo = (reg.refined_s - edge_buffer_s - 1.0).max(seg_lo_bound);
+                    let raw_lo = reg.refined_s - edge_buffer_s - 1.0;
+                    track_lo(raw_lo);
+                    let lo = raw_lo.max(seg_lo_bound);
                     let hi = (reg.refined_s + edge_buffer_s + 1.0).min(seg_hi_bound);
                     (lo, hi)
                 }
             } else if let (Some(la), Some(fb)) =
                 (local_phat.last_a_center, local_phat.first_b_center)
             {
+                track_lo(la - edge_buffer_s);
                 let lo = (la - edge_buffer_s).max(seg_lo_bound);
                 let hi = (fb + edge_buffer_s).min(seg_hi_bound);
                 (lo, hi)
@@ -1769,12 +1874,15 @@ impl OffsetMap {
             // (a `last_a` with no `first_b`, or vice versa) the true cut is past that
             // edge — extend in steps and re-sweep until both sides are seen, the cap
             // is hit, or we run out of segment to extend into.
+            // Reuses incremental exact `i64` hop-block sums across extensions so
+            // each +5s step only computes the newly added blocks.
             let mut bracket_lo = initial_lo;
             let mut bracket_hi = initial_hi;
             let mut extended_lo_s = 0.0_f32;
             let mut extended_hi_s = 0.0_f32;
+            let mut hop_cache = BracketHopCache::default();
             let mut coarse = loop {
-                let result = refine_one_boundary(
+                let result = refine_one_boundary_with_cache(
                     master,
                     donor,
                     sample_rate,
@@ -1787,6 +1895,7 @@ impl OffsetMap {
                     FINE_HOP_S,
                     donor_scale_ratio,
                     quiet_floor_db,
+                    Some(&mut hop_cache),
                 );
 
                 let need_extend_hi =
@@ -1806,29 +1915,27 @@ impl OffsetMap {
                         break result;
                     }
                     extended_hi_s += new_hi - bracket_hi;
-                    tracing::info!(
-                        boundary = i,
-                        from = format!("{:.2}", bracket_hi),
-                        to = format!("{:.2}", new_hi),
-                        "extending refinement bracket forward (cut past initial bracket_hi)"
-                    );
+                    logs.push(BoundaryDeferredLog::ExtendForward {
+                        from: bracket_hi,
+                        to: new_hi,
+                    });
                     bracket_hi = new_hi;
-                } else if need_extend_lo
-                    && extended_lo_s < BRACKET_EXTEND_MAX_S
-                    && bracket_lo > seg_lo_bound
-                {
-                    let new_lo = (bracket_lo - BRACKET_EXTEND_STEP_S).max(seg_lo_bound);
-                    if new_lo >= bracket_lo {
+                } else if need_extend_lo && extended_lo_s < BRACKET_EXTEND_MAX_S {
+                    track_lo(bracket_lo - BRACKET_EXTEND_STEP_S);
+                    if bracket_lo > seg_lo_bound {
+                        let new_lo = (bracket_lo - BRACKET_EXTEND_STEP_S).max(seg_lo_bound);
+                        if new_lo >= bracket_lo {
+                            break result;
+                        }
+                        extended_lo_s += bracket_lo - new_lo;
+                        logs.push(BoundaryDeferredLog::ExtendBackward {
+                            from: bracket_lo,
+                            to: new_lo,
+                        });
+                        bracket_lo = new_lo;
+                    } else {
                         break result;
                     }
-                    extended_lo_s += bracket_lo - new_lo;
-                    tracing::info!(
-                        boundary = i,
-                        from = format!("{:.2}", bracket_lo),
-                        to = format!("{:.2}", new_lo),
-                        "extending refinement bracket backward (cut before initial bracket_lo)"
-                    );
-                    bracket_lo = new_lo;
                 } else {
                     break result;
                 }
@@ -1909,12 +2016,10 @@ impl OffsetMap {
                                 subframe_refined = Some(sub_r);
                                 chosen_boundary = Some(sub_r);
                             } else {
-                                tracing::warn!(
-                                    boundary = i,
-                                    coarse = format!("{:.3}", coarse_r),
-                                    subframe = format!("{:.3}", sub_r),
-                                    "sub-frame refinement disagrees with coarse pass by > {SUBFRAME_DISAGREEMENT_LIMIT_S}s — transition zone is ambiguous, keeping coarse"
-                                );
+                                logs.push(BoundaryDeferredLog::SubframeDisagree {
+                                    coarse: coarse_r,
+                                    subframe: sub_r,
+                                });
                             }
                         }
                     }
@@ -1955,12 +2060,10 @@ impl OffsetMap {
                     Some(pearson_r)
                         if (pearson_r - phat_r).abs() > LOCAL_PHAT_DISAGREEMENT_LIMIT_S =>
                     {
-                        tracing::info!(
-                            boundary = i,
-                            local_phat_s = format!("{:.3}", phat_r),
-                            pearson_s = format!("{:.3}", pearson_r),
-                            "time-domain refinement diverged from local PHAT probe — keeping local PHAT boundary"
-                        );
+                        logs.push(BoundaryDeferredLog::LocalPhatDiverged {
+                            local_phat_s: phat_r,
+                            pearson_s: pearson_r,
+                        });
                         chosen_boundary = Some(phat_r);
                         subframe_refined = None;
                     }
@@ -1985,18 +2088,6 @@ impl OffsetMap {
             };
 
             // Universal Dual-Edge Seam Lock (both standard and --fill-extended-scenes):
-            // - For delta_s < -0.15 (Master gap L = -delta_s, continuous Donor):
-            //   pin [t_in, t_in + L] to 5 ms precision across an expanded asymmetric bracket
-            //   [-max(2.6 * W, 60s), +max(1.5 * W, 30s)] covering wide-window lag and
-            //   rejected-anchor gaps, extended back to `[prev_anchor_start - W .. next_anchor_end + W]`.
-            //   In standard mode (`!fill_extended_scenes`), enforces an internal-RMS silence
-            //   gate so active scene audio can never lock `seam_locked = true`.
-            // - For delta_s >= +0.06 (Donor extra L = +delta_s, continuous Master):
-            //   pin exact t_cut in Master to 5 ms precision across the same expanded bracket,
-            //   with waveform-first directional contrast (`d_pre`, `d_post`) and explicit
-            //   Master silence candidate probing for sub-second cuts.
-            // - If neither confirms, refine t_end_a and t_start_b acoustically when needed,
-            //   leaving seam_locked = false so Speech Guard never blocks --snap-radius-s.
             let mut dual_edge_seam_s: Option<(f32, f32)> = None;
             let mut seam_in_master_silence = false;
             let mut seam_has_active_speech = false;
@@ -2007,19 +2098,24 @@ impl OffsetMap {
             let mut pos_search_bounds: Option<(f32, f32)> = None;
             if delta_s < -0.15 {
                 let l_s = -delta_s;
+                track_lo(seg_hi_bound - l_s);
+                track_lo(original - back_reach - l_s);
                 let max_t_in = (seg_hi_bound - l_s).max(seg_lo_bound);
                 let mut t_in_lo = (original - back_reach - l_s).max(seg_lo_bound);
                 let mut t_in_hi = (original + fwd_reach).min(max_t_in);
                 if let Some(g) = guard {
+                    track_lo(g.prev_anchor_start_s - corr_win_s);
                     t_in_lo = t_in_lo.min((g.prev_anchor_start_s - corr_win_s).max(seg_lo_bound));
                     t_in_hi = t_in_hi.max((g.next_anchor_end_s() + corr_win_s).min(max_t_in));
                 }
                 if let Some(la) = zone_last_a {
+                    track_lo(la - corr_win_s.max(15.0));
                     t_in_lo = t_in_lo.min((la - corr_win_s.max(15.0)).max(seg_lo_bound));
                     t_in_hi = t_in_hi.max((la + 15.0).min(max_t_in));
                 }
                 if let Some(fb) = zone_first_b {
                     let est_in = fb - l_s;
+                    track_lo(est_in - corr_win_s.max(15.0));
                     t_in_lo = t_in_lo.min((est_in - corr_win_s.max(15.0)).max(seg_lo_bound));
                     t_in_hi = t_in_hi.max((est_in + 15.0).min(max_t_in));
                 }
@@ -2058,35 +2154,27 @@ impl OffsetMap {
                     subframe_refined = Some(seam_center);
                     zone_last_a = Some(de.t_in_s);
                     zone_first_b = Some(de.t_out_s);
-                    tracing::info!(
-                        boundary = i,
-                        t_in_s = format!("{:.3}", de.t_in_s),
-                        t_out_s = format!("{:.3}", de.t_out_s),
-                        extra_dur_s = format!("{:.3}", l_s),
-                        score = format!("{:.3}", de.score),
-                        corr_pre = format!("{:.3}", de.corr_pre),
-                        corr_post = format!("{:.3}", de.corr_post),
-                        d_pre = format!("{:+.3}", de.d_pre),
-                        d_post = format!("{:+.3}", de.d_post),
-                        corr_in_left = format!("{:.3}", de.corr_in_left),
-                        corr_in_right = format!("{:.3}", de.corr_in_right),
-                        inside_p85_db = format!("{:.1}", de.inside_p85_db),
-                        in_master_silence = de.in_master_silence,
-                        "dual-edge seam lock pinned negative-delta seam"
-                    );
+                    logs.push(BoundaryDeferredLog::DualEdgeNeg {
+                        de,
+                        extra_dur_s: l_s,
+                    });
                 }
             } else if delta_s >= 0.06 {
+                track_lo(original - back_reach);
                 let mut t_cut_lo = (original - back_reach).max(seg_lo_bound);
                 let mut t_cut_hi = (original + fwd_reach).min(seg_hi_bound);
                 if let Some(g) = guard {
+                    track_lo(g.prev_anchor_start_s - corr_win_s);
                     t_cut_lo = t_cut_lo.min((g.prev_anchor_start_s - corr_win_s).max(seg_lo_bound));
                     t_cut_hi = t_cut_hi.max((g.next_anchor_end_s() + corr_win_s).min(seg_hi_bound));
                 }
                 if let Some(la) = zone_last_a {
+                    track_lo(la - corr_win_s.max(15.0));
                     t_cut_lo = t_cut_lo.min((la - corr_win_s.max(15.0)).max(seg_lo_bound));
                     t_cut_hi = t_cut_hi.max((la + 15.0).min(seg_hi_bound));
                 }
                 if let Some(fb) = zone_first_b {
+                    track_lo(fb - corr_win_s.max(15.0));
                     t_cut_lo = t_cut_lo.min((fb - corr_win_s.max(15.0)).max(seg_lo_bound));
                     t_cut_hi = t_cut_hi.max((fb + 15.0).min(seg_hi_bound));
                 }
@@ -2112,26 +2200,17 @@ impl OffsetMap {
                     subframe_refined = Some(de.t_in_s);
                     zone_last_a = Some(de.t_in_s);
                     zone_first_b = Some(de.t_in_s);
-                    tracing::info!(
-                        boundary = i,
-                        t_cut_s = format!("{:.3}", de.t_in_s),
-                        donor_extra_s = format!("{:.3}", delta_s),
-                        score = format!("{:.3}", de.score),
-                        corr_pre = format!("{:.3}", de.corr_pre),
-                        corr_post = format!("{:.3}", de.corr_post),
-                        d_pre = format!("{:+.3}", de.d_pre),
-                        d_post = format!("{:+.3}", de.d_post),
-                        corr_in_left = format!("{:.3}", de.corr_in_left),
-                        corr_in_right = format!("{:.3}", de.corr_in_right),
-                        in_master_silence = de.in_master_silence,
-                        "dual-edge seam lock pinned positive-delta cut"
-                    );
+                    logs.push(BoundaryDeferredLog::DualEdgePos {
+                        de,
+                        donor_extra_s: delta_s,
+                    });
                 }
             }
 
             if !seam_locked
                 && (chosen_boundary.is_none() || zone_last_a.is_none() || zone_first_b.is_none())
             {
+                track_lo(original - wide_half);
                 let edge_lo = (original - wide_half).max(seg_lo_bound);
                 let edge_hi = (original + wide_half).min(seg_hi_bound);
                 let end_a = refine_single_segment_edge(
@@ -2173,6 +2252,7 @@ impl OffsetMap {
             if !seam_locked {
                 let mut directional_pos_used = false;
                 if delta_s > 0.0 {
+                    track_lo(original - back_reach);
                     let (fb_lo, fb_hi) = pos_search_bounds.unwrap_or((
                         (original - back_reach).max(seg_lo_bound),
                         (original + fwd_reach).min(seg_hi_bound),
@@ -2203,6 +2283,7 @@ impl OffsetMap {
                 if !directional_pos_used {
                     if let (Some(la), Some(fb)) = (zone_last_a, zone_first_b) {
                         if fb - la >= NEUTRAL_GAP_MIN_S {
+                            track_lo(la.min(fb) - VALLEY_SEARCH_PAD_S);
                             if let Some(valley_s) = find_silence_valley_in_zone(
                                 master,
                                 sample_rate,
@@ -2214,6 +2295,7 @@ impl OffsetMap {
                                 seg_lo_bound,
                                 seg_hi_bound,
                             ) {
+                                track_lo(valley_s);
                                 chosen_boundary = Some(valley_s);
                                 if subframe_refined.is_some_and(|sr| (sr - valley_s).abs() > 0.75) {
                                     subframe_refined = None;
@@ -2222,6 +2304,10 @@ impl OffsetMap {
                         }
                     }
                 }
+            }
+
+            if let Some(r) = chosen_boundary {
+                track_lo(r);
             }
 
             let zone = BoundaryTransitionZone {
@@ -2236,32 +2322,16 @@ impl OffsetMap {
 
             match chosen_boundary {
                 Some(refined) => {
-                    tracing::info!(
-                        boundary = i,
-                        coarse_s = format!("{:.3}", original),
-                        regime_s = regime
-                            .map(|r| format!("{:.3}", r.refined_s))
-                            .unwrap_or_else(|| "—".into()),
-                        local_phat_s = local_phat
-                            .refined_s
-                            .map(|v| format!("{:.3}", v))
-                            .unwrap_or_else(|| "—".into()),
-                        refined_s = format!("{:.3}", refined),
-                        shift_s = format!("{:+.3}", refined - original),
-                        bracket = %bracket_str,
-                        last_a_center_s = zone_last_a
-                            .or(coarse.last_a_center)
-                            .map(|v| format!("{:.3}", v))
-                            .unwrap_or_else(|| "—".into()),
-                        first_b_center_s = zone_first_b
-                            .or(coarse.first_b_center)
-                            .map(|v| format!("{:.3}", v))
-                            .unwrap_or_else(|| "—".into()),
-                        subframe_refined_s = subframe_refined
-                            .map(|v| format!("{:.3}", v))
-                            .unwrap_or_else(|| "—".into()),
-                        "transition refined"
-                    );
+                    logs.push(BoundaryDeferredLog::Refined {
+                        coarse_s: original,
+                        regime_s: regime.map(|r| r.refined_s),
+                        local_phat_s: local_phat.refined_s,
+                        refined_s: refined,
+                        bracket_str,
+                        last_a_center_s: zone_last_a.or(coarse.last_a_center),
+                        first_b_center_s: zone_first_b.or(coarse.first_b_center),
+                        subframe_refined_s: subframe_refined,
+                    });
                 }
                 None => {
                     let reason = match (coarse.last_a_center, coarse.first_b_center) {
@@ -2270,21 +2340,13 @@ impl OffsetMap {
                         (None, None) => "no fine window scored cleanly — possibly silent stretch or non-sharp cut",
                         _ => "unexpected — both sides seen but result was None",
                     };
-                    tracing::warn!(
-                        boundary = i,
-                        coarse_s = format!("{:.3}", original),
-                        bracket = %bracket_str,
-                        last_a_center_s = coarse
-                            .last_a_center
-                            .map(|v| format!("{:.3}", v))
-                            .unwrap_or_else(|| "—".into()),
-                        first_b_center_s = coarse
-                            .first_b_center
-                            .map(|v| format!("{:.3}", v))
-                            .unwrap_or_else(|| "—".into()),
+                    logs.push(BoundaryDeferredLog::Inconclusive {
+                        coarse_s: original,
+                        bracket_str,
+                        last_a_center_s: coarse.last_a_center,
+                        first_b_center_s: coarse.first_b_center,
                         reason,
-                        "transition refinement inconclusive — keeping coarse boundary"
-                    );
+                    });
                 }
             }
 
@@ -2306,28 +2368,151 @@ impl OffsetMap {
                 delta_s,
                 abs_delta,
                 scaled_half_bracket_s,
+                seg_hi_bound,
+                min_unclamped_lo_s,
                 chosen_boundary,
                 zone,
                 trace,
+                logs,
             })
         };
 
-        // Parallelize across independent boundaries via rayon (respecting configured
-        // thread pool, O(1) extra RAM per worker) whenever consecutive coarse cuts
-        // are well separated so no refinement bracket can reach a neighbor cut.
-        let can_parallelize = num_boundaries >= 2
-            && (0..(num_boundaries - 1)).all(|i| {
-                let d0 = (self.segments[i + 1].donor_offset_s - self.segments[i].donor_offset_s).abs();
-                let d1 = (self.segments[i + 2].donor_offset_s - self.segments[i + 1].donor_offset_s).abs();
-                let min_sep = 4.0 * per_boundary_win_s[i].max(per_boundary_win_s[i + 1]).max(30.0)
-                    + d0.max(d1);
-                (self.segments[i + 1].master_end_s - self.segments[i].master_end_s) >= min_sep
-            });
+        let emit_logs = |i: usize, logs: &[BoundaryDeferredLog]| {
+            for ev in logs {
+                match ev {
+                    BoundaryDeferredLog::ExtendForward { from, to } => {
+                        tracing::info!(
+                            boundary = i,
+                            from = format!("{:.2}", from),
+                            to = format!("{:.2}", to),
+                            "extending refinement bracket forward (cut past initial bracket_hi)"
+                        );
+                    }
+                    BoundaryDeferredLog::ExtendBackward { from, to } => {
+                        tracing::info!(
+                            boundary = i,
+                            from = format!("{:.2}", from),
+                            to = format!("{:.2}", to),
+                            "extending refinement bracket backward (cut before initial bracket_lo)"
+                        );
+                    }
+                    BoundaryDeferredLog::SubframeDisagree { coarse, subframe } => {
+                        tracing::warn!(
+                            boundary = i,
+                            coarse = format!("{:.3}", coarse),
+                            subframe = format!("{:.3}", subframe),
+                            "sub-frame refinement disagrees with coarse pass by > {SUBFRAME_DISAGREEMENT_LIMIT_S}s — transition zone is ambiguous, keeping coarse"
+                        );
+                    }
+                    BoundaryDeferredLog::LocalPhatDiverged {
+                        local_phat_s,
+                        pearson_s,
+                    } => {
+                        tracing::info!(
+                            boundary = i,
+                            local_phat_s = format!("{:.3}", local_phat_s),
+                            pearson_s = format!("{:.3}", pearson_s),
+                            "time-domain refinement diverged from local PHAT probe — keeping local PHAT boundary"
+                        );
+                    }
+                    BoundaryDeferredLog::DualEdgeNeg { de, extra_dur_s } => {
+                        tracing::info!(
+                            boundary = i,
+                            t_in_s = format!("{:.3}", de.t_in_s),
+                            t_out_s = format!("{:.3}", de.t_out_s),
+                            extra_dur_s = format!("{:.3}", extra_dur_s),
+                            score = format!("{:.3}", de.score),
+                            corr_pre = format!("{:.3}", de.corr_pre),
+                            corr_post = format!("{:.3}", de.corr_post),
+                            d_pre = format!("{:+.3}", de.d_pre),
+                            d_post = format!("{:+.3}", de.d_post),
+                            corr_in_left = format!("{:.3}", de.corr_in_left),
+                            corr_in_right = format!("{:.3}", de.corr_in_right),
+                            inside_p85_db = format!("{:.1}", de.inside_p85_db),
+                            in_master_silence = de.in_master_silence,
+                            "dual-edge seam lock pinned negative-delta seam"
+                        );
+                    }
+                    BoundaryDeferredLog::DualEdgePos { de, donor_extra_s } => {
+                        tracing::info!(
+                            boundary = i,
+                            t_cut_s = format!("{:.3}", de.t_in_s),
+                            donor_extra_s = format!("{:.3}", donor_extra_s),
+                            score = format!("{:.3}", de.score),
+                            corr_pre = format!("{:.3}", de.corr_pre),
+                            corr_post = format!("{:.3}", de.corr_post),
+                            d_pre = format!("{:+.3}", de.d_pre),
+                            d_post = format!("{:+.3}", de.d_post),
+                            corr_in_left = format!("{:.3}", de.corr_in_left),
+                            corr_in_right = format!("{:.3}", de.corr_in_right),
+                            in_master_silence = de.in_master_silence,
+                            "dual-edge seam lock pinned positive-delta cut"
+                        );
+                    }
+                    BoundaryDeferredLog::Refined {
+                        coarse_s,
+                        regime_s,
+                        local_phat_s,
+                        refined_s,
+                        bracket_str,
+                        last_a_center_s,
+                        first_b_center_s,
+                        subframe_refined_s,
+                    } => {
+                        tracing::info!(
+                            boundary = i,
+                            coarse_s = format!("{:.3}", coarse_s),
+                            regime_s = regime_s
+                                .map(|v| format!("{:.3}", v))
+                                .unwrap_or_else(|| "—".into()),
+                            local_phat_s = local_phat_s
+                                .map(|v| format!("{:.3}", v))
+                                .unwrap_or_else(|| "—".into()),
+                            refined_s = format!("{:.3}", refined_s),
+                            shift_s = format!("{:+.3}", refined_s - coarse_s),
+                            bracket = %bracket_str,
+                            last_a_center_s = last_a_center_s
+                                .map(|v| format!("{:.3}", v))
+                                .unwrap_or_else(|| "—".into()),
+                            first_b_center_s = first_b_center_s
+                                .map(|v| format!("{:.3}", v))
+                                .unwrap_or_else(|| "—".into()),
+                            subframe_refined_s = subframe_refined_s
+                                .map(|v| format!("{:.3}", v))
+                                .unwrap_or_else(|| "—".into()),
+                            "transition refined"
+                        );
+                    }
+                    BoundaryDeferredLog::Inconclusive {
+                        coarse_s,
+                        bracket_str,
+                        last_a_center_s,
+                        first_b_center_s,
+                        reason,
+                    } => {
+                        tracing::warn!(
+                            boundary = i,
+                            coarse_s = format!("{:.3}", coarse_s),
+                            bracket = %bracket_str,
+                            last_a_center_s = last_a_center_s
+                                .map(|v| format!("{:.3}", v))
+                                .unwrap_or_else(|| "—".into()),
+                            first_b_center_s = first_b_center_s
+                                .map(|v| format!("{:.3}", v))
+                                .unwrap_or_else(|| "—".into()),
+                            reason,
+                            "transition refinement inconclusive — keeping coarse boundary"
+                        );
+                    }
+                }
+            }
+        };
 
         let apply_outcome = |this: &mut OffsetMap,
                              traces: &mut Vec<BoundaryTrace>,
                              i: usize,
                              out: LinearBoundaryOutcome| {
+            emit_logs(i, &out.logs);
             this.diagnostics.transition_zones[i] = out.zone;
             if let Some(refined) = out.chosen_boundary {
                 if refined > this.segments[i].master_start_s
@@ -2348,34 +2533,71 @@ impl OffsetMap {
             traces.push(out.trace);
         };
 
-        if can_parallelize {
+        // Speculative deterministic parallelization across all boundaries:
+        // `apply_outcome(i)` only mutates `self.segments[i + 1].master_start_s`
+        // (`seg_lo_bound` for boundary `i + 1`). Whenever the speculative run of
+        // boundary `i` never approached `max(old_lo, new_lo)` (conservative 0.5 s
+        // margin and >= 12 s span), its result is bit-identical to sequential
+        // execution; otherwise we deterministically recompute just boundary `i`.
+        if num_boundaries >= 2 {
             let segs_snap = self.segments.clone();
             let guards_snap = self.boundary_guards.clone();
             let outcomes: Vec<Option<LinearBoundaryOutcome>> = (0..num_boundaries)
                 .into_par_iter()
-                .map(|i| {
+                .map_init(LocalPhatScratch::default, |scratch, i| {
                     eval_boundary(
                         i,
                         segs_snap[i],
                         segs_snap[i + 1],
                         guards_snap.get(i).copied(),
                         per_boundary_win_s[i],
+                        scratch,
                     )
                 })
                 .collect();
-            for (i, outcome) in outcomes.into_iter().enumerate() {
-                if let Some(out) = outcome {
+            let mut repair_scratch = LocalPhatScratch::default();
+            for (i, spec_outcome) in outcomes.into_iter().enumerate() {
+                let old_lo = segs_snap[i].master_start_s.max(0.0);
+                let new_lo = self.segments[i].master_start_s.max(0.0);
+                let need_recompute = if new_lo != old_lo {
+                    let max_lo = old_lo.max(new_lo);
+                    match &spec_outcome {
+                        None => true,
+                        Some(out) => {
+                            !(out.min_unclamped_lo_s > max_lo + 0.5
+                                && (out.seg_hi_bound - max_lo) > 12.0
+                                && out.chosen_boundary.map_or(true, |r| r > new_lo))
+                        }
+                    }
+                } else {
+                    false
+                };
+                let final_outcome = if need_recompute {
+                    let seg_a = self.segments[i];
+                    let seg_b = self.segments[i + 1];
+                    let guard = self.boundary_guards.get(i).copied();
+                    eval_boundary(i, seg_a, seg_b, guard, per_boundary_win_s[i], &mut repair_scratch)
+                } else {
+                    spec_outcome
+                };
+                if let Some(out) = final_outcome {
                     apply_outcome(self, &mut traces, i, out);
                 }
             }
         } else {
+            let mut phat_scratch = LocalPhatScratch::default();
             for i in 0..num_boundaries {
                 let seg_a = self.segments[i];
                 let seg_b = self.segments[i + 1];
                 let guard = self.boundary_guards.get(i).copied();
-                if let Some(out) =
-                    eval_boundary(i, seg_a, seg_b, guard, per_boundary_win_s[i])
-                {
+                if let Some(out) = eval_boundary(
+                    i,
+                    seg_a,
+                    seg_b,
+                    guard,
+                    per_boundary_win_s[i],
+                    &mut phat_scratch,
+                ) {
                     apply_outcome(self, &mut traces, i, out);
                 }
             }
@@ -7501,18 +7723,11 @@ fn corr_at_lag_with_energy<S: AnchorSample>(
         return (f32::NEG_INFINITY, 0.0);
     }
     let step = step.max(1);
-    let mut saa = 0.0_f64;
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while i < window {
-        let a = master[master_start + i].to_f32() as f64;
-        saa += a * a;
-        count += 1;
-        i += step;
-    }
+    let count = (window + step - 1) / step;
     if count == 0 {
         return (f32::NEG_INFINITY, 0.0);
     }
+    let saa = S::sum_sq_strided(&master[master_start..], window, step);
     let m_msq = saa / count as f64;
 
     let eval_lag = |dlag: i64| -> Option<f32> {
@@ -7554,16 +7769,8 @@ fn corr_at_lag_with_energy<S: AnchorSample>(
             if d_start + window > donor.len() {
                 return None;
             }
-            let mut sab = 0.0_f64;
-            let mut sbb = 0.0_f64;
-            let mut j = 0usize;
-            while j < window {
-                let a = master[master_start + j].to_f32() as f64;
-                let b = donor[d_start + j].to_f32() as f64;
-                sab += a * b;
-                sbb += b * b;
-                j += step;
-            }
+            let (sbb, sab) =
+                S::sum_bb_ab_strided(&master[master_start..], &donor[d_start..], window, step);
             let denom = (saa * sbb).sqrt();
             Some(if denom < 1e-12 {
                 0.0
@@ -7611,12 +7818,46 @@ struct LocalPhatResult {
     first_b_center: Option<f32>,
 }
 
+/// Reusable FFT scratch buffers for `local_phat_coarse_to_fine_with_scratch` so
+/// Pass 1, Pass 2, and subsequent boundaries on the same thread avoid allocating
+/// ~3.1 MiB of fresh zeroed vectors per call.
+#[derive(Default)]
+struct LocalPhatScratch {
+    time_buf: Vec<f32>,
+    master_spec: Vec<Complex<f32>>,
+    donor_spec: Vec<Complex<f32>>,
+    scratch: Vec<Complex<f32>>,
+    scaled_buf: Vec<f32>,
+}
+
+impl LocalPhatScratch {
+    fn prepare(&mut self, fft_len: usize, spec_len: usize, scratch_len: usize) {
+        let zero = Complex::new(0.0_f32, 0.0);
+        if self.time_buf.len() != fft_len {
+            self.time_buf.clear();
+            self.time_buf.resize(fft_len, 0.0);
+        }
+        if self.master_spec.len() != spec_len {
+            self.master_spec.clear();
+            self.master_spec.resize(spec_len, zero);
+        }
+        if self.donor_spec.len() != spec_len {
+            self.donor_spec.clear();
+            self.donor_spec.resize(spec_len, zero);
+        }
+        if self.scratch.len() != scratch_len {
+            self.scratch.clear();
+            self.scratch.resize(scratch_len, zero);
+        }
+    }
+}
+
 /// Evaluate 4 to 6 short (~4s–6s) GCC-PHAT sub-windows inside the uncertain
 /// interval between the last reliable anchor of `seg[i]` and the first reliable
 /// anchor of `seg[i+1]`. Works equally well on dialog and broadband SFX/explosions
 /// and is invariant to codec phase shifts.
 #[allow(clippy::too_many_arguments)]
-fn local_phat_coarse_to_fine<S: AnchorSample>(
+fn local_phat_coarse_to_fine_with_scratch<S: AnchorSample>(
     master: &[S],
     donor: &[S],
     sample_rate: u32,
@@ -7630,6 +7871,7 @@ fn local_phat_coarse_to_fine<S: AnchorSample>(
     off_a: f32,
     off_b: f32,
     donor_scale_ratio: f64,
+    phat_scratch: &mut LocalPhatScratch,
 ) -> LocalPhatResult {
     let sr = sample_rate as f32;
     let master_dur_s = master.len() as f32 / sr;
@@ -7692,6 +7934,7 @@ fn local_phat_coarse_to_fine<S: AnchorSample>(
         off_a,
         off_b,
         donor_scale_ratio,
+        phat_scratch,
     );
 
     // If pass 1 found a clean transition whose bracket is still wider than 3s
@@ -7714,6 +7957,7 @@ fn local_phat_coarse_to_fine<S: AnchorSample>(
                     off_a,
                     off_b,
                     donor_scale_ratio,
+                    phat_scratch,
                 );
                 if pass2.refined_s.is_some() {
                     return pass2;
@@ -7737,6 +7981,7 @@ fn run_local_phat_probes<S: AnchorSample>(
     off_a: f32,
     off_b: f32,
     donor_scale_ratio: f64,
+    phat_scratch: &mut LocalPhatScratch,
 ) -> LocalPhatResult {
     let sr = sample_rate as f32;
     let win_samps = (sub_win_s * sr).round() as usize;
@@ -7757,11 +8002,14 @@ fn run_local_phat_probes<S: AnchorSample>(
     let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
 
     let engine = PhatEngine::new(win_samps, donor_probe_len, sample_rate);
-    let mut time_buf = vec![0.0_f32; engine.fft_len()];
-    let mut master_spec = vec![Complex::new(0.0_f32, 0.0); engine.spectrum_len()];
-    let mut donor_spec = vec![Complex::new(0.0_f32, 0.0); engine.spectrum_len()];
-    let mut scratch = vec![Complex::new(0.0_f32, 0.0); engine.scratch_len()];
-    let mut scaled_buf: Vec<f32> = Vec::new();
+    phat_scratch.prepare(engine.fft_len(), engine.spectrum_len(), engine.scratch_len());
+    let LocalPhatScratch {
+        time_buf,
+        master_spec,
+        donor_spec,
+        scratch,
+        scaled_buf,
+    } = phat_scratch;
 
     let mut classified: Vec<(f32, ProbeSide)> = Vec::with_capacity(count);
 
@@ -7779,17 +8027,12 @@ fn run_local_phat_probes<S: AnchorSample>(
         let center_s = (master_start as f32 + win_samps as f32 * 0.5) / sr;
         let master_slice = &master[master_start..master_start + win_samps];
 
-        engine.prepare_master_spectrum(
-            master_slice,
-            &mut time_buf,
-            &mut master_spec,
-            &mut scratch,
-        );
+        engine.prepare_master_spectrum(master_slice, time_buf, master_spec, scratch);
 
         let score_a = score_probe_offset(
             &engine,
             win_samps,
-            &master_spec,
+            master_spec,
             donor,
             master_start,
             off_a,
@@ -7799,15 +8042,15 @@ fn run_local_phat_probes<S: AnchorSample>(
             sr,
             is_scaled,
             donor_scale_ratio,
-            &mut scaled_buf,
-            &mut time_buf,
-            &mut donor_spec,
-            &mut scratch,
+            scaled_buf,
+            time_buf,
+            donor_spec,
+            scratch,
         );
         let score_b = score_probe_offset(
             &engine,
             win_samps,
-            &master_spec,
+            master_spec,
             donor,
             master_start,
             off_b,
@@ -7817,10 +8060,10 @@ fn run_local_phat_probes<S: AnchorSample>(
             sr,
             is_scaled,
             donor_scale_ratio,
-            &mut scaled_buf,
-            &mut time_buf,
-            &mut donor_spec,
-            &mut scratch,
+            scaled_buf,
+            time_buf,
+            donor_spec,
+            scratch,
         );
 
         if score_a >= LOCAL_PHAT_MIN_CONF && score_a >= score_b * LOCAL_PHAT_WIN_RATIO {
@@ -8034,6 +8277,86 @@ struct RefineResult {
 /// 2-hypothesis (`offset_a_s` vs `offset_b_s`) normalized correlation down to
 /// `quiet_floor_db` (never gated by `--speech-db`), requiring a clear safety margin
 /// between the two lag scores and selecting the globally optimal A->B split.
+/// Exact `i64` per-hop block sums for `refine_one_boundary_with_cache` when
+/// `!is_scaled` and anchor PCM is `i16`, enabling O(1) window evaluation across
+/// `window / hop` overlaps (16x–20x) and O(new blocks) incremental bracket extensions.
+#[derive(Clone, Copy, Default)]
+struct HopBlockSums {
+    aa: i64,
+    // For each side (a, b) and each dlag in [0, -2, +2]: (sbb, sab) when valid.
+    a_bb: [i64; 3],
+    a_ab: [i64; 3],
+    a_ok: [bool; 3],
+    b_bb: [i64; 3],
+    b_ab: [i64; 3],
+    b_ok: [bool; 3],
+}
+
+#[derive(Default)]
+struct BracketHopCache {
+    hop: usize,
+    step: usize,
+    lag_a: i64,
+    lag_b: i64,
+    blocks: std::collections::HashMap<usize, HopBlockSums>,
+}
+
+impl BracketHopCache {
+    fn reset_if_needed(&mut self, hop: usize, step: usize, lag_a: i64, lag_b: i64) {
+        if self.hop != hop || self.step != step || self.lag_a != lag_a || self.lag_b != lag_b {
+            self.hop = hop;
+            self.step = step;
+            self.lag_a = lag_a;
+            self.lag_b = lag_b;
+            self.blocks.clear();
+        }
+    }
+
+    fn get_or_compute(
+        &mut self,
+        master: &[i16],
+        donor: &[i16],
+        pos: usize,
+    ) -> HopBlockSums {
+        if let Some(&cached) = self.blocks.get(&pos) {
+            return cached;
+        }
+        let hop = self.hop;
+        let step = self.step;
+        let mut blk = HopBlockSums::default();
+        blk.aa = crate::audio::i16_sum_sq_strided(&master[pos..], hop, step);
+        const DLAGS: [i64; 3] = [0, -2, 2];
+        for (di, &dlag) in DLAGS.iter().enumerate() {
+            let da_i = pos as i64 + self.lag_a + dlag;
+            if da_i >= 0 && (da_i as usize) + hop <= donor.len() {
+                let (sbb, sab) = crate::audio::i16_sum_bb_ab_strided(
+                    &master[pos..],
+                    &donor[da_i as usize..],
+                    hop,
+                    step,
+                );
+                blk.a_bb[di] = sbb;
+                blk.a_ab[di] = sab;
+                blk.a_ok[di] = true;
+            }
+            let db_i = pos as i64 + self.lag_b + dlag;
+            if db_i >= 0 && (db_i as usize) + hop <= donor.len() {
+                let (sbb, sab) = crate::audio::i16_sum_bb_ab_strided(
+                    &master[pos..],
+                    &donor[db_i as usize..],
+                    hop,
+                    step,
+                );
+                blk.b_bb[di] = sbb;
+                blk.b_ab[di] = sab;
+                blk.b_ok[di] = true;
+            }
+        }
+        self.blocks.insert(pos, blk);
+        blk
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn refine_one_boundary<S: AnchorSample>(
     master: &[S],
@@ -8049,6 +8372,39 @@ fn refine_one_boundary<S: AnchorSample>(
     donor_scale_ratio: f64,
     quiet_floor_db: f32,
 ) -> RefineResult {
+    refine_one_boundary_with_cache(
+        master,
+        donor,
+        sample_rate,
+        bracket_start_s,
+        bracket_end_s,
+        offset_a_s,
+        offset_b_s,
+        min_window_s,
+        max_window_s,
+        hop_s,
+        donor_scale_ratio,
+        quiet_floor_db,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_one_boundary_with_cache<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
+    sample_rate: u32,
+    bracket_start_s: f32,
+    bracket_end_s: f32,
+    offset_a_s: f32,
+    offset_b_s: f32,
+    min_window_s: f32,
+    max_window_s: f32,
+    hop_s: f32,
+    donor_scale_ratio: f64,
+    quiet_floor_db: f32,
+    mut ext_cache: Option<&mut BracketHopCache>,
+) -> RefineResult {
     let sr = sample_rate as f32;
     let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
 
@@ -8062,7 +8418,8 @@ fn refine_one_boundary<S: AnchorSample>(
 
     let lo_samp = (bracket_start_s * sr).round() as usize;
     let hi_samp = (bracket_end_s * sr).round() as usize;
-    if lo_samp + window > hi_samp || lo_samp + window > master.len() {
+    let hi_limit = hi_samp.min(master.len());
+    if lo_samp + window > hi_limit {
         return RefineResult::default();
     }
 
@@ -8073,60 +8430,199 @@ fn refine_one_boundary<S: AnchorSample>(
     };
     let quiet_floor_msq = 10_f64.powf(f64::from(quiet_floor_db) / 10.0);
 
-    let mut classified: Vec<(f32, ProbeSide)> = Vec::new();
-    let mut trace = Vec::new();
+    let num_windows = (hi_limit - lo_samp - window) / hop + 1;
+    let mut classified: Vec<(f32, ProbeSide)> = Vec::with_capacity(num_windows);
+    let mut trace = Vec::with_capacity(num_windows);
 
-    let mut pos = lo_samp;
-    while pos + window <= hi_samp.min(master.len()) {
-        let center_s = (pos as f32 + window as f32 * 0.5) / sr;
-        let (s_a, m_msq) = corr_at_lag_with_energy(
-            master,
-            donor,
-            pos,
-            offset_a_s,
-            sample_rate,
-            is_scaled,
-            donor_scale_ratio,
-            window,
-            step,
-        );
-        let (s_b, _) = corr_at_lag_with_energy(
-            master,
-            donor,
-            pos,
-            offset_b_s,
-            sample_rate,
-            is_scaled,
-            donor_scale_ratio,
-            window,
-            step,
-        );
-        trace.push(TracePoint {
-            master_t_s: center_s,
-            s_a,
-            s_b,
-        });
-        // Skip deeply silent windows (< quiet_floor_db) so mute commercial gaps stay
-        // strictly neutral instead of spuriously advancing `last_a_center`.
-        if m_msq >= quiet_floor_msq && (s_a.is_finite() || s_b.is_finite()) {
-            // Compare absolute correlation so phase-inverted codec downmixes
-            // (e.g. 5.1 EAC3 vs 2.0 AAC yielding r ≈ -0.7) classify the true side
-            // instead of losing to near-zero uncorrelated noise (+0.02).
-            let abs_a = if s_a.is_finite() { s_a.abs() } else { 0.0 };
-            let abs_b = if s_b.is_finite() { s_b.abs() } else { 0.0 };
-            if abs_a >= FINE_MIN_CORR
-                && abs_a >= abs_b * FINE_WIN_RATIO
-                && (abs_a - abs_b) >= FINE_MIN_MARGIN
-            {
-                classified.push((center_s, ProbeSide::A));
-            } else if abs_b >= FINE_MIN_CORR
-                && abs_b >= abs_a * FINE_WIN_RATIO
-                && (abs_b - abs_a) >= FINE_MIN_MARGIN
-            {
-                classified.push((center_s, ProbeSide::B));
+    let use_hop_prefix = !is_scaled
+        && window >= hop
+        && window % hop == 0
+        && hop % step == 0
+        && donor.len() >= 2
+        && S::as_i16_slice(master).is_some()
+        && S::as_i16_slice(donor).is_some();
+
+    if use_hop_prefix {
+        let m_i16 = S::as_i16_slice(master).unwrap();
+        let d_i16 = S::as_i16_slice(donor).unwrap();
+        let m_blocks = window / hop;
+        let total_blocks = num_windows + m_blocks - 1;
+        let lag_a = (f64::from(offset_a_s) * f64::from(sample_rate)).round() as i64;
+        let lag_b = (f64::from(offset_b_s) * f64::from(sample_rate)).round() as i64;
+
+        let mut local_cache = BracketHopCache::default();
+        let cache = match ext_cache.as_deref_mut() {
+            Some(c) => c,
+            None => &mut local_cache,
+        };
+        cache.reset_if_needed(hop, step, lag_a, lag_b);
+
+        // Prefix sums over the `total_blocks` hop blocks spanning `[lo_samp .. lo_samp + total_blocks * hop]`.
+        let mut p_aa = vec![0_i64; total_blocks + 1];
+        let mut p_a_bb = [
+            vec![0_i64; total_blocks + 1],
+            vec![0_i64; total_blocks + 1],
+            vec![0_i64; total_blocks + 1],
+        ];
+        let mut p_a_ab = [
+            vec![0_i64; total_blocks + 1],
+            vec![0_i64; total_blocks + 1],
+            vec![0_i64; total_blocks + 1],
+        ];
+        let mut p_a_ok = [
+            vec![0_u32; total_blocks + 1],
+            vec![0_u32; total_blocks + 1],
+            vec![0_u32; total_blocks + 1],
+        ];
+        let mut p_b_bb = [
+            vec![0_i64; total_blocks + 1],
+            vec![0_i64; total_blocks + 1],
+            vec![0_i64; total_blocks + 1],
+        ];
+        let mut p_b_ab = [
+            vec![0_i64; total_blocks + 1],
+            vec![0_i64; total_blocks + 1],
+            vec![0_i64; total_blocks + 1],
+        ];
+        let mut p_b_ok = [
+            vec![0_u32; total_blocks + 1],
+            vec![0_u32; total_blocks + 1],
+            vec![0_u32; total_blocks + 1],
+        ];
+
+        for b in 0..total_blocks {
+            let blk = cache.get_or_compute(m_i16, d_i16, lo_samp + b * hop);
+            p_aa[b + 1] = p_aa[b] + blk.aa;
+            for di in 0..3 {
+                p_a_bb[di][b + 1] = p_a_bb[di][b] + blk.a_bb[di];
+                p_a_ab[di][b + 1] = p_a_ab[di][b] + blk.a_ab[di];
+                p_a_ok[di][b + 1] = p_a_ok[di][b] + u32::from(blk.a_ok[di]);
+                p_b_bb[di][b + 1] = p_b_bb[di][b] + blk.b_bb[di];
+                p_b_ab[di][b + 1] = p_b_ab[di][b] + blk.b_ab[di];
+                p_b_ok[di][b + 1] = p_b_ok[di][b] + u32::from(blk.b_ok[di]);
             }
         }
-        pos += hop;
+
+        let count_f = ((window + step - 1) / step) as f64;
+        let m_blocks_u32 = m_blocks as u32;
+        let scale = crate::audio::S16_SQ_TO_F64_SCALE;
+
+        let eval_side = |k: usize,
+                         saa: f64,
+                         p_bb: &[Vec<i64>; 3],
+                         p_ab: &[Vec<i64>; 3],
+                         p_ok: &[Vec<u32>; 3]|
+         -> f32 {
+            let k1 = k + m_blocks;
+            let eval_di = |di: usize| -> Option<f32> {
+                if p_ok[di][k1] - p_ok[di][k] != m_blocks_u32 {
+                    return None;
+                }
+                let sbb = (p_bb[di][k1] - p_bb[di][k]) as f64 * scale;
+                let sab = (p_ab[di][k1] - p_ab[di][k]) as f64 * scale;
+                let denom = (saa * sbb).sqrt();
+                Some(if denom < 1e-12 {
+                    0.0
+                } else {
+                    (sab / denom) as f32
+                })
+            };
+            let Some(mut best_r) = eval_di(0) else {
+                return f32::NEG_INFINITY;
+            };
+            if best_r.abs() < 0.35 && saa > 1e-12 {
+                for di in [1usize, 2usize] {
+                    if let Some(r) = eval_di(di) {
+                        if r.abs() > best_r.abs() {
+                            best_r = r;
+                        }
+                    }
+                }
+            }
+            best_r
+        };
+
+        for k in 0..num_windows {
+            let pos = lo_samp + k * hop;
+            let center_s = (pos as f32 + window as f32 * 0.5) / sr;
+            let saa = (p_aa[k + m_blocks] - p_aa[k]) as f64 * scale;
+            let m_msq = saa / count_f;
+            let s_a = eval_side(k, saa, &p_a_bb, &p_a_ab, &p_a_ok);
+            let s_b = eval_side(k, saa, &p_b_bb, &p_b_ab, &p_b_ok);
+            trace.push(TracePoint {
+                master_t_s: center_s,
+                s_a,
+                s_b,
+            });
+            if m_msq >= quiet_floor_msq && (s_a.is_finite() || s_b.is_finite()) {
+                let abs_a = if s_a.is_finite() { s_a.abs() } else { 0.0 };
+                let abs_b = if s_b.is_finite() { s_b.abs() } else { 0.0 };
+                if abs_a >= FINE_MIN_CORR
+                    && abs_a >= abs_b * FINE_WIN_RATIO
+                    && (abs_a - abs_b) >= FINE_MIN_MARGIN
+                {
+                    classified.push((center_s, ProbeSide::A));
+                } else if abs_b >= FINE_MIN_CORR
+                    && abs_b >= abs_a * FINE_WIN_RATIO
+                    && (abs_b - abs_a) >= FINE_MIN_MARGIN
+                {
+                    classified.push((center_s, ProbeSide::B));
+                }
+            }
+        }
+    } else {
+        let mut pos = lo_samp;
+        while pos + window <= hi_limit {
+            let center_s = (pos as f32 + window as f32 * 0.5) / sr;
+            let (s_a, m_msq) = corr_at_lag_with_energy(
+                master,
+                donor,
+                pos,
+                offset_a_s,
+                sample_rate,
+                is_scaled,
+                donor_scale_ratio,
+                window,
+                step,
+            );
+            let (s_b, _) = corr_at_lag_with_energy(
+                master,
+                donor,
+                pos,
+                offset_b_s,
+                sample_rate,
+                is_scaled,
+                donor_scale_ratio,
+                window,
+                step,
+            );
+            trace.push(TracePoint {
+                master_t_s: center_s,
+                s_a,
+                s_b,
+            });
+            // Skip deeply silent windows (< quiet_floor_db) so mute commercial gaps stay
+            // strictly neutral instead of spuriously advancing `last_a_center`.
+            if m_msq >= quiet_floor_msq && (s_a.is_finite() || s_b.is_finite()) {
+                // Compare absolute correlation so phase-inverted codec downmixes
+                // (e.g. 5.1 EAC3 vs 2.0 AAC yielding r ≈ -0.7) classify the true side
+                // instead of losing to near-zero uncorrelated noise (+0.02).
+                let abs_a = if s_a.is_finite() { s_a.abs() } else { 0.0 };
+                let abs_b = if s_b.is_finite() { s_b.abs() } else { 0.0 };
+                if abs_a >= FINE_MIN_CORR
+                    && abs_a >= abs_b * FINE_WIN_RATIO
+                    && (abs_a - abs_b) >= FINE_MIN_MARGIN
+                {
+                    classified.push((center_s, ProbeSide::A));
+                } else if abs_b >= FINE_MIN_CORR
+                    && abs_b >= abs_a * FINE_WIN_RATIO
+                    && (abs_b - abs_a) >= FINE_MIN_MARGIN
+                {
+                    classified.push((center_s, ProbeSide::B));
+                }
+            }
+            pos += hop;
+        }
     }
 
     if classified.is_empty() {
@@ -8715,6 +9211,17 @@ fn measure_interior_p85_db<S: AnchorSample>(
     t_in_s: f32,
     t_out_s: f32,
 ) -> f32 {
+    let mut scratch = Vec::new();
+    measure_interior_p85_db_with_scratch(master, sample_rate, t_in_s, t_out_s, &mut scratch)
+}
+
+fn measure_interior_p85_db_with_scratch<S: AnchorSample>(
+    master: &[S],
+    sample_rate: u32,
+    t_in_s: f32,
+    t_out_s: f32,
+    rms_vals: &mut Vec<f32>,
+) -> f32 {
     if sample_rate == 0 || master.is_empty() || t_out_s <= t_in_s {
         return -120.0;
     }
@@ -8735,33 +9242,400 @@ fn measure_interior_p85_db<S: AnchorSample>(
     let frame_samps = ((0.020 * sr).round().max(16.0) as usize).min(s1 - s0);
     let n_frames = (s1 - s0) / frame_samps;
     if n_frames == 0 {
-        let msq: f64 = master[s0..s1]
-            .iter()
-            .map(|&x| {
-                let v = f64::from(x.to_f32());
-                v * v
-            })
-            .sum::<f64>()
-            / (s1 - s0) as f64;
+        let msq = S::sum_sq_strided(&master[s0..], s1 - s0, 1) / (s1 - s0) as f64;
         return (10.0 * msq.max(1e-12).log10()) as f32;
     }
-    let mut rms_vals = Vec::with_capacity(n_frames);
+    rms_vals.clear();
+    if rms_vals.capacity() < n_frames {
+        rms_vals.reserve(n_frames - rms_vals.capacity());
+    }
+    let inv_frame = 1.0 / frame_samps as f64;
     for f in 0..n_frames {
         let a = s0 + f * frame_samps;
-        let b = a + frame_samps;
-        let msq: f64 = master[a..b]
-            .iter()
-            .map(|&x| {
-                let v = f64::from(x.to_f32());
-                v * v
-            })
-            .sum::<f64>()
-            / frame_samps as f64;
+        let msq = S::sum_sq_strided(&master[a..], frame_samps, 1) * inv_frame;
         rms_vals.push(msq.sqrt() as f32);
     }
     let idx = ((rms_vals.len() - 1) * 85) / 100;
     let (_, p85, _) = rms_vals.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
     20.0 * (*p85).max(1e-6).log10()
+}
+
+/// O(1) prefix-sum engine for `env_pearson` across zero and `±1..=max_shift`
+/// bin shifts in `dual_edge_seam_lock_impl`, eliminating O(N * W * S) sweeps.
+struct EnvPearsonPrefix {
+    pm: Vec<f64>,
+    pm2: Vec<f64>,
+    pt_a: Vec<f64>,
+    pt2_a: Vec<f64>,
+    pt_b: Vec<f64>,
+    pt2_b: Vec<f64>,
+    p_zero_a: Vec<f64>,
+    p_zero_b: Vec<f64>,
+    p_pos_a: Vec<Vec<f64>>,
+    p_pos_b: Vec<Vec<f64>>,
+    p_neg_a: Vec<Vec<f64>>,
+    p_neg_b: Vec<Vec<f64>>,
+}
+
+impl EnvPearsonPrefix {
+    fn build(m_env: &[f32], da_env: &[f32], db_env: &[f32], max_shift: usize) -> Self {
+        let nb = m_env.len();
+        let mut pm = vec![0.0_f64; nb + 1];
+        let mut pm2 = vec![0.0_f64; nb + 1];
+        let mut pt_a = vec![0.0_f64; nb + 1];
+        let mut pt2_a = vec![0.0_f64; nb + 1];
+        let mut pt_b = vec![0.0_f64; nb + 1];
+        let mut pt2_b = vec![0.0_f64; nb + 1];
+        let mut p_zero_a = vec![0.0_f64; nb + 1];
+        let mut p_zero_b = vec![0.0_f64; nb + 1];
+        for k in 0..nb {
+            let m = f64::from(m_env[k]);
+            let a = f64::from(da_env[k]);
+            let b = f64::from(db_env[k]);
+            pm[k + 1] = pm[k] + m;
+            pm2[k + 1] = pm2[k] + m * m;
+            pt_a[k + 1] = pt_a[k] + a;
+            pt2_a[k + 1] = pt2_a[k] + a * a;
+            pt_b[k + 1] = pt_b[k] + b;
+            pt2_b[k + 1] = pt2_b[k] + b * b;
+            p_zero_a[k + 1] = p_zero_a[k] + m * a;
+            p_zero_b[k + 1] = p_zero_b[k] + m * b;
+        }
+        let mut p_pos_a = Vec::with_capacity(max_shift);
+        let mut p_pos_b = Vec::with_capacity(max_shift);
+        let mut p_neg_a = Vec::with_capacity(max_shift);
+        let mut p_neg_b = Vec::with_capacity(max_shift);
+        for s in 1..=max_shift {
+            let mut pa = vec![0.0_f64; nb + 1];
+            let mut pb = vec![0.0_f64; nb + 1];
+            let mut na = vec![0.0_f64; nb + 1];
+            let mut nbv = vec![0.0_f64; nb + 1];
+            for k in 0..nb {
+                let m = f64::from(m_env[k]);
+                if k + s < nb {
+                    pa[k + 1] = pa[k] + m * f64::from(da_env[k + s]);
+                    pb[k + 1] = pb[k] + m * f64::from(db_env[k + s]);
+                } else {
+                    pa[k + 1] = pa[k];
+                    pb[k + 1] = pb[k];
+                }
+                if k >= s {
+                    na[k + 1] = na[k] + m * f64::from(da_env[k - s]);
+                    nbv[k + 1] = nbv[k] + m * f64::from(db_env[k - s]);
+                } else {
+                    na[k + 1] = na[k];
+                    nbv[k + 1] = nbv[k];
+                }
+            }
+            p_pos_a.push(pa);
+            p_pos_b.push(pb);
+            p_neg_a.push(na);
+            p_neg_b.push(nbv);
+        }
+        Self {
+            pm,
+            pm2,
+            pt_a,
+            pt2_a,
+            pt_b,
+            pt2_b,
+            p_zero_a,
+            p_zero_b,
+            p_pos_a,
+            p_pos_b,
+            p_neg_a,
+            p_neg_b,
+        }
+    }
+
+    #[inline]
+    fn pearson_at_shift(
+        &self,
+        k0: usize,
+        k1: usize,
+        use_a: bool,
+        shift: isize,
+        m_env: &[f32],
+        target: &[f32],
+    ) -> f32 {
+        let len = k1.saturating_sub(k0);
+        if len < 4 {
+            return 0.0;
+        }
+        let n = len as f64;
+        let sm = self.pm[k1] - self.pm[k0];
+        let sm2 = self.pm2[k1] - self.pm2[k0];
+        let t0 = (k0 as isize + shift) as usize;
+        let t1 = (k1 as isize + shift) as usize;
+        let (pt, pt2, p_cross) = if use_a {
+            let pc = if shift == 0 {
+                &self.p_zero_a
+            } else if shift > 0 {
+                &self.p_pos_a[(shift - 1) as usize]
+            } else {
+                &self.p_neg_a[((-shift) - 1) as usize]
+            };
+            (&self.pt_a, &self.pt2_a, pc)
+        } else {
+            let pc = if shift == 0 {
+                &self.p_zero_b
+            } else if shift > 0 {
+                &self.p_pos_b[(shift - 1) as usize]
+            } else {
+                &self.p_neg_b[((-shift) - 1) as usize]
+            };
+            (&self.pt_b, &self.pt2_b, pc)
+        };
+        let st = pt[t1] - pt[t0];
+        let st2 = pt2[t1] - pt2[t0];
+        let smt = p_cross[k1] - p_cross[k0];
+        let da = (sm2 - (sm * sm) / n).max(0.0);
+        let db = (st2 - (st * st) / n).max(0.0);
+        // Guard against catastrophic cancellation on near-constant envelopes by
+        // falling back to exact two-pass `env_pearson`.
+        if da <= 1e-11 * sm2 || db <= 1e-11 * st2 {
+            return env_pearson(&m_env[k0..k1], &target[t0..t1]);
+        }
+        let num = smt - (sm * st) / n;
+        let denom = (da * db).sqrt();
+        if denom < 1e-12 {
+            0.0
+        } else {
+            (num / denom).clamp(-1.0, 1.0) as f32
+        }
+    }
+}
+
+/// Exact `i64` parity-separated prefix sums over a local Stage-2 peak window
+/// (`step ∈ {1, 2}`) for O(1) `corr_at_lag_with_energy` evaluation across all
+/// 61 5 ms fine steps and `dlag ∈ {0, -2, +2}`.
+#[derive(Default)]
+struct Stage2ParitySlot {
+    start_idx: usize,
+    count_pts: usize,
+    pad: usize,
+    aa: Vec<i64>,
+    ba_ext: Vec<i64>,
+    bb_ext: Vec<i64>,
+    aba_0: Vec<i64>,
+    aba_m2: Vec<i64>,
+    aba_p2: Vec<i64>,
+    abb_0: Vec<i64>,
+    abb_m2: Vec<i64>,
+    abb_p2: Vec<i64>,
+}
+
+#[derive(Default)]
+struct Stage2LocalPrefix {
+    range_lo: usize,
+    range_hi: usize,
+    step: usize,
+    lag_a: i64,
+    lag_b: i64,
+    donor_len: usize,
+    slots: [Stage2ParitySlot; 2],
+}
+
+impl Stage2LocalPrefix {
+    fn build(
+        &mut self,
+        master: &[i16],
+        donor: &[i16],
+        range_lo: usize,
+        range_hi: usize,
+        step: usize,
+        lag_a: i64,
+        lag_b: i64,
+    ) {
+        self.range_lo = range_lo;
+        self.range_hi = range_hi.min(master.len());
+        self.step = step;
+        self.lag_a = lag_a;
+        self.lag_b = lag_b;
+        self.donor_len = donor.len();
+        if (step != 1 && step != 2) || self.range_hi <= self.range_lo {
+            self.range_hi = self.range_lo;
+            return;
+        }
+        let d_len_i = donor.len() as i64;
+        let pad = 2 / step; // 2 when step=1, 1 when step=2
+        let num_parities = step;
+        for p in 0..num_parities {
+            let slot = &mut self.slots[p];
+            let rem = self.range_lo % step;
+            let start_idx = if rem == p {
+                self.range_lo
+            } else {
+                self.range_lo + ((p + step - rem) % step)
+            };
+            let count_pts = if self.range_hi > start_idx {
+                (self.range_hi - start_idx + step - 1) / step
+            } else {
+                0
+            };
+            slot.start_idx = start_idx;
+            slot.count_pts = count_pts;
+            slot.pad = pad;
+
+            let n1 = count_pts + 1;
+            let n_ext = count_pts + 2 * pad + 1;
+            slot.aa.clear();
+            slot.aa.resize(n1, 0);
+            slot.ba_ext.clear();
+            slot.ba_ext.resize(n_ext, 0);
+            slot.bb_ext.clear();
+            slot.bb_ext.resize(n_ext, 0);
+            slot.aba_0.clear();
+            slot.aba_0.resize(n1, 0);
+            slot.aba_m2.clear();
+            slot.aba_m2.resize(n1, 0);
+            slot.aba_p2.clear();
+            slot.aba_p2.resize(n1, 0);
+            slot.abb_0.clear();
+            slot.abb_0.resize(n1, 0);
+            slot.abb_m2.clear();
+            slot.abb_m2.resize(n1, 0);
+            slot.abb_p2.clear();
+            slot.abb_p2.resize(n1, 0);
+
+            // Extended donor squared-energy sums covering [k = -pad .. count_pts + pad).
+            let ext_total = count_pts + 2 * pad;
+            let pad_i = pad as i64;
+            let step_i = step as i64;
+            for e in 0..ext_total {
+                let m_i = start_idx as i64 + (e as i64 - pad_i) * step_i;
+                let da_i = m_i + lag_a;
+                let va = if da_i >= 0 && da_i < d_len_i {
+                    let v = donor[da_i as usize] as i64;
+                    v * v
+                } else {
+                    0
+                };
+                slot.ba_ext[e + 1] = slot.ba_ext[e] + va;
+                let db_i = m_i + lag_b;
+                let vb = if db_i >= 0 && db_i < d_len_i {
+                    let v = donor[db_i as usize] as i64;
+                    v * v
+                } else {
+                    0
+                };
+                slot.bb_ext[e + 1] = slot.bb_ext[e] + vb;
+            }
+
+            // Master energy and cross-products at dlag in {0, -2, +2}.
+            for k in 0..count_pts {
+                let m_idx = start_idx + k * step;
+                let a = master[m_idx] as i64;
+                slot.aa[k + 1] = slot.aa[k] + a * a;
+
+                let da0 = m_idx as i64 + lag_a;
+                let pa0 = if da0 >= 0 && da0 < d_len_i {
+                    a * (donor[da0 as usize] as i64)
+                } else {
+                    0
+                };
+                let pam2 = if da0 - 2 >= 0 && da0 - 2 < d_len_i {
+                    a * (donor[(da0 - 2) as usize] as i64)
+                } else {
+                    0
+                };
+                let pap2 = if da0 + 2 >= 0 && da0 + 2 < d_len_i {
+                    a * (donor[(da0 + 2) as usize] as i64)
+                } else {
+                    0
+                };
+                slot.aba_0[k + 1] = slot.aba_0[k] + pa0;
+                slot.aba_m2[k + 1] = slot.aba_m2[k] + pam2;
+                slot.aba_p2[k + 1] = slot.aba_p2[k] + pap2;
+
+                let db0 = m_idx as i64 + lag_b;
+                let pb0 = if db0 >= 0 && db0 < d_len_i {
+                    a * (donor[db0 as usize] as i64)
+                } else {
+                    0
+                };
+                let pbm2 = if db0 - 2 >= 0 && db0 - 2 < d_len_i {
+                    a * (donor[(db0 - 2) as usize] as i64)
+                } else {
+                    0
+                };
+                let pbp2 = if db0 + 2 >= 0 && db0 + 2 < d_len_i {
+                    a * (donor[(db0 + 2) as usize] as i64)
+                } else {
+                    0
+                };
+                slot.abb_0[k + 1] = slot.abb_0[k] + pb0;
+                slot.abb_m2[k + 1] = slot.abb_m2[k] + pbm2;
+                slot.abb_p2[k + 1] = slot.abb_p2[k] + pbp2;
+            }
+        }
+    }
+
+    /// Exact O(1) equivalent of `corr_at_lag_with_energy` (`!is_scaled`, `i16`)
+    /// returning `None` if `(start, win)` lies outside the precomputed local span.
+    #[inline]
+    fn query(&self, start: usize, win: usize, use_a: bool) -> Option<(f32, f64)> {
+        if (self.step != 1 && self.step != 2)
+            || win == 0
+            || start < self.range_lo
+            || start + win > self.range_hi
+        {
+            return None;
+        }
+        let p = start % self.step;
+        let slot = &self.slots[p];
+        if start < slot.start_idx {
+            return None;
+        }
+        let k0 = (start - slot.start_idx) / self.step;
+        let cnt = (win + self.step - 1) / self.step;
+        let k1 = k0 + cnt;
+        if cnt == 0 || k1 > slot.count_pts {
+            return None;
+        }
+        let scale = crate::audio::S16_SQ_TO_F64_SCALE;
+        let saa = (slot.aa[k1] - slot.aa[k0]) as f64 * scale;
+        let m_msq = saa / cnt as f64;
+        let lag_base = if use_a { self.lag_a } else { self.lag_b };
+        let pad = slot.pad;
+        let (b_ext, ab0, abm2, abp2) = if use_a {
+            (&slot.ba_ext, &slot.aba_0, &slot.aba_m2, &slot.aba_p2)
+        } else {
+            (&slot.bb_ext, &slot.abb_0, &slot.abb_m2, &slot.abb_p2)
+        };
+
+        let eval_dlag = |dlag: i64, b_off: usize, ab: &[i64]| -> Option<f32> {
+            let d_start_i = start as i64 + lag_base + dlag;
+            if d_start_i < 0 || (d_start_i as usize) + win > self.donor_len {
+                return None;
+            }
+            let sbb = (b_ext[k1 + b_off] - b_ext[k0 + b_off]) as f64 * scale;
+            let sab = (ab[k1] - ab[k0]) as f64 * scale;
+            let denom = (saa * sbb).sqrt();
+            Some(if denom < 1e-12 {
+                0.0
+            } else {
+                (sab / denom) as f32
+            })
+        };
+
+        let Some(mut best_r) = eval_dlag(0, pad, ab0) else {
+            return Some((f32::NEG_INFINITY, m_msq));
+        };
+        if best_r.abs() < 0.35 && saa > 1e-12 {
+            if let Some(r) = eval_dlag(-2, 0, abm2) {
+                if r.abs() > best_r.abs() {
+                    best_r = r;
+                }
+            }
+            if let Some(r) = eval_dlag(2, 2 * pad, abp2) {
+                if r.abs() > best_r.abs() {
+                    best_r = r;
+                }
+            }
+        }
+        Some((best_r, m_msq))
+    }
 }
 
 /// Detect whether Master `[t_start_s .. t_end_s]` contains genuine active vocal speech
@@ -9354,6 +10228,7 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
     // due to a 1-frame pre-commercial-break micro-shift (e.g. +42 ms right before a
     // +1.5 s act break), without affecting normal waveform-locked seams.
     let max_env_jitter_bins = (((abs_delta * 0.25) / bin_s).floor().max(0.0) as usize).min(5);
+    let env_prefix = EnvPearsonPrefix::build(&m_env, &da_env, &db_env, max_env_jitter_bins);
     let env_corr_cal = |k0: usize, k1: usize, use_a: bool| -> f32 {
         if k1 <= k0 + 3 || k1 > nb {
             return 0.0;
@@ -9364,19 +10239,31 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
             return 0.0;
         }
         let full_target = if use_a { &da_env[..] } else { &db_env[..] };
-        let mut best_r = env_pearson(&m_env[k0..k1], &full_target[k0..k1]);
+        let mut best_r = env_prefix.pearson_at_shift(k0, k1, use_a, 0, &m_env, full_target);
         if best_r < 0.65 && max_env_jitter_bins > 0 && k1 - k0 >= 12 {
-            let win_len = k1 - k0;
             for shift in 1..=max_env_jitter_bins {
                 if k1 + shift <= nb {
-                    let r_pos = env_pearson(&m_env[k0..k1], &full_target[k0 + shift..k1 + shift]);
+                    let r_pos = env_prefix.pearson_at_shift(
+                        k0,
+                        k1,
+                        use_a,
+                        shift as isize,
+                        &m_env,
+                        full_target,
+                    );
                     if r_pos > best_r {
                         best_r = r_pos;
                     }
                 }
                 if k0 >= shift {
-                    let r_neg =
-                        env_pearson(&m_env[k0..k1], &full_target[k0 - shift..k0 - shift + win_len]);
+                    let r_neg = env_prefix.pearson_at_shift(
+                        k0,
+                        k1,
+                        use_a,
+                        -(shift as isize),
+                        &m_env,
+                        full_target,
+                    );
                     if r_neg > best_r {
                         best_r = r_neg;
                     }
@@ -9427,9 +10314,15 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
         }
     };
 
+    // For `!is_subsecond`, the two sides in `side_pair_bins` are strictly independent,
+    // so `corr_range` computes only the requested side (`use_a`).
     let corr_range = |k0: usize, k1: usize, use_a: bool| -> f32 {
-        let (sa, sb) = side_pair_bins(k0, k1);
-        if use_a { sa } else { sb }
+        if !is_subsecond {
+            wave_corr_range_raw(k0, k1, use_a).max(env_corr_cal(k0, k1, use_a))
+        } else {
+            let (sa, sb) = side_pair_bins(k0, k1);
+            if use_a { sa } else { sb }
+        }
     };
 
     let k_lo = (((t_in_lo - region_lo_s) / bin_s).ceil().max(edge_bins as f32)) as usize;
@@ -9441,10 +10334,25 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
     }
 
     let sil_gate_db = silence_db + 3.0;
+    // Conservative O(1) prefix-sum fast-reject table for `require_silent_interior`:
+    // any bin strictly above `10^((sil_gate_db + 1e-4) / 20)` is guaranteed to have
+    // `20*log10(v) > sil_gate_db`; if at least `len - idx` bins exceed it, `p85_db`
+    // is mathematically guaranteed to fail `p85_db > sil_gate_db` without running
+    // quickselect.
+    let p_above_sil_gate: Vec<u32> = if require_silent_interior && !is_positive {
+        let sil_gate_fast_lin = 10.0_f32.powf((sil_gate_db + 1e-4) / 20.0);
+        let mut p = vec![0_u32; nb + 1];
+        for b in 0..nb {
+            p[b + 1] = p[b] + u32::from(m_env[b] > sil_gate_fast_lin);
+        }
+        p
+    } else {
+        Vec::new()
+    };
     let mut p85_scratch: Vec<f32> = Vec::with_capacity(l_bins.max(32));
-    let mut inside_p85_bins = |k_in: usize, k_out: usize| -> f32 {
+    let mut inside_p85_bins = |k_in: usize, k_out: usize| -> Option<f32> {
         if is_positive || k_out <= k_in || k_out > nb {
-            return -120.0;
+            return Some(-120.0);
         }
         let span = k_out - k_in;
         let trim = if span > 35 {
@@ -9456,19 +10364,22 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
         };
         let lo = (k_in + trim).min(k_out);
         let hi = k_out.saturating_sub(trim).max(lo);
-        let slice = if hi > lo {
-            &m_env[lo..hi]
-        } else {
-            &m_env[k_in..k_out]
-        };
-        if slice.is_empty() {
-            return -120.0;
+        let (s_lo, s_hi) = if hi > lo { (lo, hi) } else { (k_in, k_out) };
+        let slice_len = s_hi - s_lo;
+        if slice_len == 0 {
+            return Some(-120.0);
+        }
+        let idx = ((slice_len - 1) * 85) / 100;
+        if !p_above_sil_gate.is_empty() {
+            let count_gt = (p_above_sil_gate[s_hi] - p_above_sil_gate[s_lo]) as usize;
+            if count_gt >= slice_len - idx {
+                return None;
+            }
         }
         p85_scratch.clear();
-        p85_scratch.extend_from_slice(slice);
-        let idx = ((p85_scratch.len() - 1) * 85) / 100;
+        p85_scratch.extend_from_slice(&m_env[s_lo..s_hi]);
         let (_, p85, _) = p85_scratch.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
-        20.0 * (*p85).max(1e-6).log10()
+        Some(20.0 * (*p85).max(1e-6).log10())
     };
 
     let directional_passes = |d_pre: f32, d_post: f32, strict: bool| -> bool {
@@ -9488,7 +10399,7 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
         }
     };
 
-    // Sweep every 10 ms bin in O(1), keeping the top 5 distinct local peaks (>= 1.0 s apart)
+    // Sweep every 10 ms bin in true O(1), keeping the top 5 distinct local peaks (>= 1.0 s apart)
     // so Stage-4 per-candidate vetoes can fall through from a spurious #1 peak to a valid #2+.
     let mut top_peaks: Vec<(f32, usize)> = Vec::with_capacity(6);
     let sep_bins = (1.0 / bin_s).round() as usize;
@@ -9507,10 +10418,17 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
         if !directional_passes(d_pre, d_post, false) {
             continue;
         }
-        let p85_db = inside_p85_bins(k, k_out);
-        if require_silent_interior && p85_db > sil_gate_db {
-            continue;
-        }
+        let p85_db = if require_silent_interior {
+            let Some(v) = inside_p85_bins(k, k_out) else {
+                continue;
+            };
+            if v > sil_gate_db {
+                continue;
+            }
+            v
+        } else {
+            -120.0
+        };
         let (c_near_pre_a, c_near_pre_b) = side_pair_bins(k - near_bins, k);
         let (c_near_post_a, c_near_post_b) = side_pair_bins(k_out, k_out + near_bins);
         let d_near_pre = c_near_pre_a - c_near_pre_b;
@@ -9567,188 +10485,14 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
     let near_samps = (near_w_s * sr).round().max(16.0) as usize;
     let inner_samps = (inner_w_s * sr).round().max(16.0) as usize;
 
-    let eval_fine = |t_in_s: f32| -> Option<DualEdgeSeamResult> {
-        let t_out_s = t_in_s + l_s;
-        let m_in = (t_in_s * sr).round() as usize;
-        let m_out = (t_out_s * sr).round() as usize;
-        if m_in < edge_samps || m_out + edge_samps > master.len() {
-            return None;
-        }
-        if !is_positive && m_out <= m_in {
-            return None;
-        }
-        let p85_db = if is_positive {
-            -120.0
-        } else {
-            measure_interior_p85_db(master, sample_rate, t_in_s, t_out_s)
-        };
-        if require_silent_interior && p85_db > sil_gate_db {
-            return None;
-        }
-        let eval_win_wave_raw = |start: usize, win: usize, off: f32| -> f32 {
-            let (r, msq) = corr_at_lag_with_energy(
-                master,
-                donor,
-                start,
-                off,
-                sample_rate,
-                is_scaled,
-                donor_scale_ratio,
-                win,
-                step_coarse,
-            );
-            if msq < quiet_msq || !r.is_finite() {
-                0.0
-            } else {
-                r.abs().min(1.0)
-            }
-        };
-        let eval_win_wave_hp = |start: usize, win: usize, off: f32| -> f32 {
-            if is_subsecond {
-                let (r_hp, hp_msq, raw_msq) = corr_at_lag_hp_with_energy(
-                    master,
-                    donor,
-                    start,
-                    off,
-                    sample_rate,
-                    is_scaled,
-                    donor_scale_ratio,
-                    win,
-                    step_coarse,
-                );
-                if raw_msq < quiet_msq {
-                    return 0.0;
-                }
-                if hp_msq >= quiet_msq * 0.15 && r_hp.is_finite() {
-                    return r_hp.abs().min(1.0);
-                }
-            }
-            eval_win_wave_raw(start, win, off)
-        };
-        let k = ((t_in_s - region_lo_s) / bin_s)
-            .round()
-            .clamp(edge_bins as f32, nb.saturating_sub(edge_bins) as f32) as usize;
-        let k_out = ((t_out_s - region_lo_s) / bin_s)
-            .round()
-            .clamp(edge_bins as f32, nb.saturating_sub(edge_bins) as f32) as usize;
-
-        let eval_fine_pair_with_wave =
-            |start: usize, win: usize, b0: usize, b1: usize| -> (f32, f32, f32, f32) {
-                if is_subsecond {
-                    let ha = eval_win_wave_hp(start, win, off_a_eff);
-                    let hb = eval_win_wave_hp(start, win, off_b_eff);
-                    let ra = eval_win_wave_raw(start, win, off_a_eff);
-                    let rb = eval_win_wave_raw(start, win, off_b_eff);
-                    let (wa, wb) = if ra.max(rb) >= 0.22
-                        && ra.min(rb) < 0.20
-                        && (ra - rb).abs() > (ha - hb).abs() + 0.08
-                    {
-                        (ra, rb)
-                    } else {
-                        (ha, hb)
-                    };
-                    if wa.max(wb) >= 0.22 {
-                        return (wa, wb, wa, wb);
-                    }
-                    let ea = env_corr_cal(b0, b1, true);
-                    let eb = env_corr_cal(b0, b1, false);
-                    if ea.max(eb) >= 0.30 {
-                        (ea, eb, wa, wb)
-                    } else {
-                        (wa, wb, wa, wb)
-                    }
-                } else {
-                    let wa = eval_win_wave_raw(start, win, off_a_eff);
-                    let wb = eval_win_wave_raw(start, win, off_b_eff);
-                    if prefer_env || wa.max(wb) < 0.30 {
-                        (
-                            wa.max(env_corr_cal(b0, b1, true)),
-                            wb.max(env_corr_cal(b0, b1, false)),
-                            wa,
-                            wb,
-                        )
-                    } else {
-                        (wa, wb, wa, wb)
-                    }
-                }
-            };
-
-        let (c_pre_a, c_pre_b, wave_pre, _) =
-            eval_fine_pair_with_wave(m_in - edge_samps, edge_samps, k - edge_bins, k);
-        let (c_post_a, c_post_b, _, wave_post) =
-            eval_fine_pair_with_wave(m_out, edge_samps, k_out, k_out + edge_bins);
-        let c_pre = c_pre_a;
-        let c_post = c_post_b;
-        let d_pre = c_pre_a - c_pre_b;
-        let d_post = c_post_b - c_post_a;
-        if !directional_passes(d_pre, d_post, true) {
-            return None;
-        }
-
-        let (c_near_pre_a, c_near_pre_b, _, _) = eval_fine_pair_with_wave(
-            m_in - near_samps,
-            near_samps,
-            k.saturating_sub(near_bins),
-            k,
-        );
-        let (c_near_post_a, c_near_post_b, _, _) = eval_fine_pair_with_wave(
-            m_out,
-            near_samps,
-            k_out,
-            (k_out + near_bins).min(nb),
-        );
-        let d_near_pre = c_near_pre_a - c_near_pre_b;
-        let d_near_post = c_near_post_b - c_near_post_a;
-        let near_wrong_floor = if is_positive { -0.20 } else { -0.15 };
-        if d_near_pre < near_wrong_floor || d_near_post < near_wrong_floor {
-            return None;
-        }
-        let eff_in = if is_positive {
-            inner_samps.min(master.len() - m_in).min(m_in)
-        } else {
-            inner_samps.min(m_out - m_in)
-        };
-        let (in_l_hi, in_r_lo) = if is_positive {
-            ((k + inner_bins).min(nb), k_out.saturating_sub(inner_bins))
-        } else {
-            ((k + inner_bins).min(k_out), k_out.saturating_sub(inner_bins).max(k))
-        };
-        let (c_in_l, _, _, _) = eval_fine_pair_with_wave(m_in, eff_in, k, in_l_hi);
-        let (_, c_in_r, _, _) = eval_fine_pair_with_wave(m_out - eff_in, eff_in, in_r_lo, k_out);
-
-        let sil_bonus = if require_silent_interior {
-            0.55 + ((sil_gate_db - p85_db).clamp(0.0, 24.0) / 24.0) * 0.25
-        } else {
-            0.0
-        };
-        let contrast_bonus = if is_subsecond {
-            0.75 * (d_pre + d_post)
-        } else {
-            0.25 * (d_pre + d_post)
-        };
-        let near_contrast_w = if is_positive { 0.35 } else { 0.55 };
-        let score = (c_pre + c_post)
-            + contrast_bonus
-            + 0.45 * (c_near_pre_a + c_near_post_b)
-            + near_contrast_w * (d_near_pre + d_near_post)
-            - 0.60 * (c_in_l + c_in_r)
-            + sil_bonus;
-        Some(DualEdgeSeamResult {
-            t_in_s,
-            t_out_s,
-            score,
-            corr_pre: c_pre,
-            corr_post: c_post,
-            wave_pre,
-            wave_post,
-            d_pre,
-            d_post,
-            corr_in_left: c_in_l,
-            corr_in_right: c_in_r,
-            inside_p85_db: p85_db,
-            in_master_silence: false,
-        })
-    };
+    let mut pre_prefix = Stage2LocalPrefix::default();
+    let mut post_prefix = Stage2LocalPrefix::default();
+    let mut m_hp_scratch: Vec<f64> = Vec::new();
+    let mut fine_p85_scratch: Vec<f32> = Vec::new();
+    let can_use_stage2_prefix = !is_scaled
+        && (step_coarse == 1 || step_coarse == 2)
+        && S::as_i16_slice(master).is_some()
+        && S::as_i16_slice(donor).is_some();
 
     top_peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
     for &(_, peak_k) in &top_peaks {
@@ -9756,13 +10500,266 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
         let f_lo = (center_s - DUAL_EDGE_FINE_RADIUS_S).max(t_in_lo);
         let f_hi = (center_s + DUAL_EDGE_FINE_RADIUS_S).min(t_in_hi);
         let steps = ((f_hi - f_lo) / DUAL_EDGE_FINE_STEP_S).round().max(1.0) as usize;
+
+        if can_use_stage2_prefix {
+            let m_i16 = S::as_i16_slice(master).unwrap();
+            let d_i16 = S::as_i16_slice(donor).unwrap();
+            let m_in_min = (f_lo * sr).round().max(0.0) as usize;
+            let m_in_max = (f_hi * sr).round().max(0.0) as usize;
+            let m_out_min = ((f_lo + l_s) * sr).round().max(0.0) as usize;
+            let m_out_max = ((f_hi + l_s) * sr).round().max(0.0) as usize;
+            let pre_lo = m_in_min.saturating_sub(edge_samps);
+            let pre_hi = (m_in_max + inner_samps).min(master.len());
+            let post_lo = m_out_min.saturating_sub(inner_samps);
+            let post_hi = (m_out_max + edge_samps).min(master.len());
+            if post_lo <= pre_hi {
+                pre_prefix.build(
+                    m_i16,
+                    d_i16,
+                    pre_lo.min(post_lo),
+                    pre_hi.max(post_hi),
+                    step_coarse,
+                    lag_a_i,
+                    lag_b_i,
+                );
+                post_prefix.range_lo = 0;
+                post_prefix.range_hi = 0;
+            } else {
+                pre_prefix.build(m_i16, d_i16, pre_lo, pre_hi, step_coarse, lag_a_i, lag_b_i);
+                post_prefix.build(
+                    m_i16,
+                    d_i16,
+                    post_lo,
+                    post_hi,
+                    step_coarse,
+                    lag_a_i,
+                    lag_b_i,
+                );
+            }
+        }
+
         let mut peak_best: Option<DualEdgeSeamResult> = None;
         for s in 0..=steps {
-            let t = (f_lo + s as f32 * DUAL_EDGE_FINE_STEP_S).min(f_hi);
-            if let Some(res) = eval_fine(t) {
-                if peak_best.map_or(true, |b| res.score > b.score) {
-                    peak_best = Some(res);
+            let t_in_s = (f_lo + s as f32 * DUAL_EDGE_FINE_STEP_S).min(f_hi);
+            let t_out_s = t_in_s + l_s;
+            let m_in = (t_in_s * sr).round() as usize;
+            let m_out = (t_out_s * sr).round() as usize;
+            if m_in < edge_samps || m_out + edge_samps > master.len() {
+                continue;
+            }
+            if !is_positive && m_out <= m_in {
+                continue;
+            }
+            let p85_db = if is_positive {
+                -120.0
+            } else {
+                measure_interior_p85_db_with_scratch(
+                    master,
+                    sample_rate,
+                    t_in_s,
+                    t_out_s,
+                    &mut fine_p85_scratch,
+                )
+            };
+            if require_silent_interior && p85_db > sil_gate_db {
+                continue;
+            }
+
+            let eval_win_wave_raw = |start: usize, win: usize, use_a: bool| -> f32 {
+                let (r, msq) = if can_use_stage2_prefix {
+                    if let Some(res) = pre_prefix.query(start, win, use_a) {
+                        res
+                    } else if let Some(res) = post_prefix.query(start, win, use_a) {
+                        res
+                    } else {
+                        let off = if use_a { off_a_eff } else { off_b_eff };
+                        corr_at_lag_with_energy(
+                            master,
+                            donor,
+                            start,
+                            off,
+                            sample_rate,
+                            is_scaled,
+                            donor_scale_ratio,
+                            win,
+                            step_coarse,
+                        )
+                    }
+                } else {
+                    let off = if use_a { off_a_eff } else { off_b_eff };
+                    corr_at_lag_with_energy(
+                        master,
+                        donor,
+                        start,
+                        off,
+                        sample_rate,
+                        is_scaled,
+                        donor_scale_ratio,
+                        win,
+                        step_coarse,
+                    )
+                };
+                if msq < quiet_msq || !r.is_finite() {
+                    0.0
+                } else {
+                    r.abs().min(1.0)
                 }
+            };
+
+            let k = ((t_in_s - region_lo_s) / bin_s)
+                .round()
+                .clamp(edge_bins as f32, nb.saturating_sub(edge_bins) as f32) as usize;
+            let k_out = ((t_out_s - region_lo_s) / bin_s)
+                .round()
+                .clamp(edge_bins as f32, nb.saturating_sub(edge_bins) as f32) as usize;
+
+            let mut eval_fine_pair_with_wave =
+                |start: usize, win: usize, b0: usize, b1: usize| -> (f32, f32, f32, f32) {
+                    if is_subsecond {
+                        let ra = eval_win_wave_raw(start, win, true);
+                        let rb = eval_win_wave_raw(start, win, false);
+                        let (r_hp_a, r_hp_b, hp_msq, raw_msq) = corr_at_lag_hp_pair_with_energy(
+                            master,
+                            donor,
+                            start,
+                            off_a_eff,
+                            off_b_eff,
+                            sample_rate,
+                            is_scaled,
+                            donor_scale_ratio,
+                            win,
+                            step_coarse,
+                            &mut m_hp_scratch,
+                        );
+                        let (ha, hb) = if raw_msq < quiet_msq {
+                            (0.0, 0.0)
+                        } else if hp_msq >= quiet_msq * 0.15 {
+                            (
+                                if r_hp_a.is_finite() {
+                                    r_hp_a.abs().min(1.0)
+                                } else {
+                                    ra
+                                },
+                                if r_hp_b.is_finite() {
+                                    r_hp_b.abs().min(1.0)
+                                } else {
+                                    rb
+                                },
+                            )
+                        } else {
+                            (ra, rb)
+                        };
+                        let (wa, wb) = if ra.max(rb) >= 0.22
+                            && ra.min(rb) < 0.20
+                            && (ra - rb).abs() > (ha - hb).abs() + 0.08
+                        {
+                            (ra, rb)
+                        } else {
+                            (ha, hb)
+                        };
+                        if wa.max(wb) >= 0.22 {
+                            return (wa, wb, wa, wb);
+                        }
+                        let ea = env_corr_cal(b0, b1, true);
+                        let eb = env_corr_cal(b0, b1, false);
+                        if ea.max(eb) >= 0.30 {
+                            (ea, eb, wa, wb)
+                        } else {
+                            (wa, wb, wa, wb)
+                        }
+                    } else {
+                        let wa = eval_win_wave_raw(start, win, true);
+                        let wb = eval_win_wave_raw(start, win, false);
+                        if prefer_env || wa.max(wb) < 0.30 {
+                            (
+                                wa.max(env_corr_cal(b0, b1, true)),
+                                wb.max(env_corr_cal(b0, b1, false)),
+                                wa,
+                                wb,
+                            )
+                        } else {
+                            (wa, wb, wa, wb)
+                        }
+                    }
+                };
+
+            let (c_pre_a, c_pre_b, wave_pre, _) =
+                eval_fine_pair_with_wave(m_in - edge_samps, edge_samps, k - edge_bins, k);
+            let (c_post_a, c_post_b, _, wave_post) =
+                eval_fine_pair_with_wave(m_out, edge_samps, k_out, k_out + edge_bins);
+            let c_pre = c_pre_a;
+            let c_post = c_post_b;
+            let d_pre = c_pre_a - c_pre_b;
+            let d_post = c_post_b - c_post_a;
+            if !directional_passes(d_pre, d_post, true) {
+                continue;
+            }
+
+            let (c_near_pre_a, c_near_pre_b, _, _) = eval_fine_pair_with_wave(
+                m_in - near_samps,
+                near_samps,
+                k.saturating_sub(near_bins),
+                k,
+            );
+            let (c_near_post_a, c_near_post_b, _, _) = eval_fine_pair_with_wave(
+                m_out,
+                near_samps,
+                k_out,
+                (k_out + near_bins).min(nb),
+            );
+            let d_near_pre = c_near_pre_a - c_near_pre_b;
+            let d_near_post = c_near_post_b - c_near_post_a;
+            let near_wrong_floor = if is_positive { -0.20 } else { -0.15 };
+            if d_near_pre < near_wrong_floor || d_near_post < near_wrong_floor {
+                continue;
+            }
+            let eff_in = if is_positive {
+                inner_samps.min(master.len() - m_in).min(m_in)
+            } else {
+                inner_samps.min(m_out - m_in)
+            };
+            let (in_l_hi, in_r_lo) = if is_positive {
+                ((k + inner_bins).min(nb), k_out.saturating_sub(inner_bins))
+            } else {
+                ((k + inner_bins).min(k_out), k_out.saturating_sub(inner_bins).max(k))
+            };
+            let (c_in_l, _, _, _) = eval_fine_pair_with_wave(m_in, eff_in, k, in_l_hi);
+            let (_, c_in_r, _, _) = eval_fine_pair_with_wave(m_out - eff_in, eff_in, in_r_lo, k_out);
+
+            let sil_bonus = if require_silent_interior {
+                0.55 + ((sil_gate_db - p85_db).clamp(0.0, 24.0) / 24.0) * 0.25
+            } else {
+                0.0
+            };
+            let contrast_bonus = if is_subsecond {
+                0.75 * (d_pre + d_post)
+            } else {
+                0.25 * (d_pre + d_post)
+            };
+            let near_contrast_w = if is_positive { 0.35 } else { 0.55 };
+            let score = (c_pre + c_post)
+                + contrast_bonus
+                + 0.45 * (c_near_pre_a + c_near_post_b)
+                + near_contrast_w * (d_near_pre + d_near_post)
+                - 0.60 * (c_in_l + c_in_r)
+                + sil_bonus;
+            let res = DualEdgeSeamResult {
+                t_in_s,
+                t_out_s,
+                score,
+                corr_pre: c_pre,
+                corr_post: c_post,
+                wave_pre,
+                wave_post,
+                d_pre,
+                d_post,
+                corr_in_left: c_in_l,
+                corr_in_right: c_in_r,
+                inside_p85_db: p85_db,
+                in_master_silence: false,
+            };
+            if peak_best.map_or(true, |b| res.score > b.score) {
+                peak_best = Some(res);
             }
         }
         if let Some(res) = peak_best {
@@ -10135,6 +11132,137 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
 /// LFE/bass downmix phase mismatch and low-frequency periodic drones so sub-second
 /// cuts discriminate cleanly between `off_a` and `off_b`.
 /// Returns `(signed_corr, hp_master_msq, raw_master_msq)`.
+/// 1-pole high-pass (`fc ~ 220 Hz`) normalized waveform cross-correlation of
+/// `master[master_start..+window]` against `donor` at BOTH `offset_a_s` and
+/// `offset_b_s`, computing the master HP filter strictly ONCE into `m_hp_buf`
+/// (instead of up to 8x across two offsets × three micro-lags).
+/// Returns `(signed_corr_a, signed_corr_b, hp_master_msq, raw_master_msq)`.
+#[allow(clippy::too_many_arguments)]
+fn corr_at_lag_hp_pair_with_energy<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
+    master_start: usize,
+    offset_a_s: f32,
+    offset_b_s: f32,
+    sample_rate: u32,
+    is_scaled: bool,
+    donor_scale_ratio: f64,
+    window: usize,
+    step: usize,
+    m_hp_buf: &mut Vec<f64>,
+) -> (f32, f32, f64, f64) {
+    if master_start + window > master.len() || donor.len() < 2 || window == 0 {
+        return (f32::NEG_INFINITY, f32::NEG_INFINITY, 0.0, 0.0);
+    }
+    let step = step.max(1);
+    let eff_sr = f64::from(sample_rate) / step as f64;
+    let hp_fc = 220.0_f64.min(0.08 * eff_sr);
+    let hp_alpha = 1.0 / (1.0 + std::f64::consts::TAU * hp_fc / eff_sr);
+
+    let count = (window + step - 1) / step;
+    if count == 0 {
+        return (f32::NEG_INFINITY, f32::NEG_INFINITY, 0.0, 0.0);
+    }
+    m_hp_buf.clear();
+    if m_hp_buf.capacity() < count {
+        m_hp_buf.reserve(count - m_hp_buf.capacity());
+    }
+
+    let mut saa_raw = 0.0_f64;
+    let mut saa_hp = 0.0_f64;
+    let mut m_hp_y = 0.0_f64;
+    let mut m_prev_x = 0.0_f64;
+    let mut i = 0usize;
+    while i < window {
+        let a = f64::from(master[master_start + i].to_f32());
+        saa_raw += a * a;
+        m_hp_y = hp_alpha * (m_hp_y + a - m_prev_x);
+        m_prev_x = a;
+        saa_hp += m_hp_y * m_hp_y;
+        m_hp_buf.push(m_hp_y);
+        i += step;
+    }
+    let raw_msq = saa_raw / count as f64;
+    let hp_msq = saa_hp / count as f64;
+    if saa_hp <= 1e-12 {
+        return (0.0, 0.0, hp_msq, raw_msq);
+    }
+
+    let m_hp = &m_hp_buf[..count];
+    let eval_offset = |offset_s: f32| -> f32 {
+        let eval_lag = |dlag: i64| -> Option<f32> {
+            let mut dh = 0.0_f64;
+            let mut dp = 0.0_f64;
+            let mut sab = 0.0_f64;
+            let mut sbb = 0.0_f64;
+            if is_scaled {
+                let inv_ratio = 1.0 / donor_scale_ratio;
+                let off_samps = f64::from(offset_s) * f64::from(sample_rate) + dlag as f64;
+                let start_d = (master_start as f64 + off_samps) * inv_ratio;
+                let end_d = ((master_start + window - 1) as f64 + off_samps) * inv_ratio;
+                if start_d < 0.0 || end_d < 0.0 || (end_d.ceil() as usize) >= donor.len() {
+                    return None;
+                }
+                let mut j = 0usize;
+                for &mh in m_hp {
+                    let d = ((master_start + j) as f64 + off_samps) * inv_ratio;
+                    let idx = d.floor() as usize;
+                    let frac = d - idx as f64;
+                    let b = f64::from(donor[idx].to_f32()) * (1.0 - frac)
+                        + f64::from(donor[idx + 1].to_f32()) * frac;
+                    dh = hp_alpha * (dh + b - dp);
+                    dp = b;
+                    sab += mh * dh;
+                    sbb += dh * dh;
+                    j += step;
+                }
+            } else {
+                let lag_samps =
+                    (f64::from(offset_s) * f64::from(sample_rate)).round() as i64 + dlag;
+                let d_start_i = master_start as i64 + lag_samps;
+                if d_start_i < 0 {
+                    return None;
+                }
+                let d_start = d_start_i as usize;
+                if d_start + window > donor.len() {
+                    return None;
+                }
+                let mut j = 0usize;
+                for &mh in m_hp {
+                    let b = f64::from(donor[d_start + j].to_f32());
+                    dh = hp_alpha * (dh + b - dp);
+                    dp = b;
+                    sab += mh * dh;
+                    sbb += dh * dh;
+                    j += step;
+                }
+            }
+            let denom = (saa_hp * sbb).sqrt();
+            Some(if denom < 1e-12 {
+                0.0
+            } else {
+                (sab / denom) as f32
+            })
+        };
+
+        let Some(mut best_r) = eval_lag(0) else {
+            return f32::NEG_INFINITY;
+        };
+        if best_r.abs() < 0.35 {
+            for dlag in [-2_i64, 2_i64] {
+                if let Some(r) = eval_lag(dlag) {
+                    if r.abs() > best_r.abs() {
+                        best_r = r;
+                    }
+                }
+            }
+        }
+        best_r
+    };
+
+    (eval_offset(offset_a_s), eval_offset(offset_b_s), hp_msq, raw_msq)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn corr_at_lag_hp_with_energy<S: AnchorSample>(
     master: &[S],
@@ -10155,11 +11283,15 @@ fn corr_at_lag_hp_with_energy<S: AnchorSample>(
     let hp_fc = 220.0_f64.min(0.08 * eff_sr);
     let hp_alpha = 1.0 / (1.0 + std::f64::consts::TAU * hp_fc / eff_sr);
 
+    let count = (window + step - 1) / step;
+    if count == 0 {
+        return (f32::NEG_INFINITY, 0.0, 0.0);
+    }
+    let mut m_hp = Vec::with_capacity(count);
     let mut saa_raw = 0.0_f64;
     let mut saa_hp = 0.0_f64;
     let mut m_hp_y = 0.0_f64;
     let mut m_prev_x = 0.0_f64;
-    let mut count = 0usize;
     let mut i = 0usize;
     while i < window {
         let a = f64::from(master[master_start + i].to_f32());
@@ -10167,11 +11299,8 @@ fn corr_at_lag_hp_with_energy<S: AnchorSample>(
         m_hp_y = hp_alpha * (m_hp_y + a - m_prev_x);
         m_prev_x = a;
         saa_hp += m_hp_y * m_hp_y;
-        count += 1;
+        m_hp.push(m_hp_y);
         i += step;
-    }
-    if count == 0 {
-        return (f32::NEG_INFINITY, 0.0, 0.0);
     }
     let raw_msq = saa_raw / count as f64;
     let hp_msq = saa_hp / count as f64;
@@ -10180,8 +11309,6 @@ fn corr_at_lag_hp_with_energy<S: AnchorSample>(
     }
 
     let eval_lag = |dlag: i64| -> Option<f32> {
-        let mut mh = 0.0_f64;
-        let mut mp = 0.0_f64;
         let mut dh = 0.0_f64;
         let mut dp = 0.0_f64;
         let mut sab = 0.0_f64;
@@ -10195,10 +11322,7 @@ fn corr_at_lag_hp_with_energy<S: AnchorSample>(
                 return None;
             }
             let mut j = 0usize;
-            while j < window {
-                let a = f64::from(master[master_start + j].to_f32());
-                mh = hp_alpha * (mh + a - mp);
-                mp = a;
+            for &mh in &m_hp {
                 let d = ((master_start + j) as f64 + off_samps) * inv_ratio;
                 let idx = d.floor() as usize;
                 let frac = d - idx as f64;
@@ -10221,10 +11345,7 @@ fn corr_at_lag_hp_with_energy<S: AnchorSample>(
                 return None;
             }
             let mut j = 0usize;
-            while j < window {
-                let a = f64::from(master[master_start + j].to_f32());
-                mh = hp_alpha * (mh + a - mp);
-                mp = a;
+            for &mh in &m_hp {
                 let b = f64::from(donor[d_start + j].to_f32());
                 dh = hp_alpha * (dh + b - dp);
                 dp = b;

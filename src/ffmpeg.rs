@@ -137,7 +137,7 @@ pub fn decode_s16le_stream<R: Read>(
     mut reader: R,
     estimated_samples: usize,
 ) -> std::io::Result<Vec<i16>> {
-    let mut out = Vec::with_capacity(estimated_samples);
+    let mut out: Vec<i16> = Vec::with_capacity(estimated_samples);
     let mut buf = vec![0u8; ANCHOR_PIPE_CHUNK_BYTES];
     let mut carry = 0usize;
 
@@ -151,9 +151,31 @@ pub fn decode_s16le_stream<R: Read>(
         let total = carry + n;
         let even_bytes = total & !1;
         let chunk_samples = even_bytes / 2;
-        out.reserve(chunk_samples);
-        for pair in buf[..even_bytes].chunks_exact(2) {
-            out.push(i16::from_le_bytes([pair[0], pair[1]]));
+        if chunk_samples > 0 {
+            let old_len = out.len();
+            out.reserve(chunk_samples);
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY:
+                // - `out` has spare capacity for at least `chunk_samples` `i16`s (`even_bytes` bytes).
+                // - `buf[..even_bytes]` contains initialized little-endian `s16le` PCM bytes matching
+                //   native `i16` representation on little-endian targets.
+                // - `copy_nonoverlapping` handles unaligned byte-to-i16 copies safely.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        buf.as_ptr(),
+                        out.as_mut_ptr().add(old_len) as *mut u8,
+                        even_bytes,
+                    );
+                    out.set_len(old_len + chunk_samples);
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for pair in buf[..even_bytes].chunks_exact(2) {
+                    out.push(i16::from_le_bytes([pair[0], pair[1]]));
+                }
+            }
         }
         carry = total & 1;
         if carry == 1 {
@@ -161,6 +183,7 @@ pub fn decode_s16le_stream<R: Read>(
         }
     }
 
+    out.shrink_to_fit();
     Ok(out)
 }
 
@@ -1440,15 +1463,137 @@ fn validate_runtime_master_subs_mks<'a>(
     }
 }
 
+/// Maximum allowed video-vs-audio PTS skew (`5.0 s`) to qualify a master
+/// container for single-input remux (`-sn -i <master_file>`, reading video and
+/// original master audio from the same demuxer pointer instead of opening the
+/// multi-GB container twice over Android FUSE).
+pub const MASTER_INTERLEAVE_MAX_SKEW_S: f64 = 5.0;
+
+/// Probe whether `master_file` interleaves video and `master_anchor_track`
+/// within [`MASTER_INTERLEAVE_MAX_SKEW_S`] (`<= 5.0 s`) at the beginning and
+/// midpoint of the container.
+///
+/// Conservative by design: returns `false` (falling back to the decoupled
+/// two-input demuxer) on any `ffprobe` error, missing video/audio packets in
+/// either 80-packet probe window, or timestamp skew exceeding `5.0 s`.
+pub fn probe_master_well_interleaved(
+    master_file: &Path,
+    master_anchor_track: u32,
+    total_duration_s: Option<f64>,
+) -> bool {
+    let intervals = match total_duration_s {
+        Some(dur) if dur.is_finite() && dur >= 120.0 => {
+            let mid_s = (dur * 0.5).floor() as u64;
+            format!("%+#80,{mid_s}%+#80")
+        }
+        _ => "%+#80".to_string(),
+    };
+    let out = match crate::binpath::ffprobe_command()
+        .args([
+            "-v",
+            "error",
+            "-read_intervals",
+            &intervals,
+            "-show_entries",
+            "packet=codec_type,stream_index,pts_time,dts_time",
+            "-of",
+            "compact",
+        ])
+        .arg(master_file)
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return false,
+    };
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut packets: Vec<(bool, f64)> = Vec::with_capacity(160);
+    for line in text.lines() {
+        let mut fields = line.trim().split('|');
+        if fields.next() != Some("packet") {
+            continue;
+        }
+        let mut is_video = false;
+        let mut stream_idx: Option<u32> = None;
+        let mut pts: Option<f64> = None;
+        let mut dts: Option<f64> = None;
+        for kv in fields {
+            if let Some(v) = kv.strip_prefix("codec_type=") {
+                is_video = v.trim() == "video";
+            } else if let Some(v) = kv.strip_prefix("stream_index=") {
+                stream_idx = v.trim().parse::<u32>().ok();
+            } else if let Some(v) = kv.strip_prefix("pts_time=") {
+                pts = v.trim().parse::<f64>().ok().filter(|x| x.is_finite());
+            } else if let Some(v) = kv.strip_prefix("dts_time=") {
+                dts = v.trim().parse::<f64>().ok().filter(|x| x.is_finite());
+            }
+        }
+        let Some(t) = pts.or(dts) else {
+            continue;
+        };
+        if is_video {
+            packets.push((true, t));
+        } else if stream_idx == Some(master_anchor_track) {
+            packets.push((false, t));
+        }
+    }
+
+    if packets.is_empty() {
+        return false;
+    }
+
+    // Split packets into the probed interval clusters (a jump > 20 s separates the
+    // start window from the midpoint window) and verify BOTH video and the target
+    // master audio stream appear within `<= MASTER_INTERLEAVE_MAX_SKEW_S` in every
+    // probed cluster.
+    let check_cluster = |slice: &[(bool, f64)]| -> bool {
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
+        let mut a_min = f64::INFINITY;
+        let mut a_max = f64::NEG_INFINITY;
+        let mut v_cnt = 0usize;
+        let mut a_cnt = 0usize;
+        for &(is_v, t) in slice {
+            if is_v {
+                v_min = v_min.min(t);
+                v_max = v_max.max(t);
+                v_cnt += 1;
+            } else {
+                a_min = a_min.min(t);
+                a_max = a_max.max(t);
+                a_cnt += 1;
+            }
+        }
+        v_cnt > 0
+            && a_cnt > 0
+            && (v_max - a_min).abs() <= MASTER_INTERLEAVE_MAX_SKEW_S
+            && (a_max - v_min).abs() <= MASTER_INTERLEAVE_MAX_SKEW_S
+    };
+
+    let expect_two = total_duration_s.is_some_and(|d| d.is_finite() && d >= 120.0);
+    let mut split_at = None;
+    for i in 1..packets.len() {
+        if (packets[i].1 - packets[i - 1].1).abs() > 20.0 {
+            split_at = Some(i);
+            break;
+        }
+    }
+    match split_at {
+        Some(idx) => check_cluster(&packets[..idx]) && check_cluster(&packets[idx..]),
+        None => !expect_two && check_cluster(&packets),
+    }
+}
+
 /// Push the master container input(s) for final remux:
-/// - Input `0` is ALWAYS dedicated to master video (+ attachments/chapters/metadata),
-///   passing `-an -sn` so neither audio nor subtitles share its demuxer read pointer.
-/// - When `copy_master_audio` is `true`, Input `1` opens `master_file` independently
-///   with `-vn -sn -dn` so badly interleaved masters (e.g. video/audio clusters
-///   skewed by 20–136+ s on disk) are re-interleaved cleanly at O(1) RAM without
-///   needing `-max_interleave_delta 0`.
+/// - When `copy_master_audio && single_master_input` (master container probed as
+///   well-interleaved, `|pts_v - pts_a| <= 5.0 s`), opens `master_file` ONCE as
+///   Input `0` (`-sn -i <master_file>`), returning `Some(0)` so video and original
+///   master audio share one sequential read pass (halving FUSE I/O on Android).
+/// - Otherwise (misinterleaved master or unknown interleaving), Input `0` is
+///   dedicated to video (`-an -sn`) and Input `1` opens `master_file` independently
+///   (`-vn -sn -dn`) returning `Some(1)` for O(1)-RAM re-interleaving.
 /// - When `copy_master_audio` is `false` (video-only master / `--solo-dub` /
-///   `--include-donor-anchor`), no second `-i <master_file>` is opened.
+///   `--include-donor-anchor`), returns `None`.
 ///
 /// Neither master input restricts `-probesize` or `-analyzeduration` so HDR10+/DV,
 /// TrueHD/Atmos/E-AC-3, PGS, and font headers are probed losslessly.
@@ -1456,10 +1601,24 @@ fn push_master_video_and_audio_inputs(
     args: &mut Vec<OsString>,
     master_file: &Path,
     copy_master_audio: bool,
+    single_master_input: bool,
     video_tq: Option<&str>,
     audio_tq: Option<&str>,
 ) -> Option<usize> {
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
+
+    if copy_master_audio && single_master_input {
+        // Input 0: well-interleaved master video + original audio in one pass
+        // (subtitles remain decoupled via `-sn`).
+        if let Some(q) = video_tq {
+            push(args, "-thread_queue_size");
+            push(args, q);
+        }
+        push(args, "-sn");
+        push(args, "-i");
+        args.push(master_file.as_os_str().to_os_string());
+        return Some(0);
+    }
 
     // Input 0: master video (+ attachments, chapters, global metadata).
     if let Some(q) = video_tq {
@@ -1529,6 +1688,7 @@ fn push_master_subs_input(
 /// Extracted so unit tests can inspect exact I/O queue, probe, stream-copy,
 /// decoupled master video/audio/subtitle inputs, metadata/chapter/attachment,
 /// and output arguments without spawning FFmpeg.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_remux_args(
     master_file: &Path,
@@ -1545,6 +1705,43 @@ pub(crate) fn build_remux_args(
     master_subs_mks: Option<&Path>,
     donor_synced_subs: &[DonorSyncedSub],
     tq: ThreadQueueSupport,
+) -> Vec<OsString> {
+    build_remux_args_with_interleave(
+        master_file,
+        master_anchor_track,
+        master_anchor_lang,
+        synced,
+        output_target,
+        total_duration_s,
+        dub_codec,
+        bitrate_per_dub_kbps,
+        opus_complexity,
+        keep_master_subs,
+        master_sub_count,
+        master_subs_mks,
+        donor_synced_subs,
+        tq,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_remux_args_with_interleave(
+    master_file: &Path,
+    master_anchor_track: Option<u32>,
+    master_anchor_lang: Option<&str>,
+    synced: &[DubForRemux<'_>],
+    output_target: &Path,
+    total_duration_s: Option<f64>,
+    dub_codec: DubCodec,
+    bitrate_per_dub_kbps: &[Option<u32>],
+    opus_complexity: u8,
+    keep_master_subs: bool,
+    master_sub_count: usize,
+    master_subs_mks: Option<&Path>,
+    donor_synced_subs: &[DonorSyncedSub],
+    tq: ThreadQueueSupport,
+    single_master_input: bool,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let push = |args: &mut Vec<OsString>, s: &str| args.push(OsString::from(s));
@@ -1566,17 +1763,17 @@ pub(crate) fn build_remux_args(
         push(&mut args, "pipe:1");
     }
 
-    // Master input(s): Input 0 is dedicated to video (+ attachments/chapters/metadata);
-    // Input 1 (when copying original master audio) opens `master_file` independently
-    // so misinterleaved masters are cleanly re-interleaved at O(1) RAM.
+    // Master input(s): single `-sn -i <master_file>` when probed well-interleaved
+    // (`|pts_v - pts_a| <= 5 s`), else decoupled video (Input 0) + audio (Input 1).
     let master_audio_input_idx = push_master_video_and_audio_inputs(
         &mut args,
         master_file,
         master_anchor_track.is_some(),
+        single_master_input,
         tq.input.then_some("4096"),
         tq.input.then_some("1024"),
     );
-    let dub_first_input = 1 + usize::from(master_audio_input_idx.is_some());
+    let dub_first_input = 1 + usize::from(master_audio_input_idx == Some(1));
 
     // Synced dub inputs (clean temporary single-stream files in `$TMPDIR`):
     // fast probe + decoupled read queue.
@@ -1828,9 +2025,12 @@ pub fn remux(
     let usable_mks =
         validate_runtime_master_subs_mks(keep_master_subs, master_sub_count, master_subs_mks);
 
+    let single_master_input = master_anchor_track.is_some_and(|t| {
+        probe_master_well_interleaved(master_file, t, total_duration_s)
+    });
     let staging = StagingFileGuard::new(remux_staging_path(output));
     let tq = thread_queue_support();
-    let args = build_remux_args(
+    let args = build_remux_args_with_interleave(
         master_file,
         master_anchor_track,
         master_anchor_lang,
@@ -1845,6 +2045,7 @@ pub fn remux(
         usable_mks,
         donor_synced_subs,
         tq,
+        single_master_input,
     );
 
     let mut cmd = crate::binpath::ffmpeg_command();
@@ -2906,6 +3107,12 @@ pub struct FusedMuxConfig {
     pub opus_complexity: u8,
     pub audio_filter: Option<String>,
     pub keep_master_subs: bool,
+    /// Pre-probed master subtitle stream count (avoids redundant `ffprobe` call
+    /// inside `remux_fused_preencoded_dub` / `PipeFusedMuxEncoder::spawn`).
+    pub master_sub_count: Option<usize>,
+    /// Pre-probed master interleaving verdict (`Some(true)` -> single `-sn -i master`
+    /// pass; `Some(false)` -> decoupled 2-input master; `None` -> auto-probe at spawn).
+    pub master_well_interleaved: Option<bool>,
     /// Optional decoupled Matroska subtitle cache (`master_subs.mks`) extracted
     /// in `[2/7]` with zero extra master I/O. When present, Input 0 passes `-sn`
     /// and master subtitles are mapped from this dedicated input so sparse
@@ -2943,17 +3150,17 @@ pub(crate) fn build_fused_mux_args(
         push(&mut args, a);
     }
 
-    // Master input(s): Input 0 is dedicated to video (+ attachments/chapters/metadata),
-    // and Input 1 (when copying original master audio) opens `master_file`
-    // independently so misinterleaved masters are cleanly re-interleaved at O(1) RAM.
+    // Master input(s): single `-sn -i <master_file>` when probed well-interleaved
+    // (`|pts_v - pts_a| <= 5 s`), else decoupled video (Input 0) + audio (Input 1).
     let master_audio_input_idx = push_master_video_and_audio_inputs(
         &mut args,
         &cfg.master_file,
         cfg.master_anchor_track.is_some(),
+        cfg.master_well_interleaved == Some(true),
         tq_opt,
         tq_opt,
     );
-    let dub_input_idx = 1 + usize::from(master_audio_input_idx.is_some());
+    let dub_input_idx = 1 + usize::from(master_audio_input_idx == Some(1));
 
     // Synchronized raw interleaved PCM arriving via pipe:0.
     if let Some(q) = tq_opt {
@@ -3172,11 +3379,20 @@ impl PipeFusedMuxEncoder {
             }
         }
         let master_sub_count = if cfg.keep_master_subs {
-            crate::ffprobe::list_subtitle_streams(&cfg.master_file)?.len()
+            match cfg.master_sub_count {
+                Some(n) => n,
+                None => crate::ffprobe::list_subtitle_streams(&cfg.master_file)?.len(),
+            }
         } else {
             0
         };
         let mut effective_cfg = cfg.clone();
+        if effective_cfg.master_well_interleaved.is_none() {
+            effective_cfg.master_well_interleaved = Some(
+                cfg.master_anchor_track
+                    .is_some_and(|t| probe_master_well_interleaved(&cfg.master_file, t, None)),
+            );
+        }
         effective_cfg.master_subs_mks = validate_runtime_master_subs_mks(
             cfg.keep_master_subs,
             master_sub_count,
@@ -3496,17 +3712,17 @@ pub(crate) fn build_fused_preencoded_remux_args(
         push(&mut args, "pipe:1");
     }
 
-    // Master input(s): Input 0 is dedicated to video (+ attachments/chapters/metadata),
-    // and Input 1 (when copying original master audio) opens `master_file`
-    // independently so misinterleaved masters are cleanly re-interleaved at O(1) RAM.
+    // Master input(s): single `-sn -i <master_file>` when probed well-interleaved
+    // (`|pts_v - pts_a| <= 5 s`), else decoupled video (Input 0) + audio (Input 1).
     let master_audio_input_idx = push_master_video_and_audio_inputs(
         &mut args,
         &cfg.master_file,
         cfg.master_anchor_track.is_some(),
+        cfg.master_well_interleaved == Some(true),
         tq.input.then_some("4096"),
         tq.input.then_some("1024"),
     );
-    let dub_input_idx = 1 + usize::from(master_audio_input_idx.is_some());
+    let dub_input_idx = 1 + usize::from(master_audio_input_idx == Some(1));
 
     push(&mut args, "-probesize");
     push(&mut args, "256k");
@@ -3667,11 +3883,19 @@ pub fn remux_fused_preencoded_dub(
     }
 
     let master_sub_count = if cfg.keep_master_subs {
-        crate::ffprobe::list_subtitle_streams(&cfg.master_file)?.len()
+        match cfg.master_sub_count {
+            Some(n) => n,
+            None => crate::ffprobe::list_subtitle_streams(&cfg.master_file)?.len(),
+        }
     } else {
         0
     };
     let mut effective_cfg = cfg.clone();
+    if effective_cfg.master_well_interleaved.is_none() {
+        effective_cfg.master_well_interleaved = Some(cfg.master_anchor_track.is_some_and(|t| {
+            probe_master_well_interleaved(&cfg.master_file, t, total_duration_s)
+        }));
+    }
     effective_cfg.master_subs_mks = validate_runtime_master_subs_mks(
         cfg.keep_master_subs,
         master_sub_count,
@@ -7753,6 +7977,8 @@ mod tests {
             opus_complexity: 0,
             audio_filter: None,
             keep_master_subs: true,
+            master_sub_count: None,
+            master_well_interleaved: None,
             master_subs_mks: None,
             donor_synced_subs: vec![DonorSyncedSub {
                 srt_path: PathBuf::from("/tmp/sub.srt"),
@@ -7855,6 +8081,8 @@ mod tests {
                 opus_complexity: 0,
                 audio_filter: None,
                 keep_master_subs: false,
+                master_sub_count: None,
+                master_well_interleaved: None,
                 master_subs_mks: None,
                 donor_synced_subs: Vec::new(),
             };
@@ -7988,6 +8216,8 @@ mod tests {
             opus_complexity: 0,
             audio_filter: None,
             keep_master_subs: false,
+            master_sub_count: None,
+            master_well_interleaved: None,
             master_subs_mks: None,
             donor_synced_subs: Vec::new(),
         };
@@ -8548,6 +8778,8 @@ mod tests {
             opus_complexity: 0,
             audio_filter: None,
             keep_master_subs: true,
+            master_sub_count: None,
+            master_well_interleaved: None,
             master_subs_mks: None,
             donor_synced_subs: Vec::new(),
         };
@@ -9319,6 +9551,8 @@ mod tests {
             opus_complexity: 5,
             audio_filter: None,
             keep_master_subs: true,
+            master_sub_count: None,
+            master_well_interleaved: None,
             master_subs_mks: Some(mks.to_path_buf()),
             donor_synced_subs: donor_subs.clone(),
         };
@@ -9606,6 +9840,8 @@ mod tests {
             opus_complexity: 0,
             audio_filter: None,
             keep_master_subs: true,
+            master_sub_count: None,
+            master_well_interleaved: None,
             master_subs_mks: Some(extracted_mks),
             donor_synced_subs: Vec::new(),
         };
@@ -9972,6 +10208,8 @@ mod tests {
             opus_complexity: 5,
             audio_filter: None,
             keep_master_subs: true,
+            master_sub_count: None,
+            master_well_interleaved: None,
             master_subs_mks: Some(mks.to_path_buf()),
             donor_synced_subs: Vec::new(),
         };
@@ -10062,6 +10300,68 @@ mod tests {
         assert!(!mp4_args.windows(2).any(|w| w == ["-map", "0:t?"]));
         assert!(!mp4_args.windows(2).any(|w| w == ["-c:t", "copy"]));
         assert!(mp4_args.windows(2).any(|w| w == ["-avoid_negative_ts", "make_zero"]));
+
+        // Case 1c: Well-interleaved master (`master_well_interleaved == Some(true)`)
+        // opens `master_file` ONCE (`-sn -i master`), mapping both `0:v` and `0:1`
+        // while keeping `master_subs.mks` strictly decoupled as Input 2.
+        let cfg_single = FusedMuxConfig {
+            master_well_interleaved: Some(true),
+            ..cfg_with_audio.clone()
+        };
+        let remux_single = to_strings(build_remux_args_with_interleave(
+            master,
+            Some(1),
+            Some("eng"),
+            &dubs,
+            Path::new("/tmp/out.mkv"),
+            Some(120.0),
+            DubCodec::Opus,
+            &[Some(192)],
+            5,
+            true,
+            2,
+            Some(mks),
+            &[],
+            tq,
+            true,
+        ));
+        let fused_single = to_strings(build_fused_mux_args(
+            &cfg_single,
+            48_000,
+            6,
+            2,
+            Path::new("/tmp/out.mkv"),
+            tq,
+        ));
+        let pre_single = to_strings(build_fused_preencoded_remux_args(
+            &cfg_single,
+            &dub_path,
+            Some(120.0),
+            2,
+            Path::new("/tmp/out.mkv"),
+            tq,
+        ));
+        for (label, args) in [
+            ("remux_single", &remux_single),
+            ("fused_single", &fused_single),
+            ("pre_single", &pre_single),
+        ] {
+            assert_eq!(
+                count_master_inputs(args),
+                1,
+                "{label}: well-interleaved master must open master_file only once: {args:?}"
+            );
+            assert!(
+                args.windows(3)
+                    .any(|w| w == ["-sn", "-i", master.to_str().unwrap()]),
+                "{label}: Input 0 must be `-sn -i master` (keeping subs decoupled): {args:?}"
+            );
+            assert!(args.windows(2).any(|w| w == ["-map", "0:v"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-map", "0:1"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-map", "1:a"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-map", "2:s"]), "{label}");
+            assert!(args.windows(2).any(|w| w == ["-map", "0:t?"]), "{label}");
+        }
 
         // Case 2: Master video-only (no original master audio kept, e.g. `--solo-dub`).
         // Must NOT duplicate `-i master_file`, and dub shifts cleanly to input 1 and output a:0 (default).
@@ -10414,6 +10714,8 @@ mod tests {
             opus_complexity: 0,
             audio_filter: None,
             keep_master_subs: true,
+            master_sub_count: None,
+            master_well_interleaved: None,
             master_subs_mks: Some(extracted_mks),
             donor_synced_subs: Vec::new(),
         };

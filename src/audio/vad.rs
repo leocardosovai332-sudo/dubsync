@@ -122,46 +122,84 @@ fn detect_silence_inner<S: AnchorSample>(
 
     let threshold = 10f32.powf(silence_db / 20.0); // dBFS → linear amplitude
     let threshold_sq = (threshold * threshold) as f64;
+    let ch = channels.max(1);
 
-    let mut silent_flags = Vec::with_capacity(total_frames / hop_frames + 1);
-    let mut frame = 0usize;
-    while frame < total_frames {
-        let end = (frame + hop_frames).min(total_frames);
-        let mut sum_sq = 0.0_f64;
-        let mut n = 0usize;
-        for f in frame..end {
-            for c in 0..channels {
-                let s = samples[f * channels + c].to_f32() as f64;
-                sum_sq += s * s;
-                n += 1;
-            }
-        }
-        let mean_sq = if n == 0 { 0.0 } else { sum_sq / n as f64 };
-        silent_flags.push(mean_sq < threshold_sq);
-        frame = end;
-    }
-
-    // Coalesce contiguous silent hops into intervals; drop those shorter than min_duration_s.
+    // Coalesce contiguous silent hops in streaming (no `silent_flags: Vec<bool>`),
+    // using exact `i64`/`u64` accumulation for `i16` anchors.
     let mut intervals = Vec::new();
     let mut run_start: Option<usize> = None;
-    for (i, &silent) in silent_flags.iter().enumerate() {
-        match (silent, run_start) {
-            (true, None) => run_start = Some(i),
-            (false, Some(start)) => {
-                push_if_long_enough(&mut intervals, start, i, hop_s, min_duration_s);
-                run_start = None;
+    let mut hop_idx = 0usize;
+    let mut frame = 0usize;
+
+    if let Some(s16) = S::as_i16_slice(samples) {
+        let scale = crate::audio::S16_SQ_TO_F64_SCALE;
+        while frame < total_frames {
+            let end = (frame + hop_frames).min(total_frames);
+            let n = (end - frame) * ch;
+            let mean_sq = if n == 0 {
+                0.0
+            } else {
+                let sum_sq = crate::audio::i16_sum_sq_strided(&s16[frame * ch..], n, 1) as u64;
+                (sum_sq as f64 * scale) / n as f64
+            };
+            let silent = mean_sq < threshold_sq;
+            match (silent, run_start) {
+                (true, None) => run_start = Some(hop_idx),
+                (false, Some(start)) => {
+                    push_if_long_enough(&mut intervals, start, hop_idx, hop_s, min_duration_s);
+                    run_start = None;
+                }
+                _ => {}
             }
-            _ => {}
+            hop_idx += 1;
+            frame = end;
+        }
+    } else {
+        while frame < total_frames {
+            let end = (frame + hop_frames).min(total_frames);
+            let slice = &samples[frame * ch..end * ch];
+            let n = slice.len();
+            let mean_sq = if n == 0 {
+                0.0
+            } else {
+                let mut acc0 = 0.0_f64;
+                let mut acc1 = 0.0_f64;
+                let mut acc2 = 0.0_f64;
+                let mut acc3 = 0.0_f64;
+                let chunks = slice.chunks_exact(4);
+                let rem = chunks.remainder();
+                for c in chunks {
+                    let s0 = c[0].to_f32() as f64;
+                    let s1 = c[1].to_f32() as f64;
+                    let s2 = c[2].to_f32() as f64;
+                    let s3 = c[3].to_f32() as f64;
+                    acc0 += s0 * s0;
+                    acc1 += s1 * s1;
+                    acc2 += s2 * s2;
+                    acc3 += s3 * s3;
+                }
+                let mut sum_sq = (acc0 + acc1) + (acc2 + acc3);
+                for &x in rem {
+                    let s = x.to_f32() as f64;
+                    sum_sq += s * s;
+                }
+                sum_sq / n as f64
+            };
+            let silent = mean_sq < threshold_sq;
+            match (silent, run_start) {
+                (true, None) => run_start = Some(hop_idx),
+                (false, Some(start)) => {
+                    push_if_long_enough(&mut intervals, start, hop_idx, hop_s, min_duration_s);
+                    run_start = None;
+                }
+                _ => {}
+            }
+            hop_idx += 1;
+            frame = end;
         }
     }
     if let Some(start) = run_start {
-        push_if_long_enough(
-            &mut intervals,
-            start,
-            silent_flags.len(),
-            hop_s,
-            min_duration_s,
-        );
+        push_if_long_enough(&mut intervals, start, hop_idx, hop_s, min_duration_s);
     }
 
     tracing::debug!(
@@ -299,14 +337,28 @@ pub fn detect_silence_in_ranges_from_source<S: PcmFrameSource>(
             for h in cur_hop..eff_batch_end_hop {
                 let local_start = (h - cur_hop) * hop_frames;
                 let local_end = (local_start + hop_frames).min(frame_count);
-                let mut sum_sq = 0.0_f64;
-                let mut n = 0usize;
-                for f in local_start..local_end {
-                    for c in 0..channels {
-                        let s = buf[f * channels + c] as f64;
-                        sum_sq += s * s;
-                        n += 1;
-                    }
+                let slice = &buf[local_start * channels..local_end * channels];
+                let n = slice.len();
+                let mut acc0 = 0.0_f64;
+                let mut acc1 = 0.0_f64;
+                let mut acc2 = 0.0_f64;
+                let mut acc3 = 0.0_f64;
+                let chunks = slice.chunks_exact(4);
+                let rem = chunks.remainder();
+                for c in chunks {
+                    let s0 = c[0] as f64;
+                    let s1 = c[1] as f64;
+                    let s2 = c[2] as f64;
+                    let s3 = c[3] as f64;
+                    acc0 += s0 * s0;
+                    acc1 += s1 * s1;
+                    acc2 += s2 * s2;
+                    acc3 += s3 * s3;
+                }
+                let mut sum_sq = (acc0 + acc1) + (acc2 + acc3);
+                for &x in rem {
+                    let s = x as f64;
+                    sum_sq += s * s;
                 }
                 let mean_sq = if n == 0 { 0.0 } else { sum_sq / n as f64 };
                 let silent = mean_sq < threshold_sq;

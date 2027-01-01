@@ -6,7 +6,7 @@ use crate::audio::AnchorSample;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 /// Minimum GCC-PHAT confidence to trust an anchor as a seed / predictor.
 const MIN_CONF_FOR_SEED: f32 = 6.0;
@@ -179,7 +179,19 @@ struct WindowSpec {
     is_opening: bool,
 }
 
-/// Scoped pool of per-thread real-FFT work buffers used with `rayon::map_init`.
+/// Maximum concurrent large (`main_wide`, FFT length >= 1.5M, ~48 MiB/workspace)
+/// `PhatWorkspace` instances in [`FftBufferPool`]. Capping at 3 slots keeps peak
+/// RSS comfortably below ~330 MiB on Android/Termux and avoids L3/DRAM thrashing
+/// and Cortex-A55 stragglers on 4+4 big.LITTLE SoCs.
+const MAIN_WIDE_MAX_WORKSPACES: usize = 3;
+const MAIN_WIDE_CAP_MIN_FFT_LEN: usize = 1_500_000;
+
+struct FftPoolState {
+    free: Vec<PhatWorkspace>,
+    live: usize,
+}
+
+/// Scoped pool of per-thread real-FFT work buffers with optional concurrency cap.
 ///
 /// Unlike `thread_local!` storage (which leaks multi-MiB FFT buffers for the
 /// entire lifetime of the rayon worker pool), every workspace checked out here is
@@ -187,16 +199,28 @@ struct WindowSpec {
 /// finishes, while still being reused across windows, phases (opening -> main),
 /// and narrow/wide fallbacks without holding duplicate buffers per thread.
 struct FftBufferPool {
-    free: Mutex<Vec<PhatWorkspace>>,
+    state: Mutex<FftPoolState>,
+    avail: Condvar,
+    max_live: Option<usize>,
     init_fft_len: usize,
     init_spectrum_len: usize,
     init_scratch_len: usize,
 }
 
 impl FftBufferPool {
-    fn new(init_fft_len: usize, init_spectrum_len: usize, init_scratch_len: usize) -> Self {
+    fn new_capped(
+        init_fft_len: usize,
+        init_spectrum_len: usize,
+        init_scratch_len: usize,
+        max_live: Option<usize>,
+    ) -> Self {
         Self {
-            free: Mutex::new(Vec::new()),
+            state: Mutex::new(FftPoolState {
+                free: Vec::new(),
+                live: 0,
+            }),
+            avail: Condvar::new(),
+            max_live: max_live.map(|n| n.max(1)),
             init_fft_len,
             init_spectrum_len,
             init_scratch_len,
@@ -204,18 +228,20 @@ impl FftBufferPool {
     }
 
     fn checkout(&self) -> PooledFftBuffers<'_> {
-        let ws = self
-            .free
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()
-            .unwrap_or_else(|| {
-                PhatWorkspace::new(
-                    self.init_fft_len,
-                    self.init_spectrum_len,
-                    self.init_scratch_len,
-                )
-            });
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cap) = self.max_live {
+            while st.live >= cap {
+                st = self.avail.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        st.live += 1;
+        let ws = st.free.pop().unwrap_or_else(|| {
+            PhatWorkspace::new(
+                self.init_fft_len,
+                self.init_spectrum_len,
+                self.init_scratch_len,
+            )
+        });
         PooledFftBuffers {
             pool: self,
             ws: Some(ws),
@@ -231,11 +257,10 @@ struct PooledFftBuffers<'a> {
 impl Drop for PooledFftBuffers<'_> {
     fn drop(&mut self) {
         if let Some(ws) = self.ws.take() {
-            self.pool
-                .free
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(ws);
+            let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.free.push(ws);
+            st.live = st.live.saturating_sub(1);
+            self.pool.avail.notify_one();
         }
     }
 }
@@ -1164,21 +1189,26 @@ fn correlate_sliding_full<S: AnchorSample>(
     };
 
     // Single reusable workspace pool shared across opening and main groups.
-    // Starts sized for the smallest FFT needed and grows lazily in-place only on
-    // threads that execute a larger FFT — never allocates two workspaces per thread.
+    // Sized directly from `next_smooth_even_len` without instantiating a throwaway
+    // `PhatEngine` (which previously leaked ~4.7 MiB of unused opening-narrow
+    // twiddle tables in `REAL_FFT_PLANNER`).
     let first_win_samps = schedule[0].window_samps;
     let init_donor_samps = if enable_predictive && narrow_drift_samps < drift_samps {
         first_win_samps + 2 * narrow_drift_samps
     } else {
         first_win_samps + 2 * drift_samps
     };
-    let init_engine = PhatEngine::new(first_win_samps, init_donor_samps, sample_rate);
-    let pool = FftBufferPool::new(
-        init_engine.fft_len(),
-        init_engine.spectrum_len(),
-        init_engine.scratch_len(),
-    );
-    drop(init_engine);
+    let init_fft_len =
+        crate::correlation::gcc_phat::next_smooth_even_len(first_win_samps + init_donor_samps);
+    let main_win_samps = (window_s * sr).round().max(1.0) as usize;
+    let main_wide_fft_len =
+        crate::correlation::gcc_phat::next_smooth_even_len(2 * main_win_samps + 2 * drift_samps);
+    let pool_max_live = if main_wide_fft_len >= MAIN_WIDE_CAP_MIN_FFT_LEN {
+        Some(MAIN_WIDE_MAX_WORKSPACES)
+    } else {
+        None
+    };
+    let pool = FftBufferPool::new_capped(init_fft_len, init_fft_len / 2 + 1, 0, pool_max_live);
 
     let opening_slice = &schedule[..opening_end];
     let mut opening_windows_run = 0usize;
@@ -1303,9 +1333,7 @@ fn correlate_sliding_full<S: AnchorSample>(
 
             let chunk: Vec<(AnchorPoint, bool, bool, f32)> = slice
                 .par_iter()
-                .map_init(
-                    || pool.checkout(),
-                    |guard, &spec| {
+                .map(|&spec| {
                         let master_slice =
                             &master[spec.master_start..spec.master_start + spec.window_samps];
 
@@ -1329,6 +1357,9 @@ fn correlate_sliding_full<S: AnchorSample>(
                             );
                         }
 
+                        // Checkout a bounded workspace per active window (never inside
+                        // `map_init`, avoiding any possible Rayon join/Condvar deadlock).
+                        let mut guard = pool.checkout();
                         let ws = guard.ws.as_mut().expect("FFT workspace lives until Drop");
 
                         // Tier 0: Dual-Half Spot-Verify during stable lock (≥4 consecutive
@@ -1571,8 +1602,7 @@ fn correlate_sliding_full<S: AnchorSample>(
                         );
                         report(&done);
                         (anchor, reliable_seed, false, res.peak_to_second_ratio)
-                    },
-                )
+                })
                 .collect();
 
             let chunk_had_reliable = chunk.iter().any(|(_, r, _, _)| *r);
@@ -1772,9 +1802,21 @@ fn correlate_sliding_full<S: AnchorSample>(
                 }
             }
         }
+
+        // Explicitly drop this group's engines and flush `REAL_FFT_PLANNER` after
+        // the opening group so ~29 MiB of `open_wide` twiddle tables are freed
+        // BEFORE `main_wide` and its workspaces are allocated.
+        drop(wide_engine);
+        drop(narrow_engine);
+        if is_opening_group {
+            crate::correlation::gcc_phat::clear_fft_planner_cache();
+            crate::correlation::gcc_phat::purge_allocator_memory();
+        }
     }
 
     drop(pool);
+    crate::correlation::gcc_phat::clear_fft_planner_cache();
+    crate::correlation::gcc_phat::purge_allocator_memory();
     progress(1.0);
 
     let stats = SlidingStats {

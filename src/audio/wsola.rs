@@ -61,6 +61,88 @@ fn periodic_hann(win: usize) -> Vec<f32> {
     w
 }
 
+/// Compute exact `f64` dot product of two equal-length `f32` slices using
+/// 4 independent SIMD/scalar accumulators (`float64x2_t × 4` on AArch64 NEON,
+/// 4-way unrolled `f64` elsewhere) to eliminate the serial FMA dependency chain
+/// while preserving full `f64` precision across all lags.
+#[inline]
+fn dot_f32_as_f64(a: &[f32], b: &[f32]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let n = a.len();
+        let mut i = 0usize;
+        // SAFETY: NEON (`asimd`) is mandatory on all AArch64 targets; loop bounds
+        // ensure every `vld1q_f32` reads 4 in-bounds `f32` elements (`i + 8 <= n`).
+        unsafe {
+            let mut acc0 = vdupq_n_f64(0.0);
+            let mut acc1 = vdupq_n_f64(0.0);
+            let mut acc2 = vdupq_n_f64(0.0);
+            let mut acc3 = vdupq_n_f64(0.0);
+            let pa = a.as_ptr();
+            let pb = b.as_ptr();
+            while i + 8 <= n {
+                let va0 = vld1q_f32(pa.add(i));
+                let vb0 = vld1q_f32(pb.add(i));
+                let va1 = vld1q_f32(pa.add(i + 4));
+                let vb1 = vld1q_f32(pb.add(i + 4));
+
+                acc0 = vfmaq_f64(
+                    acc0,
+                    vcvt_f64_f32(vget_low_f32(va0)),
+                    vcvt_f64_f32(vget_low_f32(vb0)),
+                );
+                acc1 = vfmaq_f64(
+                    acc1,
+                    vcvt_f64_f32(vget_high_f32(va0)),
+                    vcvt_f64_f32(vget_high_f32(vb0)),
+                );
+                acc2 = vfmaq_f64(
+                    acc2,
+                    vcvt_f64_f32(vget_low_f32(va1)),
+                    vcvt_f64_f32(vget_low_f32(vb1)),
+                );
+                acc3 = vfmaq_f64(
+                    acc3,
+                    vcvt_f64_f32(vget_high_f32(va1)),
+                    vcvt_f64_f32(vget_high_f32(vb1)),
+                );
+                i += 8;
+            }
+            let sum_v = vaddq_f64(vaddq_f64(acc0, acc1), vaddq_f64(acc2, acc3));
+            let mut dot = vaddvq_f64(sum_v);
+            while i < n {
+                dot += (*pa.add(i) as f64) * (*pb.add(i) as f64);
+                i += 1;
+            }
+            dot
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut dot0 = 0.0_f64;
+        let mut dot1 = 0.0_f64;
+        let mut dot2 = 0.0_f64;
+        let mut dot3 = 0.0_f64;
+        let ca = a.chunks_exact(4);
+        let cb = b.chunks_exact(4);
+        let ra = ca.remainder();
+        let rb = cb.remainder();
+        for (xa, xb) in ca.zip(cb) {
+            dot0 += (xa[0] as f64) * (xb[0] as f64);
+            dot1 += (xa[1] as f64) * (xb[1] as f64);
+            dot2 += (xa[2] as f64) * (xb[2] as f64);
+            dot3 += (xa[3] as f64) * (xb[3] as f64);
+        }
+        let mut dot = (dot0 + dot1) + (dot2 + dot3);
+        for (&xa, &xb) in ra.iter().zip(rb.iter()) {
+            dot += (xa as f64) * (xb as f64);
+        }
+        dot
+    }
+}
+
 /// Compute normalized cross-correlation (NCC) between `mono[ref_pos .. ref_pos + len]`
 /// and `mono[cand_pos .. cand_pos + len]` using precomputed squared-energy prefix sums.
 ///
@@ -81,10 +163,7 @@ fn ncc_window(
     }
     let a = &mono[ref_pos..ref_pos + len];
     let b = &mono[cand_pos..cand_pos + len];
-    let mut dot = 0.0_f64;
-    for i in 0..len {
-        dot += (a[i] as f64) * (b[i] as f64);
-    }
+    let dot = dot_f32_as_f64(a, b);
     let denom = (ref_energy * cand_energy).sqrt();
     if denom <= 0.0 || !denom.is_finite() {
         return None;
