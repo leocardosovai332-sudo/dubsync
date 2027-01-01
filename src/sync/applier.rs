@@ -4089,6 +4089,26 @@ fn select_negative_delta_dub_cut<S: PcmFrameSource>(
     let compute_neg_bounds = |donor_dur_s: Option<f64>| -> (f64, f64) {
         let mut cand_lo = guard_lo.max(boundary - max_span).max(min_safe_t);
         let mut cand_hi = guard_hi.min(boundary + max_span);
+        // For unlocked wide negative-delta gaps where `[last_a .. first_b]` is at least
+        // `gap_s + 0.25 s` wide, keep `[t_cut - gap_s/2, t_cut + gap_s/2]` inside confirmed
+        // `[last_a, first_b]` so dub RMS snapping never pulls the gap into confirmed
+        // Segment A or pushes it into confirmed Segment B.
+        if !map.is_seam_locked(boundary_idx) && gap_s >= 1.0 {
+            if let Some((Some(la), Some(fb))) = map.transition_zone(boundary_idx) {
+                let la_f = f64::from(la);
+                let fb_f = f64::from(fb);
+                if fb_f - la_f >= gap_s + 0.25 {
+                    let safe_lo = la_f + 0.5 * gap_s - 0.25;
+                    let safe_hi = fb_f - 0.5 * gap_s + 0.25;
+                    let clamped_lo = cand_lo.max(safe_lo);
+                    let clamped_hi = cand_hi.min(safe_hi);
+                    if clamped_lo <= clamped_hi {
+                        cand_lo = clamped_lo;
+                        cand_hi = clamped_hi;
+                    }
+                }
+            }
+        }
         match donor_dur_s {
             Some(dur_s) => {
                 let donor_valid_hi = dur_s - off_a.max(mid_off);

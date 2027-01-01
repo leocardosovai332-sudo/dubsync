@@ -2120,7 +2120,15 @@ impl OffsetMap {
                     t_in_hi = t_in_hi.max((est_in + 15.0).min(max_t_in));
                 }
                 let require_silent_interior = !fill_extended_scenes;
-                if let Some(de) = dual_edge_seam_lock(
+                let seg_a_dur = (seg_a.master_end_s - seg_a.master_start_s).max(0.0);
+                let seg_b_dur = (seg_b.master_end_s - seg_b.master_start_s).max(0.0);
+                let min_seg_dur = seg_a_dur.min(seg_b_dur);
+                let edge_w_cap_s = if min_seg_dur < 2.4 {
+                    (min_seg_dur * 0.85).clamp(1.0, DUAL_EDGE_OUTER_W_S)
+                } else {
+                    DUAL_EDGE_OUTER_W_S
+                };
+                if let Some(de) = dual_edge_seam_lock_with_edge_cap(
                     master,
                     donor,
                     sample_rate,
@@ -2134,6 +2142,7 @@ impl OffsetMap {
                     speech_db,
                     master_silences,
                     require_silent_interior,
+                    edge_w_cap_s,
                 ) {
                     let seam_center = de.t_in_s + 0.5 * l_s;
                     dual_edge_seam_s = Some((de.t_in_s, de.t_out_s));
@@ -2601,6 +2610,363 @@ impl OffsetMap {
                     apply_outcome(self, &mut traces, i, out);
                 }
             }
+        }
+
+        // Post-refinement monotonic intermediate sub-segment rescue + bilateral guard
+        // for unlocked wide negative-delta boundaries (`!seam_locked`, `delta_s < -0.80`):
+        // When `OffsetMap::build` (wide 20–30 s sliding windows) bridges over one or more
+        // short intermediate monotonic edits (e.g. 1.5–4 s beats preceding a 6 s extended
+        // scene), `first_b - last_a` exceeds `L = off_a - off_b` by the intermediate Donor
+        // duration `excess = (first_b - last_a) - L`, making a rigid single-gap
+        // `dual_edge_seam_lock` mathematically impossible. Rescuing those verified monotonic
+        // sub-segments (or, when none exist, keeping the unlocked gap inside `[edge_a, edge_b]`
+        // via bilateral edge support) prevents cutting into confirmed Segment A or starting
+        // Segment B early over an uncorrelated extended scene.
+        let mut rescue_scratch = LocalPhatScratch::default();
+        let mut bi = 0usize;
+        while bi + 1 < self.segments.len() {
+            let is_locked = self
+                .diagnostics
+                .transition_zones
+                .get(bi)
+                .is_some_and(|z| z.seam_locked);
+            if is_locked {
+                bi += 1;
+                continue;
+            }
+            let seg_a = self.segments[bi];
+            let seg_b = self.segments[bi + 1];
+            let off_a = seg_a.donor_offset_s;
+            let off_b = seg_b.donor_offset_s;
+            let delta_s = off_b - off_a;
+            let l_s = -delta_s;
+            if delta_s >= -0.80 || l_s > 45.0 {
+                bi += 1;
+                continue;
+            }
+
+            let zone_prev = self
+                .diagnostics
+                .transition_zones
+                .get(bi)
+                .copied()
+                .unwrap_or_default();
+            let orig = seg_a.master_end_s;
+            let eff_win_s = base_map_win_s.max(half_hop_s * 4.0);
+            let half_w = MIN_SCALED_HALF_BRACKET_S
+                .max(REGIME_ZONE_WINDOW_FRAC * eff_win_s + l_s)
+                .max(18.0);
+            let mut s_lo = (orig - half_w).max(seg_a.master_start_s).max(0.0);
+            let mut s_hi = (orig + half_w).min(seg_b.master_end_s).min(master_dur_s);
+            if let Some(la) = zone_prev.last_a_s {
+                s_lo = s_lo.min((la - 6.0).max(seg_a.master_start_s).max(0.0));
+                s_hi = s_hi.max((la + l_s + 12.0).min(seg_b.master_end_s).min(master_dur_s));
+            }
+            if let Some(fb) = zone_prev.first_b_s {
+                s_lo = s_lo.min((fb - l_s - 12.0).max(seg_a.master_start_s).max(0.0));
+                s_hi = s_hi.max((fb + 6.0).min(seg_b.master_end_s).min(master_dur_s));
+            }
+
+            let edge_a = refine_single_segment_edge(
+                master,
+                donor,
+                sample_rate,
+                off_a,
+                donor_scale_ratio,
+                quiet_floor_db,
+                s_lo,
+                s_hi,
+                true,
+            );
+            let edge_b = refine_single_segment_edge(
+                master,
+                donor,
+                sample_rate,
+                off_b,
+                donor_scale_ratio,
+                quiet_floor_db,
+                s_lo,
+                s_hi,
+                false,
+            );
+            let (Some(edge_a), Some(edge_b)) = (edge_a, edge_b) else {
+                bi += 1;
+                continue;
+            };
+            let span_s = edge_b - edge_a;
+            let excess_s = span_s - l_s;
+
+            // Layer 1: rescue verified strictly monotonic intermediate sub-segments
+            // whenever >= 0.80 s of Donor audio lies strictly between `edge_a` and `edge_b`.
+            if excess_s >= 0.80 && span_s <= 90.0 {
+                let rescued = find_intermediate_monotonic_subsegments(
+                    master,
+                    donor,
+                    sample_rate,
+                    edge_a,
+                    edge_b,
+                    seg_a,
+                    seg_b,
+                    donor_scale_ratio,
+                    silence_db,
+                    quiet_floor_db,
+                );
+                if !rescued.is_empty() {
+                    let k = rescued.len();
+                    let mut split_pts: Vec<f32> = Vec::with_capacity(k + 1);
+                    let mut prev_hi = seg_a.master_start_s;
+                    let mut valid_splits = true;
+                    for idx_r in 0..=k {
+                        let raw_mid = if idx_r == 0 {
+                            0.5 * (edge_a + rescued[0].core_start_s)
+                        } else if idx_r == k {
+                            0.5 * (rescued[k - 1].core_end_s + edge_b)
+                        } else {
+                            0.5 * (rescued[idx_r - 1].core_end_s + rescued[idx_r].core_start_s)
+                        };
+                        let lo_lim = if idx_r == 0 {
+                            seg_a.master_start_s + 0.25
+                        } else {
+                            prev_hi + 0.20
+                        };
+                        let hi_lim = if idx_r == k {
+                            seg_b.master_end_s - 0.25
+                        } else {
+                            rescued[idx_r].core_end_s - 0.10
+                        };
+                        if lo_lim >= hi_lim {
+                            valid_splits = false;
+                            break;
+                        }
+                        let pt = raw_mid.clamp(lo_lim, hi_lim);
+                        if pt <= prev_hi + 0.10 {
+                            valid_splits = false;
+                            break;
+                        }
+                        split_pts.push(pt);
+                        prev_hi = pt;
+                    }
+                    if valid_splits && *split_pts.last().unwrap() < seg_b.master_end_s - 0.10 {
+                        tracing::info!(
+                            boundary = bi,
+                            off_a = format!("{:+.3}", off_a),
+                            off_b = format!("{:+.3}", off_b),
+                            edge_a_s = format!("{:.2}", edge_a),
+                            edge_b_s = format!("{:.2}", edge_b),
+                            excess_s = format!("{:.2}", excess_s),
+                            rescued_count = k,
+                            rescued_offsets = ?rescued
+                                .iter()
+                                .map(|r| format!("{:+.3}@{:.2}..{:.2}", r.offset_s, r.core_start_s, r.core_end_s))
+                                .collect::<Vec<_>>(),
+                            "rescued intermediate monotonic sub-segments inside wide unlocked negative-delta transition"
+                        );
+
+                        // Splice segments, transition_zones, and boundary_guards in lockstep.
+                        self.segments[bi].master_end_s = split_pts[0];
+                        self.segments[bi + 1].master_start_s = split_pts[k];
+                        let new_segs: Vec<Segment> = (0..k)
+                            .map(|j| Segment {
+                                master_start_s: split_pts[j],
+                                master_end_s: split_pts[j + 1],
+                                donor_offset_s: rescued[j].offset_s,
+                            })
+                            .collect();
+                        self.segments
+                            .splice((bi + 1)..(bi + 1), new_segs.into_iter());
+                        self.diagnostics.transition_zones.splice(
+                            (bi + 1)..(bi + 1),
+                            std::iter::repeat_n(BoundaryTransitionZone::default(), k),
+                        );
+                        if self.boundary_guards.len() + k + 1 == self.segments.len() {
+                            let orig_g = self.boundary_guards[bi];
+                            let mut new_guards = Vec::with_capacity(k + 1);
+                            for j in 0..=k {
+                                let (prev_s, prev_w) = if j == 0 {
+                                    (orig_g.prev_anchor_start_s, orig_g.prev_anchor_window_s)
+                                } else {
+                                    let r = rescued[j - 1];
+                                    (r.core_start_s, (r.core_end_s - r.core_start_s).max(0.5))
+                                };
+                                let (next_s, next_w) = if j == k {
+                                    (orig_g.next_anchor_start_s, orig_g.next_anchor_window_s)
+                                } else {
+                                    let r = rescued[j];
+                                    (r.core_start_s, (r.core_end_s - r.core_start_s).max(0.5))
+                                };
+                                new_guards.push(BoundaryAnchorGuard {
+                                    prev_anchor_start_s: prev_s,
+                                    prev_anchor_window_s: prev_w,
+                                    next_anchor_start_s: next_s,
+                                    next_anchor_window_s: next_w,
+                                });
+                            }
+                            self.boundary_guards
+                                .splice(bi..=bi, new_guards.into_iter());
+                        }
+
+                        // Re-refine each of the `k + 1` sub-boundaries sequentially.
+                        for sub_i in bi..=(bi + k) {
+                            let sa = self.segments[sub_i];
+                            let sb = self.segments[sub_i + 1];
+                            let g = self.boundary_guards.get(sub_i).copied();
+                            let sub_win = g
+                                .map(|gg| gg.prev_anchor_window_s.max(gg.next_anchor_window_s))
+                                .unwrap_or(eff_win_s)
+                                .min(eff_win_s)
+                                .max(4.0);
+                            if let Some(out) = eval_boundary(
+                                sub_i,
+                                sa,
+                                sb,
+                                g,
+                                sub_win,
+                                &mut rescue_scratch,
+                            ) {
+                                emit_logs(sub_i, &out.logs);
+                                self.diagnostics.transition_zones[sub_i] = out.zone;
+                                if let Some(refined) = out.chosen_boundary {
+                                    if refined > self.segments[sub_i].master_start_s
+                                        && refined < self.segments[sub_i + 1].master_end_s
+                                    {
+                                        self.segments[sub_i].master_end_s = refined;
+                                        self.segments[sub_i + 1].master_start_s = refined;
+                                    }
+                                }
+                                if let Some(slot) =
+                                    traces.iter_mut().find(|t| t.boundary_idx == sub_i)
+                                {
+                                    *slot = out.trace;
+                                } else {
+                                    traces.push(out.trace);
+                                }
+                            }
+                        }
+
+                        // Re-index trace boundary indices after insertion so traces stay consistent.
+                        for tr in &mut traces {
+                            if tr.boundary_idx > bi + k {
+                                tr.boundary_idx += k;
+                            }
+                        }
+
+                        // Apply Layer 2 bilateral guard to any sub-boundary that still remained
+                        // unlocked with `edge_b - edge_a >= L + 0.25`.
+                        if fill_extended_scenes {
+                            for sub_i in bi..=(bi + k) {
+                                if self.diagnostics.transition_zones[sub_i].seam_locked {
+                                    continue;
+                                }
+                                let sa = self.segments[sub_i];
+                                let sb = self.segments[sub_i + 1];
+                                let sub_l = sa.donor_offset_s - sb.donor_offset_s;
+                                if sub_l >= 1.0 {
+                                    let ea = refine_single_segment_edge(
+                                        master,
+                                        donor,
+                                        sample_rate,
+                                        sa.donor_offset_s,
+                                        donor_scale_ratio,
+                                        quiet_floor_db,
+                                        sa.master_start_s,
+                                        sb.master_end_s,
+                                        true,
+                                    );
+                                    let eb = refine_single_segment_edge(
+                                        master,
+                                        donor,
+                                        sample_rate,
+                                        sb.donor_offset_s,
+                                        donor_scale_ratio,
+                                        quiet_floor_db,
+                                        sa.master_start_s,
+                                        sb.master_end_s,
+                                        false,
+                                    );
+                                    if let (Some(ea), Some(eb)) = (ea, eb) {
+                                        if eb >= ea + sub_l + 0.25 {
+                                            self.diagnostics.transition_zones[sub_i].last_a_s =
+                                                Some(ea);
+                                            self.diagnostics.transition_zones[sub_i].first_b_s =
+                                                Some(eb);
+                                            let safe_lo = ea + 0.5 * sub_l;
+                                            let safe_hi = eb - 0.5 * sub_l;
+                                            let cur = self.segments[sub_i].master_end_s;
+                                            if cur < safe_lo - 0.15 || cur > safe_hi + 0.15 {
+                                                let best_c = select_bilateral_unlocked_center(
+                                                    master,
+                                                    donor,
+                                                    sample_rate,
+                                                    ea,
+                                                    eb,
+                                                    sa.donor_offset_s,
+                                                    sb.donor_offset_s,
+                                                    sub_l,
+                                                    donor_scale_ratio,
+                                                    quiet_floor_db,
+                                                );
+                                                if best_c > sa.master_start_s
+                                                    && best_c < sb.master_end_s
+                                                {
+                                                    self.segments[sub_i].master_end_s = best_c;
+                                                    self.segments[sub_i + 1].master_start_s =
+                                                        best_c;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        bi += k + 1;
+                        continue;
+                    }
+                }
+            }
+
+            // Layer 2 (bilateral defense-in-depth for still-unlocked wide negative-delta
+            // boundaries in `--fill-extended-scenes`): when `edge_b - edge_a >= L + 0.25`
+            // and no intermediate sub-segment was recovered, keep `[t_in, t_out]` strictly
+            // inside `[edge_a, edge_b]` maximizing bilateral outer-edge correlation rather
+            // than allowing a silence pocket near `edge_a` to pull `t_in < edge_a` and
+            // leave `t_out` seconds before `edge_b`.
+            if fill_extended_scenes && l_s >= 1.0 && excess_s >= 0.25 {
+                self.diagnostics.transition_zones[bi].last_a_s = Some(edge_a);
+                self.diagnostics.transition_zones[bi].first_b_s = Some(edge_b);
+                let safe_lo = edge_a + 0.5 * l_s;
+                let safe_hi = edge_b - 0.5 * l_s;
+                let cur = self.segments[bi].master_end_s;
+                if cur < safe_lo - 0.15 || cur > safe_hi + 0.15 {
+                    let best_c = select_bilateral_unlocked_center(
+                        master,
+                        donor,
+                        sample_rate,
+                        edge_a,
+                        edge_b,
+                        off_a,
+                        off_b,
+                        l_s,
+                        donor_scale_ratio,
+                        quiet_floor_db,
+                    );
+                    if best_c > seg_a.master_start_s && best_c < seg_b.master_end_s {
+                        tracing::info!(
+                            boundary = bi,
+                            prev_boundary_s = format!("{:.3}", cur),
+                            bilateral_center_s = format!("{:.3}", best_c),
+                            edge_a_s = format!("{:.2}", edge_a),
+                            edge_b_s = format!("{:.2}", edge_b),
+                            l_s = format!("{:.3}", l_s),
+                            "re-anchored unlocked wide negative-delta boundary via bilateral edge support"
+                        );
+                        self.segments[bi].master_end_s = best_c;
+                        self.segments[bi + 1].master_start_s = best_c;
+                    }
+                }
+            }
+
+            bi += 1;
         }
         traces
     }
@@ -9746,6 +10112,41 @@ fn dual_edge_seam_lock<S: AnchorSample>(
     master_silences: &[crate::audio::vad::SilenceInterval],
     require_silent_interior: bool,
 ) -> Option<DualEdgeSeamResult> {
+    dual_edge_seam_lock_with_edge_cap(
+        master,
+        donor,
+        sample_rate,
+        t_in_lo_req,
+        t_in_hi_req,
+        off_a,
+        off_b,
+        donor_scale_ratio,
+        quiet_floor_db,
+        silence_db,
+        speech_db,
+        master_silences,
+        require_silent_interior,
+        DUAL_EDGE_OUTER_W_S,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dual_edge_seam_lock_with_edge_cap<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
+    sample_rate: u32,
+    t_in_lo_req: f32,
+    t_in_hi_req: f32,
+    off_a: f32,
+    off_b: f32,
+    donor_scale_ratio: f64,
+    quiet_floor_db: f32,
+    silence_db: f32,
+    speech_db: f32,
+    master_silences: &[crate::audio::vad::SilenceInterval],
+    require_silent_interior: bool,
+    edge_w_cap_s: f32,
+) -> Option<DualEdgeSeamResult> {
     let l_s = off_a - off_b;
     if l_s <= 0.15 {
         return None;
@@ -9766,6 +10167,7 @@ fn dual_edge_seam_lock<S: AnchorSample>(
         speech_db,
         master_silences,
         require_silent_interior,
+        edge_w_cap_s,
     )
 }
 
@@ -9809,6 +10211,7 @@ fn dual_edge_seam_lock_positive<S: AnchorSample>(
         speech_db,
         master_silences,
         false,
+        DUAL_EDGE_OUTER_W_S,
     )
 }
 
@@ -9834,6 +10237,7 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
     speech_db: f32,
     master_silences: &[crate::audio::vad::SilenceInterval],
     require_silent_interior: bool,
+    edge_w_cap_s: f32,
 ) -> Option<DualEdgeSeamResult> {
     if sample_rate == 0 || master.is_empty() || donor.len() < 2 {
         return None;
@@ -9849,7 +10253,7 @@ fn dual_edge_seam_lock_impl<S: AnchorSample>(
     let master_dur_s = master.len() as f32 / sr;
     let donor_dur_scaled_s = ((donor.len() as f64 / sr_f64) * donor_scale_ratio) as f32;
 
-    let edge_w_s = DUAL_EDGE_OUTER_W_S;
+    let edge_w_s = DUAL_EDGE_OUTER_W_S.min(edge_w_cap_s).max(0.80);
     let near_w_s = DUAL_EDGE_NEAR_W_S;
     let span_for_inner = if is_positive {
         off_b - off_a
@@ -12271,6 +12675,466 @@ fn refine_single_segment_edge<S: AnchorSample>(
         }
     }
     Some((f_lo + f_best_k as f32 * f_step).clamp(search_lo, search_hi))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RescuedMonotonicSubseg {
+    offset_s: f32,
+    core_start_s: f32,
+    core_end_s: f32,
+}
+
+/// Search an unlocked wide negative-delta transition `[edge_a .. edge_b]` (where
+/// `(edge_b - edge_a) - (off_a - off_b) >= 0.80 s`, proving unmapped Donor audio
+/// exists between `seg_a` and `seg_b`) for short strictly-monotonic intermediate
+/// sub-segments (`off_b + 0.08 <= off_mid <= off_a - 0.08`) that were too short to
+/// dominate wide sliding correlation windows.
+///
+/// Uses a single precomputed Donor band FFT (`prepare_donor_spectrum`) followed by
+/// `locate_with_donor_spectrum_in_range` over `1.25 s` windows (`0.25 s` hop), direct
+/// waveform/contrast verification, median offset clustering, and O(C²) DP selection
+/// of the highest-weight strictly monotonic chain (both Master and Donor time
+/// non-decreasing, offset strictly decreasing).
+#[allow(clippy::too_many_arguments)]
+fn find_intermediate_monotonic_subsegments<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
+    sample_rate: u32,
+    edge_a: f32,
+    edge_b: f32,
+    seg_a: Segment,
+    seg_b: Segment,
+    donor_scale_ratio: f64,
+    silence_db: f32,
+    quiet_floor_db: f32,
+) -> Vec<RescuedMonotonicSubseg> {
+    if sample_rate == 0 || master.is_empty() || donor.len() < 2 {
+        return Vec::new();
+    }
+    let off_a = seg_a.donor_offset_s;
+    let off_b = seg_b.donor_offset_s;
+    let l_s = off_a - off_b;
+    if l_s < 0.80 || edge_b <= edge_a + l_s + 0.80 {
+        return Vec::new();
+    }
+
+    let sr_f64 = f64::from(sample_rate);
+    let sr = sample_rate as f32;
+    let master_dur_s = master.len() as f32 / sr;
+    let donor_dur_scaled_s = ((donor.len() as f64 / sr_f64) * donor_scale_ratio) as f32;
+    let is_scaled = (donor_scale_ratio - 1.0).abs() >= 1e-9;
+
+    let scan_lo = (edge_a - 0.50).max(seg_a.master_start_s).max(0.0);
+    let scan_hi = (edge_b + 0.50).min(seg_b.master_end_s).min(master_dur_s);
+    if scan_hi - scan_lo < 1.25 {
+        return Vec::new();
+    }
+
+    let d_reg_lo = (edge_a + off_a - 0.60).max(0.0);
+    let d_reg_hi = (edge_b + off_b + 0.60).min(donor_dur_scaled_s);
+    let d_reg_dur_s = d_reg_hi - d_reg_lo;
+    if d_reg_dur_s < 1.10 || d_reg_dur_s > 95.0 {
+        return Vec::new();
+    }
+
+    let win_s = 1.25_f32.min(d_reg_dur_s * 0.55).max(0.75);
+    let hop_s = 0.25_f32;
+    let win_samps = (win_s * sr).round() as usize;
+    let d_reg_len = (d_reg_dur_s * sr).round() as usize;
+    if win_samps < 128 || d_reg_len <= win_samps + 32 {
+        return Vec::new();
+    }
+
+    // Extract the small Donor band `[d_reg_lo .. d_reg_hi]` once (handles FPS scaling).
+    let mut donor_reg = Vec::with_capacity(d_reg_len);
+    if is_scaled {
+        let inv_ratio = 1.0 / donor_scale_ratio;
+        let d_start_samps = f64::from(d_reg_lo) * sr_f64;
+        for k in 0..d_reg_len {
+            let pos = (d_start_samps + k as f64) * inv_ratio;
+            let idx = pos.floor().max(0.0) as usize;
+            if idx + 1 < donor.len() {
+                let frac = (pos - idx as f64) as f32;
+                let v = donor[idx].to_f32() * (1.0 - frac) + donor[idx + 1].to_f32() * frac;
+                donor_reg.push(v);
+            } else {
+                donor_reg.push(0.0);
+            }
+        }
+    } else {
+        let d0 = (f64::from(d_reg_lo) * sr_f64).round().max(0.0) as usize;
+        let d1 = (d0 + d_reg_len).min(donor.len());
+        donor_reg.extend(donor[d0..d1].iter().map(|&s| s.to_f32()));
+        if donor_reg.len() < d_reg_len {
+            donor_reg.resize(d_reg_len, 0.0);
+        }
+    }
+
+    let engine = PhatEngine::new(win_samps, donor_reg.len(), sample_rate);
+    let mut time_buf = vec![0.0_f32; engine.fft_len()];
+    let mut donor_spec = vec![Complex::new(0.0_f32, 0.0); engine.spectrum_len()];
+    let mut work_spec = vec![Complex::new(0.0_f32, 0.0); engine.spectrum_len()];
+    let mut scratch = vec![Complex::new(0.0_f32, 0.0); engine.scratch_len()];
+    engine.prepare_donor_spectrum(&donor_reg, &mut time_buf, &mut donor_spec, &mut scratch);
+
+    let step_corr = (sample_rate / 8_000).max(1) as usize;
+    let active_db_floor = f64::from(quiet_floor_db.max(silence_db - 6.0));
+    let active_msq_floor = 10.0_f64.powf(active_db_floor / 10.0);
+    let max_lag = donor_reg.len() - win_samps;
+
+    #[derive(Clone, Copy)]
+    struct ProbeHit {
+        t_start: f32,
+        t_end: f32,
+        offset_s: f32,
+        conf: f32,
+        p2s: f32,
+        wc: f32,
+    }
+
+    let mut hits: Vec<ProbeHit> = Vec::new();
+    let mut t_m = scan_lo;
+    while t_m + win_s <= scan_hi + 0.01 {
+        let m0 = (f64::from(t_m) * sr_f64).round().max(0.0) as usize;
+        if m0 + win_samps > master.len() {
+            break;
+        }
+        let m_slice = &master[m0..m0 + win_samps];
+
+        // Skip silent probe windows.
+        let mut m_sq = 0.0_f64;
+        let mut m_cnt = 0usize;
+        let mut j = 0usize;
+        while j < win_samps {
+            let v = f64::from(m_slice[j].to_f32());
+            m_sq += v * v;
+            m_cnt += 1;
+            j += step_corr;
+        }
+        if m_sq / (m_cnt.max(1) as f64) < active_msq_floor {
+            t_m += hop_s;
+            continue;
+        }
+
+        // Restrict lag range to `[off_b - 0.10 .. off_a + 0.10]` so audio belonging to
+        // `off_a` or `off_b` peaks on the outer offset and gets rejected cleanly.
+        let lag_lo_f = (f64::from(t_m + off_b - 0.10 - d_reg_lo) * sr_f64).floor();
+        let lag_hi_f = (f64::from(t_m + off_a + 0.10 - d_reg_lo) * sr_f64).ceil();
+        if lag_hi_f <= 0.0 || lag_lo_f >= max_lag as f64 {
+            t_m += hop_s;
+            continue;
+        }
+        let lag_lo = (lag_lo_f.max(0.0) as usize).min(max_lag);
+        let lag_hi = (lag_hi_f.min(max_lag as f64) as usize).min(max_lag);
+        if lag_hi <= lag_lo + 16 {
+            t_m += hop_s;
+            continue;
+        }
+
+        let res = engine.locate_with_donor_spectrum_in_range(
+            m_slice,
+            donor_reg.len(),
+            &donor_spec,
+            lag_lo,
+            lag_hi,
+            &mut time_buf,
+            &mut work_spec,
+            &mut scratch,
+        );
+        let off_m = d_reg_lo + res.donor_offset_exact / sr - t_m;
+        if res.confidence >= 14.0
+            && res.peak_to_second_ratio >= 1.60
+            && off_m >= off_b + 0.08
+            && off_m <= off_a - 0.08
+        {
+            // Direct waveform correlation at `off_m` (±2 samples micro-jitter) vs `off_a`/`off_b`.
+            let d_idx_c = res.donor_offset_in_slice;
+            let mut best_wc = 0.0_f32;
+            for dl in [-2_isize, -1, 0, 1, 2] {
+                let di = d_idx_c as isize + dl;
+                if di < 0 || (di as usize) + win_samps > donor_reg.len() {
+                    continue;
+                }
+                let du = di as usize;
+                let mut sab = 0.0_f64;
+                let mut sbb = 0.0_f64;
+                let mut jj = 0usize;
+                while jj < win_samps {
+                    let a = f64::from(m_slice[jj].to_f32());
+                    let b = f64::from(donor_reg[du + jj]);
+                    sab += a * b;
+                    sbb += b * b;
+                    jj += step_corr;
+                }
+                let den = (m_sq * sbb).sqrt();
+                if den > 1e-12 {
+                    let c = (sab / den).abs().min(1.0) as f32;
+                    if c > best_wc {
+                        best_wc = c;
+                    }
+                }
+            }
+            let (wc_a_raw, _) = corr_at_lag_with_energy(
+                master,
+                donor,
+                m0,
+                off_a,
+                sample_rate,
+                is_scaled,
+                donor_scale_ratio,
+                win_samps,
+                step_corr,
+            );
+            let (wc_b_raw, _) = corr_at_lag_with_energy(
+                master,
+                donor,
+                m0,
+                off_b,
+                sample_rate,
+                is_scaled,
+                donor_scale_ratio,
+                win_samps,
+                step_corr,
+            );
+            let wc_a = if wc_a_raw.is_finite() { wc_a_raw.abs() } else { 0.0 };
+            let wc_b = if wc_b_raw.is_finite() { wc_b_raw.abs() } else { 0.0 };
+            let outer_max = wc_a.max(wc_b);
+
+            let wave_confirmed = best_wc >= 0.25 && best_wc >= outer_max + 0.12;
+            let phat_confirmed =
+                res.confidence >= 22.0 && res.peak_to_second_ratio >= 2.20 && outer_max < 0.20;
+            if wave_confirmed || phat_confirmed {
+                hits.push(ProbeHit {
+                    t_start: t_m,
+                    t_end: t_m + win_s,
+                    offset_s: off_m,
+                    conf: res.confidence,
+                    p2s: res.peak_to_second_ratio,
+                    wc: best_wc,
+                });
+            }
+        }
+        t_m += hop_s;
+    }
+
+    if hits.is_empty() {
+        return Vec::new();
+    }
+
+    // Cluster nearby probe hits sharing an intermediate offset within 60 ms.
+    let mut raw_clusters: Vec<Vec<ProbeHit>> = Vec::new();
+    for h in hits {
+        let mut placed = false;
+        for c in raw_clusters.iter_mut().rev() {
+            let mut offs: Vec<f64> = c.iter().map(|x| f64::from(x.offset_s)).collect();
+            let med = median_f64(&mut offs).unwrap_or(f64::from(c[0].offset_s)) as f32;
+            let last_end = c.last().map_or(0.0, |x| x.t_end);
+            if (h.offset_s - med).abs() <= 0.06 && h.t_start <= last_end + 0.75 {
+                c.push(h);
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            raw_clusters.push(vec![h]);
+        }
+    }
+
+    struct ClusterSummary {
+        offset_s: f32,
+        core_start_s: f32,
+        core_end_s: f32,
+        center_s: f32,
+        weight: f32,
+    }
+
+    let mut clusters: Vec<ClusterSummary> = Vec::new();
+    for c in raw_clusters {
+        let max_conf = c.iter().map(|x| x.conf).fold(0.0_f32, f32::max);
+        let max_p2s = c.iter().map(|x| x.p2s).fold(0.0_f32, f32::max);
+        let max_wc = c.iter().map(|x| x.wc).fold(0.0_f32, f32::max);
+        let qualifies = (c.len() >= 2 && max_conf >= 16.0)
+            || (c.len() == 1 && max_conf >= 30.0 && max_p2s >= 2.50 && max_wc >= 0.45);
+        if !qualifies {
+            continue;
+        }
+
+        // Sub-ms median offset from the stronger half of hits in this cluster.
+        let mut by_conf = c.clone();
+        by_conf.sort_by(|a, b| b.conf.total_cmp(&a.conf));
+        let top_n = (by_conf.len() + 1) / 2;
+        let mut top_offs: Vec<f64> = by_conf[..top_n]
+            .iter()
+            .map(|x| f64::from(x.offset_s))
+            .collect();
+        let offset_s = median_f64(&mut top_offs).unwrap_or(f64::from(by_conf[0].offset_s)) as f32;
+
+        // Estimate active core span from high-confidence hits (shrinking the outer
+        // 1.25 s window overhang so split midpoints land cleanly in the pauses).
+        let strong: Vec<&ProbeHit> = c
+            .iter()
+            .filter(|x| x.wc >= 0.30 || x.conf >= 20.0)
+            .collect();
+        let (first_t, last_t) = if !strong.is_empty() {
+            (strong[0].t_start, strong.last().unwrap().t_end)
+        } else {
+            (c[0].t_start, c.last().unwrap().t_end)
+        };
+        let overhang = (0.35 * win_s).min(0.35 * (last_t - first_t));
+        let core_start_s = (first_t + overhang).min(last_t - 0.25);
+        let core_end_s = (last_t - overhang).max(core_start_s + 0.25);
+        let weight: f32 = c.iter().map(|x| x.conf.min(80.0)).sum();
+        clusters.push(ClusterSummary {
+            offset_s,
+            core_start_s,
+            core_end_s,
+            center_s: 0.5 * (core_start_s + core_end_s),
+            weight,
+        });
+    }
+
+    if clusters.is_empty() {
+        return Vec::new();
+    }
+
+    // Select highest-weight strictly monotonic chain (increasing Master & Donor time,
+    // strictly decreasing offset in `(off_b, off_a)`).
+    clusters.sort_by(|a, b| a.center_s.total_cmp(&b.center_s));
+    let m = clusters.len();
+    let mut dp = vec![0.0_f32; m];
+    let mut prev = vec![None::<usize>; m];
+    for q in 0..m {
+        dp[q] = clusters[q].weight;
+        for p in 0..q {
+            let off_step = clusters[p].offset_s - clusters[q].offset_s;
+            let master_ok = clusters[q].center_s > clusters[p].center_s + 0.25;
+            let donor_p = clusters[p].center_s + clusters[p].offset_s;
+            let donor_q = clusters[q].center_s + clusters[q].offset_s;
+            let donor_ok = donor_q >= donor_p - 0.15;
+            if off_step >= 0.08 && master_ok && donor_ok {
+                let cand = dp[p] + clusters[q].weight;
+                if cand > dp[q] {
+                    dp[q] = cand;
+                    prev[q] = Some(p);
+                }
+            }
+        }
+    }
+
+    let mut best_end = 0usize;
+    for q in 1..m {
+        if dp[q] > dp[best_end] {
+            best_end = q;
+        }
+    }
+    let mut chain_idxs = Vec::new();
+    let mut cur = Some(best_end);
+    while let Some(idx) = cur {
+        chain_idxs.push(idx);
+        cur = prev[idx];
+    }
+    chain_idxs.reverse();
+
+    chain_idxs
+        .into_iter()
+        .map(|idx| {
+            let c = &clusters[idx];
+            RescuedMonotonicSubseg {
+                offset_s: c.offset_s,
+                core_start_s: c.core_start_s,
+                core_end_s: c.core_end_s,
+            }
+        })
+        .collect()
+}
+
+/// Bilateral fallback selector for a still-unlocked wide negative-delta boundary
+/// (`edge_b - edge_a >= L + 0.25`): sweeps candidate centers `c` strictly inside
+/// `[edge_a + 0.5 * L, edge_b - 0.5 * L]` (so `[t_in, t_out] = [c - L/2, c + L/2]`
+/// never invades confirmed Segment A or confirmed Segment B) and maximizes outer-edge
+/// correlation (`pre(off_a)` before `t_in` + `post(off_b)` after `t_out`) minus
+/// interior match correlation.
+#[allow(clippy::too_many_arguments)]
+fn select_bilateral_unlocked_center<S: AnchorSample>(
+    master: &[S],
+    donor: &[S],
+    sample_rate: u32,
+    edge_a: f32,
+    edge_b: f32,
+    off_a: f32,
+    off_b: f32,
+    l_s: f32,
+    donor_scale_ratio: f64,
+    quiet_floor_db: f32,
+) -> f32 {
+    let safe_lo = edge_a + 0.5 * l_s;
+    let safe_hi = edge_b - 0.5 * l_s;
+    if safe_hi <= safe_lo + 0.05 || sample_rate == 0 {
+        return 0.5 * (edge_a + edge_b);
+    }
+    let quiet_msq = 10.0_f64.powf(f64::from(quiet_floor_db) / 10.0);
+    let edge_w = 1.50_f32;
+    let in_w = 1.00_f32.min(l_s * 0.40).max(0.25);
+    let step_s = 0.10_f32;
+    let n_steps = ((safe_hi - safe_lo) / step_s).round().max(1.0) as usize;
+
+    let mut best_c = safe_hi;
+    let mut best_score = f32::NEG_INFINITY;
+    for k in 0..=n_steps {
+        let c = (safe_lo + k as f32 * step_s).min(safe_hi);
+        let t_in = c - 0.5 * l_s;
+        let t_out = c + 0.5 * l_s;
+        let pre_a = eval_edge_match_score(
+            master,
+            donor,
+            sample_rate,
+            (t_in - edge_w).max(0.0),
+            edge_w,
+            off_a,
+            donor_scale_ratio,
+            quiet_msq,
+        )
+        .unwrap_or(0.0);
+        let post_b = eval_edge_match_score(
+            master,
+            donor,
+            sample_rate,
+            t_out,
+            edge_w,
+            off_b,
+            donor_scale_ratio,
+            quiet_msq,
+        )
+        .unwrap_or(0.0);
+        let in_a = eval_edge_match_score(
+            master,
+            donor,
+            sample_rate,
+            t_in,
+            in_w,
+            off_a,
+            donor_scale_ratio,
+            quiet_msq,
+        )
+        .unwrap_or(0.0);
+        let in_b = eval_edge_match_score(
+            master,
+            donor,
+            sample_rate,
+            (t_out - in_w).max(t_in),
+            in_w,
+            off_b,
+            donor_scale_ratio,
+            quiet_msq,
+        )
+        .unwrap_or(0.0);
+        let score = pre_a + post_b - 0.50 * (in_a + in_b);
+        if score > best_score {
+            best_score = score;
+            best_c = c;
+        }
+    }
+    best_c
 }
 
 /// Resolve an overlapping direct cut between `off_a` (left) and `off_b` (right)
@@ -19742,6 +20606,235 @@ mod tests {
         assert_eq!(
             local_phat_confirm_segment(&master, &donor, sr, scaled_past, 25.0 / 23.976024),
             (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn rescue_intermediate_monotonic_subsegments_before_extended_scene() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        // Reproduces the exact Gotham S01E01 ~31:55..32:08 geometry:
+        // - Seg A [0..16.0 s] at off_a = -5.0 s (Donor [5..11 s] -> wait: positive donor times!)
+        // Use positive donor timeline: Donor duration 50 s, Master duration 57 s.
+        // - Master [10.0..26.0 s] = Donor [5.0..21.0 s]   -> off_a  = -5.00 s
+        // - Pause  [26.0..27.5 s] (0.50 s extra pause in Master, Donor has 1.00 s quiet [21.0..22.0])
+        // - Mid M1 [27.5..29.5 s] = Donor [22.0..24.0 s]  -> off_m1 = -5.50 s (delta -0.50 s)
+        // - Pause  [29.5..30.5 s] (0.50 s extra pause in Master, Donor has 0.50 s quiet [24.0..24.5])
+        // - Mid M2 [30.5..32.5 s] = Donor [24.5..26.5 s]  -> off_m2 = -6.00 s (delta -0.50 s)
+        // - Extended Blu-ray scene [32.5..38.5 s] (6.00 s active Master-only audio, absent from Donor)
+        // - Seg B  [38.5..56.5 s] = Donor [26.5..44.5 s]  -> off_b  = -12.00 s (delta -6.00 s from M2, -7.00 s total from A)
+        //
+        // Initial coarse OffsetMap only knows Seg A (off_a = -5.00) -> Seg B (off_b = -12.00)
+        // with coarse boundary near 28.0 s. Without intermediate sub-segment rescue,
+        // `dual_edge_seam_lock` fails (first_b - last_a = 12.5 s > L = 7.0 s) and the silence
+        // valley at 26..27.5 s drags the 7.0 s extra fill back onto 23..30 s (6 s too early!).
+        let sr = 8_000u32;
+        let master_dur_s = 56.5_f32;
+        let donor_dur_s = 46.0_f32;
+        let mut rng = StdRng::seed_from_u64(0x607A_3202);
+        let gen_sig = |rng: &mut StdRng, dur_s: f32, amp: f32| -> Vec<f32> {
+            let n = (dur_s * sr as f32).round() as usize;
+            (0..n).map(|_| rng.gen_range(-amp..amp)).collect()
+        };
+
+        let mut donor = vec![0.0_f32; (donor_dur_s * sr as f32).round() as usize];
+        let mut master = vec![0.0_f32; (master_dur_s * sr as f32).round() as usize];
+
+        let put = |buf: &mut [f32], t_s: f32, sig: &[f32]| {
+            let s0 = (t_s * sr as f32).round() as usize;
+            let len = sig.len().min(buf.len().saturating_sub(s0));
+            buf[s0..s0 + len].copy_from_slice(&sig[..len]);
+        };
+
+        // Seg A: Master [6.0..26.0] <-> Donor [1.0..21.0] (off_a = -5.0)
+        let sig_a = gen_sig(&mut rng, 20.0, 0.28);
+        put(&mut master, 6.0, &sig_a);
+        put(&mut donor, 1.0, &sig_a);
+
+        // M1: Master [27.5..29.5] <-> Donor [22.0..24.0] (off_m1 = -5.5)
+        let sig_m1 = gen_sig(&mut rng, 2.0, 0.30);
+        put(&mut master, 27.5, &sig_m1);
+        put(&mut donor, 22.0, &sig_m1);
+
+        // M2: Master [30.5..32.5] <-> Donor [24.5..26.5] (off_m2 = -6.0)
+        let sig_m2 = gen_sig(&mut rng, 2.0, 0.30);
+        put(&mut master, 30.5, &sig_m2);
+        put(&mut donor, 24.5, &sig_m2);
+
+        // Extended Blu-ray scene: Master [32.5..38.5] (uncorrelated active speech/SFX)
+        let sig_ext = gen_sig(&mut rng, 6.0, 0.32);
+        put(&mut master, 32.5, &sig_ext);
+
+        // Seg B: Master [38.5..56.0] <-> Donor [26.5..44.0] (off_b = -12.0)
+        let sig_b = gen_sig(&mut rng, 17.5, 0.28);
+        put(&mut master, 38.5, &sig_b);
+        put(&mut donor, 26.5, &sig_b);
+
+        let silences = crate::audio::vad::detect_silence_mono(&master, sr, -35.0, 0.12);
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 28.0,
+                    donor_offset_s: -5.0,
+                },
+                Segment {
+                    master_start_s: 28.0,
+                    master_end_s: master_dur_s,
+                    donor_offset_s: -12.0,
+                },
+            ],
+            master_duration_s: master_dur_s,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 6.0,
+            valid_master_end_s: 56.0,
+            boundary_guards: vec![BoundaryAnchorGuard {
+                prev_anchor_start_s: 6.0,
+                prev_anchor_window_s: 15.0,
+                next_anchor_start_s: 40.0,
+                next_anchor_window_s: 15.0,
+            }],
+            donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics::default(),
+        };
+
+        let _traces = map.refine_transitions_with_options(
+            &master,
+            &donor,
+            sr,
+            7.5,
+            1.0,
+            -35.0,
+            -30.0,
+            &silences,
+            true,
+        );
+
+        // Must rescue both M1 (-5.50) and M2 (-6.00) -> 4 segments total.
+        assert_eq!(
+            map.segments.len(),
+            4,
+            "expected Seg A + M1 + M2 + Seg B (4 segments), got {:?}",
+            map.segments
+        );
+        assert!(
+            (map.segments[1].donor_offset_s - (-5.5)).abs() < 0.02,
+            "expected M1 offset ~-5.50 s, got {}",
+            map.segments[1].donor_offset_s
+        );
+        assert!(
+            (map.segments[2].donor_offset_s - (-6.0)).abs() < 0.02,
+            "expected M2 offset ~-6.00 s, got {}",
+            map.segments[2].donor_offset_s
+        );
+
+        // The final boundary (M2 -> Seg B, delta -6.00 s) must lock cleanly onto [32.5..38.5 s]!
+        assert!(
+            map.is_seam_locked(2),
+            "M2 -> Seg B boundary must be dual-edge seam locked after rescuing M1/M2"
+        );
+        let (t_in, t_out) = map
+            .dual_edge_seam(2)
+            .expect("M2 -> Seg B must have dual_edge_seam");
+        assert!(
+            (t_in - 32.5).abs() <= 0.15 && (t_out - 38.5).abs() <= 0.15,
+            "expected extended scene seam ~[32.5..38.5], got [{t_in:.3}..{t_out:.3}]"
+        );
+        assert_eq!(map.boundary_guards.len(), map.segments.len() - 1);
+    }
+
+    #[test]
+    fn bilateral_fallback_prevents_unlocked_extended_gap_from_invading_seg_a_or_starting_seg_b_early() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        // Scenario where NO intermediate sub-segment matches Donor (e.g. replaced/uncorrelated
+        // 10.0 s region [26.0..36.0] with a 1.5 s silence pocket at [26.0..27.5] right after
+        // Seg A), while `L = off_a - off_b = 5.0 s` (`edge_b - edge_a = 10.0 s > L`).
+        // Layer 2 bilateral guard must keep `[boundary - L/2, boundary + L/2]` strictly inside
+        // `[26.0..36.0]` (never pulling `t_in < 26.0` into confirmed Seg A or leaving `t_out`
+        // at 30.0 s on top of uncorrelated audio!).
+        let sr = 8_000u32;
+        let master_dur_s = 56.0_f32;
+        let donor_dur_s = 46.0_f32;
+        let mut rng = StdRng::seed_from_u64(0xB11A_7E8A);
+        let gen_sig = |rng: &mut StdRng, dur_s: f32, amp: f32| -> Vec<f32> {
+            let n = (dur_s * sr as f32).round() as usize;
+            (0..n).map(|_| rng.gen_range(-amp..amp)).collect()
+        };
+
+        let mut donor = vec![0.0_f32; (donor_dur_s * sr as f32).round() as usize];
+        let mut master = vec![0.0_f32; (master_dur_s * sr as f32).round() as usize];
+        let put = |buf: &mut [f32], t_s: f32, sig: &[f32]| {
+            let s0 = (t_s * sr as f32).round() as usize;
+            let len = sig.len().min(buf.len().saturating_sub(s0));
+            buf[s0..s0 + len].copy_from_slice(&sig[..len]);
+        };
+
+        // Seg A: Master [6.0..26.0] <-> Donor [1.0..21.0] (off_a = -5.0)
+        let sig_a = gen_sig(&mut rng, 20.0, 0.28);
+        put(&mut master, 6.0, &sig_a);
+        put(&mut donor, 1.0, &sig_a);
+
+        // Decoy silence at [26.0..27.5] + uncorrelated active audio at [27.5..36.0] (Donor has
+        // unrelated noise in [21.0..26.0] so no intermediate sub-segment can match).
+        let uncorr_m = gen_sig(&mut rng, 8.5, 0.30);
+        put(&mut master, 27.5, &uncorr_m);
+        let uncorr_d = gen_sig(&mut rng, 5.0, 0.30);
+        put(&mut donor, 21.0, &uncorr_d);
+
+        // Seg B: Master [36.0..55.0] <-> Donor [26.0..45.0] (off_b = -10.0, L = 5.0)
+        let sig_b = gen_sig(&mut rng, 19.0, 0.28);
+        put(&mut master, 36.0, &sig_b);
+        put(&mut donor, 26.0, &sig_b);
+
+        let silences = crate::audio::vad::detect_silence_mono(&master, sr, -35.0, 0.12);
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: 27.0,
+                    donor_offset_s: -5.0,
+                },
+                Segment {
+                    master_start_s: 27.0,
+                    master_end_s: master_dur_s,
+                    donor_offset_s: -10.0,
+                },
+            ],
+            master_duration_s: master_dur_s,
+            anchor_count: 10,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 6.0,
+            valid_master_end_s: 55.0,
+            boundary_guards: vec![],
+            donor_intro_end_master_s: None,
+            diagnostics: AnchorDiagnostics::default(),
+        };
+
+        let _traces = map.refine_transitions_with_options(
+            &master,
+            &donor,
+            sr,
+            7.5,
+            1.0,
+            -35.0,
+            -30.0,
+            &silences,
+            true,
+        );
+
+        assert_eq!(map.segments.len(), 2, "uncorrelated middle must not rescue false segments");
+        let bnd = map.segments[0].master_end_s;
+        let t_in = bnd - 2.5;
+        let t_out = bnd + 2.5;
+        assert!(
+            t_in >= 25.75 && t_out <= 36.25,
+            "bilateral guard must keep unlocked [t_in={t_in:.2}..t_out={t_out:.2}] inside confirmed [26.0..36.0]"
         );
     }
 }
