@@ -20421,7 +20421,6 @@ mod tests {
                 audio_filter: None,
                 keep_master_subs: false,
                 master_sub_count: None,
-                master_well_interleaved: None,
                 master_subs_mks: None,
                 donor_synced_subs: Vec::new(),
             };

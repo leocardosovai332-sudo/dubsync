@@ -1891,7 +1891,6 @@ fn build_fused_mux_config(
         audio_filter: None,
         keep_master_subs: cfg.keep_master_subs,
         master_sub_count,
-        master_well_interleaved: None,
         master_subs_mks: master_subs_mks.map(std::path::Path::to_path_buf),
         donor_synced_subs,
     })
