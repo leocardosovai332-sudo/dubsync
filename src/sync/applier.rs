@@ -2991,6 +2991,33 @@ impl MasterActivity<'_> {
             }
         }
     }
+
+    /// True when the master is active over `[lo_s, hi_s]`, either strictly above
+    /// `silence_sq` OR clearly above a deep donor mute hole (`m_msq > floor_sq` and
+    /// `m_msq >= dub_msq * contrast_ratio`, e.g. `+12 dB` apparent contrast compensating
+    /// the ~7.5 dB attenuation of native 5.1 -> mono `-downmix mono` -> ~`+20 dB` real
+    /// contrast without triggering on real silence floors).
+    fn is_active_over_dub_hole(
+        &self,
+        lo_s: f64,
+        hi_s: f64,
+        dub_msq: f64,
+        floor_sq: f64,
+        contrast_ratio: f64,
+    ) -> bool {
+        match self {
+            MasterActivity::Prefix { energy, silence_sq } => {
+                let m_msq = energy.max_channel_mean_sq(lo_s, hi_s);
+                m_msq >= *silence_sq || (m_msq > floor_sq && m_msq >= dub_msq * contrast_ratio)
+            }
+            MasterActivity::Silences(silences) => {
+                let mid = (lo_s + hi_s) * 0.5;
+                !silences
+                    .iter()
+                    .any(|s| s.start_s as f64 <= mid && mid <= s.end_s as f64)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3110,6 +3137,7 @@ struct PositiveCutCandidate {
     cost: f64,
     stats: DiscardSliceStats,
     mute_before_s: f64,
+    mute_after_s: f64,
     left_trunc_bins: usize,
 }
 
@@ -3575,8 +3603,63 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
         mute_run[idx]
     };
 
+    // Symmetric post-cut mute-over-active tracking: consecutive intervals `[t, t + 5ms]`
+    // immediately following `t_cut` where `dub_pcm` (at `t + off_b`) lands inside a
+    // commercial-break silence hole while `master` is active (evaluated over a 50 ms
+    // `±25 ms` window with relative contrast fallback `m_msq > floor_sq && m_msq >= 16 * dub_b_msq`
+    // so ~7.5 dB native 5.1->mono `-downmix mono` attenuation under `--silence-db=-35` still
+    // detects active master audio >= +12 dB apparent / ~+20 dB real above the donor hole).
+    let master_hole_floor_db = (silence_db - 10.0).max(-50.0);
+    let master_hole_floor_sq = db_to_linear_sq(master_hole_floor_db as f32);
+    const MUTE_HOLE_CONTRAST_RATIO: f64 = 16.0; // +12 dB power (~+19.5 dB real pre-downmix)
+    let mut mute_after_run = vec![0.0_f64; num_steps + 1];
+    for k in (0..num_steps).rev() {
+        let t0 = cand_lo + k as f64 * POS_CANDIDATE_STEP_S;
+        let t1 = (t0 + POS_CANDIDATE_STEP_S).min(cand_hi);
+        let t_mid = 0.5 * (t0 + t1);
+        let dub_b_msq = dub_energy.max_channel_mean_sq_rounded(t0 + off_b, t1 + off_b);
+        let dub_b_silent = dub_b_msq < silence_sq;
+        let master_active = master_activity.is_active_over_dub_hole(
+            t_mid - 0.025,
+            t_mid + 0.025,
+            dub_b_msq,
+            master_hole_floor_sq,
+            MUTE_HOLE_CONTRAST_RATIO,
+        );
+        mute_after_run[k] = if dub_b_silent && master_active {
+            mute_after_run[k + 1] + (t1 - t0)
+        } else {
+            0.0
+        };
+    }
+
+    // Tolerate a short (<= 20 ms = 4 bins) commercial-break fade-out ramp immediately
+    // before a substantial (>= 50 ms) post-cut mute hole over active master audio so
+    // `t_cut` cannot dodge `mute_after_s` by parking 10 ms before the silence floor.
+    const MUTE_AFTER_RAMP_TOL_BINS: usize = 4;
+    const MUTE_AFTER_HOLE_MIN_S: f64 = 0.050;
+    const MUTE_AFTER_SUPPRESS_SEAM_S: f64 = 0.009;
+    let mute_after_at = |t: f64| -> f64 {
+        if t >= cand_hi || num_steps == 0 {
+            return 0.0;
+        }
+        let step_f = ((t - cand_lo) / POS_CANDIDATE_STEP_S).clamp(0.0, num_steps as f64);
+        let idx = (step_f.round() as usize).min(num_steps);
+        if mute_after_run[idx] > 0.0 {
+            return mute_after_run[idx];
+        }
+        let hi_j = (idx + MUTE_AFTER_RAMP_TOL_BINS).min(num_steps);
+        let mut best_hole = 0.0_f64;
+        for &run_s in &mute_after_run[(idx + 1)..=hi_j] {
+            if run_s >= MUTE_AFTER_HOLE_MIN_S && run_s > best_hole {
+                best_hole = run_s;
+            }
+        }
+        best_hole
+    };
+
     let trans_lo = boundary - delta;
-    let evaluate = |t_cut: f64| -> PositiveCutCandidate {
+    let evaluate = |t_cut: f64, active_hi_m: f64| -> PositiveCutCandidate {
         let d0 = t_cut + off_a;
         let d1 = t_cut + off_b;
         let stats = slice_index.eval(&dub_energy, d0, d1);
@@ -3584,10 +3667,21 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
         let seam1_msq = dub_energy.max_channel_mean_sq_rounded(d1 - half_cf, d1 + half_cf);
         let seam0_db = mean_sq_to_db(seam0_msq, POS_SCORE_DB_FLOOR);
         let seam1_db = mean_sq_to_db(seam1_msq, POS_SCORE_DB_FLOOR);
+        let mute_before_s = mute_before_at(t_cut);
+        let mute_after_s = mute_after_at(t_cut);
+        // Suppress the quiet-seam reward at `d_end` when active Scene A audio (`seam0_db > silence_db`)
+        // would drop abruptly into a post-cut commercial silence hole (`mute_after_s > 30 ms`) over
+        // active master audio. Legitimate mutual-silence pockets (`seam0_db <= silence_db`) keep
+        // the full `seam1_db` term unchanged.
+        let eff_seam1_db =
+            if seam0_db > silence_db && mute_after_s > MUTE_AFTER_SUPPRESS_SEAM_S {
+                seam1_db.max(silence_db)
+            } else {
+                seam1_db
+            };
         // Asymmetric dB seam weighting: prioritize a clean silence edge at `d_start`
         // (never clipping a final syllable) over the post-cut onset at `d_end`.
-        let seam_db = 0.65 * seam0_db + 0.35 * seam1_db;
-        let mute_before_s = mute_before_at(t_cut);
+        let seam_db = 0.65 * seam0_db + 0.35 * eff_seam1_db;
 
         let (left_trunc_bins, right_spill_frac) = if dub_energy.num_bins > 0 {
             let b0 = dub_energy
@@ -3601,11 +3695,30 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
 
             // Detect left-edge truncation of active speech or its continuous decay tail
             // (`-35..-45 dBFS`) immediately preceding a deep-silence pocket.
+            // Restrict strictly to genuine left-edge truncations:
+            // (a) `p.start_bin - b0 <= POS_TAIL_LOOKBACK_BINS` (450 ms) so a commercial-break
+            //     silence pocket near `b1` (> 450 ms ahead of `b0`) is never misclassified
+            //     as a left-edge syllable cut;
+            // (b) `target_cut_m = p.start_s - off_a <= active_hi_m` so an unreachable pocket
+            //     past the search bound cannot erect a +70..120 dB wall that expels `t_cut`
+            //     backward onto active speech;
+            // (c) ignore short fully-absorbed internal pockets (`p.end_bin <= b1` and
+            //     pocket duration < 50% of `delta`) that are cleanly discarded inside `[b0, b1]`.
             let mut trunc = 0usize;
             for p in &deep_pockets {
                 if p.has_preceding_voice && b0 < p.start_bin && p.start_bin < b1 {
-                    trunc = p.start_bin - b0;
-                    break;
+                    let dist_bins = p.start_bin - b0;
+                    let target_cut_m =
+                        dub_energy.start_s + p.start_bin as f64 * dub_energy.bin_s - off_a;
+                    let short_absorbed_pocket =
+                        p.end_bin <= b1 && (p.end_bin - p.start_bin) * 2 < total_bins;
+                    if dist_bins <= POS_TAIL_LOOKBACK_BINS
+                        && target_cut_m <= active_hi_m + 1e-6
+                        && !short_absorbed_pocket
+                    {
+                        trunc = dist_bins;
+                        break;
+                    }
                 }
             }
 
@@ -3691,18 +3804,26 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
         let distance_penalty_db =
             4.5 * out_dist + 0.45 * out_dist * out_dist + 0.15 * (t_cut - boundary).abs();
 
+        let mute_after_penalty_db = if seam0_db > silence_db {
+            18.0 * mute_after_s
+        } else {
+            0.0
+        };
+
         let cost = audio_db
             + speech_penalty_db
             + left_trunc_penalty_db
             + seam_step_penalty_db
             + distance_penalty_db
-            + 6.0 * mute_before_s;
+            + 6.0 * mute_before_s
+            + mute_after_penalty_db;
 
         PositiveCutCandidate {
             t_cut,
             cost,
             stats,
             mute_before_s,
+            mute_after_s,
             left_trunc_bins,
         }
     };
@@ -3723,7 +3844,7 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
         }
     };
     let sweep_range = |lo: f64, hi: f64| -> PositiveCutCandidate {
-        let mut best_local = evaluate(lo);
+        let mut best_local = evaluate(lo, hi);
         let mut best_in_tz_local: Option<PositiveCutCandidate> =
             in_tz(lo).then_some(best_local);
         let mut consider = |cand: PositiveCutCandidate| {
@@ -3741,12 +3862,12 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
         for g in first_grid..=last_grid {
             let t_cut = g as f64 * POS_CANDIDATE_STEP_S;
             if t_cut > lo && t_cut < hi {
-                consider(evaluate(t_cut));
+                consider(evaluate(t_cut, hi));
             }
         }
         for special in [hi, trans_lo, boundary] {
             if special >= lo && special <= hi {
-                consider(evaluate(special));
+                consider(evaluate(special, hi));
             }
         }
         // Guard against jumping into a dialogue pause inside confirmed next-segment audio
@@ -3833,6 +3954,8 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
         cost_db = format!("{:.2}", best.cost),
         deleted_speech_frames = best.stats.deleted_speech_frames,
         left_trunc_bins = best.left_trunc_bins,
+        mute_before_s = format!("{:.3}", best.mute_before_s),
+        mute_after_s = format!("{:.3}", best.mute_after_s),
         deleted_span_db = format!("{:.1}", best.stats.deleted_span_db),
         deleted_peak50_db = format!("{:.1}", best.stats.deleted_peak50_db),
         pockets = deep_pockets.len(),
@@ -3846,11 +3969,12 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
     // active audio when a silent donor pocket exists within `±2.5 s`.
     if let Some(ms) = master_snap {
         let t_ms = ms.snap_master_s;
-        let ms_cand = evaluate(t_ms);
+        let ms_cand = evaluate(t_ms, cand_hi);
         let cuts_speech = ms_cand.stats.deleted_speech_frames > 0
             || ms_cand.stats.deleted_peak50_db > speech_db
             || ms_cand.left_trunc_bins > 0;
-        let leaves_mute_hole = ms_cand.mute_before_s > best.mute_before_s + 0.15
+        let leaves_mute_hole = (ms_cand.mute_before_s > best.mute_before_s + 0.15
+            || ms_cand.mute_after_s > best.mute_after_s + 0.15)
             && best.stats.deleted_speech_frames == 0;
         let cuts_active_while_clean_dub_exists = ms_cand.stats.active_frac > 0.05
             && best.stats.active_frac == 0.0
@@ -3873,11 +3997,13 @@ fn select_positive_delta_strategy<S: PcmFrameSource>(
             ms_peak50_db = format!("{:.1}", ms_cand.stats.deleted_peak50_db),
             ms_mute_before_s = format!("{:.2}", ms_cand.mute_before_s),
             best_mute_before_s = format!("{:.2}", best.mute_before_s),
+            ms_mute_after_s = format!("{:.2}", ms_cand.mute_after_s),
+            best_mute_after_s = format!("{:.2}", best.mute_after_s),
             "rejected master-silence snap after dub_pcm audit — using optimal dub cut"
         );
     }
 
-    let boundary_cand = evaluate(boundary.clamp(cand_lo, cand_hi));
+    let boundary_cand = evaluate(boundary.clamp(cand_lo, cand_hi), cand_hi);
     // Only move away from the refined boundary when `best` actually finds a
     // non-speech / lower-speech window in `dub_pcm` (never drift across continuous
     // full-speech audio solely for minor RMS ripples).
@@ -16957,6 +17083,193 @@ mod tests {
                 out.samples[f],
                 dub[f]
             );
+        }
+    }
+
+    /// Real Orphan Black S01E02 Boundary #2 (`31:50.76`, `delta = +1.2512s`, `per-dub fallback`,
+    /// seam-locked non-silent boundary) regression test:
+    /// - Continuous active master anchor (`-25 dBFS`) with audio J-cut near `t_master = 20.76s`
+    ///   (no act-break silence in Master).
+    /// - Donor PT-BR layout (`off_a = 0.0`, `off_b = +1.2512s`):
+    ///   * `[19.88..20.74)`: final PT-BR phrase (`-20..-28 dBFS`) ending right before `20.75s`,
+    ///   * `[20.74..21.50)`: Scene A ambience (`-30 dBFS`),
+    ///   * `[21.50..21.86)`: commercial-break stinger (`-20 dBFS`, > `tail_seed_db = -34 dBFS`),
+    ///   * `[21.86..21.88)`: 20 ms fade-out ramp (`-40 dBFS`),
+    ///   * `[21.88..22.105)`: 225 ms deep black-screen silence pocket (`-62 dBFS`, `via_B = 20.63..20.855s`),
+    ///   * `[22.105..end)`: Scene B musical pre-roll (`-26 dBFS`, `via_B >= 20.855s`).
+    ///
+    /// Previously:
+    /// 1. `left_trunc_bins` fired whenever `b1` touched `p.start_bin = 21.88s` (`t_cut >= 20.64s`)
+    ///    even though `p.start_bin` was 1.24 s ahead of `b0` and unreachable past `cand_hi = 21.01s`,
+    ///    creating a +120 dB wall that expelled `t_cut` backward to `20.630s` (clipping the end of
+    ///    the PT-BR phrase!).
+    /// 2. Without `mute_after_s`, `d_end` parked at `21.87s` (right before the 225 ms commercial
+    ///    silence hole), injecting a 215 ms mute hole over active Master audio (`20.64..20.855s`).
+    ///
+    /// Verifies that:
+    /// 1. `effective_cut_master_s` lands cleanly AFTER both the phrase end (`20.74s`) and the
+    ///    commercial silence hole (`>= 20.84s`), absorbing the black-screen silence inside `[d0, d1]`.
+    /// 2. 100% of the final PT-BR phrase `[19.90..20.74s]` is preserved intact.
+    /// 3. Zero mute hole (`RMS > -42 dBFS`) appears anywhere in the rendered output across
+    ///    `[20.50..21.10s]`.
+    #[test]
+    fn positive_delta_commercial_break_pocket_ahead_of_b0_does_not_clip_phrase_or_leave_mute_hole()
+    {
+        use crate::correlation::offset_map::BoundaryTransitionZone;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 16_000u32;
+        let spec = float_spec(2, sr);
+        let mono_spec = float_spec(1, sr);
+        let boundary_master_s = 20.760_f64;
+        let delta_s = 1.2512_f64;
+        let master_dur_s = 30.0_f64;
+        let donor_frames = ((master_dur_s + delta_s + 1.0) * sr as f64).round() as usize;
+        let master_frames = (master_dur_s * sr as f64).round() as usize;
+
+        let db_amp = |db: f32| -> f32 { 10_f32.powf(db / 20.0) * std::f32::consts::SQRT_2 };
+
+        let mut dub = vec![0.0_f32; donor_frames * 2];
+        for f in 0..donor_frames {
+            let t = f as f64 / sr as f64;
+            let amp = if (19.88..20.46).contains(&t) {
+                db_amp(-21.0) // main PT-BR phrase ("Mãe de subúr-")
+            } else if (20.46..20.74).contains(&t) {
+                db_amp(-27.5) // final syllable / vocal tail ("-bio")
+            } else if (20.74..21.50).contains(&t) {
+                db_amp(-30.5) // Scene A ambience after phrase
+            } else if (21.50..21.86).contains(&t) {
+                db_amp(-20.0) // act-break musical stinger (> tail_seed_db = -34 dBFS)
+            } else if (21.86..21.88).contains(&t) {
+                db_amp(-40.0) // 20 ms fade-out ramp into black screen
+            } else if (21.88..22.105).contains(&t) {
+                db_amp(-62.0) // 225 ms commercial-break silence hole
+            } else {
+                db_amp(-26.5) // Scene A early / Scene B musical pre-roll
+            };
+            let s = (2.0 * std::f32::consts::PI * 240.0 * t as f32).sin() * amp;
+            dub[f * 2] = s;
+            dub[f * 2 + 1] = s;
+        }
+        let dub_path = dir.path().join("ob_s01e02_donor_dub.wav");
+        wav::write_interleaved_f32(&dub_path, &dub, &spec).unwrap();
+
+        // Continuous active master anchor reproducing the real 5.1->mono `-downmix:1 mono`
+        // ~7.5 dB attenuation profile under `--silence-db=-35`:
+        // - `[20.75..20.86s]`: `-37.7 dBFS` (2.7 dB below `silence_db = -35 dBFS`, yet +24 dB
+        //   above the donor's -62 dBFS commercial silence hole!),
+        // - plus an isolated 5 ms border flicker (`-41.5 dBFS`) at `[20.835..20.840s]`,
+        // - active `-32 dBFS` elsewhere.
+        let master_amp = db_amp(-32.0);
+        let master_downmix_amp = db_amp(-37.7);
+        let master_flicker_amp = db_amp(-41.5);
+        let mut master = vec![0.0_f32; master_frames];
+        for (f, slot) in master.iter_mut().enumerate() {
+            let t = f as f64 / sr as f64;
+            let amp = if (20.835..20.840).contains(&t) {
+                master_flicker_amp
+            } else if (20.750..20.860).contains(&t) {
+                master_downmix_amp
+            } else {
+                master_amp
+            };
+            *slot = (2.0 * std::f32::consts::PI * 260.0 * t as f32).sin() * amp;
+        }
+        let master_path = dir.path().join("ob_s01e02_master_anchor.wav");
+        wav::write_interleaved_f32(&master_path, &master, &mono_spec).unwrap();
+
+        let mut map = OffsetMap {
+            segments: vec![
+                Segment {
+                    master_start_s: 0.0,
+                    master_end_s: boundary_master_s as f32,
+                    donor_offset_s: 0.0,
+                },
+                Segment {
+                    master_start_s: boundary_master_s as f32,
+                    master_end_s: master_dur_s as f32,
+                    donor_offset_s: delta_s as f32,
+                },
+            ],
+            master_duration_s: master_dur_s as f32,
+            anchor_count: 20,
+            rejected_count: 0,
+            suppressed_jumps: 0,
+            valid_master_start_s: 0.0,
+            valid_master_end_s: master_dur_s as f32,
+            boundary_guards: Vec::new(),
+            donor_intro_end_master_s: None,
+            diagnostics: Default::default(),
+        };
+        map.diagnostics.transition_zones = vec![BoundaryTransitionZone {
+            last_a_s: Some(boundary_master_s as f32),
+            first_b_s: Some(boundary_master_s as f32),
+            dual_edge_seam_s: Some((boundary_master_s as f32, boundary_master_s as f32)),
+            seam_in_master_silence: false,
+            seam_has_active_speech: false,
+            seam_locked: true,
+            independent_edges: false,
+        }];
+
+        let mut cfg = test_splice_cfg();
+        cfg.silence_db = -35.0;
+        cfg.speech_db = -25.0;
+        cfg.snap_radius_s = 10.0;
+        cfg.crossfade_ms = 10;
+        cfg.smooth_gaps = false;
+        cfg.master_anchor_wav = Some(master_path);
+
+        let synced = apply_to_dubs(
+            &[ExtractedDub {
+                donor_index: 1,
+                wav: dub_path,
+            }],
+            &map,
+            &[],
+            dir.path(),
+            &cfg,
+            &NullReporter,
+        )
+        .unwrap();
+        let eff_cut = synced[0].effective_cuts_master_s[0];
+        // Commercial silence ends at donor 22.105s -> via_B = 22.105 - 1.2512 = 20.8538s.
+        assert!(
+            (20.848..=20.920).contains(&eff_cut),
+            "expected effective_cut_master_s cleanly past both phrase end (20.74s) and the full commercial silence hole (~20.854s, 0 ms mute dip), got {eff_cut:.4}s"
+        );
+
+        let out = wav::read_interleaved_f32(&synced[0].wav).unwrap();
+        // 1. 100% of the final PT-BR phrase [19.90..20.74s] must be preserved sample-for-sample.
+        let check_lo = (19.90 * sr as f64).round() as usize;
+        let check_hi = (20.74 * sr as f64).round() as usize;
+        for f in check_lo..check_hi {
+            assert!(
+                (out.samples[f * 2] - dub[f * 2]).abs() < 1e-5,
+                "PT-BR phrase truncated at master {:.4}s: out={} vs dub={}",
+                f as f64 / sr as f64,
+                out.samples[f * 2],
+                dub[f * 2]
+            );
+        }
+
+        // 2. Strictly 0 ms post-cut commercial silence hole (-62 dBFS) across [20.50..21.10s]
+        // (every 10 ms slice stays > -45 dBFS; a 10 ms Hann fade-out edge into the sharp
+        // synthetic onset may touch ~-43 dBFS, 19 dB above the -62 dBFS mute hole).
+        let out_l: Vec<f32> = out.samples.iter().step_by(2).copied().collect();
+        let mut t = 20.50_f64;
+        while t + 0.010 <= 21.10 {
+            let rms = rms_window(&out_l, sr, t, t + 0.010);
+            let db = if rms > 1e-9 {
+                20.0 * rms.log10()
+            } else {
+                -120.0
+            };
+            assert!(
+                db > -45.0,
+                "unexpected post-cut mute dip in [{t:.3}..{:.3}s]: {db:.1} dBFS (eff_cut={eff_cut:.4}s)",
+                t + 0.010
+            );
+            t += 0.005;
         }
     }
 
